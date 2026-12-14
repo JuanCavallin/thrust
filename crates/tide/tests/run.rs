@@ -1,0 +1,492 @@
+//! `tide run` end to end with the fake `claude` (never the real one): billing guards, the
+//! headless gate, plan limits, timeouts, recovery, the runner lock and the workers cap.
+
+#[path = "common/fake_claude.rs"]
+mod fake_claude;
+mod gitrepo;
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use gitrepo::*;
+use tide_board::clock;
+use tide_board::runner::recover::{self, RecoverAction};
+use tide_board::service::{BoardMode, Service, Task};
+use tide_core::state::TaskStatus;
+use tide_store::rusqlite::params;
+use tide_store::{OpenMode, Store};
+
+struct Env {
+    repo: Repo,
+    db: PathBuf,
+    store: Store,
+    board: String,
+}
+
+impl Env {
+    fn new(tasks: &[(&str, &str)]) -> Env {
+        let repo = Repo::new();
+        let db = repo.dir.path().join("board.sqlite");
+        let mut store = Store::open(&db, OpenMode::ReadWrite).unwrap();
+        clock::install(&mut store);
+        let board = {
+            let svc = Service::new(&store, repo.id().fold_case);
+            gitrepo::board(
+                &svc,
+                &repo,
+                BoardMode::Worktree,
+                Some("main"),
+                tasks,
+                Some(&["git", "--version"]),
+            )
+        };
+        Env {
+            repo,
+            db,
+            store,
+            board,
+        }
+    }
+
+    fn svc(&self) -> Service<'_> {
+        Service::new(&self.store, self.repo.id().fold_case)
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.repo.dir.path().join(name)
+    }
+
+    /// A path as the fake's script and JSON want it.
+    fn p(&self, name: &str) -> String {
+        slash(&self.path(name))
+    }
+
+    fn task(&self, key: &str) -> Task {
+        task_by_key(&self.svc(), &self.board, key)
+    }
+
+    fn command(&self, script: &str, args: &[&str]) -> Command {
+        let script_path = self.path(&format!("script-{}.txt", rand_suffix()));
+        std::fs::write(&script_path, script).unwrap();
+        let mut c = Command::new(env!("CARGO_BIN_EXE_tide"));
+        c.arg("run")
+            .args(["--board", &self.board])
+            .args(args)
+            .current_dir(&self.repo.root)
+            .env("TIDE_BOARD_DB", &self.db)
+            .env("TIDE_CLAUDE_BIN", fake_claude::fake_claude())
+            .env("FAKE_CLAUDE_SCRIPT", &script_path)
+            .stdin(Stdio::null());
+        c
+    }
+
+    fn run(&self, script: &str, args: &[&str]) -> Output {
+        self.command(script, args).output().unwrap()
+    }
+
+    fn sessions(&self) -> Vec<(String, String, Option<String>, i64, i64)> {
+        self.store
+            .read(|c| {
+                let mut st = c.prepare(
+                    "SELECT id, task_id, outcome, interruptions, plan_limit_requeues
+                       FROM run_sessions ORDER BY started_at, rowid",
+                )?;
+                let rows = st
+                    .query_map([], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                    })?
+                    .collect::<Result<_, _>>()?;
+                Ok(rows)
+            })
+            .unwrap()
+    }
+}
+
+fn slash(p: &Path) -> String {
+    p.display().to_string().replace('\\', "/")
+}
+
+fn rand_suffix() -> String {
+    uuid::Uuid::new_v4().to_string()[..8].to_owned()
+}
+
+fn text(o: &Output) -> String {
+    format!(
+        "exit {:?}\nstdout: {}\nstderr: {}",
+        o.status.code(),
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+}
+
+fn task_by_key(svc: &Service<'_>, board: &str, key: &str) -> Task {
+    svc.show(board)
+        .unwrap()
+        .tasks
+        .into_iter()
+        .find(|t| t.key == key)
+        .unwrap()
+}
+
+fn dead_pid() -> u32 {
+    let mut c = Command::new("git")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = c.id();
+    c.wait().unwrap();
+    pid
+}
+
+#[test]
+fn api_key_source_kills_session() {
+    let env = Env::new(&[("a", "src/a/**")]);
+    let started = Instant::now();
+    let out = env.run("init ANTHROPIC_API_KEY\nhang\n", &["--timeout", "60s"]);
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "killed promptly, not by the timeout: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    let t = env.task("a");
+    assert_eq!(t.status, TaskStatus::Blocked);
+    assert!(
+        t.reason
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("API_KEY_BILLING"),
+        "{t:?}"
+    );
+    let s = env.sessions();
+    assert_eq!(s.len(), 1);
+    assert_eq!(s[0].2.as_deref(), Some("API_KEY_BILLING"));
+}
+
+#[test]
+fn billing_env_never_reaches_child() {
+    let env = Env::new(&[("a", "src/a/**")]);
+    let (envp, argsp, stdinp) = (env.p("env.json"), env.p("args.json"), env.p("stdin.txt"));
+    let out = env
+        .command(
+            &format!("init\nenv {envp}\nargs {argsp}\nstdin {stdinp}\nresult\n"),
+            &[],
+        )
+        .env("ANTHROPIC_API_KEY", "sk-ant-test")
+        .env("Anthropic_Auth_Token", "tok")
+        .env("CLAUDE_CODE_USE_BEDROCK", "1")
+        .env("OPENAI_API_KEY", "sk-o")
+        .env("TIDE_OPERATOR_TOKEN", "op")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let child_env: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&std::fs::read_to_string(env.path("env.json")).unwrap()).unwrap();
+    for k in child_env.keys() {
+        let up = k.to_ascii_uppercase();
+        assert!(
+            !tide_board::proc::billing_env_vars().contains(&up.as_str())
+                && up != "TIDE_OPERATOR_TOKEN",
+            "{k} reached the session"
+        );
+    }
+    assert_eq!(child_env["TIDE_HEADLESS"], "1");
+    let args: Vec<String> =
+        serde_json::from_str(&std::fs::read_to_string(env.path("args.json")).unwrap()).unwrap();
+    let at = |f: &str| {
+        args.iter()
+            .position(|a| a == f)
+            .map(|i| args[i + 1].clone())
+    };
+    assert!(args.contains(&"-p".to_owned()) && args.contains(&"--verbose".to_owned()));
+    assert_eq!(at("--output-format").as_deref(), Some("stream-json"));
+    assert!(at("--settings").is_some());
+    let sid = at("--session-id").unwrap();
+    assert_eq!(child_env["TIDE_SESSION"], sid.as_str());
+    let prompt = std::fs::read_to_string(env.path("stdin.txt")).unwrap();
+    let t = env.task("a");
+    assert!(prompt.contains("Task a") && prompt.contains(&format!("task done {}", t.id)));
+    // The session ended well: review, then the merge queue (verify `git --version`) lands it.
+    assert_eq!(t.status, TaskStatus::Done, "{t:?}\n{}", text(&out));
+}
+
+#[test]
+fn headless_gate_denies_outside_scope_e2e() {
+    let env = Env::new(&[("a", "src/a/**")]);
+    let wt = slash(&env.repo.root.join(".tide").join("worktrees").join("a"));
+    let log = env.path("hooks.log");
+    let script = format!(
+        "init\n\
+         tool Write {{\"file_path\":\"{wt}/src/a/new.txt\",\"content\":\"x\"}}\n\
+         tool Write {{\"file_path\":\"{wt}/README.md\",\"content\":\"x\"}}\n\
+         tool Bash {{\"command\":\"python -c \\\"open('x','w')\\\"\"}}\n\
+         result\n"
+    );
+    let out = env
+        .command(&script, &[])
+        .env("FAKE_CLAUDE_HOOK_LOG", &log)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let entries: Vec<serde_json::Value> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(entries.len(), 3, "{entries:?}");
+    assert_eq!(entries[0]["denied"], false, "in scope: {}", entries[0]);
+    assert_eq!(
+        entries[1]["denied"], true,
+        "outside the scope: {}",
+        entries[1]
+    );
+    assert!(
+        entries[1]["reason"].as_str().unwrap().contains("src/a/**"),
+        "{}",
+        entries[1]
+    );
+    assert_eq!(
+        entries[2]["denied"], true,
+        "unknown shell, headless: {}",
+        entries[2]
+    );
+}
+
+#[test]
+fn plan_limit_pauses_board_until_reset() {
+    let env = Env::new(&[("a", "src/a/**")]);
+    let reset = jiff::Timestamp::now().as_second() + 3;
+    let marker = env.p("first");
+    let script = format!(
+        "init\nenv dirty.json\nfirst {marker} limit Claude AI usage limit reached|{reset}\nresult\n"
+    );
+    let started = Instant::now();
+    let out = env.run(&script, &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert!(
+        started.elapsed() >= Duration::from_secs(2),
+        "waited for the reset"
+    );
+    let s = env.sessions();
+    let outcomes: Vec<_> = s.iter().map(|r| r.2.clone().unwrap_or_default()).collect();
+    assert_eq!(outcomes, ["PLAN_LIMIT", "done"], "{}", text(&out));
+    assert_eq!(s[0].4, 1, "one plan-limit requeue");
+    assert_eq!(s[0].3, 0, "not an interruption");
+    // Paused, then running again.
+    let statuses: Vec<String> = env
+        .store
+        .read(|c| {
+            let mut st = c.prepare(
+                "SELECT data_json FROM events WHERE board_id = ?1 AND type = 'board.status'
+                  ORDER BY seq",
+            )?;
+            let rows = st
+                .query_map([&env.board], |r| r.get::<_, String>(0))?
+                .collect::<Result<_, _>>()?;
+            Ok(rows)
+        })
+        .unwrap();
+    let joined = statuses.join(" ");
+    let paused = joined.find("paused").expect("board paused");
+    assert!(joined[paused..].contains("running"), "resumed: {joined}");
+    // The first session's leftovers were stashed, not lost.
+    let stashes = git(&env.repo.root, &["stash", "list"]);
+    assert!(stashes.contains("tide-plan-limit-a"), "{stashes}");
+    assert_eq!(env.task("a").status, TaskStatus::Done);
+}
+
+#[test]
+fn misread_guard_blocks_after_5() {
+    let env = Env::new(&[("a", "src/a/**")]);
+    let count = env.p("count.txt");
+    // A reset long past: every session "hits the limit" again at once.
+    let out = env.run(
+        &format!("init\ncount {count}\nlimit Claude AI usage limit reached|1000000000\n"),
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let sessions = std::fs::read_to_string(env.path("count.txt")).unwrap();
+    assert_eq!(
+        sessions.lines().count(),
+        6,
+        "five requeues, the sixth blocks"
+    );
+    let t = env.task("a");
+    assert_eq!(t.status, TaskStatus::Blocked);
+    assert!(
+        t.reason
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("plan_limit_misread"),
+        "{t:?}"
+    );
+}
+
+#[test]
+fn timeout_kills_tree() {
+    let env = Env::new(&[("a", "src/a/**")]);
+    let pidfile = env.p("grandchild.pid");
+    let out = env.run(
+        &format!("init\nchild {pidfile}\nhang\n"),
+        &["--timeout", "2s"],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let pid: u32 = std::fs::read_to_string(env.path("grandchild.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while tide_board::proc::pid_alive(pid) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        !tide_board::proc::pid_alive(pid),
+        "the grandchild died with the tree"
+    );
+    let t = env.task("a");
+    assert_eq!(t.status, TaskStatus::Blocked);
+    assert!(
+        t.reason.as_deref().unwrap_or("").starts_with("TIMEOUT"),
+        "{t:?}"
+    );
+}
+
+/// Inserts a run of a dead runner with an open session of `sid` on `task`.
+fn dead_run(env: &Env, sid: &str, task: &Task, worktree: &Path, ended: bool, interruptions: i64) {
+    let run_id = uuid::Uuid::new_v4().to_string();
+    let pid = dead_pid();
+    env.store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO runs (id, board_id, pid, started_at, workers)
+                 VALUES (?1, ?2, ?3, '2026-01-01T00:00:00.000Z', 1)",
+                params![run_id, env.board, pid],
+            )?;
+            tx.execute(
+                "INSERT INTO run_sessions (id, run_id, task_id, pid, worktree, started_at,
+                   ended_at, outcome, interruptions)
+                 VALUES (?1, ?2, ?3, ?4, ?5, '2026-01-01T00:00:00.000Z', ?6, ?7, ?8)",
+                params![
+                    sid,
+                    run_id,
+                    task.id,
+                    pid,
+                    worktree.display().to_string(),
+                    ended.then_some("2026-01-01T00:00:01.000Z"),
+                    ended.then_some("interrupted"),
+                    interruptions
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn restart_requeues_interrupted_without_attempt() {
+    let env = Env::new(&[("a", "src/a/**")]);
+    let svc = env.svc();
+    let a = env.task("a");
+    let (_, wt) = svc
+        .start_task(&a.id, "crashed", None, &env.repo.root)
+        .unwrap();
+    write(&wt.path, "src/a/half.txt", "half done\n");
+    dead_run(&env, "crashed", &a, &wt.path, false, 0);
+
+    let rec = recover::on_start(&svc, &env.board).unwrap();
+    assert_eq!(rec.len(), 1);
+    assert_eq!(rec[0].action, RecoverAction::Requeued { interruptions: 1 });
+    let t = env.task("a");
+    assert_eq!(t.status, TaskStatus::Ready, "requeued");
+    assert_eq!(t.claimed_by, None);
+    assert!(!wt.path.join("src/a/half.txt").exists(), "worktree reset");
+    let stashes = git(&env.repo.root, &["stash", "list"]);
+    assert!(stashes.contains("tide-interrupted-a"), "{stashes}");
+    let s = env.sessions();
+    assert_eq!(
+        (s[0].2.as_deref(), s[0].3, s[0].4),
+        (Some("interrupted"), 1, 0)
+    );
+    assert_eq!(recover::plan_limit_requeues(&env.store, &a.id).unwrap(), 0);
+
+    // The next run picks it up again and finishes it.
+    let out = env.run("init\nresult\n", &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert_eq!(env.task("a").status, TaskStatus::Done);
+}
+
+#[test]
+fn interrupted_4_times_blocks() {
+    let env = Env::new(&[("a", "src/a/**")]);
+    let svc = env.svc();
+    let a = env.task("a");
+    let (_, wt) = svc
+        .start_task(&a.id, "fourth", None, &env.repo.root)
+        .unwrap();
+    for i in 0..3 {
+        dead_run(&env, &format!("earlier-{i}"), &a, &wt.path, true, 1);
+    }
+    dead_run(&env, "fourth", &a, &wt.path, false, 0);
+    let rec = recover::on_start(&svc, &env.board).unwrap();
+    assert_eq!(rec.len(), 1);
+    assert_eq!(rec[0].action, RecoverAction::Blocked { interruptions: 4 });
+    let t = env.task("a");
+    assert_eq!(t.status, TaskStatus::Blocked);
+    assert_eq!(t.reason.as_deref(), Some("interrupted 4 times"));
+}
+
+#[test]
+fn second_runner_same_board_refused() {
+    let env = Env::new(&[("a", "src/a/**")]);
+    let mut first = env
+        .command("init\nhang\n", &["--timeout", "6s"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while env.sessions().is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "the first runner never started a session"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let second = env.run("init\nresult\n", &[]);
+    assert_eq!(second.status.code(), Some(1), "{}", text(&second));
+    assert!(
+        String::from_utf8_lossy(&second.stderr).contains("already running"),
+        "{}",
+        text(&second)
+    );
+    assert!(first.wait().unwrap().success());
+    assert_eq!(env.sessions().len(), 1, "the second runner started nothing");
+}
+
+#[test]
+fn workers_cap_respected() {
+    let env = Env::new(&[("a", "src/a/**"), ("b", "src/b/**"), ("c", "src/c/**")]);
+    let dir = env.p("live");
+    let out = env.run(
+        &format!("init\nenter {dir}\nsleep 1500\nleave {dir}\nresult\n"),
+        &["--workers", "2"],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let counts: Vec<usize> = std::fs::read_to_string(env.path("live.count"))
+        .unwrap()
+        .lines()
+        .map(|l| l.parse().unwrap())
+        .collect();
+    assert_eq!(counts.len(), 3, "three sessions");
+    assert_eq!(
+        counts.iter().max(),
+        Some(&2),
+        "never more than 2 at once: {counts:?}"
+    );
+    for k in ["a", "b", "c"] {
+        assert_eq!(env.task(k).status, TaskStatus::Done, "{k}\n{}", text(&out));
+    }
+}

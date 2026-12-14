@@ -318,23 +318,19 @@ fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
         .then(|| &s[prefix.len()..])
 }
 
-/// Run `spec.argv` without a shell, bounded by `spec.timeout` and `spec.output_cap`.
-///
-/// Exit is the program's code, or 124 on timeout, 127 when it cannot be resolved or started,
-/// 128 when killed by a signal, and 1 when no code is available. When the run ends, any
-/// process left in the tree is killed.
-pub fn run_bounded(spec: RunSpec) -> RunResult {
-    let tail = Arc::new(Mutex::new(Tail::new(spec.output_cap)));
-    let spawn_error = |msg: String| RunResult {
-        exit: EXIT_SPAWN,
-        output_tail: msg,
-        timed_out: false,
+/// The `Command` for `argv` without a shell: the program resolved with the PATH and PATHEXT
+/// the child will see (an npm shim to what it wraps, a JS entry through node), `cwd`, and the
+/// env of `policy` plus `extra`. `Err` is the message of a spawn error.
+fn command_for(
+    argv: &[OsString],
+    cwd: &Path,
+    policy: &EnvPolicy,
+    extra: &[(OsString, OsString)],
+) -> Result<Command, String> {
+    let Some(argv0) = argv.first() else {
+        return Err("tide: empty command".to_owned());
     };
-
-    let Some(argv0) = spec.argv.first() else {
-        return spawn_error("tide: empty command".to_owned());
-    };
-    let env = build_env(&spec.env, std::env::vars_os().collect());
+    let env = build_env(policy, std::env::vars_os().collect());
     // Resolve with the PATH and PATHEXT the child will see, so an allowlist without PATH
     // cannot reach programs the child itself could not find.
     let child_var = |name: &str| match &env {
@@ -349,11 +345,11 @@ pub fn run_bounded(spec: RunSpec) -> RunResult {
     let lookup = Lookup {
         path_env: &path_env,
         pathext: pathext.as_deref(),
-        base: &spec.cwd,
+        base: cwd,
     };
     let argv0_text = argv0.to_string_lossy();
     let Some(resolved) = resolve(&argv0_text, &lookup) else {
-        return spawn_error(format!("tide: command not found: {argv0_text}"));
+        return Err(format!("tide: command not found: {argv0_text}"));
     };
     let program = resolved.program;
     let mut cmd = if is_js(&program) {
@@ -361,7 +357,7 @@ pub fn run_bounded(spec: RunSpec) -> RunResult {
             .shim_node
             .or_else(|| resolve("node", &lookup).map(|r| r.program));
         let Some(node) = node else {
-            return spawn_error(format!("tide: node not found to run {}", program.display()));
+            return Err(format!("tide: node not found to run {}", program.display()));
         };
         let mut c = Command::new(node);
         c.arg(&program);
@@ -369,18 +365,70 @@ pub fn run_bounded(spec: RunSpec) -> RunResult {
     } else {
         Command::new(&program)
     };
-    cmd.args(&spec.argv[1..])
-        .current_dir(&spec.cwd)
-        .stdin(if spec.stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.args(&argv[1..]).current_dir(cwd);
     if let Some(vars) = env {
         cmd.env_clear().envs(vars);
     }
+    cmd.envs(extra.iter().map(|(k, v)| (k, v)));
+    Ok(cmd)
+}
+
+/// A child in its own process tree (a Job Object on Windows, a process group on unix) with
+/// stdin, stdout and stderr piped, for callers that stream its output themselves. Dropping it
+/// on Windows closes the job, which kills what is left of the tree.
+pub struct TreeChild {
+    pub child: Child,
+    tree: sys::Tree,
+}
+
+impl TreeChild {
+    /// Kills the whole tree: the child and everything it started.
+    pub fn kill_tree(&self) {
+        self.tree.kill();
+    }
+}
+
+/// Starts `argv` like [`run_bounded`] does (no shell, resolved program, `policy` env, plus
+/// `extra` variables) in its own process tree, with piped stdio.
+pub fn spawn_tree(
+    argv: &[OsString],
+    cwd: &Path,
+    policy: &EnvPolicy,
+    extra: &[(OsString, OsString)],
+) -> std::io::Result<TreeChild> {
+    let mut cmd = command_for(argv, cwd, policy, extra).map_err(std::io::Error::other)?;
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let (child, tree) = sys::spawn(&mut cmd)?;
+    Ok(TreeChild { child, tree })
+}
+
+/// Run `spec.argv` without a shell, bounded by `spec.timeout` and `spec.output_cap`.
+///
+/// Exit is the program's code, or 124 on timeout, 127 when it cannot be resolved or started,
+/// 128 when killed by a signal, and 1 when no code is available. When the run ends, any
+/// process left in the tree is killed.
+pub fn run_bounded(spec: RunSpec) -> RunResult {
+    let tail = Arc::new(Mutex::new(Tail::new(spec.output_cap)));
+    let spawn_error = |msg: String| RunResult {
+        exit: EXIT_SPAWN,
+        output_tail: msg,
+        timed_out: false,
+    };
+
+    let mut cmd = match command_for(&spec.argv, &spec.cwd, &spec.env, &[]) {
+        Ok(c) => c,
+        Err(msg) => return spawn_error(msg),
+    };
+    cmd.stdin(if spec.stdin.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let argv0_text = spec.argv[0].to_string_lossy();
 
     let (mut child, tree) = match sys::spawn(&mut cmd) {
         Ok(pair) => pair,

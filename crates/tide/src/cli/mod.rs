@@ -51,6 +51,7 @@ pub const USAGE: &str = "usage: tide <command> [--json] [--session <id>] [--boar
   task verify <id> [--cwd <dir>] [--timeout <ms>] | retry <id> | cancel <id> | block <id> <reason>
   msg send [--to <sessionId>] <text> | inbox
   merge run [--board <id>] [--once] | status [--json] | approve <taskId> | reject <taskId> <reason>
+  run --board <id> [--workers N] [--turn-cap N] [--timeout 30m] [--json]   (headless claude sessions)
   db check [--json]                 (exit 1 on errors)
   doctor [--json]
   mcp                               (MCP over stdio; session from TIDE_SESSION)
@@ -116,6 +117,7 @@ pub fn run(argv: &[String]) -> i32 {
         // Hooks must exit 0 whatever they are given: a non-zero exit can erase a user prompt.
         Some("hook") => return crate::hooks::run(&argv[1..]),
         Some("mcp") => return crate::mcp::run(&argv[1..]),
+        Some("run") => return crate::runner::cli(&argv[1..]),
         Some("--version" | "-V") if argv.len() == 1 => {
             print_out(&format!("tide {}", env!("CARGO_PKG_VERSION")));
             return 0;

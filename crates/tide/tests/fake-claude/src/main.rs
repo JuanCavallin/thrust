@@ -22,6 +22,14 @@
 //! - `env <path>` / `args <path>` / `stdin <path>`: dump the environment, argv or the prompt
 //!   read from stdin as JSON (`stdin` as text).
 //! - `exit <code>`: exit now.
+//! - `first <path> <step>`: run `step` only if `path` does not exist yet (and create it), so
+//!   only the first session of a run takes it.
+//! - `count <path>`: append this process's pid to `path` (sessions started).
+//! - `enter <dir>` / `leave <dir>`: register in `dir` and append the number registered to
+//!   `<dir>.count` (peak concurrency) / unregister.
+//!
+//! With `FAKE_CLAUDE_HOOK_LOG` set, every `tool` step appends `{tool, input, denied, reason}`
+//! as a JSON line to that file.
 //!
 //! The prompt is read from stdin to EOF before the first step, as `claude -p` does.
 
@@ -118,84 +126,132 @@ impl Fake {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let (op, rest) = line.split_once(' ').unwrap_or((line, ""));
-            let rest = rest.trim();
-            match op {
-                "init" => self.out(json!({
-                    "type": "system", "subtype": "init", "session_id": self.session,
-                    "model": "fake-model", "cwd": self.cwd, "tools": ["Bash", "Edit", "Write"],
-                    "apiKeySource": if rest.is_empty() { "none" } else { rest },
-                })),
-                "text" => self.out(json!({
-                    "type": "assistant", "session_id": self.session,
-                    "message": {"id": "msg_fake", "role": "assistant",
-                        "content": [{"type": "text", "text": rest}]},
-                })),
-                "tool" => self.tool(rest),
-                "raw" => {
-                    println!("{rest}");
-                    flush();
-                }
-                "stderr" => eprintln!("{rest}"),
-                "ratelimit" => self.out(json!({
-                    "type": "rate_limit_event",
-                    "rate_limit_info": {"status": "rejected",
-                        "resetsAt": rest.parse::<i64>().unwrap_or(0)},
-                })),
-                "limit" => {
-                    self.result("success", true, rest);
-                    return ExitCode::from(1);
-                }
-                "result" => {
-                    let (subtype, text) = rest.split_once(' ').unwrap_or((rest, ""));
-                    let subtype = if subtype.is_empty() {
-                        "success"
-                    } else {
-                        subtype
-                    };
-                    let ok = subtype == "success";
-                    self.result(subtype, !ok, if text.is_empty() { "done" } else { text });
-                    return if ok {
-                        ExitCode::SUCCESS
-                    } else {
-                        ExitCode::from(1)
-                    };
-                }
-                "sleep" => std::thread::sleep(Duration::from_millis(rest.parse().unwrap_or(0))),
-                "hang" => hang(),
-                // Never waited on: the grandchild must outlive this process unless the runner
-                // kills the whole tree.
-                #[allow(clippy::zombie_processes)]
-                "child" => {
-                    let exe = std::env::current_exe().expect("current exe");
-                    let child = Command::new(exe)
-                        .arg("--fake-hang")
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .spawn()
-                        .expect("spawn grandchild");
-                    write(rest, &child.id().to_string());
-                }
-                "env" => {
-                    let env: serde_json::Map<String, Value> = std::env::vars_os()
-                        .map(|(k, v)| {
-                            let v = v.to_string_lossy().into_owned();
-                            (k.to_string_lossy().into_owned(), Value::String(v))
-                        })
-                        .collect();
-                    write(rest, &Value::Object(env).to_string());
-                }
-                "args" => write(rest, &json!(self.argv).to_string()),
-                "stdin" => write(rest, &self.prompt),
-                "exit" => return ExitCode::from(rest.parse::<u8>().unwrap_or(0)),
-                other => {
-                    eprintln!("fake-claude: unknown step {other:?}");
-                    return ExitCode::from(3);
-                }
+            if let Some(code) = self.step(line) {
+                return code;
             }
         }
         ExitCode::SUCCESS
+    }
+
+    /// Runs one step; `Some` ends the session with that exit code.
+    fn step(&mut self, line: &str) -> Option<ExitCode> {
+        let (op, rest) = line.split_once(' ').unwrap_or((line, ""));
+        let rest = rest.trim();
+        match op {
+            "init" => self.out(json!({
+                "type": "system", "subtype": "init", "session_id": self.session,
+                "model": "fake-model", "cwd": self.cwd, "tools": ["Bash", "Edit", "Write"],
+                "apiKeySource": if rest.is_empty() { "none" } else { rest },
+            })),
+            "text" => self.out(json!({
+                "type": "assistant", "session_id": self.session,
+                "message": {"id": "msg_fake", "role": "assistant",
+                    "content": [{"type": "text", "text": rest}]},
+            })),
+            "tool" => self.tool(rest),
+            "raw" => {
+                println!("{rest}");
+                flush();
+            }
+            "stderr" => eprintln!("{rest}"),
+            "ratelimit" => self.out(json!({
+                "type": "rate_limit_event",
+                "rate_limit_info": {"status": "rejected",
+                    "resetsAt": rest.parse::<i64>().unwrap_or(0)},
+            })),
+            "limit" => {
+                self.result("success", true, rest);
+                return Some(ExitCode::from(1));
+            }
+            "result" => {
+                let (subtype, text) = rest.split_once(' ').unwrap_or((rest, ""));
+                let subtype = if subtype.is_empty() {
+                    "success"
+                } else {
+                    subtype
+                };
+                let ok = subtype == "success";
+                self.result(subtype, !ok, if text.is_empty() { "done" } else { text });
+                return Some(if ok {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                });
+            }
+            "first" => {
+                // `first <path> <step>`: the step runs only in the first session that gets here.
+                let (path, step) = rest.split_once(' ').unwrap_or((rest, ""));
+                if std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(path)
+                    .is_ok()
+                {
+                    return self.step(step);
+                }
+            }
+            "count" => {
+                use std::io::Write as _;
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .append(true)
+                    .create(true)
+                    .open(rest)
+                {
+                    let _ = writeln!(f, "{}", std::process::id());
+                }
+            }
+            "enter" => {
+                // `enter <dir>`: registers this session in <dir> and appends how many are there
+                // now to <dir>.count, so a test reads the peak concurrency.
+                use std::io::Write as _;
+                let _ = std::fs::create_dir_all(rest);
+                write(&format!("{rest}/{}", std::process::id()), "");
+                let n = std::fs::read_dir(rest).map(|d| d.count()).unwrap_or(0);
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .append(true)
+                    .create(true)
+                    .open(format!("{rest}.count"))
+                {
+                    let _ = writeln!(f, "{n}");
+                }
+            }
+            "leave" => {
+                let _ = std::fs::remove_file(format!("{rest}/{}", std::process::id()));
+            }
+            "sleep" => std::thread::sleep(Duration::from_millis(rest.parse().unwrap_or(0))),
+            "hang" => hang(),
+            // Never waited on: the grandchild must outlive this process unless the runner
+            // kills the whole tree.
+            #[allow(clippy::zombie_processes)]
+            "child" => {
+                let exe = std::env::current_exe().expect("current exe");
+                let child = Command::new(exe)
+                    .arg("--fake-hang")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("spawn grandchild");
+                write(rest, &child.id().to_string());
+            }
+            "env" => {
+                let env: serde_json::Map<String, Value> = std::env::vars_os()
+                    .map(|(k, v)| {
+                        let v = v.to_string_lossy().into_owned();
+                        (k.to_string_lossy().into_owned(), Value::String(v))
+                    })
+                    .collect();
+                write(rest, &Value::Object(env).to_string());
+            }
+            "args" => write(rest, &json!(self.argv).to_string()),
+            "stdin" => write(rest, &self.prompt),
+            "exit" => return Some(ExitCode::from(rest.parse::<u8>().unwrap_or(0))),
+            other => {
+                eprintln!("fake-claude: unknown step {other:?}");
+                return Some(ExitCode::from(3));
+            }
+        }
+        None
     }
 
     fn out(&self, v: Value) {
@@ -236,6 +292,18 @@ impl Fake {
             .hooks("PreToolUse", name)
             .into_iter()
             .find_map(|cmd| run_hook(&cmd, &hook_input("PreToolUse")));
+        if let Some(log) = std::env::var_os("FAKE_CLAUDE_HOOK_LOG") {
+            use std::io::Write as _;
+            let entry = json!({"tool": name, "input": input, "denied": denied.is_some(),
+                "reason": denied});
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(log)
+            {
+                let _ = writeln!(f, "{entry}");
+            }
+        }
         let (is_error, content) = match denied {
             Some(reason) => (true, reason),
             None => {

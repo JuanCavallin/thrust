@@ -1,6 +1,747 @@
-//! The headless runner (`tide run`, spec §10.4): reading the `claude` stream and its plan-limit
-//! messages. The run loop, spawning and recovery land with the merge queue.
+//! The headless runner, `tide run` (spec §10.4).
+//!
+//! `tide run --board <id> [--workers N] [--turn-cap N] [--timeout 30m]` holds
+//! `runner-<boardId>.lock` next to the DB, recovers the sessions an earlier runner left open,
+//! then loops: reap finished sessions, claim up to N ready tasks (`task start` semantics: a
+//! worktree per task), spawn one `claude` session each, and drain the board's merge queue.
+//! It ends when nothing is running, nothing is claimable and no merge is in flight.
+//!
+//! The board must be in worktree mode: a session's work reaches the target only through the
+//! merge queue. A session that ends well is marked for review (which enqueues the merge); one
+//! that fails is blocked with its code; a plan limit stash-resets the worktree, requeues the
+//! task without counting an attempt and pauses the board until the reset (at most 8 days).
 
 pub mod claude;
 pub mod limits;
 mod pattern;
+pub mod recover;
+pub mod spawn;
+
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::fs::{File, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use fs4::fs_std::FileExt;
+use jiff::{SignedDuration, Timestamp};
+use tide_core::state::{BoardStatus, TaskStatus};
+use tide_store::rusqlite::{OptionalExtension, params};
+use tide_store::{OpenMode, Store};
+
+use crate::clock::{self, Clock, iso};
+use crate::service::{BoardMode, Service};
+use limits::{GENERIC_RATE_LIMIT_BACKOFF, PlanLimit};
+use spawn::{End, Session, SessionConfig};
+
+/// Plan-limit requeues a task may have; the next one blocks it as `plan_limit_misread`.
+pub const MAX_PLAN_LIMIT_REQUEUES: i64 = 5;
+/// The longest a plan limit pauses a board.
+pub const MAX_PAUSE: SignedDuration = SignedDuration::from_hours(8 * 24);
+/// How often a running session's task lease is renewed.
+const RENEW_EVERY: Duration = Duration::from_secs(30);
+/// How often a merge drain is retried while items wait and none is running here.
+const MERGE_RETRY: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone)]
+pub struct RunOptions {
+    /// Board id or unique prefix.
+    pub board: String,
+    pub workers: usize,
+    pub session: SessionConfig,
+    /// A checkout of the board's repo (task worktrees are made from it).
+    pub cwd: PathBuf,
+}
+
+/// What a run did.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunReport {
+    pub run_id: String,
+    pub board_id: String,
+    pub sessions: Vec<SessionReport>,
+    /// Why the run stopped claiming early (an API-key session).
+    pub aborted: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionReport {
+    pub session_id: String,
+    pub task_id: String,
+    pub task_key: String,
+    /// `done`, `PLAN_LIMIT`, `API_KEY_BILLING`, `TIMEOUT`, `MAX_TURNS`, `CLI_ERROR`, or
+    /// `SPAWN_ERROR`.
+    pub outcome: String,
+    pub detail: String,
+}
+
+/// Why a run could not start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunError {
+    /// Another `tide run` holds the board.
+    Locked(String),
+    Invalid(String),
+    Failed(String),
+}
+
+impl std::fmt::Display for RunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RunError::Locked(m) | RunError::Invalid(m) | RunError::Failed(m) => f.write_str(m),
+        }
+    }
+}
+
+fn failed(e: impl std::fmt::Display) -> RunError {
+    RunError::Failed(e.to_string())
+}
+
+/// When a board paused for `limit` may run again: the stated reset (never in the past), else
+/// the default backoff, and never more than [`MAX_PAUSE`] away.
+pub fn pause_until(limit: &PlanLimit, now: Timestamp) -> Timestamp {
+    let cap = now + MAX_PAUSE;
+    let at = limit
+        .reset_at
+        .unwrap_or_else(|| now + GENERIC_RATE_LIMIT_BACKOFF);
+    at.clamp(now, cap)
+}
+
+// ---- lock
+
+/// `runner-<boardId>.lock` next to the DB; the OS releases it when the process dies.
+pub struct RunnerLock {
+    file: File,
+    holder: PathBuf,
+}
+
+pub fn lock_path(db: &Path, board_id: &str) -> PathBuf {
+    db.parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!("runner-{board_id}.lock"))
+}
+
+impl RunnerLock {
+    /// Takes the lock without waiting; [`RunError::Locked`] when another runner has it.
+    pub fn acquire(db: &Path, board_id: &str) -> Result<RunnerLock, RunError> {
+        let path = lock_path(db, board_id);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(failed)?;
+        let holder = path.with_extension("lock.json");
+        if !file.try_lock_exclusive().map_err(failed)? {
+            let who = std::fs::read_to_string(&holder).unwrap_or_default();
+            return Err(RunError::Locked(format!(
+                "tide run is already running for board {board_id} {}",
+                who.trim()
+            )));
+        }
+        let _ = std::fs::write(
+            &holder,
+            serde_json::json!({"pid": std::process::id(), "startedAt": iso(Clock::now())})
+                .to_string(),
+        );
+        Ok(RunnerLock { file, holder })
+    }
+}
+
+impl Drop for RunnerLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.holder);
+        let _ = FileExt::unlock(&self.file);
+    }
+}
+
+// ---- the loop
+
+fn pause_key(board_id: &str) -> String {
+    format!("runner.pausedUntil:{board_id}")
+}
+
+fn read_pause(store: &Store, board_id: &str) -> Result<Option<Timestamp>, RunError> {
+    store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                [pause_key(board_id)],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?)
+        })
+        .map(|v| v.and_then(|s| clock::parse_iso(&s)))
+        .map_err(failed)
+}
+
+fn write_pause(store: &Store, board_id: &str, until: Option<Timestamp>) -> Result<(), RunError> {
+    store
+        .write(|tx| {
+            match until {
+                Some(t) => tx.execute(
+                    "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![pause_key(board_id), iso(t)],
+                )?,
+                None => tx.execute("DELETE FROM meta WHERE key = ?1", [pause_key(board_id)])?,
+            };
+            Ok(())
+        })
+        .map_err(failed)
+}
+
+/// Whether the board has merge items still to drain.
+fn merges_in_flight(store: &Store, board_id: &str) -> Result<bool, RunError> {
+    store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM merge_items
+                   WHERE board_id = ?1 AND state IN ('queued', 'running'))",
+                [board_id],
+                |r| r.get::<_, bool>(0),
+            )?)
+        })
+        .map_err(failed)
+}
+
+/// Drains the board's merge queue on a thread with its own store, when the merge lock is free
+/// (a `tide merge run` elsewhere is just as good).
+fn spawn_merge(db: PathBuf, board_id: String, fold_case: bool) -> JoinHandle<()> {
+    std::thread::spawn(move || {
+        use crate::service::merge::lock::{Acquire, MergeLock};
+        let Ok(Acquire::Got(lock)) = MergeLock::acquire(&db) else {
+            return;
+        };
+        let Ok(mut store) = Store::open(&db, OpenMode::ReadWrite) else {
+            return;
+        };
+        clock::install(&mut store);
+        let svc = Service::new(&store, fold_case);
+        let mut o = crate::service::merge::runner::DrainOptions::new(true);
+        o.board = Some(board_id);
+        let _ = crate::service::merge::runner::drain_with(&svc, &lock, o);
+    })
+}
+
+struct Runner<'s> {
+    svc: Service<'s>,
+    store: &'s Store,
+    board_id: String,
+    run_id: String,
+    opts: RunOptions,
+    fold_case: bool,
+    active: Vec<Session>,
+    report: RunReport,
+    /// Tasks that failed to start in this run; not retried until the next run.
+    skip: HashSet<String>,
+    stop_claiming: bool,
+}
+
+/// Runs the board until it has nothing left to do here. `log` gets one line per event.
+pub fn run(
+    store: &Store,
+    fold_case: bool,
+    opts: RunOptions,
+    log: &mut dyn FnMut(&str),
+) -> Result<RunReport, RunError> {
+    let svc = Service::new(store, fold_case);
+    let board = svc
+        .resolve_board("", Some(&opts.board))
+        .map_err(|e| RunError::Invalid(e.to_string()))?;
+    if board.mode != BoardMode::Worktree {
+        return Err(RunError::Invalid(format!(
+            "tide run needs a worktree-mode board; {} is {}",
+            board.id,
+            board.mode.as_str()
+        )));
+    }
+    let _lock = RunnerLock::acquire(&opts.session.db, &board.id)?;
+    for r in recover::on_start(&svc, &board.id).map_err(RunError::Failed)? {
+        log(&format!(
+            "recovered session {}: {:?}",
+            r.session_id, r.action
+        ));
+    }
+    let run_id = uuid::Uuid::new_v4().to_string();
+    store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO runs (id, board_id, pid, started_at, workers)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    run_id,
+                    board.id,
+                    std::process::id(),
+                    iso(Clock::now()),
+                    opts.workers as i64
+                ],
+            )?;
+            Ok(())
+        })
+        .map_err(failed)?;
+    let mut r = Runner {
+        svc,
+        store,
+        board_id: board.id.clone(),
+        run_id: run_id.clone(),
+        opts,
+        fold_case,
+        active: Vec::new(),
+        report: RunReport {
+            run_id: run_id.clone(),
+            board_id: board.id.clone(),
+            ..Default::default()
+        },
+        skip: HashSet::new(),
+        stop_claiming: false,
+    };
+    let result = r.drive(log);
+    // Whatever happened, no session outlives the runner.
+    for s in &r.active {
+        s.kill();
+    }
+    let _ = store.write(|tx| {
+        tx.execute(
+            "UPDATE runs SET ended_at = ?2 WHERE id = ?1",
+            params![run_id, iso(Clock::now())],
+        )?;
+        Ok(())
+    });
+    result.map(|()| r.report)
+}
+
+impl Runner<'_> {
+    fn drive(&mut self, log: &mut dyn FnMut(&str)) -> Result<(), RunError> {
+        let mut last_renew = Instant::now();
+        let mut merge: Option<JoinHandle<()>> = None;
+        let mut last_merge: Option<Instant> = None;
+        loop {
+            let mut i = 0;
+            while i < self.active.len() {
+                match self.active[i].poll() {
+                    Some(end) => {
+                        let s = self.active.remove(i);
+                        self.finish(s, end, log)?;
+                    }
+                    None => i += 1,
+                }
+            }
+            if last_renew.elapsed() >= RENEW_EVERY {
+                for s in &self.active {
+                    let _ = self.svc.renew(&s.id);
+                }
+                last_renew = Instant::now();
+            }
+
+            let paused_until = read_pause(self.store, &self.board_id)?;
+            if let Some(until) = paused_until
+                && Clock::now() >= until
+            {
+                write_pause(self.store, &self.board_id, None)?;
+                if self.board()?.status == BoardStatus::Paused {
+                    self.svc.resume(&self.board_id).map_err(failed)?;
+                    log("plan limit reset: board resumed");
+                }
+                continue;
+            }
+
+            if !self.stop_claiming && self.board()?.status == BoardStatus::Running {
+                while self.active.len() < self.opts.workers {
+                    let Some(task_id) = self.next_ready()? else {
+                        break;
+                    };
+                    self.start(&task_id, log)?;
+                }
+            }
+
+            let merge_idle = merge.as_ref().is_none_or(JoinHandle::is_finished);
+            let in_flight = merges_in_flight(self.store, &self.board_id)?;
+            if in_flight && merge_idle && last_merge.is_none_or(|t| t.elapsed() >= MERGE_RETRY) {
+                if let Some(h) = merge.take() {
+                    let _ = h.join();
+                }
+                merge = Some(spawn_merge(
+                    self.opts.session.db.clone(),
+                    self.board_id.clone(),
+                    self.fold_case,
+                ));
+                last_merge = Some(Instant::now());
+            }
+
+            if self.active.is_empty() && merge_idle && !in_flight {
+                let status = self.board()?.status;
+                let waiting_reset = status == BoardStatus::Paused && paused_until.is_some();
+                let claimable = status == BoardStatus::Running
+                    && !self.stop_claiming
+                    && self.next_ready()?.is_some();
+                if !waiting_reset && !claimable {
+                    if let Some(h) = merge.take() {
+                        let _ = h.join();
+                    }
+                    return Ok(());
+                }
+            }
+            std::thread::sleep(if self.active.is_empty() {
+                Duration::from_millis(200)
+            } else {
+                Duration::from_millis(50)
+            });
+        }
+    }
+
+    fn board(&self) -> Result<crate::service::Board, RunError> {
+        self.svc
+            .get_board(&self.board_id)
+            .map_err(failed)?
+            .ok_or_else(|| RunError::Failed(format!("board {} is gone", self.board_id)))
+    }
+
+    /// The first ready task in board order that has not failed to start in this run.
+    fn next_ready(&self) -> Result<Option<String>, RunError> {
+        let view = self.svc.show(&self.board_id).map_err(failed)?;
+        Ok(view
+            .tasks
+            .into_iter()
+            .find(|t| t.status == TaskStatus::Ready && !self.skip.contains(&t.id))
+            .map(|t| t.id))
+    }
+
+    fn start(&mut self, task_id: &str, log: &mut dyn FnMut(&str)) -> Result<(), RunError> {
+        let sid = uuid::Uuid::new_v4().to_string();
+        let (task, wt) = match self
+            .svc
+            .start_task(task_id, &sid, Some("tide-run"), &self.opts.cwd)
+        {
+            Ok(x) => x,
+            Err(e) => {
+                log(&format!("cannot start task {task_id}: {e}"));
+                self.skip.insert(task_id.to_owned());
+                return Ok(());
+            }
+        };
+        let session = match spawn::claude_session(&self.opts.session, &task, &wt.path, &sid) {
+            Ok(s) => s,
+            Err(e) => {
+                // Not the task's fault: give it back and stop trying it in this run.
+                let _ = self.svc.release(&task.id, &sid);
+                self.skip.insert(task.id.clone());
+                log(&format!("{}: cannot start claude: {e}", task.key));
+                self.report.sessions.push(SessionReport {
+                    session_id: sid,
+                    task_id: task.id,
+                    task_key: task.key,
+                    outcome: "SPAWN_ERROR".into(),
+                    detail: e.to_string(),
+                });
+                return Ok(());
+            }
+        };
+        self.store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO run_sessions (id, run_id, task_id, pid, worktree, started_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        sid,
+                        self.run_id,
+                        task.id,
+                        session.pid,
+                        wt.path.display().to_string(),
+                        iso(Clock::now())
+                    ],
+                )?;
+                Ok(())
+            })
+            .map_err(failed)?;
+        log(&format!(
+            "{}: session {sid} started in {}",
+            task.key,
+            wt.path.display()
+        ));
+        self.active.push(session);
+        Ok(())
+    }
+
+    fn held(&self, s: &Session) -> Result<bool, RunError> {
+        Ok(self
+            .svc
+            .get_task(&s.task_id)
+            .map_err(failed)?
+            .is_some_and(|t| {
+                t.status == TaskStatus::Running && t.claimed_by.as_deref() == Some(s.id.as_str())
+            }))
+    }
+
+    fn finish(&mut self, s: Session, end: End, log: &mut dyn FnMut(&str)) -> Result<(), RunError> {
+        let (outcome, detail, requeues) = match &end {
+            End::Done => {
+                let mut detail = String::new();
+                if self.held(&s)? {
+                    let info = crate::service::merge::worktree_info(&s.worktree);
+                    if let Err(e) = self.svc.mark_review(&s.task_id, &s.id, info.as_ref()) {
+                        detail = format!("could not mark for review: {e}");
+                        self.svc
+                            .block(&s.task_id, &format!("REVIEW_FAILED: {e}"))
+                            .map_err(failed)?;
+                    }
+                }
+                ("done".to_owned(), detail, 0)
+            }
+            End::PlanLimit(l) => {
+                recover::stash_reset(&s.worktree, &format!("tide-plan-limit-{}", s.task_key));
+                let total = recover::plan_limit_requeues(self.store, &s.task_id)
+                    .map_err(RunError::Failed)?
+                    + 1;
+                let held = self.held(&s)?;
+                if held && total > MAX_PLAN_LIMIT_REQUEUES {
+                    self.svc
+                        .block(
+                            &s.task_id,
+                            &format!(
+                                "plan_limit_misread: requeued for a plan limit {total} times ({})",
+                                l.message
+                            ),
+                        )
+                        .map_err(failed)?;
+                } else {
+                    if held {
+                        self.svc.release(&s.task_id, &s.id).map_err(failed)?;
+                    }
+                    let until = pause_until(l, Clock::now());
+                    let later =
+                        read_pause(self.store, &self.board_id)?.map_or(until, |u| u.max(until));
+                    write_pause(self.store, &self.board_id, Some(later))?;
+                    if self.board()?.status == BoardStatus::Running {
+                        self.svc.pause(&self.board_id).map_err(failed)?;
+                    }
+                    log(&format!("plan limit: board paused until {}", iso(later)));
+                }
+                ("PLAN_LIMIT".to_owned(), l.message.clone(), 1)
+            }
+            End::Failed { code, detail } => {
+                if self.held(&s)? {
+                    self.svc
+                        .block(&s.task_id, &format!("{code}: {detail}"))
+                        .map_err(failed)?;
+                }
+                if s.billing_abort() {
+                    // Every session of this run would bill the same way.
+                    self.stop_claiming = true;
+                    self.report.aborted = Some(detail.clone());
+                }
+                (code.clone(), detail.clone(), 0)
+            }
+        };
+        let now = iso(Clock::now());
+        self.store
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE run_sessions SET ended_at = ?2, outcome = ?3,
+                            plan_limit_requeues = plan_limit_requeues + ?4 WHERE id = ?1",
+                    params![s.id, now, outcome, requeues],
+                )?;
+                Ok(())
+            })
+            .map_err(failed)?;
+        log(&format!("{}: {outcome} {detail}", s.task_key));
+        self.report.sessions.push(SessionReport {
+            session_id: s.id.clone(),
+            task_id: s.task_id.clone(),
+            task_key: s.task_key.clone(),
+            outcome,
+            detail,
+        });
+        Ok(())
+    }
+}
+
+// ---- CLI
+
+/// `30m`, `90s`, `2h`, `500ms`, or bare seconds.
+pub fn parse_timeout(s: &str) -> Option<Duration> {
+    let s = s.trim();
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (n, unit) = s.split_at(split);
+    let n: u64 = n.parse().ok()?;
+    if n == 0 {
+        return None;
+    }
+    match unit {
+        "" | "s" => Some(Duration::from_secs(n)),
+        "ms" => Some(Duration::from_millis(n)),
+        "m" => Some(Duration::from_secs(n.checked_mul(60)?)),
+        "h" => Some(Duration::from_secs(n.checked_mul(3600)?)),
+        _ => None,
+    }
+}
+
+const USAGE: &str =
+    "usage: tide run --board <id> [--workers N] [--turn-cap N] [--timeout 30m] [--json]";
+
+/// `tide run ...`: exit 0 when the run ends, 1 when it is refused or aborted, 2 on usage.
+pub fn cli(argv: &[String]) -> i32 {
+    let mut board = None;
+    let mut workers = 2usize;
+    let mut turn_cap = None;
+    let mut timeout = Duration::from_secs(30 * 60);
+    let mut json = false;
+    let usage = |m: &str| {
+        eprintln!("tide run: {m}\n{USAGE}");
+        2
+    };
+    let mut it = argv.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--board" => board = it.next().cloned(),
+            "--workers" => match it.next().and_then(|v| v.parse::<usize>().ok()) {
+                Some(n) if n > 0 => workers = n,
+                _ => return usage("--workers needs a positive number"),
+            },
+            "--turn-cap" => match it.next().and_then(|v| v.parse::<u32>().ok()) {
+                Some(n) if n > 0 => turn_cap = Some(n),
+                _ => return usage("--turn-cap needs a positive number"),
+            },
+            "--timeout" => match it.next().and_then(|v| parse_timeout(v)) {
+                Some(d) => timeout = d,
+                None => return usage("--timeout needs a duration like 30m"),
+            },
+            "--json" => json = true,
+            other => return usage(&format!("unknown argument {other}")),
+        }
+    }
+    let cwd = match std::env::current_dir() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("tide run: {e}");
+            return 1;
+        }
+    };
+    let db = crate::cli::db_path();
+    if !db.exists() {
+        eprintln!("tide run: no board database at {}", db.display());
+        return 1;
+    }
+    let mut store = match Store::open(&db, OpenMode::ReadWrite) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("tide run: {e}");
+            return 1;
+        }
+    };
+    clock::install(&mut store);
+    let repo = tide_git::repo_key(&cwd).ok().flatten();
+    let fold_case = repo
+        .as_ref()
+        .map_or(cfg!(any(windows, target_os = "macos")), |r| r.fold_case);
+    let board = match board {
+        Some(b) => b,
+        None => {
+            let Some(r) = &repo else {
+                return usage("--board is required outside a repository");
+            };
+            match Service::new(&store, fold_case).resolve_board(&r.key, None) {
+                Ok(b) => b.id,
+                Err(e) => {
+                    eprintln!("tide run: {e}");
+                    return 1;
+                }
+            }
+        }
+    };
+    let claude: OsString = std::env::var_os("TIDE_CLAUDE_BIN")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "claude".into());
+    let tide = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("tide"));
+    let opts = RunOptions {
+        board,
+        workers,
+        session: SessionConfig {
+            claude,
+            tide,
+            db,
+            turn_cap,
+            timeout,
+        },
+        cwd,
+    };
+    let mut log = |line: &str| eprintln!("tide run: {line}");
+    match run(&store, fold_case, opts, &mut log) {
+        Ok(rep) => {
+            if json {
+                println!("{}", serde_json::to_string(&rep).unwrap_or_default());
+            } else {
+                println!(
+                    "run {}: {} session(s){}",
+                    rep.run_id,
+                    rep.sessions.len(),
+                    rep.aborted
+                        .as_deref()
+                        .map(|a| format!("; aborted: {a}"))
+                        .unwrap_or_default()
+                );
+            }
+            i32::from(rep.aborted.is_some())
+        }
+        Err(e) => {
+            eprintln!("tide run: {e}");
+            match e {
+                RunError::Invalid(_) => 2,
+                _ => 1,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use limits::{LimitScope, LimitSource};
+
+    fn limit(reset_at: Option<Timestamp>) -> PlanLimit {
+        PlanLimit {
+            reset_at,
+            scope: LimitScope::Provider,
+            source: LimitSource::Claude,
+            message: "x".into(),
+        }
+    }
+
+    #[test]
+    fn pause_is_capped_at_8_days_and_never_in_the_past() {
+        let now: Timestamp = "2026-12-01T00:00:00Z".parse().unwrap();
+        let far = now + SignedDuration::from_hours(24 * 30);
+        assert_eq!(pause_until(&limit(Some(far)), now), now + MAX_PAUSE);
+        let soon = now + SignedDuration::from_mins(90);
+        assert_eq!(pause_until(&limit(Some(soon)), now), soon);
+        let past = now - SignedDuration::from_hours(1);
+        assert_eq!(pause_until(&limit(Some(past)), now), now);
+        assert_eq!(
+            pause_until(&limit(None), now),
+            now + GENERIC_RATE_LIMIT_BACKOFF
+        );
+    }
+
+    #[test]
+    fn timeouts_parse() {
+        assert_eq!(parse_timeout("30m"), Some(Duration::from_secs(1800)));
+        assert_eq!(parse_timeout("2h"), Some(Duration::from_secs(7200)));
+        assert_eq!(parse_timeout("90"), Some(Duration::from_secs(90)));
+        assert_eq!(parse_timeout("1500ms"), Some(Duration::from_millis(1500)));
+        assert_eq!(parse_timeout("0"), None);
+        assert_eq!(parse_timeout("5x"), None);
+    }
+
+    #[test]
+    fn settings_route_every_hook_to_tide() {
+        let v = spawn::settings_json(Path::new(r"C:\bin\tide.exe"));
+        let cmd = v["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        assert_eq!(cmd, "\"C:/bin/tide.exe\" hook PreToolUse");
+        assert_eq!(v["hooks"]["PreToolUse"][0]["matcher"], "");
+        assert!(v["hooks"]["Stop"].is_array());
+    }
+}
