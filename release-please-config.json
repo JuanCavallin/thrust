@@ -1,5 +1,15 @@
 {
   "packages": {
-    ".": { "release-type": "rust", "package-name": "tide-board" }
+    ".": {
+      "release-type": "simple",
+      "package-name": "tide-board",
+      "extra-files": [
+        {
+          "type": "toml",
+          "path": "Cargo.toml",
+          "jsonpath": "$.workspace.package.version"
+        }
+      ]
+    }
   }
 }

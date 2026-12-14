@@ -46,5 +46,6 @@ jobs:
             exit 0
           fi
           for p in plugins/*; do
-            [ -d "$p" ] && claude plugin validate "$p"
+            [ -d "$p" ] || continue
+            claude plugin validate "$p"
           done
