@@ -91,6 +91,9 @@ pub(super) fn spawn(cmd: &mut Command) -> io::Result<(Child, Tree)> {
 }
 
 /// Resume every thread of `pid` (a suspended new process has exactly one).
+///
+/// Cost: the Toolhelp snapshot lists every thread on the system (about 1 ms). Fine for verify
+/// and runner spawns; keep it off hot paths such as the PreToolUse gate, which spawns nothing.
 fn resume(pid: u32) -> io::Result<()> {
     // SAFETY: the snapshot handle is checked and closed below.
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };

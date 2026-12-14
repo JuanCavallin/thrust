@@ -4,6 +4,9 @@
 //! same as `KILL_ON_JOB_CLOSE` on Windows). The pgid could in theory be reused once the whole
 //! group is gone; that needs a new process to take the pid and lead a group within
 //! milliseconds, which is accepted.
+//!
+//! Known gap: a descendant that calls `setsid` or `setpgid` leaves the group and escapes
+//! `killpg`. Unix has no portable equivalent of a Job Object; the spec accepts this.
 
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -38,6 +41,8 @@ pub(super) fn pid_alive(pid: u32) -> bool {
     let Ok(pid) = libc::pid_t::try_from(pid) else {
         return false;
     };
+    // A zombie still answers signal 0. Killed grandchildren are reparented to init, which
+    // reaps them; in a container without a reaping init they would read as alive.
     // SAFETY: signal 0 only checks for existence.
     unsafe { libc::kill(pid, 0) == 0 }
 }

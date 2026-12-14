@@ -151,23 +151,51 @@ fn build_env(
 }
 
 /// Resolve `argv0` to a file that can run without a shell, searching `path_env` when it is a
-/// bare name. On Windows the `PATHEXT` extensions are tried and an npm `.cmd`/`.bat` shim is
-/// resolved to the `.exe` or JS entry it wraps; a shim that does not resolve gives `None`.
-/// A `.js`/`.mjs`/`.cjs` result is run by `node` (see [`run_bounded`]).
+/// bare name; a relative path is taken from the current directory. On Windows the `PATHEXT`
+/// extensions are tried and an npm `.cmd`/`.bat` shim is resolved to the `.exe` or JS entry it
+/// wraps; a shim that does not resolve gives `None`. A `.js`/`.mjs`/`.cjs` result is run by
+/// `node` (see [`run_bounded`]).
 pub fn resolve_binary(argv0: &str, path_env: &OsStr) -> Option<PathBuf> {
+    let cwd = std::env::current_dir().ok()?;
+    let pathext = std::env::var_os("PATHEXT");
+    let lookup = Lookup {
+        path_env,
+        pathext: pathext.as_deref(),
+        base: &cwd,
+    };
+    resolve(argv0, &lookup).map(|r| r.program)
+}
+
+/// Where a program is looked up: the child's PATH and PATHEXT, and the directory a relative
+/// path is taken from (the child's cwd, so a worktree runs its own `./scripts/check.sh`).
+struct Lookup<'a> {
+    path_env: &'a OsStr,
+    pathext: Option<&'a OsStr>,
+    base: &'a Path,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Resolved {
+    program: PathBuf,
+    /// The `node.exe` bundled next to the shim that led to a JS program, which the shim itself
+    /// would have preferred over `node` on PATH.
+    shim_node: Option<PathBuf>,
+}
+
+fn resolve(argv0: &str, lookup: &Lookup<'_>) -> Option<Resolved> {
     if argv0.is_empty() {
         return None;
     }
     let explicit = Path::new(argv0).is_absolute() || argv0.contains('/') || argv0.contains('\\');
     let found = if explicit {
-        candidates(Path::new(argv0))
+        candidates(&lookup.base.join(argv0), lookup.pathext)
             .into_iter()
             .find(|c| sys::is_runnable(c))
     } else {
-        std::env::split_paths(path_env)
+        std::env::split_paths(lookup.path_env)
             .filter(|d| !d.as_os_str().is_empty())
             .find_map(|dir| {
-                candidates(&dir.join(argv0))
+                candidates(&dir.join(argv0), lookup.pathext)
                     .into_iter()
                     .find(|c| sys::is_runnable(c))
             })
@@ -180,9 +208,13 @@ pub fn resolve_binary(argv0: &str, path_env: &OsStr) -> Option<PathBuf> {
     from_path(found, 0)
 }
 
+/// Extensions a bare name may take. Only what CreateProcess or a shim can run without a
+/// shell, as spawn.ts does: a `foo.vbs` earlier on PATH must not shadow `foo.exe`.
+const RUNNABLE_EXTS: &[&str] = &[".com", ".exe", ".bat", ".cmd"];
+
 /// `base` itself (when it has an extension, or always on unix) and, on Windows, `base` plus
-/// each `PATHEXT` extension.
-fn candidates(base: &Path) -> Vec<PathBuf> {
+/// each runnable `PATHEXT` extension, in `PATHEXT` order.
+fn candidates(base: &Path, pathext: Option<&OsStr>) -> Vec<PathBuf> {
     if !cfg!(windows) {
         return vec![base.to_path_buf()];
     }
@@ -190,10 +222,17 @@ fn candidates(base: &Path) -> Vec<PathBuf> {
     if base.extension().is_some() {
         out.push(base.to_path_buf());
     }
-    let pathext = std::env::var_os("PATHEXT")
-        .map(|v| v.to_string_lossy().into_owned())
-        .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".to_owned());
-    for ext in pathext.split(';').filter(|e| !e.is_empty()) {
+    let pathext = pathext.map(|v| v.to_string_lossy().into_owned());
+    let mut exts: Vec<&str> = pathext
+        .as_deref()
+        .unwrap_or("")
+        .split(';')
+        .filter(|e| RUNNABLE_EXTS.iter().any(|r| r.eq_ignore_ascii_case(e)))
+        .collect();
+    if exts.is_empty() {
+        exts = vec![".COM", ".EXE", ".BAT", ".CMD"];
+    }
+    for ext in exts {
         let mut name = base.as_os_str().to_owned();
         name.push(ext);
         out.push(PathBuf::from(name));
@@ -211,12 +250,24 @@ fn is_js(path: &Path) -> bool {
     matches!(ext_lower(path).as_str(), "js" | "mjs" | "cjs")
 }
 
-fn from_path(path: PathBuf, depth: u8) -> Option<PathBuf> {
+fn from_path(path: PathBuf, depth: u8) -> Option<Resolved> {
     match ext_lower(&path).as_str() {
         // A shim that points at another shim is followed a few levels, never into a loop.
-        "cmd" | "bat" if depth < 4 => from_path(shim_target(&path)?, depth + 1),
+        "cmd" | "bat" if depth < 4 => {
+            let mut inner = from_path(shim_target(&path)?, depth + 1)?;
+            if is_js(&inner.program) && inner.shim_node.is_none() {
+                inner.shim_node = path
+                    .parent()
+                    .map(|d| d.join("node.exe"))
+                    .filter(|n| n.is_file());
+            }
+            Some(inner)
+        }
         "cmd" | "bat" => None,
-        _ => Some(path),
+        _ => Some(Resolved {
+            program: path,
+            shim_node: None,
+        }),
     }
 }
 
@@ -273,22 +324,32 @@ pub fn run_bounded(spec: RunSpec) -> RunResult {
         return spawn_error("tide: empty command".to_owned());
     };
     let env = build_env(&spec.env, std::env::vars_os().collect());
-    // Resolve with the PATH the child will see, so an allowlist without PATH cannot reach
-    // programs the child itself could not find.
-    let path_env = match &env {
-        None => std::env::var_os("PATH").unwrap_or_default(),
+    // Resolve with the PATH and PATHEXT the child will see, so an allowlist without PATH
+    // cannot reach programs the child itself could not find.
+    let child_var = |name: &str| match &env {
+        None => std::env::var_os(name),
         Some(vars) => vars
             .iter()
-            .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("PATH"))
-            .map(|(_, v)| v.clone())
-            .unwrap_or_default(),
+            .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.clone()),
+    };
+    let path_env = child_var("PATH").unwrap_or_default();
+    let pathext = child_var("PATHEXT");
+    let lookup = Lookup {
+        path_env: &path_env,
+        pathext: pathext.as_deref(),
+        base: &spec.cwd,
     };
     let argv0_text = argv0.to_string_lossy();
-    let Some(program) = resolve_binary(&argv0_text, &path_env) else {
+    let Some(resolved) = resolve(&argv0_text, &lookup) else {
         return spawn_error(format!("tide: command not found: {argv0_text}"));
     };
+    let program = resolved.program;
     let mut cmd = if is_js(&program) {
-        let Some(node) = resolve_binary("node", &path_env) else {
+        let node = resolved
+            .shim_node
+            .or_else(|| resolve("node", &lookup).map(|r| r.program));
+        let Some(node) = node else {
             return spawn_error(format!("tide: node not found to run {}", program.display()));
         };
         let mut c = Command::new(node);
@@ -783,5 +844,70 @@ mod tests {
         let broken = d.join("broken.cmd");
         let r = run_bounded(spec(vec![broken.into_os_string()], Duration::from_secs(5)));
         assert_eq!(r.exit, 127, "{}", r.output_tail);
+    }
+
+    #[test]
+    fn relative_program_runs_from_spec_cwd() {
+        // The test process's cwd has no `bin/`; the program must come from spec.cwd.
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        #[cfg(windows)]
+        let argv = {
+            let sys = std::env::var_os("SystemRoot").expect("SystemRoot");
+            let src = PathBuf::from(sys).join("System32").join("hostname.exe");
+            std::fs::copy(&src, bin.join("hostname.exe")).unwrap();
+            std::fs::write(
+                bin.join("tool.cmd"),
+                "@ECHO off\r\n\"%dp0%\\hostname.exe\" %*\r\n",
+            )
+            .unwrap();
+            os(&["bin\\tool.cmd"])
+        };
+        #[cfg(unix)]
+        let argv = {
+            use std::os::unix::fs::PermissionsExt;
+            let script = bin.join("check.sh");
+            std::fs::write(&script, "#!/bin/sh\necho from-worktree\n").unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            os(&["./bin/check.sh"])
+        };
+        assert_ne!(std::env::current_dir().unwrap(), dir.path());
+        let mut s = spec(argv, Duration::from_secs(30));
+        s.cwd = dir.path().to_path_buf();
+        let r = run_bounded(s);
+        assert_eq!(r.exit, 0, "{}", r.output_tail);
+        if cfg!(unix) {
+            assert!(r.output_tail.contains("from-worktree"), "{}", r.output_tail);
+        } else {
+            assert!(!r.output_tail.trim().is_empty());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pathext_only_runnable_and_shim_node_preferred() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        for f in ["foo.vbs", "foo.exe", "node.exe", "app.js"] {
+            std::fs::write(d.join(f), "").unwrap();
+        }
+        std::fs::write(
+            d.join("app.cmd"),
+            "\"%dp0%\\node.exe\" \"%dp0%\\app.js\" %*\r\n",
+        )
+        .unwrap();
+        let lookup = Lookup {
+            path_env: d.as_os_str(),
+            pathext: Some(OsStr::new(".VBS;.JS;.EXE;.CMD")),
+            base: d,
+        };
+        let foo = resolve("foo", &lookup).unwrap();
+        // PATHEXT's own case is kept; the filesystem is case-insensitive.
+        let lower = |p: &Path| p.to_string_lossy().to_ascii_lowercase();
+        assert_eq!(lower(&foo.program), lower(&d.join("foo.exe")));
+        let app = resolve("app", &lookup).unwrap();
+        assert_eq!(app.program, d.join("app.js"));
+        assert_eq!(app.shim_node, Some(d.join("node.exe")));
     }
 }
