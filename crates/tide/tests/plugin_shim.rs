@@ -38,7 +38,7 @@ fn sh_path(p: &Path) -> String {
     s.strip_prefix("//?/").map(str::to_owned).unwrap_or(s)
 }
 
-fn works(sh: &OsString) -> bool {
+fn works(sh: &Path) -> bool {
     Command::new(sh)
         .args(["-c", "exit 0"])
         .stdin(Stdio::null())
@@ -46,22 +46,52 @@ fn works(sh: &OsString) -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
-/// `TIDE_TEST_SH`, then `sh` on PATH, then Git for Windows' copies.
-fn find_sh() -> Option<OsString> {
-    let mut c: Vec<OsString> = std::env::var_os("TIDE_TEST_SH").into_iter().collect();
-    c.push("sh".into());
+/// An absolute `sh`: `TIDE_TEST_SH`, then the first `sh` on PATH, then Git for Windows' copies.
+/// Absolute, so the fake PATH can carry the shell's own directory.
+fn find_sh() -> Option<PathBuf> {
+    let exe = if cfg!(windows) { "sh.exe" } else { "sh" };
+    let mut c: Vec<PathBuf> = std::env::var_os("TIDE_TEST_SH")
+        .map(PathBuf::from)
+        .into_iter()
+        .collect();
+    if let Some(path) = std::env::var_os("PATH") {
+        c.extend(std::env::split_paths(&path).map(|d| d.join(exe)));
+    }
     if cfg!(windows) {
         for base in ["C:/Program Files/Git", "C:/Program Files (x86)/Git"] {
             c.push(format!("{base}/usr/bin/sh.exe").into());
             c.push(format!("{base}/bin/sh.exe").into());
         }
     }
-    c.into_iter().find(works)
+    c.into_iter()
+        .find(|p| p.is_absolute() && p.is_file() && works(p))
+}
+
+/// The shell's own directory and its sibling `usr/bin` / `bin` (Git for Windows keeps the
+/// coreutils in `usr/bin`), plus `/usr/bin:/bin` off Windows: every fake PATH keeps these.
+fn tool_dirs(sh: &Path) -> OsString {
+    let dir = sh.parent().unwrap().to_path_buf();
+    let mut dirs = vec![
+        dir.clone(),
+        dir.join("../usr/bin"),
+        dir.join("../bin"),
+        dir.join("../../usr/bin"),
+    ];
+    if !cfg!(windows) {
+        dirs.push("/usr/bin".into());
+        dirs.push("/bin".into());
+    }
+    let dirs: Vec<PathBuf> = dirs
+        .into_iter()
+        .filter_map(|d| d.canonicalize().ok())
+        .map(|d| PathBuf::from(sh_path(&d)))
+        .collect();
+    std::env::join_paths(dirs).unwrap()
 }
 
 struct Shim {
-    sh: OsString,
-    /// The directory of the shell's own tools (mkdir, mv, tr), kept on the fake PATH.
+    sh: PathBuf,
+    /// The shell's tool directories (mkdir, mv, rm), kept on every fake PATH.
     tools: OsString,
     tmp: tempfile::TempDir,
     /// The shim to run: the repo's, or a copy (see `shim_runs_from_a_path_with_spaces`).
@@ -74,15 +104,7 @@ impl Shim {
             eprintln!("SKIP: no working `sh` (set TIDE_TEST_SH, or install Git for Windows)");
             return None;
         };
-        let tools = if cfg!(windows) {
-            let o = Command::new(&sh)
-                .args(["-c", "cygpath -w /usr/bin"])
-                .output()
-                .unwrap();
-            String::from_utf8(o.stdout).unwrap().trim().into()
-        } else {
-            "/usr/bin:/bin".into()
-        };
+        let tools = tool_dirs(&sh);
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("bin")).unwrap();
         let run_sh = repo().join("plugins/tide-board/hooks/run.sh");

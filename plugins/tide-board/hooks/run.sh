@@ -60,8 +60,15 @@ if [ "$event" != SessionStart ] && [ -f "$cache" ] && [ ! "$bin" -nt "$cache" ];
 fi
 if [ -z "$res" ]; then
   out=$("$bin" --version </dev/null 2>/dev/null) || out=
-  ver=${out##* }
-  ver=$(printf '%s' "$ver" | tr -cd '0-9A-Za-z.+-')
+  # Keep [0-9A-Za-z.+-] of the last word, at most 64 characters, with shell builtins only: the
+  # hook's PATH may be thin, and the result goes into the hint's JSON.
+  rest=${out##* } ver= i=0
+  while [ -n "$rest" ] && [ "$i" -lt 64 ]; do
+    ch=${rest%"${rest#?}"}
+    rest=${rest#?}
+    i=$((i + 1))
+    case $ch in [0-9A-Za-z.+-]) ver=$ver$ch ;; esac
+  done
   res=bad
   n=$(parts "$ver") && l=$(parts "${lo#>=}") && h=$(parts "${hi#<}") &&
     ! lt "$n" "$l" && lt "$n" "$h" && res=ok
