@@ -1,0 +1,65 @@
+name: release-smoke
+# Installs the published release with the real installer on each OS and exercises it.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to smoke (for example v0.2.1-rc.1)
+        required: true
+  release:
+    types: [published]
+permissions:
+  contents: read
+env:
+  TAG: ${{ github.event.inputs.tag || github.event.release.tag_name }}
+  MAX_BYTES: 6291456
+jobs:
+  smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-13, windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Install (unix)
+        if: runner.os != 'Windows'
+        run: |
+          set -eu
+          curl -fsSL -o install.sh "https://github.com/JuanCavallin/thrust/releases/download/${TAG}/install.sh"
+          sh install.sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Install (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest "https://github.com/JuanCavallin/thrust/releases/download/$env:TAG/install.ps1" -OutFile install.ps1
+          ./install.ps1
+          "$env:LOCALAPPDATA\tide\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+      - name: Version, doctor, size
+        shell: bash
+        run: |
+          set -eu
+          tide --version
+          tide doctor --json
+          bin="$(command -v tide)"
+          size=$(wc -c < "$bin" | tr -d ' ')
+          echo "$bin is $size bytes (limit $MAX_BYTES)"
+          [ "$size" -lt "$MAX_BYTES" ] || { echo "binary over the 6 MB limit"; exit 1; }
+      - name: Three-task board scenario
+        shell: bash
+        run: |
+          set -eu
+          export TIDE_BOARD_DB="$RUNNER_TEMP/smoke.sqlite"
+          rm -f "$TIDE_BOARD_DB"
+          cat > plan.json <<'JSON'
+          {"request": "release smoke", "tasks": [
+            {"key": "a", "title": "Task A", "acceptance": "a done", "writeScope": ["a/**"], "dependsOnKeys": [], "workflowId": "default"},
+            {"key": "b", "title": "Task B", "acceptance": "b done", "writeScope": ["b/**"], "dependsOnKeys": [], "workflowId": "default"},
+            {"key": "c", "title": "Task C", "acceptance": "c done", "writeScope": ["c/**"], "dependsOnKeys": ["a"], "workflowId": "default"}
+          ]}
+          JSON
+          tide plan check plan.json
+          tide board create plan.json
+          tide board show | tee show.txt
+          for t in "Task A" "Task B" "Task C"; do grep -q "$t" show.txt; done
+          tide db check

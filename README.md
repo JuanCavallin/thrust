@@ -6,6 +6,26 @@ board UI, a worktree merge queue and a headless runner. Work in progress.
 Design: [docs/superpowers/specs/2026-12-14-tide-board-rust-design.md](docs/superpowers/specs/2026-12-14-tide-board-rust-design.md).
 Plan: [docs/superpowers/plans/2026-12-14-tide-board-rust.md](docs/superpowers/plans/2026-12-14-tide-board-rust.md).
 
+## Install
+
+Each release publishes archives for Linux (musl), macOS and Windows on x86_64 and aarch64, a
+`SHA256SUMS` file, and installers pinned to that release. The installers verify the archive's
+SHA-256 against `SHA256SUMS` and install nothing on a mismatch.
+
+```sh
+# Linux / macOS: installs to ~/.local/bin
+curl -fsSL -o install.sh https://github.com/JuanCavallin/thrust/releases/latest/download/install.sh
+sh install.sh
+```
+
+```powershell
+# Windows: installs to %LOCALAPPDATA%\tide\bin
+Invoke-WebRequest https://github.com/JuanCavallin/thrust/releases/latest/download/install.ps1 -OutFile install.ps1
+./install.ps1
+```
+
+Then run `tide doctor`. Coming from the Node plugin: [docs/migrating-from-node-plugin.md](docs/migrating-from-node-plugin.md).
+
 ## Build
 
 ```sh

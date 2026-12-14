@@ -1,0 +1,97 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-07-09/server.schema.json",
+  "name": "io.github.juancavallin/tide-board",
+  "description": "Task board, scope gate and merge queue for Claude Code sessions, as a local stdio MCP server.",
+  "version": "0.0.1",
+  "repository": {
+    "url": "https://github.com/JuanCavallin/thrust",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registry_type": "mcpb",
+      "identifier": "https://github.com/JuanCavallin/thrust/releases/download/v0.0.1/tide-board-x86_64-unknown-linux-musl.tar.gz",
+      "file_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "transport": {
+        "type": "stdio"
+      },
+      "package_arguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ]
+    },
+    {
+      "registry_type": "mcpb",
+      "identifier": "https://github.com/JuanCavallin/thrust/releases/download/v0.0.1/tide-board-aarch64-unknown-linux-musl.tar.gz",
+      "file_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "transport": {
+        "type": "stdio"
+      },
+      "package_arguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ]
+    },
+    {
+      "registry_type": "mcpb",
+      "identifier": "https://github.com/JuanCavallin/thrust/releases/download/v0.0.1/tide-board-x86_64-apple-darwin.tar.gz",
+      "file_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "transport": {
+        "type": "stdio"
+      },
+      "package_arguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ]
+    },
+    {
+      "registry_type": "mcpb",
+      "identifier": "https://github.com/JuanCavallin/thrust/releases/download/v0.0.1/tide-board-aarch64-apple-darwin.tar.gz",
+      "file_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "transport": {
+        "type": "stdio"
+      },
+      "package_arguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ]
+    },
+    {
+      "registry_type": "mcpb",
+      "identifier": "https://github.com/JuanCavallin/thrust/releases/download/v0.0.1/tide-board-x86_64-pc-windows-msvc.zip",
+      "file_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "transport": {
+        "type": "stdio"
+      },
+      "package_arguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ]
+    },
+    {
+      "registry_type": "mcpb",
+      "identifier": "https://github.com/JuanCavallin/thrust/releases/download/v0.0.1/tide-board-aarch64-pc-windows-msvc.zip",
+      "file_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "transport": {
+        "type": "stdio"
+      },
+      "package_arguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ]
+    }
+  ],
+  "_comment": "Placeholder sha256 values and version: fill from the release's SHA256SUMS before the owner submits to the registry."
+}

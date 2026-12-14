@@ -1,0 +1,23 @@
+# cargo-dist configuration, written by hand (cargo-dist is not installed locally; the
+# format follows cargo-dist 0.28+). The release itself is built by
+# .github/workflows/release.yml so SHA256SUMS and the pinned installers stay under our control.
+[workspace]
+members = ["cargo:."]
+
+[dist]
+cargo-dist-version = "0.28.0"
+ci = "github"
+installers = []
+targets = [
+  "x86_64-unknown-linux-musl",
+  "aarch64-unknown-linux-musl",
+  "x86_64-apple-darwin",
+  "aarch64-apple-darwin",
+  "x86_64-pc-windows-msvc",
+  "aarch64-pc-windows-msvc",
+]
+checksum = "sha256"
+unix-archive = ".tar.gz"
+windows-archive = ".zip"
+# Binary is `tide`, from package tide-board.
+allow-dirty = ["ci"]
