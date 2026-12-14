@@ -485,7 +485,15 @@ impl Cx {
         {
             let key = self.repo_key()?;
             let role = self.svc()?.role_of(sid, key.as_deref())?;
-            authorize(&role, action, self.a.pos.get(2).map(String::as_str))?;
+            authorize(
+                &role,
+                action,
+                self.a
+                    .pos
+                    .get(2)
+                    .map(String::as_str)
+                    .filter(|s| !s.is_empty()),
+            )?;
         }
         use BoardAction as A;
         match action {
@@ -670,7 +678,11 @@ impl Cx {
             }
             Err(why) => (
                 Value::Null,
-                format!("(remote {url} board {rid}: results unavailable: {why})"),
+                // The server's error text is not ours: one escaped line, capped.
+                format!(
+                    "(remote {url} board {rid}: results unavailable: {})",
+                    clean(&why, 200)
+                ),
             ),
         };
         let value = ShowOut {

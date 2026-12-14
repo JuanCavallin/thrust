@@ -23,7 +23,10 @@ rusqlite = { version = "0.40", features = ["bundled"] }
 jiff = "1"
 uuid = { version = "1", features = ["v4"] }
 # `board push` / `board show` only (spec §3).
-ureq = { version = "3", default-features = false, features = ["rustls"] }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+# ureq's TLS with the ring provider: ureq's own `rustls` feature selects aws-lc-rs, a C build
+# that takes most of the 6 MB binary budget.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 libc = "0.2"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",

@@ -25,6 +25,7 @@ tide-core = { path = "../tide-core" }
 tide-git = { path = "../tide-git" }
 tide-store = { path = "../tide-store" }
 ureq.workspace = true
+rustls.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true

@@ -34,28 +34,34 @@ fn origin(base: &str) -> &str {
     }
 }
 
+/// An agent that never follows a redirect, so the control cookie can only reach the server the
+/// person named. TLS uses rustls with the ring provider (see the workspace Cargo.toml).
+fn agent(timeout: Duration) -> ureq::Agent {
+    // Fails only when a provider is already installed, which is just as good. rustls marks
+    // ring's provider deprecated for lacking post-quantum key exchange; aws-lc-rs has it but
+    // costs most of the binary budget, and this path only reaches the person's own server.
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .build()
+        .into()
+}
+
 impl Client {
     fn new(base: &str) -> Client {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(CALL_TIMEOUT))
-            .http_status_as_error(false)
-            .build()
-            .into();
         Client {
             base: base.trim_end_matches('/').to_owned(),
-            agent,
+            agent: agent(CALL_TIMEOUT),
             cookie: None,
         }
     }
 
     /// True when `/api/health` answers 2xx within 2 s.
     fn healthy(&self) -> bool {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(HEALTH_TIMEOUT))
-            .http_status_as_error(false)
-            .build()
-            .into();
-        agent
+        agent(HEALTH_TIMEOUT)
             .get(format!("{}/api/health", self.base))
             .call()
             .is_ok_and(|r| r.status().is_success())

@@ -175,6 +175,23 @@ fn hostile_title_and_key_stay_on_one_line() {
 }
 
 #[test]
+fn list_titles_collapse_whitespace_and_cap_at_120() {
+    let tasks = vec![MapTask {
+        id: "x".into(),
+        key: "k".into(),
+        title: format!("a  \t b {}", "y".repeat(300)),
+        status: Ready,
+        depends_on: vec![],
+    }];
+    // Width 20 forces the list view, which prints titles.
+    let s = text(&tasks, &[], 20, false);
+    let line = s.lines().find(|l| l.contains("a b ")).expect("title line");
+    let title = line.split_once("k  ").expect("key then title").1;
+    assert_eq!(title.chars().count(), 120, "{line}");
+    assert!(s.starts_with("Data written by other sessions."), "{s}");
+}
+
+#[test]
 fn map_cjk_keys() {
     let tasks = vec![
         t("認証サービス", Done, &[]),

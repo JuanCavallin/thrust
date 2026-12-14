@@ -75,10 +75,10 @@ it further buys nothing.
 
 ### Dependencies (complete list; anything else needs a reason in the PR)
 
-`serde`, `serde_json`, `rusqlite` (`bundled`), `clap` (derive), `uuid` (v4), `jiff` (timestamps,
+`serde`, `serde_json`, `rusqlite` (`bundled`), `uuid` (v4), `jiff` (timestamps,
 IANA zones for plan-limit resets), `fs4` (file locks), `ureq` (rustls; `board push` only),
 `windows-sys` (Job Objects, Windows only), `libc` (unix only), `thiserror`, `anyhow` (bin only).
-Dev: `assert_cmd`, `insta`, `tempfile`, `proptest`. No async runtime: everything is a short
+`rustls` (`ring` provider for `ureq`; ureq's own `rustls` feature pulls aws-lc-rs, most of the size budget). `clap` is dropped: the CLI keeps board-lite's argv grammar (flags anywhere, a value flag takes the next word, `-x` is a positional, last repeat wins), which clap cannot express. Dev: `assert_cmd`, `insta`, `tempfile`, `proptest`. No async runtime: everything is a short
 synchronous process, and the runner uses threads.
 
 ### Process model

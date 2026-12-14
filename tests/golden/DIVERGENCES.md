@@ -26,6 +26,7 @@ Each row names the scenario that shows the difference. Spec section 9 is the aut
 | A scope with a `..` segment (`a/../b`) is refused as `BAD_SCOPE`. | TS normalized it to `b`. | none |
 | `**` inside a segment (`a**b`) acts as `*` (only a whole segment `**` spans directories). | Not pinned by any recording. | none |
 | `board show` of a pushed board puts the server's results (titles, branches, failure causes) inside `<untrusted-board-content>`. | TS printed them in the open. | none (the reachable-server case is not recorded) |
+| `tide --version` / `-V` prints `tide <version>` and `tide --help` / `-h` / `help` prints the usage, all exit 0 (only as the sole argument). | `--version` and `--help` were `unknown flag` (exit 2); `help` was `unknown command`. | none |
 | `board create --target <branch>` without `--mode worktree` is `INVALID: --target needs --mode worktree`. | No such flag. | none |
 
 ## Scenarios compared against `expected-rust/` (Task 11)

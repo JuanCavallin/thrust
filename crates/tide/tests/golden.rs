@@ -403,15 +403,58 @@ fn run_scenario(scenario: &Value) -> Vec<Record> {
     records
 }
 
+/// Scenarios not run yet: they need `tide hook` (Task 12), whose work shrinks this list. Each
+/// must name a scenario; any other scenario runs and must match.
+const PENDING_TASK_12: &[&str] = &[
+    "cli-hook-malformed-stdin",
+    "cli-hook-unknown-flag",
+    "cli-worktree-shares-board",
+    "contract-msg-read-cursor",
+    "contract-two-boards-messages-evidence",
+    "hook-bad-input-silent",
+    "hook-board-after-session-start",
+    "hook-classify-commands",
+    "hook-commit-changed-paths",
+    "hook-commit-without-task",
+    "hook-delivers-messages-once",
+    "hook-draft-board-context",
+    "hook-ignores-non-bash",
+    "hook-managed-on-server",
+    "hook-native-task-events",
+    "hook-no-db-silent",
+    "hook-no-open-board",
+    "hook-outside-repo-silent",
+    "hook-pretooluse-bind-conflict",
+    "hook-pretooluse-binds-ready-task",
+    "hook-prompt-other-repo-no-board",
+    "hook-prompt-silent",
+    "hook-related-holder-skipped",
+    "hook-related-injected",
+    "hook-related-later-prompt",
+    "hook-related-no-hits",
+    "hook-related-once-per-session",
+    "hook-reminds-holder-stop-renews",
+    "hook-session-end-releases",
+    "hook-session-start-context",
+    "hook-session-start-worker",
+    "hook-test-and-commit-evidence",
+    "hook-tool-hooks-renew",
+    "hook-two-boards-evidence",
+    "svc-expired-lease-takeover",
+    "svc-no-verify-evidence-from-hooks",
+    "svc-notes-evidence-seq",
+    "svc-open-boards-listed",
+    "svc-related-commit-evidence",
+    "svc-release-session",
+    "svc-renew-without-held",
+];
+
 /// Why a scenario is not run yet, if it is not.
 fn pending(scenario: &Value) -> Option<&'static str> {
     let name = scenario["name"].as_str().unwrap();
-    let has_hook = scenario["steps"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|s| s.get("argv").and_then(|a| a.get(0)).and_then(Value::as_str) == Some("hook"));
-    (name.starts_with("hook-") || has_hook).then_some("pending Task 12 (tide hook)")
+    PENDING_TASK_12
+        .contains(&name)
+        .then_some("pending Task 12 (tide hook)")
 }
 
 /// Whether a fresh repo in the temp dir gets `core.ignorecase = true`.
@@ -424,7 +467,9 @@ fn stderr_matches(want: &str, got: &str) -> bool {
     if want == got {
         return true;
     }
-    match (want.find(TS_USAGE), got.find(RUST_USAGE)) {
+    // The expected text may come from TS (`expected/`) or from tide (`expected-rust/`).
+    let want_usage = want.find(TS_USAGE).or_else(|| want.find(RUST_USAGE));
+    match (want_usage, got.find(RUST_USAGE)) {
         (Some(i), Some(j)) => want[..i] == got[..j],
         _ => false,
     }
@@ -495,6 +540,24 @@ fn golden_scenarios_match_the_ts_bundle() {
                 "expected-rust/{stem}.json has no DIVERGENCES.md entry"
             );
         }
+    }
+
+    let names: Vec<String> = files
+        .iter()
+        .map(|p| p.file_stem().unwrap().to_string_lossy().into_owned())
+        .collect();
+    for p in PENDING_TASK_12 {
+        assert!(
+            names.iter().any(|n| n == p),
+            "PENDING_TASK_12 names {p}, which is not a scenario"
+        );
+    }
+    if let Some(o) = &only {
+        let unknown: Vec<&String> = o.iter().filter(|n| !names.contains(n)).collect();
+        assert!(
+            unknown.is_empty(),
+            "GOLDEN_ONLY names no scenario: {unknown:?}"
+        );
     }
 
     let queue = Mutex::new(files.into_iter());
