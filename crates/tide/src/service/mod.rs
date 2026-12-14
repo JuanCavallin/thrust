@@ -9,6 +9,7 @@ mod board;
 mod messages;
 mod roles;
 mod task;
+mod verify;
 
 use std::fmt;
 
@@ -32,6 +33,7 @@ pub use roles::{
     mode_state,
 };
 pub use task::{Evidence, NOTE_CAP, NewTask, WorktreeInfo, guard_message};
+pub use verify::{DEFAULT_VERIFY_TIMEOUT, VERIFY_OUTPUT_CAP, VERIFY_OUTPUT_TAIL, VerifyOutcome};
 
 /// The default claim lease.
 pub const DEFAULT_LEASE: SignedDuration = SignedDuration::from_mins(30);
