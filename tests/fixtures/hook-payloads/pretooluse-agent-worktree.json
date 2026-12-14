@@ -1,0 +1,23 @@
+{
+  "session_id": "7ca6241d-2449-4e67-8a29-2e75de339e52",
+  "transcript_path": "C:\\Users\\dev\\.claude\\projects\\C--work-spike-repo\\7ca6241d-2449-4e67-8a29-2e75de339e52.jsonl",
+  "cwd": "C:\\work\\spike\\repo",
+  "prompt_id": "a06885d8-b13d-480a-9747-9a0eab5b9f65",
+  "permission_mode": "acceptEdits",
+  "effort": {
+    "level": "medium"
+  },
+  "model": "claude-haiku-5-5",
+  "context_window": {
+    "context_window_size": 1000000
+  },
+  "hook_event_name": "PreToolUse",
+  "tool_name": "Agent",
+  "tool_input": {
+    "description": "Create notes.txt in worktree",
+    "prompt": "Create the file notes.txt containing the word hello using the Write tool, then stop. [tide-task:x_spike]",
+    "subagent_type": "general-purpose",
+    "isolation": "worktree"
+  },
+  "tool_use_id": "toolu_018VkRdhBdrjSUzhTCVNh8AB"
+}

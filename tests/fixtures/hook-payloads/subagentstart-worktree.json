@@ -1,0 +1,9 @@
+{
+  "session_id": "7ca6241d-2449-4e67-8a29-2e75de339e52",
+  "transcript_path": "C:\\Users\\dev\\.claude\\projects\\C--work-spike-repo\\7ca6241d-2449-4e67-8a29-2e75de339e52.jsonl",
+  "cwd": "C:\\work\\spike\\repo\\.claude\\worktrees\\agent-af9f3efd6eb405111",
+  "prompt_id": "a06885d8-b13d-480a-9747-9a0eab5b9f65",
+  "agent_id": "af9f3efd6eb405111",
+  "agent_type": "general-purpose",
+  "hook_event_name": "SubagentStart"
+}

@@ -206,6 +206,17 @@ recorded worktree contains the target path; else deny (worker) with "ambiguous t
 implementation task of the gate captures real payloads to confirm which agent fields Claude Code
 sends for subagent tool calls.
 
+Spike result (Task 13; Claude Code 2.1.346, Windows; payloads in
+`tests/fixtures/hook-payloads/`): a subagent's tool calls carry the parent's `session_id` plus
+`agent_id` and `agent_type`, and their `cwd` is the subagent's worktree
+(`<repo>/.claude/worktrees/agent-<agent_id>`). SubagentStart carries `agent_id` but neither the
+Agent prompt nor its `tool_use_id`. So the binding is by order: the Agent PreToolUse records the
+`[tide-task:<id>]` tag (`agent.started` with `taskId`), and the next SubagentStart of the session
+records `{agent_id, taskId}` when exactly one tagged Agent call is waiting since the last attached
+start. Two tagged agents dispatched together are not told apart; their calls fall through to the
+other rules. The containment root is the toplevel of the call's `cwd`, so a subagent is held to
+its own worktree.
+
 **Containment** (port of `pathContainment.ts` with the fixes in §9): reject empty, NUL, `~`,
 `\\?\`, `//./`, UNC and drive-relative paths; resolve relative to the session cwd; realpath the
 nearest existing ancestor of both root and target (catches symlinks and junctions); the result

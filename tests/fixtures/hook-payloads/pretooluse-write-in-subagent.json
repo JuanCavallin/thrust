@@ -1,0 +1,23 @@
+{
+  "session_id": "7ca6241d-2449-4e67-8a29-2e75de339e52",
+  "transcript_path": "C:\\Users\\dev\\.claude\\projects\\C--work-spike-repo\\7ca6241d-2449-4e67-8a29-2e75de339e52.jsonl",
+  "cwd": "C:\\work\\spike\\repo\\.claude\\worktrees\\agent-af9f3efd6eb405111",
+  "prompt_id": "a06885d8-b13d-480a-9747-9a0eab5b9f65",
+  "permission_mode": "acceptEdits",
+  "agent_id": "af9f3efd6eb405111",
+  "agent_type": "general-purpose",
+  "effort": {
+    "level": "medium"
+  },
+  "model": "claude-haiku-5-5",
+  "context_window": {
+    "context_window_size": 1000000
+  },
+  "hook_event_name": "PreToolUse",
+  "tool_name": "Write",
+  "tool_input": {
+    "file_path": "C:\\work\\spike\\repo\\.claude\\worktrees\\agent-af9f3efd6eb405111\\notes.txt",
+    "content": "hello"
+  },
+  "tool_use_id": "toolu_01SHwhvJZHz9DjXZj9XfKyqh"
+}

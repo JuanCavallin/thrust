@@ -166,6 +166,24 @@ fn main() {
         ("hook_pretooluse_noop", input("planner", "README.md")),
         ("hook_pretooluse_gate", input("worker", "b0/src/t0/a.rs")),
     ];
+    // The gate case must really reach a decision: headless, it is an explicit allow.
+    let check = Command::new(env!("CARGO_BIN_EXE_tide"))
+        .args(["hook", "PreToolUse"])
+        .current_dir(&repo)
+        .env("TIDE_BOARD_DB", &db)
+        .env("TIDE_HEADLESS", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .and_then(|mut c| {
+            c.stdin.take().unwrap().write_all(cases[1].1.as_bytes())?;
+            c.wait_with_output()
+        })
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&check.stdout).contains("\"permissionDecision\":\"allow\""),
+        "gate case did not reach an allow: {check:?}"
+    );
     let enforce = std::env::var("TIDE_BENCH_ENFORCE").is_ok_and(|v| v == "1");
     let mut over = false;
     for (name, payload) in &cases {

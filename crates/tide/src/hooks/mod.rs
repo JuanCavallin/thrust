@@ -19,10 +19,12 @@ use tide_store::{EventType, OpenMode, Store, StoreError};
 
 use crate::cli::output::{JsNum, collapse, slice_utf16};
 use crate::clock;
+use crate::gate::{self, Decision, GateCtx, HeldTask, PreToolUse, Worktree, decide};
 use crate::service::{BoardError, Service, Session, Task, allowed_modes, mode_state};
 use adapter::{apply_actions, map_hook_event, str_field};
 use context::{StateInfo, block, message_item, no_board_line, session_context};
 use evidence::{Kind, classify_command};
+use tide_store::rusqlite::OptionalExtension;
 
 const MAX_DELIVERED: usize = 10;
 const COMMAND_CAP: usize = 500;
@@ -165,12 +167,31 @@ pub fn deny_headless(reason: &str) -> Outcome {
 }
 
 pub fn deny_json(reason: &str) -> String {
-    json!({"hookSpecificOutput": {
-        "hookEventName": "PreToolUse",
-        "permissionDecision": "deny",
-        "permissionDecisionReason": reason,
-    }})
-    .to_string()
+    decision_json("deny", reason)
+}
+
+/// `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":..,..Reason}}`,
+/// in that key order.
+pub fn decision_json(decision: &str, reason: &str) -> String {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Specific<'a> {
+        hook_event_name: &'a str,
+        permission_decision: &'a str,
+        permission_decision_reason: &'a str,
+    }
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Out<'a> {
+        hook_specific_output: Specific<'a>,
+    }
+    crate::cli::output::json_line(&Out {
+        hook_specific_output: Specific {
+            hook_event_name: "PreToolUse",
+            permission_decision: decision,
+            permission_decision_reason: reason,
+        },
+    })
 }
 
 /// `TIDE_HOOK_DUMP=<dir>`: keep every payload, to capture real hook inputs as fixtures.
@@ -363,19 +384,94 @@ impl Hook<'_> {
     }
 
     /// PreToolUse for any tool but Agent/Task: keeps a holder's lease alive.
-    fn pre_tool(&self, session: &str, _cwd: &str, _input: &Value) -> R<Outcome> {
+    /// PreToolUse for any tool but Agent/Task: the scope gate (spec §6).
+    fn pre_tool(&self, session: &str, cwd: &str, input: &Value) -> R<Outcome> {
+        let headless = self.env.headless;
         let Some(store) = open_store(&self.env.db)? else {
-            return Ok(Outcome::default());
+            return Ok(failure(self.event, self.env, "no board database"));
         };
-        Service::new(&store, false).renew(session).map_err(be)?;
-        Ok(Outcome::default())
+        let svc = Service::new(&store, false);
+        let held = svc
+            .read(|c| crate::service::held_by(c, session, None))
+            .map_err(be)?;
+        if held.is_empty() {
+            return Ok(Outcome::default());
+        }
+        // A worker's tool calls keep its lease alive.
+        svc.renew(session).map_err(be)?;
+        let mut tasks = Vec::new();
+        for t in held {
+            let board = svc.get_board(&t.board_id).map_err(be)?;
+            tasks.push(HeldTask {
+                repo_key: board.map(|b| b.repo_root).unwrap_or_default(),
+                task: t,
+            });
+        }
+        let cwd_path = Path::new(cwd);
+        // Read .git without spawning git; ask git only when that disagrees with every task.
+        let mut found = gate::discover(cwd_path);
+        if found
+            .as_ref()
+            .is_none_or(|(w, _)| !tasks.iter().any(|t| t.repo_key == w.key))
+        {
+            match tide_git::repo_key(cwd_path) {
+                Ok(Some(r)) => {
+                    found = Some((
+                        Worktree {
+                            toplevel: r.toplevel,
+                            key: r.key,
+                        },
+                        r.fold_case,
+                    ))
+                }
+                Ok(None) => found = None,
+                Err(e) => return Err(format!("git: {e}")),
+            }
+        }
+        let agent_id = str_field(input, "agent_id");
+        let agent_task = match agent_id {
+            Some(a) => bound_task(&svc, session, a)?,
+            None => None,
+        };
+        let (worktree, fold_case) = match found {
+            Some((w, f)) => (Some(w), f),
+            None => (None, false),
+        };
+        let empty = Value::Null;
+        let call = PreToolUse {
+            tool_name: str_field(input, "tool_name").unwrap_or_default(),
+            tool_input: input.get("tool_input").unwrap_or(&empty),
+            cwd: cwd_path,
+            agent_id,
+        };
+        let ctx = GateCtx {
+            headless,
+            held: tasks,
+            worktree,
+            fold_case,
+            agent_task,
+        };
+        Ok(match decide(&call, &ctx) {
+            Decision::NoOpinion => Outcome::default(),
+            Decision::Allow => Outcome::out(decision_json("allow", "inside the task's writeScope")),
+            Decision::Deny(why) if headless => deny_headless(&why),
+            Decision::Deny(why) => Outcome::out(deny_json(&why)),
+        })
     }
 
     /// Observations land only on an open board, and renew writes only when the session holds
     /// a task, so a session with neither takes no write lock here.
     fn adapt(&self, cx: &Cx<'_>) -> R<Outcome> {
         cx.svc.renew(cx.session).map_err(be)?;
-        let actions = map_hook_event(self.event, cx.input, cx.raw);
+        let mut actions = map_hook_event(self.event, cx.input, cx.raw);
+        if self.event == "SubagentStart"
+            && let Some(task) = pending_bind(cx.svc, cx.session)?
+            && let Some(adapter::Action::Observe { data, .. }) = actions.first_mut()
+            && data.get("agent_id").is_some()
+        {
+            // The gate finds this subagent's task through this event (spec §6).
+            data["taskId"] = json!(task);
+        }
         if actions.is_empty() {
             return Ok(Outcome::default());
         }
@@ -633,6 +729,48 @@ impl Cx<'_> {
             .read(|c| crate::service::held_by(c, self.session, Some(key)))
             .map_err(be)
     }
+}
+
+/// The task an Agent call bound with `[tide-task:<id>]` that no subagent has started for yet:
+/// binds after the session's last attached SubagentStart. Only when exactly one: two agents
+/// dispatched together cannot be told apart, and the gate then falls back to its other rules.
+fn pending_bind(svc: &Service<'_>, session: &str) -> R<Option<String>> {
+    svc.read(|c| {
+        let last: i64 = c.query_row(
+            "SELECT COALESCE(MAX(rowid), 0) FROM events WHERE type = 'agent.started'
+               AND session_id = ?1 AND json_extract(data_json, '$.agent_id') IS NOT NULL",
+            [session],
+            |r| r.get(0),
+        )?;
+        let mut st = c.prepare_cached(
+            "SELECT DISTINCT json_extract(data_json, '$.taskId') FROM events
+             WHERE type = 'agent.started' AND session_id = ?1 AND rowid > ?2
+               AND json_extract(data_json, '$.taskId') IS NOT NULL
+               AND json_extract(data_json, '$.agent_id') IS NULL",
+        )?;
+        let ids: Vec<String> = st
+            .query_map(tide_store::rusqlite::params![session, last], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        Ok((ids.len() == 1).then(|| ids[0].clone()))
+    })
+    .map_err(be)
+}
+
+/// The task SubagentStart recorded for `agent_id`.
+fn bound_task(svc: &Service<'_>, session: &str, agent_id: &str) -> R<Option<String>> {
+    svc.read(|c| {
+        Ok(c.query_row(
+            "SELECT json_extract(data_json, '$.taskId') FROM events
+             WHERE type = 'agent.started' AND session_id = ?1
+               AND json_extract(data_json, '$.agent_id') = ?2
+               AND json_extract(data_json, '$.taskId') IS NOT NULL
+             ORDER BY rowid DESC LIMIT 1",
+            tide_store::rusqlite::params![session, agent_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?)
+    })
+    .map_err(be)
 }
 
 fn has_event(svc: &Service<'_>, board_id: &str, ev: EventType, session: &str) -> R<bool> {

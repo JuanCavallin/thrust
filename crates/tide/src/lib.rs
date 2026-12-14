@@ -2,6 +2,7 @@
 
 pub mod cli;
 pub mod clock;
+pub mod gate;
 pub mod hooks;
 pub mod mcp;
 pub mod proc;

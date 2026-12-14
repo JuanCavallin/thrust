@@ -16,10 +16,18 @@ after 10 warm-up runs, from process spawn to exit:
 |---|---|---|---|---|---|---|
 | 2026-12-14 | Task 12 | Windows 11, gnu toolchain, release | noop | 11.2 ms | 11.9 ms | 13.7 ms |
 | 2026-12-14 | Task 12 | Windows 11, gnu toolchain, release | gate (renew only) | 14.0 ms | 14.7 ms | 16.3 ms |
+| 2026-12-14 | Task 13 | Windows 11, gnu toolchain, release | noop | 11.3 ms | 11.8 ms | 13.3 ms |
+| 2026-12-14 | Task 13 | Windows 11, gnu toolchain, release | gate (full decision) | 14.8 ms | 15.9 ms | 16.9 ms |
 
 Profile notes:
 
 - A first version looked the repo up with `git rev-parse` plus `git config` on every call:
   p95 132 ms. Each git process costs about 40 ms on this machine. PreToolUse for any tool but
   Agent/Task now spawns no git at all.
+- The gate finds the worktree by reading `.git` (directory, or the `gitdir:` file and
+  `commondir` of a linked worktree) and `core.ignorecase` from the common `config`, so it spawns
+  no git. It asks git only when that key matches none of the worker's boards, or when
+  `GIT_DIR`/`GIT_WORK_TREE`/`GIT_COMMON_DIR` is set.
+- The bench checks that the gate case reaches an explicit allow when headless, so it times the
+  whole decision (DB read, lease renew, containment with realpath, scope match).
 - `tide --version` alone (process start, no DB) is about 10 ms of the totals above.
