@@ -256,6 +256,31 @@ fn sorted(v: Value) -> Value {
     serde_json::from_str(&serde_json::to_string(&v).unwrap()).unwrap()
 }
 
+/// `<cli>`: the binary as `tide hook` names it (`current_exe`, canonical) and as cargo
+/// spelled it (relative or mixed separators with a custom `CARGO_TARGET_DIR`), in either
+/// separator. The canonical form goes last: `expand` uses the last one registered.
+fn add_cli(ctx: &mut NormCtx) {
+    let given = PathBuf::from(env!("CARGO_BIN_EXE_tide"));
+    let real = given
+        .canonicalize()
+        .map(strip_verbatim)
+        .unwrap_or_else(|_| given.clone());
+    let mut seen = Vec::new();
+    for p in [given.display().to_string(), real.display().to_string()] {
+        for v in [p.clone(), p.replace('\\', "/"), p.replace('/', "\\")] {
+            if !seen.contains(&v) {
+                seen.push(v);
+            }
+        }
+    }
+    let canonical = real.display().to_string();
+    seen.retain(|v| *v != canonical);
+    seen.push(canonical);
+    for v in seen {
+        ctx.add_literal("cli", &tide_board::hooks::cli_prefix(Path::new(&v)));
+    }
+}
+
 fn add_path_both(ctx: &mut NormCtx, name: &str, raw: &Path, real: &Path) {
     // Raw first: `expand` then gives the real path, which is what the tools print.
     if raw != real {
@@ -372,10 +397,7 @@ fn run_scenario(scenario: &Value, raw: &str) -> Vec<Record> {
         &tmp.join("board.sqlite"),
     );
     add_path_both(&mut ctx, "tmp", raw_tmp.path(), &tmp);
-    ctx.add_literal(
-        "cli",
-        &tide_board::hooks::cli_prefix(Path::new(env!("CARGO_BIN_EXE_tide"))),
-    );
+    add_cli(&mut ctx);
     let env = base_env(&tmp);
     let name = scenario["name"].as_str().unwrap();
     setup_repo(&tmp, scenario, &env, &mut ctx);
