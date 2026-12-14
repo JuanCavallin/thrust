@@ -1,0 +1,688 @@
+{
+  "source": {
+    "matcher": "packages/board-core/src/relatedWork.ts",
+    "matcherSha256": "591d805e59c377498a2df4d3c4a4a23aa07573d56d8b2aefb011e1179255e0b5",
+    "casesSha256": "4decfc0b55864a6f663528504e40223feea799452d6f67c59f1c98a534da229a",
+    "commit": "582f0ed15c3d4a96148079159a1d652408d1efe4"
+  },
+  "thresholds": {
+    "weak": 0.3,
+    "strong": 0.7
+  },
+  "weights": {
+    "text": 0.5,
+    "paths": 0.35,
+    "symbols": 0.15
+  },
+  "maxRelated": 5,
+  "cases": [
+    {
+      "id": "dup-web-1",
+      "hits": [
+        {
+          "taskId": "w1",
+          "status": "ready",
+          "score": 0.6,
+          "strength": "weak",
+          "signals": {
+            "text": 0.6,
+            "paths": null,
+            "symbols": null
+          },
+          "shas": []
+        }
+      ]
+    },
+    {
+      "id": "dup-web-2",
+      "hits": [
+        {
+          "taskId": "w3",
+          "status": "ready",
+          "score": 0.56,
+          "strength": "weak",
+          "signals": {
+            "text": 0.5555555555555556,
+            "paths": null,
+            "symbols": null
+          },
+          "shas": []
+        }
+      ]
+    },
+    {
+      "id": "dup-web-3",
+      "hits": [
+        {
+          "taskId": "w4",
+          "status": "pending",
+          "score": 0.71,
+          "strength": "strong",
+          "signals": {
+            "text": 0.7142857142857143,
+            "paths": null,
+            "symbols": null
+          },
+          "shas": []
+        }
+      ]
+    },
+    {
+      "id": "dup-web-4",
+      "hits": [
+        {
+          "taskId": "w6",
+          "status": "running",
+          "score": 0.6,
+          "strength": "weak",
+          "signals": {
+            "text": 0.6,
+            "paths": null,
+            "symbols": null
+          },
+          "shas": [
+            "b2c3d4e"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "dup-rust-1",
+      "hits": [
+        {
+          "taskId": "r1",
+          "status": "ready",
+          "score": 0.75,
+          "strength": "strong",
+          "signals": {
+            "text": 0.75,
+            "paths": null,
+            "symbols": null
+          },
+          "shas": []
+        }
+      ]
+    },
+    {
+      "id": "dup-rust-2",
+      "hits": [
+        {
+          "taskId": "r2",
+          "status": "pending",
+          "score": 0.73,
+          "strength": "strong",
+          "signals": {
+            "text": 0.7272727272727273,
+            "paths": null,
+            "symbols": null
+          },
+          "shas": []
+        }
+      ]
+    },
+    {
+      "id": "dup-rust-3",
+      "hits": [
+        {
+          "taskId": "r4",
+          "status": "running",
+          "score": 0.71,
+          "strength": "strong",
+          "signals": {
+            "text": 0.7142857142857143,
+            "paths": null,
+            "symbols": null
+          },
+          "shas": []
+        }
+      ]
+    },
+    {
+      "id": "dup-docs-1",
+      "hits": [
+        {
+          "taskId": "d1",
+          "status": "ready",
+          "score": 0.71,
+          "strength": "strong",
+          "signals": {
+            "text": 0.7142857142857143,
+            "paths": null,
+            "symbols": null
+          },
+          "shas": []
+        }
+      ]
+    },
+    {
+      "id": "dup-docs-2",
+      "hits": [
+        {
+          "taskId": "d3",
+          "status": "ready",
+          "score": 0.71,
+          "strength": "strong",
+          "signals": {
+            "text": 0.7142857142857143,
+            "paths": null,
+            "symbols": null
+          },
+          "shas": []
+        }
+      ]
+    },
+    {
+      "id": "dup-docs-3",
+      "hits": [
+        {
+          "taskId": "d2",
+          "status": "pending",
+          "score": 0.75,
+          "strength": "strong",
+          "signals": {
+            "text": 0.75,
+            "paths": null,
+            "symbols": null
+          },
+          "shas": []
+        }
+      ]
+    },
+    {
+      "id": "amend-web-1",
+      "hits": [
+        {
+          "taskId": "w1",
+          "status": "ready",
+          "score": 0.31,
+          "strength": "weak",
+          "signals": {
+            "text": 0.3076923076923077,
+            "paths": null,
+            "symbols": null
+          },
+          "shas": []
+        }
+      ]
+    },
+    {
+      "id": "amend-web-2",
+      "hits": [
+        {
+          "taskId": "w3",
+          "status": "ready",
+          "score": 0.33,
+          "strength": "weak",
+          "signals": {
+            "text": 0.3333333333333333,
+            "paths": null,
+            "symbols": null
+          },
+          "shas": []
+        }
+      ]
+    },
+    {
+      "id": "amend-web-3",
+      "hits": [
+        {
+          "taskId": "w4",
+          "status": "pending",
+          "score": 0.56,
+          "strength": "weak",
+          "signals": {
+            "text": 0.5555555555555556,
+            "paths": null,
+            "symbols": null
+          },
+          "shas": []
+        }
+      ]
+    },
+    {
+      "id": "amend-rust-1",
+      "hits": [
+        {
+          "taskId": "r1",
+          "status": "ready",
+          "score": 0.67,
+          "strength": "weak",
+          "signals": {
+            "text": 0.6666666666666666,
+            "paths": null,
+            "symbols": null
+          },
+          "shas": []
+        },
+        {
+          "taskId": "r7",
+          "status": "pending",
+          "score": 0.33,
+          "strength": "weak",
+          "signals": {
+            "text": 0.3333333333333333,
+            "paths": null,
+            "symbols": null
+          },
+          "shas": []
+        }
+      ]
+    },
+    {
+      "id": "amend-rust-2",
+      "hits": [
+        {
+          "taskId": "r2",
+          "status": "pending",
+          "score": 0.64,
+          "strength": "weak",
+          "signals": {
+            "text": 0.6428571428571429,
+            "paths": null,
+            "symbols": null
+          },
+          "shas": []
+        }
+      ]
+    },
+    {
+      "id": "amend-rust-3",
+      "hits": [
+        {
+          "taskId": "r5",
+          "status": "ready",
+          "score": 0.5,
+          "strength": "weak",
+          "signals": {
+            "text": 0.5,
+            "paths": null,
+            "symbols": null
+          },
+          "shas": []
+        }
+      ]
+    },
+    {
+      "id": "amend-docs-1",
+      "hits": [
+        {
+          "taskId": "d1",
+          "status": "ready",
+          "score": 0.5,
+          "strength": "weak",
+          "signals": {
+            "text": 0.5,
+            "paths": null,
+            "symbols": null
+          },
+          "shas": []
+        }
+      ]
+    },
+    {
+      "id": "amend-docs-2",
+      "hits": [
+        {
+          "taskId": "d5",
+          "status": "pending",
+          "score": 0.63,
+          "strength": "weak",
+          "signals": {
+            "text": 0.625,
+            "paths": null,
+            "symbols": null
+          },
+          "shas": []
+        }
+      ]
+    },
+    {
+      "id": "sfdg-web-1",
+      "hits": [
+        {
+          "taskId": "w1",
+          "status": "ready",
+          "score": 0.41,
+          "strength": "weak",
+          "signals": {
+            "text": 0,
+            "paths": 1,
+            "symbols": null
+          },
+          "shas": []
+        },
+        {
+          "taskId": "w2",
+          "status": "pending",
+          "score": 0.41,
+          "strength": "weak",
+          "signals": {
+            "text": 0,
+            "paths": 1,
+            "symbols": null
+          },
+          "shas": []
+        },
+        {
+          "taskId": "w7",
+          "status": "failed",
+          "score": 0.41,
+          "strength": "weak",
+          "signals": {
+            "text": 0,
+            "paths": 1,
+            "symbols": null
+          },
+          "shas": []
+        }
+      ]
+    },
+    {
+      "id": "sfdg-web-2",
+      "hits": [
+        {
+          "taskId": "w1",
+          "status": "ready",
+          "score": 0.41,
+          "strength": "weak",
+          "signals": {
+            "text": 0,
+            "paths": 1,
+            "symbols": null
+          },
+          "shas": []
+        },
+        {
+          "taskId": "w2",
+          "status": "pending",
+          "score": 0.41,
+          "strength": "weak",
+          "signals": {
+            "text": 0,
+            "paths": 1,
+            "symbols": null
+          },
+          "shas": []
+        }
+      ]
+    },
+    {
+      "id": "sfdg-web-3",
+      "hits": [
+        {
+          "taskId": "w3",
+          "status": "ready",
+          "score": 0.51,
+          "strength": "weak",
+          "signals": {
+            "text": 0.16666666666666666,
+            "paths": 1,
+            "symbols": null
+          },
+          "shas": []
+        }
+      ]
+    },
+    {
+      "id": "sfdg-rust-1",
+      "hits": [
+        {
+          "taskId": "r1",
+          "status": "ready",
+          "score": 0.41,
+          "strength": "weak",
+          "signals": {
+            "text": 0,
+            "paths": 1,
+            "symbols": null
+          },
+          "shas": []
+        }
+      ]
+    },
+    {
+      "id": "sfdg-rust-2",
+      "hits": [
+        {
+          "taskId": "r2",
+          "status": "pending",
+          "score": 0.41,
+          "strength": "weak",
+          "signals": {
+            "text": 0,
+            "paths": 1,
+            "symbols": null
+          },
+          "shas": []
+        }
+      ]
+    },
+    {
+      "id": "sfdg-rust-3",
+      "hits": [
+        {
+          "taskId": "r5",
+          "status": "ready",
+          "score": 0.41,
+          "strength": "weak",
+          "signals": {
+            "text": 0,
+            "paths": 1,
+            "symbols": null
+          },
+          "shas": []
+        },
+        {
+          "taskId": "r6",
+          "status": "ready",
+          "score": 0.41,
+          "strength": "weak",
+          "signals": {
+            "text": 0,
+            "paths": 1,
+            "symbols": null
+          },
+          "shas": []
+        }
+      ]
+    },
+    {
+      "id": "sfdg-docs-1",
+      "hits": [
+        {
+          "taskId": "d4",
+          "status": "done",
+          "score": 0.65,
+          "strength": "weak",
+          "signals": {
+            "text": 0.4,
+            "paths": 1,
+            "symbols": null
+          },
+          "shas": [
+            "e5f6a7b"
+          ]
+        },
+        {
+          "taskId": "d5",
+          "status": "pending",
+          "score": 0.41,
+          "strength": "weak",
+          "signals": {
+            "text": 0,
+            "paths": 1,
+            "symbols": null
+          },
+          "shas": []
+        }
+      ]
+    },
+    {
+      "id": "sfdg-docs-2",
+      "hits": [
+        {
+          "taskId": "d5",
+          "status": "pending",
+          "score": 0.61,
+          "strength": "weak",
+          "signals": {
+            "text": 0.3333333333333333,
+            "paths": 1,
+            "symbols": null
+          },
+          "shas": []
+        },
+        {
+          "taskId": "d1",
+          "status": "ready",
+          "score": 0.41,
+          "strength": "weak",
+          "signals": {
+            "text": 0,
+            "paths": 1,
+            "symbols": null
+          },
+          "shas": []
+        },
+        {
+          "taskId": "d2",
+          "status": "pending",
+          "score": 0.41,
+          "strength": "weak",
+          "signals": {
+            "text": 0,
+            "paths": 1,
+            "symbols": null
+          },
+          "shas": []
+        },
+        {
+          "taskId": "d4",
+          "status": "done",
+          "score": 0.41,
+          "strength": "weak",
+          "signals": {
+            "text": 0,
+            "paths": 1,
+            "symbols": null
+          },
+          "shas": [
+            "e5f6a7b"
+          ]
+        },
+        {
+          "taskId": "d6",
+          "status": "running",
+          "score": 0.41,
+          "strength": "weak",
+          "signals": {
+            "text": 0,
+            "paths": 1,
+            "symbols": null
+          },
+          "shas": []
+        }
+      ]
+    },
+    {
+      "id": "unrel-web-1",
+      "hits": []
+    },
+    {
+      "id": "unrel-web-2",
+      "hits": []
+    },
+    {
+      "id": "unrel-rust-1",
+      "hits": []
+    },
+    {
+      "id": "unrel-rust-2",
+      "hits": []
+    },
+    {
+      "id": "unrel-docs-1",
+      "hits": []
+    },
+    {
+      "id": "unrel-docs-2",
+      "hits": []
+    },
+    {
+      "id": "done-web-1",
+      "hits": [
+        {
+          "taskId": "w5",
+          "status": "done",
+          "score": 1,
+          "strength": "strong",
+          "signals": {
+            "text": 1,
+            "paths": null,
+            "symbols": null
+          },
+          "shas": [
+            "a1b2c3d"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "done-rust-1",
+      "hits": [
+        {
+          "taskId": "r3",
+          "status": "done",
+          "score": 0.89,
+          "strength": "strong",
+          "signals": {
+            "text": 0.8888888888888888,
+            "paths": null,
+            "symbols": null
+          },
+          "shas": [
+            "c3d4e5f"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "done-rust-2",
+      "hits": [
+        {
+          "taskId": "r8",
+          "status": "done",
+          "score": 0.87,
+          "strength": "strong",
+          "signals": {
+            "text": 0.7777777777777778,
+            "paths": 1,
+            "symbols": null
+          },
+          "shas": [
+            "d4e5f6a"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "done-docs-1",
+      "hits": [
+        {
+          "taskId": "d4",
+          "status": "done",
+          "score": 1,
+          "strength": "strong",
+          "signals": {
+            "text": 1,
+            "paths": null,
+            "symbols": null
+          },
+          "shas": [
+            "e5f6a7b"
+          ]
+        }
+      ]
+    }
+  ]
+}

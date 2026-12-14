@@ -3,5 +3,6 @@
 pub mod edit;
 pub mod glob;
 pub mod plan;
+pub mod related;
 pub mod scope;
 pub mod state;

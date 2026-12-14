@@ -1,0 +1,2853 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "dup-web-1",
+      "group": "duplicate",
+      "board": {
+        "tasks": [
+          {
+            "id": "w1",
+            "title": "Login rate limiting",
+            "acceptance": "Throttle repeated failed login attempts per IP and answer 429 after five failures",
+            "writeScope": ["src/auth/**"],
+            "status": "ready"
+          },
+          {
+            "id": "w2",
+            "title": "Logout session cleanup",
+            "acceptance": "Logout clears the session cookie and revokes the refresh token",
+            "writeScope": ["src/auth/session.ts"],
+            "status": "pending"
+          },
+          {
+            "id": "w3",
+            "title": "Dark mode toggle",
+            "acceptance": "The settings page gets a theme switch that remembers the choice in local storage",
+            "writeScope": ["src/ui/theme/**", "src/pages/Settings.tsx"],
+            "status": "ready"
+          },
+          {
+            "id": "w4",
+            "title": "CSV export for reports",
+            "acceptance": "The reports page downloads the filtered rows as a CSV file with a header row",
+            "writeScope": ["src/reports/**"],
+            "status": "pending"
+          },
+          {
+            "id": "w5",
+            "title": "Migrate user table to uuid keys",
+            "acceptance": "Database migration converts integer user ids to uuid and backfills foreign keys",
+            "writeScope": ["db/migrations/**"],
+            "status": "done"
+          },
+          {
+            "id": "w6",
+            "title": "Paginate the audit log",
+            "acceptance": "The audit log endpoint accepts cursor and limit parameters and returns the next cursor",
+            "writeScope": ["src/audit/**"],
+            "status": "running"
+          },
+          {
+            "id": "w7",
+            "title": "Password reset email",
+            "acceptance": "Send a reset link by email that expires after one hour",
+            "writeScope": ["src/auth/reset.ts", "src/mail/**"],
+            "status": "failed"
+          }
+        ],
+        "commits": [
+          {
+            "taskId": "w5",
+            "sha": "a1b2c3d",
+            "paths": ["db/migrations/0042_user_uuid.sql", "src/models/user.ts"],
+            "symbols": ["backfillUserUuids"]
+          },
+          {
+            "taskId": "w6",
+            "sha": "b2c3d4e",
+            "paths": ["src/audit/list.ts"],
+            "symbols": ["listAuditEntries"]
+          }
+        ]
+      },
+      "request": {
+        "text": "Throttle failed logins by IP address, locking out after five bad attempts"
+      },
+      "expect": {
+        "action": "attach",
+        "taskId": "w1"
+      }
+    },
+    {
+      "id": "dup-web-2",
+      "group": "duplicate",
+      "board": {
+        "tasks": [
+          {
+            "id": "w1",
+            "title": "Login rate limiting",
+            "acceptance": "Throttle repeated failed login attempts per IP and answer 429 after five failures",
+            "writeScope": ["src/auth/**"],
+            "status": "ready"
+          },
+          {
+            "id": "w2",
+            "title": "Logout session cleanup",
+            "acceptance": "Logout clears the session cookie and revokes the refresh token",
+            "writeScope": ["src/auth/session.ts"],
+            "status": "pending"
+          },
+          {
+            "id": "w3",
+            "title": "Dark mode toggle",
+            "acceptance": "The settings page gets a theme switch that remembers the choice in local storage",
+            "writeScope": ["src/ui/theme/**", "src/pages/Settings.tsx"],
+            "status": "ready"
+          },
+          {
+            "id": "w4",
+            "title": "CSV export for reports",
+            "acceptance": "The reports page downloads the filtered rows as a CSV file with a header row",
+            "writeScope": ["src/reports/**"],
+            "status": "pending"
+          },
+          {
+            "id": "w5",
+            "title": "Migrate user table to uuid keys",
+            "acceptance": "Database migration converts integer user ids to uuid and backfills foreign keys",
+            "writeScope": ["db/migrations/**"],
+            "status": "done"
+          },
+          {
+            "id": "w6",
+            "title": "Paginate the audit log",
+            "acceptance": "The audit log endpoint accepts cursor and limit parameters and returns the next cursor",
+            "writeScope": ["src/audit/**"],
+            "status": "running"
+          },
+          {
+            "id": "w7",
+            "title": "Password reset email",
+            "acceptance": "Send a reset link by email that expires after one hour",
+            "writeScope": ["src/auth/reset.ts", "src/mail/**"],
+            "status": "failed"
+          }
+        ],
+        "commits": [
+          {
+            "taskId": "w5",
+            "sha": "a1b2c3d",
+            "paths": ["db/migrations/0042_user_uuid.sql", "src/models/user.ts"],
+            "symbols": ["backfillUserUuids"]
+          },
+          {
+            "taskId": "w6",
+            "sha": "b2c3d4e",
+            "paths": ["src/audit/list.ts"],
+            "symbols": ["listAuditEntries"]
+          }
+        ]
+      },
+      "request": {
+        "text": "Let users switch to a dark theme from settings and remember it between visits"
+      },
+      "expect": {
+        "action": "attach",
+        "taskId": "w3"
+      }
+    },
+    {
+      "id": "dup-web-3",
+      "group": "duplicate",
+      "board": {
+        "tasks": [
+          {
+            "id": "w1",
+            "title": "Login rate limiting",
+            "acceptance": "Throttle repeated failed login attempts per IP and answer 429 after five failures",
+            "writeScope": ["src/auth/**"],
+            "status": "ready"
+          },
+          {
+            "id": "w2",
+            "title": "Logout session cleanup",
+            "acceptance": "Logout clears the session cookie and revokes the refresh token",
+            "writeScope": ["src/auth/session.ts"],
+            "status": "pending"
+          },
+          {
+            "id": "w3",
+            "title": "Dark mode toggle",
+            "acceptance": "The settings page gets a theme switch that remembers the choice in local storage",
+            "writeScope": ["src/ui/theme/**", "src/pages/Settings.tsx"],
+            "status": "ready"
+          },
+          {
+            "id": "w4",
+            "title": "CSV export for reports",
+            "acceptance": "The reports page downloads the filtered rows as a CSV file with a header row",
+            "writeScope": ["src/reports/**"],
+            "status": "pending"
+          },
+          {
+            "id": "w5",
+            "title": "Migrate user table to uuid keys",
+            "acceptance": "Database migration converts integer user ids to uuid and backfills foreign keys",
+            "writeScope": ["db/migrations/**"],
+            "status": "done"
+          },
+          {
+            "id": "w6",
+            "title": "Paginate the audit log",
+            "acceptance": "The audit log endpoint accepts cursor and limit parameters and returns the next cursor",
+            "writeScope": ["src/audit/**"],
+            "status": "running"
+          },
+          {
+            "id": "w7",
+            "title": "Password reset email",
+            "acceptance": "Send a reset link by email that expires after one hour",
+            "writeScope": ["src/auth/reset.ts", "src/mail/**"],
+            "status": "failed"
+          }
+        ],
+        "commits": [
+          {
+            "taskId": "w5",
+            "sha": "a1b2c3d",
+            "paths": ["db/migrations/0042_user_uuid.sql", "src/models/user.ts"],
+            "symbols": ["backfillUserUuids"]
+          },
+          {
+            "taskId": "w6",
+            "sha": "b2c3d4e",
+            "paths": ["src/audit/list.ts"],
+            "symbols": ["listAuditEntries"]
+          }
+        ]
+      },
+      "request": {
+        "text": "Reports need a button that downloads the filtered rows as CSV"
+      },
+      "expect": {
+        "action": "attach",
+        "taskId": "w4"
+      }
+    },
+    {
+      "id": "dup-web-4",
+      "group": "duplicate",
+      "board": {
+        "tasks": [
+          {
+            "id": "w1",
+            "title": "Login rate limiting",
+            "acceptance": "Throttle repeated failed login attempts per IP and answer 429 after five failures",
+            "writeScope": ["src/auth/**"],
+            "status": "ready"
+          },
+          {
+            "id": "w2",
+            "title": "Logout session cleanup",
+            "acceptance": "Logout clears the session cookie and revokes the refresh token",
+            "writeScope": ["src/auth/session.ts"],
+            "status": "pending"
+          },
+          {
+            "id": "w3",
+            "title": "Dark mode toggle",
+            "acceptance": "The settings page gets a theme switch that remembers the choice in local storage",
+            "writeScope": ["src/ui/theme/**", "src/pages/Settings.tsx"],
+            "status": "ready"
+          },
+          {
+            "id": "w4",
+            "title": "CSV export for reports",
+            "acceptance": "The reports page downloads the filtered rows as a CSV file with a header row",
+            "writeScope": ["src/reports/**"],
+            "status": "pending"
+          },
+          {
+            "id": "w5",
+            "title": "Migrate user table to uuid keys",
+            "acceptance": "Database migration converts integer user ids to uuid and backfills foreign keys",
+            "writeScope": ["db/migrations/**"],
+            "status": "done"
+          },
+          {
+            "id": "w6",
+            "title": "Paginate the audit log",
+            "acceptance": "The audit log endpoint accepts cursor and limit parameters and returns the next cursor",
+            "writeScope": ["src/audit/**"],
+            "status": "running"
+          },
+          {
+            "id": "w7",
+            "title": "Password reset email",
+            "acceptance": "Send a reset link by email that expires after one hour",
+            "writeScope": ["src/auth/reset.ts", "src/mail/**"],
+            "status": "failed"
+          }
+        ],
+        "commits": [
+          {
+            "taskId": "w5",
+            "sha": "a1b2c3d",
+            "paths": ["db/migrations/0042_user_uuid.sql", "src/models/user.ts"],
+            "symbols": ["backfillUserUuids"]
+          },
+          {
+            "taskId": "w6",
+            "sha": "b2c3d4e",
+            "paths": ["src/audit/list.ts"],
+            "symbols": ["listAuditEntries"]
+          }
+        ]
+      },
+      "request": {
+        "text": "Hey, while you are in the audit code, can you also make the audit log endpoint take a cursor and a limit and hand back the next cursor so the page does not load everything at once? The list is getting huge."
+      },
+      "expect": {
+        "action": "attach",
+        "taskId": "w6"
+      }
+    },
+    {
+      "id": "dup-rust-1",
+      "group": "duplicate",
+      "board": {
+        "tasks": [
+          {
+            "id": "r1",
+            "title": "SET with EX and NX options",
+            "acceptance": "The SET command parses expiry and conditional flags and stores the key with a deadline",
+            "writeScope": ["src/commands/set.rs"],
+            "status": "ready"
+          },
+          {
+            "id": "r2",
+            "title": "LRU eviction under maxmemory",
+            "acceptance": "When memory use exceeds the configured limit evict the least recently used keys",
+            "writeScope": ["src/store/evict.rs"],
+            "status": "pending"
+          },
+          {
+            "id": "r3",
+            "title": "Append only file persistence",
+            "acceptance": "Write every mutating command to an append only file and replay it on startup",
+            "writeScope": ["src/aof/**"],
+            "status": "done"
+          },
+          {
+            "id": "r4",
+            "title": "Pub/sub channels",
+            "acceptance": "Support SUBSCRIBE, UNSUBSCRIBE and PUBLISH with per connection subscriptions",
+            "writeScope": ["src/pubsub/**"],
+            "status": "running"
+          },
+          {
+            "id": "r5",
+            "title": "RESP3 parser",
+            "acceptance": "Parse RESP3 maps, sets and doubles in the protocol codec",
+            "writeScope": ["src/protocol/**"],
+            "status": "ready"
+          },
+          {
+            "id": "r6",
+            "title": "Panic on empty bulk string",
+            "acceptance": "The decoder must not panic when it reads a zero length bulk string",
+            "writeScope": ["src/protocol/decode.rs"],
+            "status": "ready"
+          },
+          {
+            "id": "r7",
+            "title": "Active key expiry sweep",
+            "acceptance": "A background task samples keys with deadlines and deletes the expired ones",
+            "writeScope": ["src/store/expire.rs"],
+            "status": "pending"
+          },
+          {
+            "id": "r8",
+            "title": "Key space benchmarks",
+            "acceptance": "Criterion benchmarks for get and set throughput on one million keys",
+            "writeScope": ["benches/**"],
+            "status": "done"
+          }
+        ],
+        "commits": [
+          {
+            "taskId": "r3",
+            "sha": "c3d4e5f",
+            "paths": ["src/aof/writer.rs", "src/aof/replay.rs"],
+            "symbols": ["AofWriter", "replay_aof"]
+          },
+          {
+            "taskId": "r8",
+            "sha": "d4e5f6a",
+            "paths": ["benches/keyspace.rs"],
+            "symbols": ["bench_get_set"]
+          }
+        ]
+      },
+      "request": {
+        "text": "Make the SET command understand EX and NX flags"
+      },
+      "expect": {
+        "action": "attach",
+        "taskId": "r1"
+      }
+    },
+    {
+      "id": "dup-rust-2",
+      "group": "duplicate",
+      "board": {
+        "tasks": [
+          {
+            "id": "r1",
+            "title": "SET with EX and NX options",
+            "acceptance": "The SET command parses expiry and conditional flags and stores the key with a deadline",
+            "writeScope": ["src/commands/set.rs"],
+            "status": "ready"
+          },
+          {
+            "id": "r2",
+            "title": "LRU eviction under maxmemory",
+            "acceptance": "When memory use exceeds the configured limit evict the least recently used keys",
+            "writeScope": ["src/store/evict.rs"],
+            "status": "pending"
+          },
+          {
+            "id": "r3",
+            "title": "Append only file persistence",
+            "acceptance": "Write every mutating command to an append only file and replay it on startup",
+            "writeScope": ["src/aof/**"],
+            "status": "done"
+          },
+          {
+            "id": "r4",
+            "title": "Pub/sub channels",
+            "acceptance": "Support SUBSCRIBE, UNSUBSCRIBE and PUBLISH with per connection subscriptions",
+            "writeScope": ["src/pubsub/**"],
+            "status": "running"
+          },
+          {
+            "id": "r5",
+            "title": "RESP3 parser",
+            "acceptance": "Parse RESP3 maps, sets and doubles in the protocol codec",
+            "writeScope": ["src/protocol/**"],
+            "status": "ready"
+          },
+          {
+            "id": "r6",
+            "title": "Panic on empty bulk string",
+            "acceptance": "The decoder must not panic when it reads a zero length bulk string",
+            "writeScope": ["src/protocol/decode.rs"],
+            "status": "ready"
+          },
+          {
+            "id": "r7",
+            "title": "Active key expiry sweep",
+            "acceptance": "A background task samples keys with deadlines and deletes the expired ones",
+            "writeScope": ["src/store/expire.rs"],
+            "status": "pending"
+          },
+          {
+            "id": "r8",
+            "title": "Key space benchmarks",
+            "acceptance": "Criterion benchmarks for get and set throughput on one million keys",
+            "writeScope": ["benches/**"],
+            "status": "done"
+          }
+        ],
+        "commits": [
+          {
+            "taskId": "r3",
+            "sha": "c3d4e5f",
+            "paths": ["src/aof/writer.rs", "src/aof/replay.rs"],
+            "symbols": ["AofWriter", "replay_aof"]
+          },
+          {
+            "taskId": "r8",
+            "sha": "d4e5f6a",
+            "paths": ["benches/keyspace.rs"],
+            "symbols": ["bench_get_set"]
+          }
+        ]
+      },
+      "request": {
+        "text": "Evict least recently used keys once memory goes over the maxmemory limit"
+      },
+      "expect": {
+        "action": "attach",
+        "taskId": "r2"
+      }
+    },
+    {
+      "id": "dup-rust-3",
+      "group": "duplicate",
+      "board": {
+        "tasks": [
+          {
+            "id": "r1",
+            "title": "SET with EX and NX options",
+            "acceptance": "The SET command parses expiry and conditional flags and stores the key with a deadline",
+            "writeScope": ["src/commands/set.rs"],
+            "status": "ready"
+          },
+          {
+            "id": "r2",
+            "title": "LRU eviction under maxmemory",
+            "acceptance": "When memory use exceeds the configured limit evict the least recently used keys",
+            "writeScope": ["src/store/evict.rs"],
+            "status": "pending"
+          },
+          {
+            "id": "r3",
+            "title": "Append only file persistence",
+            "acceptance": "Write every mutating command to an append only file and replay it on startup",
+            "writeScope": ["src/aof/**"],
+            "status": "done"
+          },
+          {
+            "id": "r4",
+            "title": "Pub/sub channels",
+            "acceptance": "Support SUBSCRIBE, UNSUBSCRIBE and PUBLISH with per connection subscriptions",
+            "writeScope": ["src/pubsub/**"],
+            "status": "running"
+          },
+          {
+            "id": "r5",
+            "title": "RESP3 parser",
+            "acceptance": "Parse RESP3 maps, sets and doubles in the protocol codec",
+            "writeScope": ["src/protocol/**"],
+            "status": "ready"
+          },
+          {
+            "id": "r6",
+            "title": "Panic on empty bulk string",
+            "acceptance": "The decoder must not panic when it reads a zero length bulk string",
+            "writeScope": ["src/protocol/decode.rs"],
+            "status": "ready"
+          },
+          {
+            "id": "r7",
+            "title": "Active key expiry sweep",
+            "acceptance": "A background task samples keys with deadlines and deletes the expired ones",
+            "writeScope": ["src/store/expire.rs"],
+            "status": "pending"
+          },
+          {
+            "id": "r8",
+            "title": "Key space benchmarks",
+            "acceptance": "Criterion benchmarks for get and set throughput on one million keys",
+            "writeScope": ["benches/**"],
+            "status": "done"
+          }
+        ],
+        "commits": [
+          {
+            "taskId": "r3",
+            "sha": "c3d4e5f",
+            "paths": ["src/aof/writer.rs", "src/aof/replay.rs"],
+            "symbols": ["AofWriter", "replay_aof"]
+          },
+          {
+            "taskId": "r8",
+            "sha": "d4e5f6a",
+            "paths": ["benches/keyspace.rs"],
+            "symbols": ["bench_get_set"]
+          }
+        ]
+      },
+      "request": {
+        "text": "Implement SUBSCRIBE and PUBLISH so clients can use pub/sub channels"
+      },
+      "expect": {
+        "action": "attach",
+        "taskId": "r4"
+      }
+    },
+    {
+      "id": "dup-docs-1",
+      "group": "duplicate",
+      "board": {
+        "tasks": [
+          {
+            "id": "d1",
+            "title": "Document the CLI flags",
+            "acceptance": "Write a reference page that lists every command line flag with its default value",
+            "writeScope": ["docs/cli.md"],
+            "status": "ready"
+          },
+          {
+            "id": "d2",
+            "title": "Changelog generation",
+            "acceptance": "Generate the CHANGELOG from conventional commits during the release script",
+            "writeScope": ["scripts/release/**", "CHANGELOG.md"],
+            "status": "pending"
+          },
+          {
+            "id": "d3",
+            "title": "Markdown link checker in CI",
+            "acceptance": "The CI job fails when a markdown file links to a page that does not exist",
+            "writeScope": [".github/workflows/**"],
+            "status": "ready"
+          },
+          {
+            "id": "d4",
+            "title": "Rewrite the contributing guide",
+            "acceptance": "Contributing guide covers the branch naming, the review process and the test commands",
+            "writeScope": ["docs/CONTRIBUTING.md"],
+            "status": "done"
+          },
+          {
+            "id": "d5",
+            "title": "Prose linting with Vale",
+            "acceptance": "Add a Vale configuration and style rules and run it over the docs folder",
+            "writeScope": [".vale.ini", "docs/**"],
+            "status": "pending"
+          },
+          {
+            "id": "d6",
+            "title": "Architecture diagrams",
+            "acceptance": "Draw the component and sequence diagrams for the architecture overview page",
+            "writeScope": ["docs/architecture/**"],
+            "status": "running"
+          },
+          {
+            "id": "d7",
+            "title": "Spell check pre-commit hook",
+            "acceptance": "A pre-commit hook rejects misspelled words in markdown files",
+            "writeScope": [".husky/**"],
+            "status": "cancelled"
+          }
+        ],
+        "commits": [
+          {
+            "taskId": "d4",
+            "sha": "e5f6a7b",
+            "paths": ["docs/CONTRIBUTING.md", "docs/review-process.md"],
+            "symbols": []
+          }
+        ]
+      },
+      "request": {
+        "text": "Write a reference of all the CLI flags and their defaults"
+      },
+      "expect": {
+        "action": "attach",
+        "taskId": "d1"
+      }
+    },
+    {
+      "id": "dup-docs-2",
+      "group": "duplicate",
+      "board": {
+        "tasks": [
+          {
+            "id": "d1",
+            "title": "Document the CLI flags",
+            "acceptance": "Write a reference page that lists every command line flag with its default value",
+            "writeScope": ["docs/cli.md"],
+            "status": "ready"
+          },
+          {
+            "id": "d2",
+            "title": "Changelog generation",
+            "acceptance": "Generate the CHANGELOG from conventional commits during the release script",
+            "writeScope": ["scripts/release/**", "CHANGELOG.md"],
+            "status": "pending"
+          },
+          {
+            "id": "d3",
+            "title": "Markdown link checker in CI",
+            "acceptance": "The CI job fails when a markdown file links to a page that does not exist",
+            "writeScope": [".github/workflows/**"],
+            "status": "ready"
+          },
+          {
+            "id": "d4",
+            "title": "Rewrite the contributing guide",
+            "acceptance": "Contributing guide covers the branch naming, the review process and the test commands",
+            "writeScope": ["docs/CONTRIBUTING.md"],
+            "status": "done"
+          },
+          {
+            "id": "d5",
+            "title": "Prose linting with Vale",
+            "acceptance": "Add a Vale configuration and style rules and run it over the docs folder",
+            "writeScope": [".vale.ini", "docs/**"],
+            "status": "pending"
+          },
+          {
+            "id": "d6",
+            "title": "Architecture diagrams",
+            "acceptance": "Draw the component and sequence diagrams for the architecture overview page",
+            "writeScope": ["docs/architecture/**"],
+            "status": "running"
+          },
+          {
+            "id": "d7",
+            "title": "Spell check pre-commit hook",
+            "acceptance": "A pre-commit hook rejects misspelled words in markdown files",
+            "writeScope": [".husky/**"],
+            "status": "cancelled"
+          }
+        ],
+        "commits": [
+          {
+            "taskId": "d4",
+            "sha": "e5f6a7b",
+            "paths": ["docs/CONTRIBUTING.md", "docs/review-process.md"],
+            "symbols": []
+          }
+        ]
+      },
+      "request": {
+        "text": "Our CI should fail if a markdown file links to a page that is missing"
+      },
+      "expect": {
+        "action": "attach",
+        "taskId": "d3"
+      }
+    },
+    {
+      "id": "dup-docs-3",
+      "group": "duplicate",
+      "board": {
+        "tasks": [
+          {
+            "id": "d1",
+            "title": "Document the CLI flags",
+            "acceptance": "Write a reference page that lists every command line flag with its default value",
+            "writeScope": ["docs/cli.md"],
+            "status": "ready"
+          },
+          {
+            "id": "d2",
+            "title": "Changelog generation",
+            "acceptance": "Generate the CHANGELOG from conventional commits during the release script",
+            "writeScope": ["scripts/release/**", "CHANGELOG.md"],
+            "status": "pending"
+          },
+          {
+            "id": "d3",
+            "title": "Markdown link checker in CI",
+            "acceptance": "The CI job fails when a markdown file links to a page that does not exist",
+            "writeScope": [".github/workflows/**"],
+            "status": "ready"
+          },
+          {
+            "id": "d4",
+            "title": "Rewrite the contributing guide",
+            "acceptance": "Contributing guide covers the branch naming, the review process and the test commands",
+            "writeScope": ["docs/CONTRIBUTING.md"],
+            "status": "done"
+          },
+          {
+            "id": "d5",
+            "title": "Prose linting with Vale",
+            "acceptance": "Add a Vale configuration and style rules and run it over the docs folder",
+            "writeScope": [".vale.ini", "docs/**"],
+            "status": "pending"
+          },
+          {
+            "id": "d6",
+            "title": "Architecture diagrams",
+            "acceptance": "Draw the component and sequence diagrams for the architecture overview page",
+            "writeScope": ["docs/architecture/**"],
+            "status": "running"
+          },
+          {
+            "id": "d7",
+            "title": "Spell check pre-commit hook",
+            "acceptance": "A pre-commit hook rejects misspelled words in markdown files",
+            "writeScope": [".husky/**"],
+            "status": "cancelled"
+          }
+        ],
+        "commits": [
+          {
+            "taskId": "d4",
+            "sha": "e5f6a7b",
+            "paths": ["docs/CONTRIBUTING.md", "docs/review-process.md"],
+            "symbols": []
+          }
+        ]
+      },
+      "request": {
+        "text": "Hey, I would like the release script to generate a changelog from the conventional commits so that we finally stop writing it by hand before every release, because people keep forgetting to do it"
+      },
+      "expect": {
+        "action": "attach",
+        "taskId": "d2"
+      }
+    },
+    {
+      "id": "amend-web-1",
+      "group": "amend",
+      "board": {
+        "tasks": [
+          {
+            "id": "w1",
+            "title": "Login rate limiting",
+            "acceptance": "Throttle repeated failed login attempts per IP and answer 429 after five failures",
+            "writeScope": ["src/auth/**"],
+            "status": "ready"
+          },
+          {
+            "id": "w2",
+            "title": "Logout session cleanup",
+            "acceptance": "Logout clears the session cookie and revokes the refresh token",
+            "writeScope": ["src/auth/session.ts"],
+            "status": "pending"
+          },
+          {
+            "id": "w3",
+            "title": "Dark mode toggle",
+            "acceptance": "The settings page gets a theme switch that remembers the choice in local storage",
+            "writeScope": ["src/ui/theme/**", "src/pages/Settings.tsx"],
+            "status": "ready"
+          },
+          {
+            "id": "w4",
+            "title": "CSV export for reports",
+            "acceptance": "The reports page downloads the filtered rows as a CSV file with a header row",
+            "writeScope": ["src/reports/**"],
+            "status": "pending"
+          },
+          {
+            "id": "w5",
+            "title": "Migrate user table to uuid keys",
+            "acceptance": "Database migration converts integer user ids to uuid and backfills foreign keys",
+            "writeScope": ["db/migrations/**"],
+            "status": "done"
+          },
+          {
+            "id": "w6",
+            "title": "Paginate the audit log",
+            "acceptance": "The audit log endpoint accepts cursor and limit parameters and returns the next cursor",
+            "writeScope": ["src/audit/**"],
+            "status": "running"
+          },
+          {
+            "id": "w7",
+            "title": "Password reset email",
+            "acceptance": "Send a reset link by email that expires after one hour",
+            "writeScope": ["src/auth/reset.ts", "src/mail/**"],
+            "status": "failed"
+          }
+        ],
+        "commits": [
+          {
+            "taskId": "w5",
+            "sha": "a1b2c3d",
+            "paths": ["db/migrations/0042_user_uuid.sql", "src/models/user.ts"],
+            "symbols": ["backfillUserUuids"]
+          },
+          {
+            "taskId": "w6",
+            "sha": "b2c3d4e",
+            "paths": ["src/audit/list.ts"],
+            "symbols": ["listAuditEntries"]
+          }
+        ]
+      },
+      "request": {
+        "text": "While you are working on login rate limiting, it should also send a Retry-After header and log each blocked IP address, because support keeps asking us why people get locked out and we cannot tell them"
+      },
+      "expect": {
+        "action": "amend",
+        "taskId": "w1"
+      }
+    },
+    {
+      "id": "amend-web-2",
+      "group": "amend",
+      "board": {
+        "tasks": [
+          {
+            "id": "w1",
+            "title": "Login rate limiting",
+            "acceptance": "Throttle repeated failed login attempts per IP and answer 429 after five failures",
+            "writeScope": ["src/auth/**"],
+            "status": "ready"
+          },
+          {
+            "id": "w2",
+            "title": "Logout session cleanup",
+            "acceptance": "Logout clears the session cookie and revokes the refresh token",
+            "writeScope": ["src/auth/session.ts"],
+            "status": "pending"
+          },
+          {
+            "id": "w3",
+            "title": "Dark mode toggle",
+            "acceptance": "The settings page gets a theme switch that remembers the choice in local storage",
+            "writeScope": ["src/ui/theme/**", "src/pages/Settings.tsx"],
+            "status": "ready"
+          },
+          {
+            "id": "w4",
+            "title": "CSV export for reports",
+            "acceptance": "The reports page downloads the filtered rows as a CSV file with a header row",
+            "writeScope": ["src/reports/**"],
+            "status": "pending"
+          },
+          {
+            "id": "w5",
+            "title": "Migrate user table to uuid keys",
+            "acceptance": "Database migration converts integer user ids to uuid and backfills foreign keys",
+            "writeScope": ["db/migrations/**"],
+            "status": "done"
+          },
+          {
+            "id": "w6",
+            "title": "Paginate the audit log",
+            "acceptance": "The audit log endpoint accepts cursor and limit parameters and returns the next cursor",
+            "writeScope": ["src/audit/**"],
+            "status": "running"
+          },
+          {
+            "id": "w7",
+            "title": "Password reset email",
+            "acceptance": "Send a reset link by email that expires after one hour",
+            "writeScope": ["src/auth/reset.ts", "src/mail/**"],
+            "status": "failed"
+          }
+        ],
+        "commits": [
+          {
+            "taskId": "w5",
+            "sha": "a1b2c3d",
+            "paths": ["db/migrations/0042_user_uuid.sql", "src/models/user.ts"],
+            "symbols": ["backfillUserUuids"]
+          },
+          {
+            "taskId": "w6",
+            "sha": "b2c3d4e",
+            "paths": ["src/audit/list.ts"],
+            "symbols": ["listAuditEntries"]
+          }
+        ]
+      },
+      "request": {
+        "text": "The dark mode toggle should follow the operating system preference on first visit"
+      },
+      "expect": {
+        "action": "amend",
+        "taskId": "w3"
+      }
+    },
+    {
+      "id": "amend-web-3",
+      "group": "amend",
+      "board": {
+        "tasks": [
+          {
+            "id": "w1",
+            "title": "Login rate limiting",
+            "acceptance": "Throttle repeated failed login attempts per IP and answer 429 after five failures",
+            "writeScope": ["src/auth/**"],
+            "status": "ready"
+          },
+          {
+            "id": "w2",
+            "title": "Logout session cleanup",
+            "acceptance": "Logout clears the session cookie and revokes the refresh token",
+            "writeScope": ["src/auth/session.ts"],
+            "status": "pending"
+          },
+          {
+            "id": "w3",
+            "title": "Dark mode toggle",
+            "acceptance": "The settings page gets a theme switch that remembers the choice in local storage",
+            "writeScope": ["src/ui/theme/**", "src/pages/Settings.tsx"],
+            "status": "ready"
+          },
+          {
+            "id": "w4",
+            "title": "CSV export for reports",
+            "acceptance": "The reports page downloads the filtered rows as a CSV file with a header row",
+            "writeScope": ["src/reports/**"],
+            "status": "pending"
+          },
+          {
+            "id": "w5",
+            "title": "Migrate user table to uuid keys",
+            "acceptance": "Database migration converts integer user ids to uuid and backfills foreign keys",
+            "writeScope": ["db/migrations/**"],
+            "status": "done"
+          },
+          {
+            "id": "w6",
+            "title": "Paginate the audit log",
+            "acceptance": "The audit log endpoint accepts cursor and limit parameters and returns the next cursor",
+            "writeScope": ["src/audit/**"],
+            "status": "running"
+          },
+          {
+            "id": "w7",
+            "title": "Password reset email",
+            "acceptance": "Send a reset link by email that expires after one hour",
+            "writeScope": ["src/auth/reset.ts", "src/mail/**"],
+            "status": "failed"
+          }
+        ],
+        "commits": [
+          {
+            "taskId": "w5",
+            "sha": "a1b2c3d",
+            "paths": ["db/migrations/0042_user_uuid.sql", "src/models/user.ts"],
+            "symbols": ["backfillUserUuids"]
+          },
+          {
+            "taskId": "w6",
+            "sha": "b2c3d4e",
+            "paths": ["src/audit/list.ts"],
+            "symbols": ["listAuditEntries"]
+          }
+        ]
+      },
+      "request": {
+        "text": "CSV export for reports must quote fields that contain commas and keep the header row"
+      },
+      "expect": {
+        "action": "amend",
+        "taskId": "w4"
+      }
+    },
+    {
+      "id": "amend-rust-1",
+      "group": "amend",
+      "board": {
+        "tasks": [
+          {
+            "id": "r1",
+            "title": "SET with EX and NX options",
+            "acceptance": "The SET command parses expiry and conditional flags and stores the key with a deadline",
+            "writeScope": ["src/commands/set.rs"],
+            "status": "ready"
+          },
+          {
+            "id": "r2",
+            "title": "LRU eviction under maxmemory",
+            "acceptance": "When memory use exceeds the configured limit evict the least recently used keys",
+            "writeScope": ["src/store/evict.rs"],
+            "status": "pending"
+          },
+          {
+            "id": "r3",
+            "title": "Append only file persistence",
+            "acceptance": "Write every mutating command to an append only file and replay it on startup",
+            "writeScope": ["src/aof/**"],
+            "status": "done"
+          },
+          {
+            "id": "r4",
+            "title": "Pub/sub channels",
+            "acceptance": "Support SUBSCRIBE, UNSUBSCRIBE and PUBLISH with per connection subscriptions",
+            "writeScope": ["src/pubsub/**"],
+            "status": "running"
+          },
+          {
+            "id": "r5",
+            "title": "RESP3 parser",
+            "acceptance": "Parse RESP3 maps, sets and doubles in the protocol codec",
+            "writeScope": ["src/protocol/**"],
+            "status": "ready"
+          },
+          {
+            "id": "r6",
+            "title": "Panic on empty bulk string",
+            "acceptance": "The decoder must not panic when it reads a zero length bulk string",
+            "writeScope": ["src/protocol/decode.rs"],
+            "status": "ready"
+          },
+          {
+            "id": "r7",
+            "title": "Active key expiry sweep",
+            "acceptance": "A background task samples keys with deadlines and deletes the expired ones",
+            "writeScope": ["src/store/expire.rs"],
+            "status": "pending"
+          },
+          {
+            "id": "r8",
+            "title": "Key space benchmarks",
+            "acceptance": "Criterion benchmarks for get and set throughput on one million keys",
+            "writeScope": ["benches/**"],
+            "status": "done"
+          }
+        ],
+        "commits": [
+          {
+            "taskId": "r3",
+            "sha": "c3d4e5f",
+            "paths": ["src/aof/writer.rs", "src/aof/replay.rs"],
+            "symbols": ["AofWriter", "replay_aof"]
+          },
+          {
+            "taskId": "r8",
+            "sha": "d4e5f6a",
+            "paths": ["benches/keyspace.rs"],
+            "symbols": ["bench_get_set"]
+          }
+        ]
+      },
+      "request": {
+        "text": "SET with EX and NX should also accept the PX and XX options, with the expiry stored as a deadline"
+      },
+      "expect": {
+        "action": "amend",
+        "taskId": "r1"
+      }
+    },
+    {
+      "id": "amend-rust-2",
+      "group": "amend",
+      "board": {
+        "tasks": [
+          {
+            "id": "r1",
+            "title": "SET with EX and NX options",
+            "acceptance": "The SET command parses expiry and conditional flags and stores the key with a deadline",
+            "writeScope": ["src/commands/set.rs"],
+            "status": "ready"
+          },
+          {
+            "id": "r2",
+            "title": "LRU eviction under maxmemory",
+            "acceptance": "When memory use exceeds the configured limit evict the least recently used keys",
+            "writeScope": ["src/store/evict.rs"],
+            "status": "pending"
+          },
+          {
+            "id": "r3",
+            "title": "Append only file persistence",
+            "acceptance": "Write every mutating command to an append only file and replay it on startup",
+            "writeScope": ["src/aof/**"],
+            "status": "done"
+          },
+          {
+            "id": "r4",
+            "title": "Pub/sub channels",
+            "acceptance": "Support SUBSCRIBE, UNSUBSCRIBE and PUBLISH with per connection subscriptions",
+            "writeScope": ["src/pubsub/**"],
+            "status": "running"
+          },
+          {
+            "id": "r5",
+            "title": "RESP3 parser",
+            "acceptance": "Parse RESP3 maps, sets and doubles in the protocol codec",
+            "writeScope": ["src/protocol/**"],
+            "status": "ready"
+          },
+          {
+            "id": "r6",
+            "title": "Panic on empty bulk string",
+            "acceptance": "The decoder must not panic when it reads a zero length bulk string",
+            "writeScope": ["src/protocol/decode.rs"],
+            "status": "ready"
+          },
+          {
+            "id": "r7",
+            "title": "Active key expiry sweep",
+            "acceptance": "A background task samples keys with deadlines and deletes the expired ones",
+            "writeScope": ["src/store/expire.rs"],
+            "status": "pending"
+          },
+          {
+            "id": "r8",
+            "title": "Key space benchmarks",
+            "acceptance": "Criterion benchmarks for get and set throughput on one million keys",
+            "writeScope": ["benches/**"],
+            "status": "done"
+          }
+        ],
+        "commits": [
+          {
+            "taskId": "r3",
+            "sha": "c3d4e5f",
+            "paths": ["src/aof/writer.rs", "src/aof/replay.rs"],
+            "symbols": ["AofWriter", "replay_aof"]
+          },
+          {
+            "taskId": "r8",
+            "sha": "d4e5f6a",
+            "paths": ["benches/keyspace.rs"],
+            "symbols": ["bench_get_set"]
+          }
+        ]
+      },
+      "request": {
+        "text": "The LRU eviction under maxmemory needs a sampling size setting, so that we evict the least recently used keys from a random sample instead of scanning the whole key space, which is far too slow on big datasets"
+      },
+      "expect": {
+        "action": "amend",
+        "taskId": "r2"
+      }
+    },
+    {
+      "id": "amend-rust-3",
+      "group": "amend",
+      "board": {
+        "tasks": [
+          {
+            "id": "r1",
+            "title": "SET with EX and NX options",
+            "acceptance": "The SET command parses expiry and conditional flags and stores the key with a deadline",
+            "writeScope": ["src/commands/set.rs"],
+            "status": "ready"
+          },
+          {
+            "id": "r2",
+            "title": "LRU eviction under maxmemory",
+            "acceptance": "When memory use exceeds the configured limit evict the least recently used keys",
+            "writeScope": ["src/store/evict.rs"],
+            "status": "pending"
+          },
+          {
+            "id": "r3",
+            "title": "Append only file persistence",
+            "acceptance": "Write every mutating command to an append only file and replay it on startup",
+            "writeScope": ["src/aof/**"],
+            "status": "done"
+          },
+          {
+            "id": "r4",
+            "title": "Pub/sub channels",
+            "acceptance": "Support SUBSCRIBE, UNSUBSCRIBE and PUBLISH with per connection subscriptions",
+            "writeScope": ["src/pubsub/**"],
+            "status": "running"
+          },
+          {
+            "id": "r5",
+            "title": "RESP3 parser",
+            "acceptance": "Parse RESP3 maps, sets and doubles in the protocol codec",
+            "writeScope": ["src/protocol/**"],
+            "status": "ready"
+          },
+          {
+            "id": "r6",
+            "title": "Panic on empty bulk string",
+            "acceptance": "The decoder must not panic when it reads a zero length bulk string",
+            "writeScope": ["src/protocol/decode.rs"],
+            "status": "ready"
+          },
+          {
+            "id": "r7",
+            "title": "Active key expiry sweep",
+            "acceptance": "A background task samples keys with deadlines and deletes the expired ones",
+            "writeScope": ["src/store/expire.rs"],
+            "status": "pending"
+          },
+          {
+            "id": "r8",
+            "title": "Key space benchmarks",
+            "acceptance": "Criterion benchmarks for get and set throughput on one million keys",
+            "writeScope": ["benches/**"],
+            "status": "done"
+          }
+        ],
+        "commits": [
+          {
+            "taskId": "r3",
+            "sha": "c3d4e5f",
+            "paths": ["src/aof/writer.rs", "src/aof/replay.rs"],
+            "symbols": ["AofWriter", "replay_aof"]
+          },
+          {
+            "taskId": "r8",
+            "sha": "d4e5f6a",
+            "paths": ["benches/keyspace.rs"],
+            "symbols": ["bench_get_set"]
+          }
+        ]
+      },
+      "request": {
+        "text": "RESP3 parser also needs to handle push messages and big numbers in the protocol codec"
+      },
+      "expect": {
+        "action": "amend",
+        "taskId": "r5"
+      }
+    },
+    {
+      "id": "amend-docs-1",
+      "group": "amend",
+      "board": {
+        "tasks": [
+          {
+            "id": "d1",
+            "title": "Document the CLI flags",
+            "acceptance": "Write a reference page that lists every command line flag with its default value",
+            "writeScope": ["docs/cli.md"],
+            "status": "ready"
+          },
+          {
+            "id": "d2",
+            "title": "Changelog generation",
+            "acceptance": "Generate the CHANGELOG from conventional commits during the release script",
+            "writeScope": ["scripts/release/**", "CHANGELOG.md"],
+            "status": "pending"
+          },
+          {
+            "id": "d3",
+            "title": "Markdown link checker in CI",
+            "acceptance": "The CI job fails when a markdown file links to a page that does not exist",
+            "writeScope": [".github/workflows/**"],
+            "status": "ready"
+          },
+          {
+            "id": "d4",
+            "title": "Rewrite the contributing guide",
+            "acceptance": "Contributing guide covers the branch naming, the review process and the test commands",
+            "writeScope": ["docs/CONTRIBUTING.md"],
+            "status": "done"
+          },
+          {
+            "id": "d5",
+            "title": "Prose linting with Vale",
+            "acceptance": "Add a Vale configuration and style rules and run it over the docs folder",
+            "writeScope": [".vale.ini", "docs/**"],
+            "status": "pending"
+          },
+          {
+            "id": "d6",
+            "title": "Architecture diagrams",
+            "acceptance": "Draw the component and sequence diagrams for the architecture overview page",
+            "writeScope": ["docs/architecture/**"],
+            "status": "running"
+          },
+          {
+            "id": "d7",
+            "title": "Spell check pre-commit hook",
+            "acceptance": "A pre-commit hook rejects misspelled words in markdown files",
+            "writeScope": [".husky/**"],
+            "status": "cancelled"
+          }
+        ],
+        "commits": [
+          {
+            "taskId": "d4",
+            "sha": "e5f6a7b",
+            "paths": ["docs/CONTRIBUTING.md", "docs/review-process.md"],
+            "symbols": []
+          }
+        ]
+      },
+      "request": {
+        "text": "The CLI flags reference should mention environment variable equivalents for every flag"
+      },
+      "expect": {
+        "action": "amend",
+        "taskId": "d1"
+      }
+    },
+    {
+      "id": "amend-docs-2",
+      "group": "amend",
+      "board": {
+        "tasks": [
+          {
+            "id": "d1",
+            "title": "Document the CLI flags",
+            "acceptance": "Write a reference page that lists every command line flag with its default value",
+            "writeScope": ["docs/cli.md"],
+            "status": "ready"
+          },
+          {
+            "id": "d2",
+            "title": "Changelog generation",
+            "acceptance": "Generate the CHANGELOG from conventional commits during the release script",
+            "writeScope": ["scripts/release/**", "CHANGELOG.md"],
+            "status": "pending"
+          },
+          {
+            "id": "d3",
+            "title": "Markdown link checker in CI",
+            "acceptance": "The CI job fails when a markdown file links to a page that does not exist",
+            "writeScope": [".github/workflows/**"],
+            "status": "ready"
+          },
+          {
+            "id": "d4",
+            "title": "Rewrite the contributing guide",
+            "acceptance": "Contributing guide covers the branch naming, the review process and the test commands",
+            "writeScope": ["docs/CONTRIBUTING.md"],
+            "status": "done"
+          },
+          {
+            "id": "d5",
+            "title": "Prose linting with Vale",
+            "acceptance": "Add a Vale configuration and style rules and run it over the docs folder",
+            "writeScope": [".vale.ini", "docs/**"],
+            "status": "pending"
+          },
+          {
+            "id": "d6",
+            "title": "Architecture diagrams",
+            "acceptance": "Draw the component and sequence diagrams for the architecture overview page",
+            "writeScope": ["docs/architecture/**"],
+            "status": "running"
+          },
+          {
+            "id": "d7",
+            "title": "Spell check pre-commit hook",
+            "acceptance": "A pre-commit hook rejects misspelled words in markdown files",
+            "writeScope": [".husky/**"],
+            "status": "cancelled"
+          }
+        ],
+        "commits": [
+          {
+            "taskId": "d4",
+            "sha": "e5f6a7b",
+            "paths": ["docs/CONTRIBUTING.md", "docs/review-process.md"],
+            "symbols": []
+          }
+        ]
+      },
+      "request": {
+        "text": "Prose linting with Vale should also run over the README and fail on warnings in CI"
+      },
+      "expect": {
+        "action": "amend",
+        "taskId": "d5"
+      }
+    },
+    {
+      "id": "sfdg-web-1",
+      "group": "same-files-different-goal",
+      "board": {
+        "tasks": [
+          {
+            "id": "w1",
+            "title": "Login rate limiting",
+            "acceptance": "Throttle repeated failed login attempts per IP and answer 429 after five failures",
+            "writeScope": ["src/auth/**"],
+            "status": "ready"
+          },
+          {
+            "id": "w2",
+            "title": "Logout session cleanup",
+            "acceptance": "Logout clears the session cookie and revokes the refresh token",
+            "writeScope": ["src/auth/session.ts"],
+            "status": "pending"
+          },
+          {
+            "id": "w3",
+            "title": "Dark mode toggle",
+            "acceptance": "The settings page gets a theme switch that remembers the choice in local storage",
+            "writeScope": ["src/ui/theme/**", "src/pages/Settings.tsx"],
+            "status": "ready"
+          },
+          {
+            "id": "w4",
+            "title": "CSV export for reports",
+            "acceptance": "The reports page downloads the filtered rows as a CSV file with a header row",
+            "writeScope": ["src/reports/**"],
+            "status": "pending"
+          },
+          {
+            "id": "w5",
+            "title": "Migrate user table to uuid keys",
+            "acceptance": "Database migration converts integer user ids to uuid and backfills foreign keys",
+            "writeScope": ["db/migrations/**"],
+            "status": "done"
+          },
+          {
+            "id": "w6",
+            "title": "Paginate the audit log",
+            "acceptance": "The audit log endpoint accepts cursor and limit parameters and returns the next cursor",
+            "writeScope": ["src/audit/**"],
+            "status": "running"
+          },
+          {
+            "id": "w7",
+            "title": "Password reset email",
+            "acceptance": "Send a reset link by email that expires after one hour",
+            "writeScope": ["src/auth/reset.ts", "src/mail/**"],
+            "status": "failed"
+          }
+        ],
+        "commits": [
+          {
+            "taskId": "w5",
+            "sha": "a1b2c3d",
+            "paths": ["db/migrations/0042_user_uuid.sql", "src/models/user.ts"],
+            "symbols": ["backfillUserUuids"]
+          },
+          {
+            "taskId": "w6",
+            "sha": "b2c3d4e",
+            "paths": ["src/audit/list.ts"],
+            "symbols": ["listAuditEntries"]
+          }
+        ]
+      },
+      "request": {
+        "text": "Add OAuth sign in with GitHub",
+        "paths": ["src/auth/**"]
+      },
+      "expect": {
+        "action": "new",
+        "taskId": null
+      }
+    },
+    {
+      "id": "sfdg-web-2",
+      "group": "same-files-different-goal",
+      "board": {
+        "tasks": [
+          {
+            "id": "w1",
+            "title": "Login rate limiting",
+            "acceptance": "Throttle repeated failed login attempts per IP and answer 429 after five failures",
+            "writeScope": ["src/auth/**"],
+            "status": "ready"
+          },
+          {
+            "id": "w2",
+            "title": "Logout session cleanup",
+            "acceptance": "Logout clears the session cookie and revokes the refresh token",
+            "writeScope": ["src/auth/session.ts"],
+            "status": "pending"
+          },
+          {
+            "id": "w3",
+            "title": "Dark mode toggle",
+            "acceptance": "The settings page gets a theme switch that remembers the choice in local storage",
+            "writeScope": ["src/ui/theme/**", "src/pages/Settings.tsx"],
+            "status": "ready"
+          },
+          {
+            "id": "w4",
+            "title": "CSV export for reports",
+            "acceptance": "The reports page downloads the filtered rows as a CSV file with a header row",
+            "writeScope": ["src/reports/**"],
+            "status": "pending"
+          },
+          {
+            "id": "w5",
+            "title": "Migrate user table to uuid keys",
+            "acceptance": "Database migration converts integer user ids to uuid and backfills foreign keys",
+            "writeScope": ["db/migrations/**"],
+            "status": "done"
+          },
+          {
+            "id": "w6",
+            "title": "Paginate the audit log",
+            "acceptance": "The audit log endpoint accepts cursor and limit parameters and returns the next cursor",
+            "writeScope": ["src/audit/**"],
+            "status": "running"
+          },
+          {
+            "id": "w7",
+            "title": "Password reset email",
+            "acceptance": "Send a reset link by email that expires after one hour",
+            "writeScope": ["src/auth/reset.ts", "src/mail/**"],
+            "status": "failed"
+          }
+        ],
+        "commits": [
+          {
+            "taskId": "w5",
+            "sha": "a1b2c3d",
+            "paths": ["db/migrations/0042_user_uuid.sql", "src/models/user.ts"],
+            "symbols": ["backfillUserUuids"]
+          },
+          {
+            "taskId": "w6",
+            "sha": "b2c3d4e",
+            "paths": ["src/audit/list.ts"],
+            "symbols": ["listAuditEntries"]
+          }
+        ]
+      },
+      "request": {
+        "text": "Show the last login time on the profile page",
+        "paths": ["src/auth/session.ts"]
+      },
+      "expect": {
+        "action": "new",
+        "taskId": null
+      }
+    },
+    {
+      "id": "sfdg-web-3",
+      "group": "same-files-different-goal",
+      "board": {
+        "tasks": [
+          {
+            "id": "w1",
+            "title": "Login rate limiting",
+            "acceptance": "Throttle repeated failed login attempts per IP and answer 429 after five failures",
+            "writeScope": ["src/auth/**"],
+            "status": "ready"
+          },
+          {
+            "id": "w2",
+            "title": "Logout session cleanup",
+            "acceptance": "Logout clears the session cookie and revokes the refresh token",
+            "writeScope": ["src/auth/session.ts"],
+            "status": "pending"
+          },
+          {
+            "id": "w3",
+            "title": "Dark mode toggle",
+            "acceptance": "The settings page gets a theme switch that remembers the choice in local storage",
+            "writeScope": ["src/ui/theme/**", "src/pages/Settings.tsx"],
+            "status": "ready"
+          },
+          {
+            "id": "w4",
+            "title": "CSV export for reports",
+            "acceptance": "The reports page downloads the filtered rows as a CSV file with a header row",
+            "writeScope": ["src/reports/**"],
+            "status": "pending"
+          },
+          {
+            "id": "w5",
+            "title": "Migrate user table to uuid keys",
+            "acceptance": "Database migration converts integer user ids to uuid and backfills foreign keys",
+            "writeScope": ["db/migrations/**"],
+            "status": "done"
+          },
+          {
+            "id": "w6",
+            "title": "Paginate the audit log",
+            "acceptance": "The audit log endpoint accepts cursor and limit parameters and returns the next cursor",
+            "writeScope": ["src/audit/**"],
+            "status": "running"
+          },
+          {
+            "id": "w7",
+            "title": "Password reset email",
+            "acceptance": "Send a reset link by email that expires after one hour",
+            "writeScope": ["src/auth/reset.ts", "src/mail/**"],
+            "status": "failed"
+          }
+        ],
+        "commits": [
+          {
+            "taskId": "w5",
+            "sha": "a1b2c3d",
+            "paths": ["db/migrations/0042_user_uuid.sql", "src/models/user.ts"],
+            "symbols": ["backfillUserUuids"]
+          },
+          {
+            "taskId": "w6",
+            "sha": "b2c3d4e",
+            "paths": ["src/audit/list.ts"],
+            "symbols": ["listAuditEntries"]
+          }
+        ]
+      },
+      "request": {
+        "text": "Hey, the settings page layout is broken on narrow phones and the buttons overlap, could you rework the responsive grid there and check it in the small viewport sizes too?",
+        "paths": ["src/pages/Settings.tsx"]
+      },
+      "expect": {
+        "action": "new",
+        "taskId": null
+      }
+    },
+    {
+      "id": "sfdg-rust-1",
+      "group": "same-files-different-goal",
+      "board": {
+        "tasks": [
+          {
+            "id": "r1",
+            "title": "SET with EX and NX options",
+            "acceptance": "The SET command parses expiry and conditional flags and stores the key with a deadline",
+            "writeScope": ["src/commands/set.rs"],
+            "status": "ready"
+          },
+          {
+            "id": "r2",
+            "title": "LRU eviction under maxmemory",
+            "acceptance": "When memory use exceeds the configured limit evict the least recently used keys",
+            "writeScope": ["src/store/evict.rs"],
+            "status": "pending"
+          },
+          {
+            "id": "r3",
+            "title": "Append only file persistence",
+            "acceptance": "Write every mutating command to an append only file and replay it on startup",
+            "writeScope": ["src/aof/**"],
+            "status": "done"
+          },
+          {
+            "id": "r4",
+            "title": "Pub/sub channels",
+            "acceptance": "Support SUBSCRIBE, UNSUBSCRIBE and PUBLISH with per connection subscriptions",
+            "writeScope": ["src/pubsub/**"],
+            "status": "running"
+          },
+          {
+            "id": "r5",
+            "title": "RESP3 parser",
+            "acceptance": "Parse RESP3 maps, sets and doubles in the protocol codec",
+            "writeScope": ["src/protocol/**"],
+            "status": "ready"
+          },
+          {
+            "id": "r6",
+            "title": "Panic on empty bulk string",
+            "acceptance": "The decoder must not panic when it reads a zero length bulk string",
+            "writeScope": ["src/protocol/decode.rs"],
+            "status": "ready"
+          },
+          {
+            "id": "r7",
+            "title": "Active key expiry sweep",
+            "acceptance": "A background task samples keys with deadlines and deletes the expired ones",
+            "writeScope": ["src/store/expire.rs"],
+            "status": "pending"
+          },
+          {
+            "id": "r8",
+            "title": "Key space benchmarks",
+            "acceptance": "Criterion benchmarks for get and set throughput on one million keys",
+            "writeScope": ["benches/**"],
+            "status": "done"
+          }
+        ],
+        "commits": [
+          {
+            "taskId": "r3",
+            "sha": "c3d4e5f",
+            "paths": ["src/aof/writer.rs", "src/aof/replay.rs"],
+            "symbols": ["AofWriter", "replay_aof"]
+          },
+          {
+            "taskId": "r8",
+            "sha": "d4e5f6a",
+            "paths": ["benches/keyspace.rs"],
+            "symbols": ["bench_get_set"]
+          }
+        ]
+      },
+      "request": {
+        "text": "Support the INCR and DECR integer commands",
+        "paths": ["src/commands/set.rs"]
+      },
+      "expect": {
+        "action": "new",
+        "taskId": null
+      }
+    },
+    {
+      "id": "sfdg-rust-2",
+      "group": "same-files-different-goal",
+      "board": {
+        "tasks": [
+          {
+            "id": "r1",
+            "title": "SET with EX and NX options",
+            "acceptance": "The SET command parses expiry and conditional flags and stores the key with a deadline",
+            "writeScope": ["src/commands/set.rs"],
+            "status": "ready"
+          },
+          {
+            "id": "r2",
+            "title": "LRU eviction under maxmemory",
+            "acceptance": "When memory use exceeds the configured limit evict the least recently used keys",
+            "writeScope": ["src/store/evict.rs"],
+            "status": "pending"
+          },
+          {
+            "id": "r3",
+            "title": "Append only file persistence",
+            "acceptance": "Write every mutating command to an append only file and replay it on startup",
+            "writeScope": ["src/aof/**"],
+            "status": "done"
+          },
+          {
+            "id": "r4",
+            "title": "Pub/sub channels",
+            "acceptance": "Support SUBSCRIBE, UNSUBSCRIBE and PUBLISH with per connection subscriptions",
+            "writeScope": ["src/pubsub/**"],
+            "status": "running"
+          },
+          {
+            "id": "r5",
+            "title": "RESP3 parser",
+            "acceptance": "Parse RESP3 maps, sets and doubles in the protocol codec",
+            "writeScope": ["src/protocol/**"],
+            "status": "ready"
+          },
+          {
+            "id": "r6",
+            "title": "Panic on empty bulk string",
+            "acceptance": "The decoder must not panic when it reads a zero length bulk string",
+            "writeScope": ["src/protocol/decode.rs"],
+            "status": "ready"
+          },
+          {
+            "id": "r7",
+            "title": "Active key expiry sweep",
+            "acceptance": "A background task samples keys with deadlines and deletes the expired ones",
+            "writeScope": ["src/store/expire.rs"],
+            "status": "pending"
+          },
+          {
+            "id": "r8",
+            "title": "Key space benchmarks",
+            "acceptance": "Criterion benchmarks for get and set throughput on one million keys",
+            "writeScope": ["benches/**"],
+            "status": "done"
+          }
+        ],
+        "commits": [
+          {
+            "taskId": "r3",
+            "sha": "c3d4e5f",
+            "paths": ["src/aof/writer.rs", "src/aof/replay.rs"],
+            "symbols": ["AofWriter", "replay_aof"]
+          },
+          {
+            "taskId": "r8",
+            "sha": "d4e5f6a",
+            "paths": ["benches/keyspace.rs"],
+            "symbols": ["bench_get_set"]
+          }
+        ]
+      },
+      "request": {
+        "text": "Report memory usage in the INFO command",
+        "paths": ["src/store/evict.rs"]
+      },
+      "expect": {
+        "action": "new",
+        "taskId": null
+      }
+    },
+    {
+      "id": "sfdg-rust-3",
+      "group": "same-files-different-goal",
+      "board": {
+        "tasks": [
+          {
+            "id": "r1",
+            "title": "SET with EX and NX options",
+            "acceptance": "The SET command parses expiry and conditional flags and stores the key with a deadline",
+            "writeScope": ["src/commands/set.rs"],
+            "status": "ready"
+          },
+          {
+            "id": "r2",
+            "title": "LRU eviction under maxmemory",
+            "acceptance": "When memory use exceeds the configured limit evict the least recently used keys",
+            "writeScope": ["src/store/evict.rs"],
+            "status": "pending"
+          },
+          {
+            "id": "r3",
+            "title": "Append only file persistence",
+            "acceptance": "Write every mutating command to an append only file and replay it on startup",
+            "writeScope": ["src/aof/**"],
+            "status": "done"
+          },
+          {
+            "id": "r4",
+            "title": "Pub/sub channels",
+            "acceptance": "Support SUBSCRIBE, UNSUBSCRIBE and PUBLISH with per connection subscriptions",
+            "writeScope": ["src/pubsub/**"],
+            "status": "running"
+          },
+          {
+            "id": "r5",
+            "title": "RESP3 parser",
+            "acceptance": "Parse RESP3 maps, sets and doubles in the protocol codec",
+            "writeScope": ["src/protocol/**"],
+            "status": "ready"
+          },
+          {
+            "id": "r6",
+            "title": "Panic on empty bulk string",
+            "acceptance": "The decoder must not panic when it reads a zero length bulk string",
+            "writeScope": ["src/protocol/decode.rs"],
+            "status": "ready"
+          },
+          {
+            "id": "r7",
+            "title": "Active key expiry sweep",
+            "acceptance": "A background task samples keys with deadlines and deletes the expired ones",
+            "writeScope": ["src/store/expire.rs"],
+            "status": "pending"
+          },
+          {
+            "id": "r8",
+            "title": "Key space benchmarks",
+            "acceptance": "Criterion benchmarks for get and set throughput on one million keys",
+            "writeScope": ["benches/**"],
+            "status": "done"
+          }
+        ],
+        "commits": [
+          {
+            "taskId": "r3",
+            "sha": "c3d4e5f",
+            "paths": ["src/aof/writer.rs", "src/aof/replay.rs"],
+            "symbols": ["AofWriter", "replay_aof"]
+          },
+          {
+            "taskId": "r8",
+            "sha": "d4e5f6a",
+            "paths": ["benches/keyspace.rs"],
+            "symbols": ["bench_get_set"]
+          }
+        ]
+      },
+      "request": {
+        "text": "Replace the hand written tokenizer with a nom parser",
+        "paths": ["src/protocol/**"]
+      },
+      "expect": {
+        "action": "new",
+        "taskId": null
+      }
+    },
+    {
+      "id": "sfdg-docs-1",
+      "group": "same-files-different-goal",
+      "board": {
+        "tasks": [
+          {
+            "id": "d1",
+            "title": "Document the CLI flags",
+            "acceptance": "Write a reference page that lists every command line flag with its default value",
+            "writeScope": ["docs/cli.md"],
+            "status": "ready"
+          },
+          {
+            "id": "d2",
+            "title": "Changelog generation",
+            "acceptance": "Generate the CHANGELOG from conventional commits during the release script",
+            "writeScope": ["scripts/release/**", "CHANGELOG.md"],
+            "status": "pending"
+          },
+          {
+            "id": "d3",
+            "title": "Markdown link checker in CI",
+            "acceptance": "The CI job fails when a markdown file links to a page that does not exist",
+            "writeScope": [".github/workflows/**"],
+            "status": "ready"
+          },
+          {
+            "id": "d4",
+            "title": "Rewrite the contributing guide",
+            "acceptance": "Contributing guide covers the branch naming, the review process and the test commands",
+            "writeScope": ["docs/CONTRIBUTING.md"],
+            "status": "done"
+          },
+          {
+            "id": "d5",
+            "title": "Prose linting with Vale",
+            "acceptance": "Add a Vale configuration and style rules and run it over the docs folder",
+            "writeScope": [".vale.ini", "docs/**"],
+            "status": "pending"
+          },
+          {
+            "id": "d6",
+            "title": "Architecture diagrams",
+            "acceptance": "Draw the component and sequence diagrams for the architecture overview page",
+            "writeScope": ["docs/architecture/**"],
+            "status": "running"
+          },
+          {
+            "id": "d7",
+            "title": "Spell check pre-commit hook",
+            "acceptance": "A pre-commit hook rejects misspelled words in markdown files",
+            "writeScope": [".husky/**"],
+            "status": "cancelled"
+          }
+        ],
+        "commits": [
+          {
+            "taskId": "d4",
+            "sha": "e5f6a7b",
+            "paths": ["docs/CONTRIBUTING.md", "docs/review-process.md"],
+            "symbols": []
+          }
+        ]
+      },
+      "request": {
+        "text": "Translate the contributing guide into Spanish",
+        "paths": ["docs/CONTRIBUTING.md"]
+      },
+      "expect": {
+        "action": "new",
+        "taskId": null
+      }
+    },
+    {
+      "id": "sfdg-docs-2",
+      "group": "same-files-different-goal",
+      "board": {
+        "tasks": [
+          {
+            "id": "d1",
+            "title": "Document the CLI flags",
+            "acceptance": "Write a reference page that lists every command line flag with its default value",
+            "writeScope": ["docs/cli.md"],
+            "status": "ready"
+          },
+          {
+            "id": "d2",
+            "title": "Changelog generation",
+            "acceptance": "Generate the CHANGELOG from conventional commits during the release script",
+            "writeScope": ["scripts/release/**", "CHANGELOG.md"],
+            "status": "pending"
+          },
+          {
+            "id": "d3",
+            "title": "Markdown link checker in CI",
+            "acceptance": "The CI job fails when a markdown file links to a page that does not exist",
+            "writeScope": [".github/workflows/**"],
+            "status": "ready"
+          },
+          {
+            "id": "d4",
+            "title": "Rewrite the contributing guide",
+            "acceptance": "Contributing guide covers the branch naming, the review process and the test commands",
+            "writeScope": ["docs/CONTRIBUTING.md"],
+            "status": "done"
+          },
+          {
+            "id": "d5",
+            "title": "Prose linting with Vale",
+            "acceptance": "Add a Vale configuration and style rules and run it over the docs folder",
+            "writeScope": [".vale.ini", "docs/**"],
+            "status": "pending"
+          },
+          {
+            "id": "d6",
+            "title": "Architecture diagrams",
+            "acceptance": "Draw the component and sequence diagrams for the architecture overview page",
+            "writeScope": ["docs/architecture/**"],
+            "status": "running"
+          },
+          {
+            "id": "d7",
+            "title": "Spell check pre-commit hook",
+            "acceptance": "A pre-commit hook rejects misspelled words in markdown files",
+            "writeScope": [".husky/**"],
+            "status": "cancelled"
+          }
+        ],
+        "commits": [
+          {
+            "taskId": "d4",
+            "sha": "e5f6a7b",
+            "paths": ["docs/CONTRIBUTING.md", "docs/review-process.md"],
+            "symbols": []
+          }
+        ]
+      },
+      "request": {
+        "text": "Rename the docs folder sections and fix the sidebar ordering",
+        "paths": ["docs/**"]
+      },
+      "expect": {
+        "action": "new",
+        "taskId": null
+      }
+    },
+    {
+      "id": "unrel-web-1",
+      "group": "unrelated",
+      "board": {
+        "tasks": [
+          {
+            "id": "w1",
+            "title": "Login rate limiting",
+            "acceptance": "Throttle repeated failed login attempts per IP and answer 429 after five failures",
+            "writeScope": ["src/auth/**"],
+            "status": "ready"
+          },
+          {
+            "id": "w2",
+            "title": "Logout session cleanup",
+            "acceptance": "Logout clears the session cookie and revokes the refresh token",
+            "writeScope": ["src/auth/session.ts"],
+            "status": "pending"
+          },
+          {
+            "id": "w3",
+            "title": "Dark mode toggle",
+            "acceptance": "The settings page gets a theme switch that remembers the choice in local storage",
+            "writeScope": ["src/ui/theme/**", "src/pages/Settings.tsx"],
+            "status": "ready"
+          },
+          {
+            "id": "w4",
+            "title": "CSV export for reports",
+            "acceptance": "The reports page downloads the filtered rows as a CSV file with a header row",
+            "writeScope": ["src/reports/**"],
+            "status": "pending"
+          },
+          {
+            "id": "w5",
+            "title": "Migrate user table to uuid keys",
+            "acceptance": "Database migration converts integer user ids to uuid and backfills foreign keys",
+            "writeScope": ["db/migrations/**"],
+            "status": "done"
+          },
+          {
+            "id": "w6",
+            "title": "Paginate the audit log",
+            "acceptance": "The audit log endpoint accepts cursor and limit parameters and returns the next cursor",
+            "writeScope": ["src/audit/**"],
+            "status": "running"
+          },
+          {
+            "id": "w7",
+            "title": "Password reset email",
+            "acceptance": "Send a reset link by email that expires after one hour",
+            "writeScope": ["src/auth/reset.ts", "src/mail/**"],
+            "status": "failed"
+          }
+        ],
+        "commits": [
+          {
+            "taskId": "w5",
+            "sha": "a1b2c3d",
+            "paths": ["db/migrations/0042_user_uuid.sql", "src/models/user.ts"],
+            "symbols": ["backfillUserUuids"]
+          },
+          {
+            "taskId": "w6",
+            "sha": "b2c3d4e",
+            "paths": ["src/audit/list.ts"],
+            "symbols": ["listAuditEntries"]
+          }
+        ]
+      },
+      "request": {
+        "text": "Upgrade the build to Vite 7 and drop the old webpack config"
+      },
+      "expect": {
+        "action": "new",
+        "taskId": null
+      }
+    },
+    {
+      "id": "unrel-web-2",
+      "group": "unrelated",
+      "board": {
+        "tasks": [
+          {
+            "id": "w1",
+            "title": "Login rate limiting",
+            "acceptance": "Throttle repeated failed login attempts per IP and answer 429 after five failures",
+            "writeScope": ["src/auth/**"],
+            "status": "ready"
+          },
+          {
+            "id": "w2",
+            "title": "Logout session cleanup",
+            "acceptance": "Logout clears the session cookie and revokes the refresh token",
+            "writeScope": ["src/auth/session.ts"],
+            "status": "pending"
+          },
+          {
+            "id": "w3",
+            "title": "Dark mode toggle",
+            "acceptance": "The settings page gets a theme switch that remembers the choice in local storage",
+            "writeScope": ["src/ui/theme/**", "src/pages/Settings.tsx"],
+            "status": "ready"
+          },
+          {
+            "id": "w4",
+            "title": "CSV export for reports",
+            "acceptance": "The reports page downloads the filtered rows as a CSV file with a header row",
+            "writeScope": ["src/reports/**"],
+            "status": "pending"
+          },
+          {
+            "id": "w5",
+            "title": "Migrate user table to uuid keys",
+            "acceptance": "Database migration converts integer user ids to uuid and backfills foreign keys",
+            "writeScope": ["db/migrations/**"],
+            "status": "done"
+          },
+          {
+            "id": "w6",
+            "title": "Paginate the audit log",
+            "acceptance": "The audit log endpoint accepts cursor and limit parameters and returns the next cursor",
+            "writeScope": ["src/audit/**"],
+            "status": "running"
+          },
+          {
+            "id": "w7",
+            "title": "Password reset email",
+            "acceptance": "Send a reset link by email that expires after one hour",
+            "writeScope": ["src/auth/reset.ts", "src/mail/**"],
+            "status": "failed"
+          }
+        ],
+        "commits": [
+          {
+            "taskId": "w5",
+            "sha": "a1b2c3d",
+            "paths": ["db/migrations/0042_user_uuid.sql", "src/models/user.ts"],
+            "symbols": ["backfillUserUuids"]
+          },
+          {
+            "taskId": "w6",
+            "sha": "b2c3d4e",
+            "paths": ["src/audit/list.ts"],
+            "symbols": ["listAuditEntries"]
+          }
+        ]
+      },
+      "request": {
+        "text": "Add a Playwright smoke test for the checkout flow"
+      },
+      "expect": {
+        "action": "new",
+        "taskId": null
+      }
+    },
+    {
+      "id": "unrel-rust-1",
+      "group": "unrelated",
+      "board": {
+        "tasks": [
+          {
+            "id": "r1",
+            "title": "SET with EX and NX options",
+            "acceptance": "The SET command parses expiry and conditional flags and stores the key with a deadline",
+            "writeScope": ["src/commands/set.rs"],
+            "status": "ready"
+          },
+          {
+            "id": "r2",
+            "title": "LRU eviction under maxmemory",
+            "acceptance": "When memory use exceeds the configured limit evict the least recently used keys",
+            "writeScope": ["src/store/evict.rs"],
+            "status": "pending"
+          },
+          {
+            "id": "r3",
+            "title": "Append only file persistence",
+            "acceptance": "Write every mutating command to an append only file and replay it on startup",
+            "writeScope": ["src/aof/**"],
+            "status": "done"
+          },
+          {
+            "id": "r4",
+            "title": "Pub/sub channels",
+            "acceptance": "Support SUBSCRIBE, UNSUBSCRIBE and PUBLISH with per connection subscriptions",
+            "writeScope": ["src/pubsub/**"],
+            "status": "running"
+          },
+          {
+            "id": "r5",
+            "title": "RESP3 parser",
+            "acceptance": "Parse RESP3 maps, sets and doubles in the protocol codec",
+            "writeScope": ["src/protocol/**"],
+            "status": "ready"
+          },
+          {
+            "id": "r6",
+            "title": "Panic on empty bulk string",
+            "acceptance": "The decoder must not panic when it reads a zero length bulk string",
+            "writeScope": ["src/protocol/decode.rs"],
+            "status": "ready"
+          },
+          {
+            "id": "r7",
+            "title": "Active key expiry sweep",
+            "acceptance": "A background task samples keys with deadlines and deletes the expired ones",
+            "writeScope": ["src/store/expire.rs"],
+            "status": "pending"
+          },
+          {
+            "id": "r8",
+            "title": "Key space benchmarks",
+            "acceptance": "Criterion benchmarks for get and set throughput on one million keys",
+            "writeScope": ["benches/**"],
+            "status": "done"
+          }
+        ],
+        "commits": [
+          {
+            "taskId": "r3",
+            "sha": "c3d4e5f",
+            "paths": ["src/aof/writer.rs", "src/aof/replay.rs"],
+            "symbols": ["AofWriter", "replay_aof"]
+          },
+          {
+            "taskId": "r8",
+            "sha": "d4e5f6a",
+            "paths": ["benches/keyspace.rs"],
+            "symbols": ["bench_get_set"]
+          }
+        ]
+      },
+      "request": {
+        "text": "Set up cross compilation for aarch64 release builds"
+      },
+      "expect": {
+        "action": "new",
+        "taskId": null
+      }
+    },
+    {
+      "id": "unrel-rust-2",
+      "group": "unrelated",
+      "board": {
+        "tasks": [
+          {
+            "id": "r1",
+            "title": "SET with EX and NX options",
+            "acceptance": "The SET command parses expiry and conditional flags and stores the key with a deadline",
+            "writeScope": ["src/commands/set.rs"],
+            "status": "ready"
+          },
+          {
+            "id": "r2",
+            "title": "LRU eviction under maxmemory",
+            "acceptance": "When memory use exceeds the configured limit evict the least recently used keys",
+            "writeScope": ["src/store/evict.rs"],
+            "status": "pending"
+          },
+          {
+            "id": "r3",
+            "title": "Append only file persistence",
+            "acceptance": "Write every mutating command to an append only file and replay it on startup",
+            "writeScope": ["src/aof/**"],
+            "status": "done"
+          },
+          {
+            "id": "r4",
+            "title": "Pub/sub channels",
+            "acceptance": "Support SUBSCRIBE, UNSUBSCRIBE and PUBLISH with per connection subscriptions",
+            "writeScope": ["src/pubsub/**"],
+            "status": "running"
+          },
+          {
+            "id": "r5",
+            "title": "RESP3 parser",
+            "acceptance": "Parse RESP3 maps, sets and doubles in the protocol codec",
+            "writeScope": ["src/protocol/**"],
+            "status": "ready"
+          },
+          {
+            "id": "r6",
+            "title": "Panic on empty bulk string",
+            "acceptance": "The decoder must not panic when it reads a zero length bulk string",
+            "writeScope": ["src/protocol/decode.rs"],
+            "status": "ready"
+          },
+          {
+            "id": "r7",
+            "title": "Active key expiry sweep",
+            "acceptance": "A background task samples keys with deadlines and deletes the expired ones",
+            "writeScope": ["src/store/expire.rs"],
+            "status": "pending"
+          },
+          {
+            "id": "r8",
+            "title": "Key space benchmarks",
+            "acceptance": "Criterion benchmarks for get and set throughput on one million keys",
+            "writeScope": ["benches/**"],
+            "status": "done"
+          }
+        ],
+        "commits": [
+          {
+            "taskId": "r3",
+            "sha": "c3d4e5f",
+            "paths": ["src/aof/writer.rs", "src/aof/replay.rs"],
+            "symbols": ["AofWriter", "replay_aof"]
+          },
+          {
+            "taskId": "r8",
+            "sha": "d4e5f6a",
+            "paths": ["benches/keyspace.rs"],
+            "symbols": ["bench_get_set"]
+          }
+        ]
+      },
+      "request": {
+        "text": "Hey, could you look at why the Docker image is so large and see whether a distroless base and a multi stage build would shrink it? Nobody has touched the Dockerfile in a long time."
+      },
+      "expect": {
+        "action": "new",
+        "taskId": null
+      }
+    },
+    {
+      "id": "unrel-docs-1",
+      "group": "unrelated",
+      "board": {
+        "tasks": [
+          {
+            "id": "d1",
+            "title": "Document the CLI flags",
+            "acceptance": "Write a reference page that lists every command line flag with its default value",
+            "writeScope": ["docs/cli.md"],
+            "status": "ready"
+          },
+          {
+            "id": "d2",
+            "title": "Changelog generation",
+            "acceptance": "Generate the CHANGELOG from conventional commits during the release script",
+            "writeScope": ["scripts/release/**", "CHANGELOG.md"],
+            "status": "pending"
+          },
+          {
+            "id": "d3",
+            "title": "Markdown link checker in CI",
+            "acceptance": "The CI job fails when a markdown file links to a page that does not exist",
+            "writeScope": [".github/workflows/**"],
+            "status": "ready"
+          },
+          {
+            "id": "d4",
+            "title": "Rewrite the contributing guide",
+            "acceptance": "Contributing guide covers the branch naming, the review process and the test commands",
+            "writeScope": ["docs/CONTRIBUTING.md"],
+            "status": "done"
+          },
+          {
+            "id": "d5",
+            "title": "Prose linting with Vale",
+            "acceptance": "Add a Vale configuration and style rules and run it over the docs folder",
+            "writeScope": [".vale.ini", "docs/**"],
+            "status": "pending"
+          },
+          {
+            "id": "d6",
+            "title": "Architecture diagrams",
+            "acceptance": "Draw the component and sequence diagrams for the architecture overview page",
+            "writeScope": ["docs/architecture/**"],
+            "status": "running"
+          },
+          {
+            "id": "d7",
+            "title": "Spell check pre-commit hook",
+            "acceptance": "A pre-commit hook rejects misspelled words in markdown files",
+            "writeScope": [".husky/**"],
+            "status": "cancelled"
+          }
+        ],
+        "commits": [
+          {
+            "taskId": "d4",
+            "sha": "e5f6a7b",
+            "paths": ["docs/CONTRIBUTING.md", "docs/review-process.md"],
+            "symbols": []
+          }
+        ]
+      },
+      "request": {
+        "text": "Add a favicon and a social preview image to the website"
+      },
+      "expect": {
+        "action": "new",
+        "taskId": null
+      }
+    },
+    {
+      "id": "unrel-docs-2",
+      "group": "unrelated",
+      "board": {
+        "tasks": [
+          {
+            "id": "d1",
+            "title": "Document the CLI flags",
+            "acceptance": "Write a reference page that lists every command line flag with its default value",
+            "writeScope": ["docs/cli.md"],
+            "status": "ready"
+          },
+          {
+            "id": "d2",
+            "title": "Changelog generation",
+            "acceptance": "Generate the CHANGELOG from conventional commits during the release script",
+            "writeScope": ["scripts/release/**", "CHANGELOG.md"],
+            "status": "pending"
+          },
+          {
+            "id": "d3",
+            "title": "Markdown link checker in CI",
+            "acceptance": "The CI job fails when a markdown file links to a page that does not exist",
+            "writeScope": [".github/workflows/**"],
+            "status": "ready"
+          },
+          {
+            "id": "d4",
+            "title": "Rewrite the contributing guide",
+            "acceptance": "Contributing guide covers the branch naming, the review process and the test commands",
+            "writeScope": ["docs/CONTRIBUTING.md"],
+            "status": "done"
+          },
+          {
+            "id": "d5",
+            "title": "Prose linting with Vale",
+            "acceptance": "Add a Vale configuration and style rules and run it over the docs folder",
+            "writeScope": [".vale.ini", "docs/**"],
+            "status": "pending"
+          },
+          {
+            "id": "d6",
+            "title": "Architecture diagrams",
+            "acceptance": "Draw the component and sequence diagrams for the architecture overview page",
+            "writeScope": ["docs/architecture/**"],
+            "status": "running"
+          },
+          {
+            "id": "d7",
+            "title": "Spell check pre-commit hook",
+            "acceptance": "A pre-commit hook rejects misspelled words in markdown files",
+            "writeScope": [".husky/**"],
+            "status": "cancelled"
+          }
+        ],
+        "commits": [
+          {
+            "taskId": "d4",
+            "sha": "e5f6a7b",
+            "paths": ["docs/CONTRIBUTING.md", "docs/review-process.md"],
+            "symbols": []
+          }
+        ]
+      },
+      "request": {
+        "text": "Pin the Node version in the toolchain file"
+      },
+      "expect": {
+        "action": "new",
+        "taskId": null
+      }
+    },
+    {
+      "id": "done-web-1",
+      "group": "already-done",
+      "board": {
+        "tasks": [
+          {
+            "id": "w1",
+            "title": "Login rate limiting",
+            "acceptance": "Throttle repeated failed login attempts per IP and answer 429 after five failures",
+            "writeScope": ["src/auth/**"],
+            "status": "ready"
+          },
+          {
+            "id": "w2",
+            "title": "Logout session cleanup",
+            "acceptance": "Logout clears the session cookie and revokes the refresh token",
+            "writeScope": ["src/auth/session.ts"],
+            "status": "pending"
+          },
+          {
+            "id": "w3",
+            "title": "Dark mode toggle",
+            "acceptance": "The settings page gets a theme switch that remembers the choice in local storage",
+            "writeScope": ["src/ui/theme/**", "src/pages/Settings.tsx"],
+            "status": "ready"
+          },
+          {
+            "id": "w4",
+            "title": "CSV export for reports",
+            "acceptance": "The reports page downloads the filtered rows as a CSV file with a header row",
+            "writeScope": ["src/reports/**"],
+            "status": "pending"
+          },
+          {
+            "id": "w5",
+            "title": "Migrate user table to uuid keys",
+            "acceptance": "Database migration converts integer user ids to uuid and backfills foreign keys",
+            "writeScope": ["db/migrations/**"],
+            "status": "done"
+          },
+          {
+            "id": "w6",
+            "title": "Paginate the audit log",
+            "acceptance": "The audit log endpoint accepts cursor and limit parameters and returns the next cursor",
+            "writeScope": ["src/audit/**"],
+            "status": "running"
+          },
+          {
+            "id": "w7",
+            "title": "Password reset email",
+            "acceptance": "Send a reset link by email that expires after one hour",
+            "writeScope": ["src/auth/reset.ts", "src/mail/**"],
+            "status": "failed"
+          }
+        ],
+        "commits": [
+          {
+            "taskId": "w5",
+            "sha": "a1b2c3d",
+            "paths": ["db/migrations/0042_user_uuid.sql", "src/models/user.ts"],
+            "symbols": ["backfillUserUuids"]
+          },
+          {
+            "taskId": "w6",
+            "sha": "b2c3d4e",
+            "paths": ["src/audit/list.ts"],
+            "symbols": ["listAuditEntries"]
+          }
+        ]
+      },
+      "request": {
+        "text": "Convert the integer user ids to uuid in a database migration"
+      },
+      "expect": {
+        "action": "attach",
+        "taskId": "w5"
+      }
+    },
+    {
+      "id": "done-rust-1",
+      "group": "already-done",
+      "board": {
+        "tasks": [
+          {
+            "id": "r1",
+            "title": "SET with EX and NX options",
+            "acceptance": "The SET command parses expiry and conditional flags and stores the key with a deadline",
+            "writeScope": ["src/commands/set.rs"],
+            "status": "ready"
+          },
+          {
+            "id": "r2",
+            "title": "LRU eviction under maxmemory",
+            "acceptance": "When memory use exceeds the configured limit evict the least recently used keys",
+            "writeScope": ["src/store/evict.rs"],
+            "status": "pending"
+          },
+          {
+            "id": "r3",
+            "title": "Append only file persistence",
+            "acceptance": "Write every mutating command to an append only file and replay it on startup",
+            "writeScope": ["src/aof/**"],
+            "status": "done"
+          },
+          {
+            "id": "r4",
+            "title": "Pub/sub channels",
+            "acceptance": "Support SUBSCRIBE, UNSUBSCRIBE and PUBLISH with per connection subscriptions",
+            "writeScope": ["src/pubsub/**"],
+            "status": "running"
+          },
+          {
+            "id": "r5",
+            "title": "RESP3 parser",
+            "acceptance": "Parse RESP3 maps, sets and doubles in the protocol codec",
+            "writeScope": ["src/protocol/**"],
+            "status": "ready"
+          },
+          {
+            "id": "r6",
+            "title": "Panic on empty bulk string",
+            "acceptance": "The decoder must not panic when it reads a zero length bulk string",
+            "writeScope": ["src/protocol/decode.rs"],
+            "status": "ready"
+          },
+          {
+            "id": "r7",
+            "title": "Active key expiry sweep",
+            "acceptance": "A background task samples keys with deadlines and deletes the expired ones",
+            "writeScope": ["src/store/expire.rs"],
+            "status": "pending"
+          },
+          {
+            "id": "r8",
+            "title": "Key space benchmarks",
+            "acceptance": "Criterion benchmarks for get and set throughput on one million keys",
+            "writeScope": ["benches/**"],
+            "status": "done"
+          }
+        ],
+        "commits": [
+          {
+            "taskId": "r3",
+            "sha": "c3d4e5f",
+            "paths": ["src/aof/writer.rs", "src/aof/replay.rs"],
+            "symbols": ["AofWriter", "replay_aof"]
+          },
+          {
+            "taskId": "r8",
+            "sha": "d4e5f6a",
+            "paths": ["benches/keyspace.rs"],
+            "symbols": ["bench_get_set"]
+          }
+        ]
+      },
+      "request": {
+        "text": "Persist every write command to an append only file and replay it at startup"
+      },
+      "expect": {
+        "action": "attach",
+        "taskId": "r3"
+      }
+    },
+    {
+      "id": "done-rust-2",
+      "group": "already-done",
+      "board": {
+        "tasks": [
+          {
+            "id": "r1",
+            "title": "SET with EX and NX options",
+            "acceptance": "The SET command parses expiry and conditional flags and stores the key with a deadline",
+            "writeScope": ["src/commands/set.rs"],
+            "status": "ready"
+          },
+          {
+            "id": "r2",
+            "title": "LRU eviction under maxmemory",
+            "acceptance": "When memory use exceeds the configured limit evict the least recently used keys",
+            "writeScope": ["src/store/evict.rs"],
+            "status": "pending"
+          },
+          {
+            "id": "r3",
+            "title": "Append only file persistence",
+            "acceptance": "Write every mutating command to an append only file and replay it on startup",
+            "writeScope": ["src/aof/**"],
+            "status": "done"
+          },
+          {
+            "id": "r4",
+            "title": "Pub/sub channels",
+            "acceptance": "Support SUBSCRIBE, UNSUBSCRIBE and PUBLISH with per connection subscriptions",
+            "writeScope": ["src/pubsub/**"],
+            "status": "running"
+          },
+          {
+            "id": "r5",
+            "title": "RESP3 parser",
+            "acceptance": "Parse RESP3 maps, sets and doubles in the protocol codec",
+            "writeScope": ["src/protocol/**"],
+            "status": "ready"
+          },
+          {
+            "id": "r6",
+            "title": "Panic on empty bulk string",
+            "acceptance": "The decoder must not panic when it reads a zero length bulk string",
+            "writeScope": ["src/protocol/decode.rs"],
+            "status": "ready"
+          },
+          {
+            "id": "r7",
+            "title": "Active key expiry sweep",
+            "acceptance": "A background task samples keys with deadlines and deletes the expired ones",
+            "writeScope": ["src/store/expire.rs"],
+            "status": "pending"
+          },
+          {
+            "id": "r8",
+            "title": "Key space benchmarks",
+            "acceptance": "Criterion benchmarks for get and set throughput on one million keys",
+            "writeScope": ["benches/**"],
+            "status": "done"
+          }
+        ],
+        "commits": [
+          {
+            "taskId": "r3",
+            "sha": "c3d4e5f",
+            "paths": ["src/aof/writer.rs", "src/aof/replay.rs"],
+            "symbols": ["AofWriter", "replay_aof"]
+          },
+          {
+            "taskId": "r8",
+            "sha": "d4e5f6a",
+            "paths": ["benches/keyspace.rs"],
+            "symbols": ["bench_get_set"]
+          }
+        ]
+      },
+      "request": {
+        "text": "I need criterion benchmarks measuring get and set throughput over a million keys",
+        "paths": ["benches/keyspace.rs"]
+      },
+      "expect": {
+        "action": "attach",
+        "taskId": "r8"
+      }
+    },
+    {
+      "id": "done-docs-1",
+      "group": "already-done",
+      "board": {
+        "tasks": [
+          {
+            "id": "d1",
+            "title": "Document the CLI flags",
+            "acceptance": "Write a reference page that lists every command line flag with its default value",
+            "writeScope": ["docs/cli.md"],
+            "status": "ready"
+          },
+          {
+            "id": "d2",
+            "title": "Changelog generation",
+            "acceptance": "Generate the CHANGELOG from conventional commits during the release script",
+            "writeScope": ["scripts/release/**", "CHANGELOG.md"],
+            "status": "pending"
+          },
+          {
+            "id": "d3",
+            "title": "Markdown link checker in CI",
+            "acceptance": "The CI job fails when a markdown file links to a page that does not exist",
+            "writeScope": [".github/workflows/**"],
+            "status": "ready"
+          },
+          {
+            "id": "d4",
+            "title": "Rewrite the contributing guide",
+            "acceptance": "Contributing guide covers the branch naming, the review process and the test commands",
+            "writeScope": ["docs/CONTRIBUTING.md"],
+            "status": "done"
+          },
+          {
+            "id": "d5",
+            "title": "Prose linting with Vale",
+            "acceptance": "Add a Vale configuration and style rules and run it over the docs folder",
+            "writeScope": [".vale.ini", "docs/**"],
+            "status": "pending"
+          },
+          {
+            "id": "d6",
+            "title": "Architecture diagrams",
+            "acceptance": "Draw the component and sequence diagrams for the architecture overview page",
+            "writeScope": ["docs/architecture/**"],
+            "status": "running"
+          },
+          {
+            "id": "d7",
+            "title": "Spell check pre-commit hook",
+            "acceptance": "A pre-commit hook rejects misspelled words in markdown files",
+            "writeScope": [".husky/**"],
+            "status": "cancelled"
+          }
+        ],
+        "commits": [
+          {
+            "taskId": "d4",
+            "sha": "e5f6a7b",
+            "paths": ["docs/CONTRIBUTING.md", "docs/review-process.md"],
+            "symbols": []
+          }
+        ]
+      },
+      "request": {
+        "text": "Rewrite the contributing guide with the branch naming, review process and test commands"
+      },
+      "expect": {
+        "action": "attach",
+        "taskId": "d4"
+      }
+    }
+  ]
+}
