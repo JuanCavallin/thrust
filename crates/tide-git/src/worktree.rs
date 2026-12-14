@@ -93,15 +93,16 @@ pub fn remove(repo: &Git, path: &Path, keep_branch: bool) -> Result<(), GitError
 /// Git got as far as deleting files and something held one open. Any other failure (a bad
 /// path, a lock, a corrupt repo) must reach the caller, not be bulldozed by `remove_dir_all`.
 fn is_file_in_use(stderr: &str) -> bool {
-    [
+    const ANY_OS: &[&str] = &[
         "failed to delete",
-        "Permission denied",
         "Directory not empty",
-        "Invalid argument",
         "being used by another process",
-    ]
-    .iter()
-    .any(|m| stderr.contains(m))
+    ];
+    // How Windows reports a handle held open; elsewhere these mean a real permission or path
+    // problem that must reach the caller.
+    const WINDOWS: &[&str] = &["Permission denied", "Invalid argument"];
+    ANY_OS.iter().any(|m| stderr.contains(m))
+        || (cfg!(windows) && WINDOWS.iter().any(|m| stderr.contains(m)))
 }
 
 /// `git worktree list --porcelain -z`, main worktree first. Never runs `status`.
@@ -276,6 +277,20 @@ fn remove_dir_with_retries(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_in_use_fallback_is_windows_only_for_ambiguous_errors() {
+        assert!(is_file_in_use(
+            "error: failed to delete 'x': Directory not empty"
+        ));
+        for m in [
+            "fatal: cannot open 'x': Permission denied",
+            "fatal: 'x': Invalid argument",
+        ] {
+            assert_eq!(is_file_in_use(m), cfg!(windows), "{m}");
+        }
+        assert!(!is_file_in_use("fatal: 'x' is not a working tree"));
+    }
 
     #[test]
     fn parses_z_and_line_output() {

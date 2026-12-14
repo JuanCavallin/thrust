@@ -3,6 +3,9 @@
 # A missing or wrong binary must never block a session, so every path exits 0 and only
 # SessionStart says anything (one hint the model and the person can read).
 event=${1:-}
+# A `tide run` session gets every hook from the runner's --settings already; running them here
+# too would apply each one twice.
+[ "${TIDE_HEADLESS:-}" = 1 ] && exit 0
 home=${TIDE_HOME:-$HOME/.tide}
 cache=$home/version-check
 install='install.sh (macOS, Linux) or install.ps1 (Windows) from the tide-board releases, or `cargo install tide-board`'

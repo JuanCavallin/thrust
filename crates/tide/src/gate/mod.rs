@@ -1,6 +1,7 @@
 //! The scope gate (spec §6): `tide hook PreToolUse` for Edit, Write, MultiEdit, NotebookEdit,
-//! Bash and PowerShell. It decides only for workers (sessions holding a running task); for
-//! anyone else it has no opinion and Claude Code's own permission flow runs.
+//! Bash and PowerShell. Interactive, it decides only for workers (sessions holding a running
+//! task); for anyone else it has no opinion and Claude Code's own permission flow runs.
+//! Headless, a session holding no running task may use only the safe list.
 //!
 //! [`decide`] is pure: [`GateCtx`] carries every fact it needs (held tasks, the worktree, the
 //! agent binding), loaded by [`load`] without spawning git, so the hook stays in its 30 ms
@@ -169,7 +170,22 @@ fn into_targets(cwd: &Path, dest: &str, names: &[String]) -> Result<Vec<String>,
 /// The decision for one call. See the module docs.
 pub fn decide(input: &PreToolUse<'_>, ctx: &GateCtx) -> Decision {
     if ctx.held.is_empty() {
-        return Decision::NoOpinion;
+        // Headless, only an explicit allow allows (spec §10.3): a session holding no running
+        // task (never claimed, or blocked mid-session) may not fall back to Claude Code's own
+        // permissions for a tool that could write.
+        let gated = GATED_TOOLS.contains(&input.tool_name);
+        return if ctx.headless && (gated || !headless_safe(input.tool_name)) {
+            Decision::Deny(format!(
+                "tide gate: this session holds no running task, so {} is not allowed headless",
+                if input.tool_name.is_empty() {
+                    "(no tool name)"
+                } else {
+                    input.tool_name
+                }
+            ))
+        } else {
+            Decision::NoOpinion
+        };
     }
     let pass = |why: &str| {
         if ctx.headless {

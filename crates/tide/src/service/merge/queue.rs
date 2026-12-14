@@ -134,6 +134,16 @@ pub(crate) fn enqueue(
             "a worktree-mode task is done inside its worktree (tide task start prints it)",
         );
     };
+    // The drain commits, rebases and resets the recorded worktree: never the person's own.
+    if wt.main {
+        return err(
+            Code::Conflict,
+            format!(
+                "task done ran in the repository's main checkout; run `tide task start {}` and work in the printed worktree",
+                t.id
+            ),
+        );
+    }
     let (Some(branch), Some(head)) = (wt.branch.as_deref(), wt.head.as_deref()) else {
         return err(
             Code::Conflict,

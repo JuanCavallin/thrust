@@ -751,6 +751,25 @@ fn stop_request_releases_sessions_and_ends_run() {
     assert_eq!(env.open_runs(), 0, "the run is closed");
 }
 
+/// Final review M1: the merge thread watches `stop`, so every exit of the run sets it before
+/// waiting on that thread, a normal end included.
+#[test]
+fn run_sets_stop_on_exit() {
+    let env = Env::new(&[("a", "src/a/**")]);
+    let script = env.path("script.txt");
+    std::fs::write(&script, "init\nresult\n").unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let opts = RunOptions {
+        board: env.board.clone(),
+        workers: 1,
+        session: env.session_config(&script),
+        cwd: env.repo.root.clone(),
+        stop: stop.clone(),
+    };
+    run(&env.store, env.repo.id().fold_case, opts, &mut |_| {}).unwrap();
+    assert!(stop.load(Ordering::SeqCst));
+}
+
 #[cfg(unix)]
 #[test]
 fn sigterm_stops_the_runner() {
@@ -964,7 +983,8 @@ fn cwd_outside_the_board_repo_is_refused() {
         .current_dir(&other.root)
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    // Refused is 1 (final review M3); 2 stays for usage errors.
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("repository"),
         "{}",
@@ -972,4 +992,6 @@ fn cwd_outside_the_board_repo_is_refused() {
     );
     assert!(env.sessions().is_empty());
     assert_eq!(env.task("a").status, TaskStatus::Ready);
+    let out = env.run("init\nresult\n", &["--workers", "0"]);
+    assert_eq!(out.status.code(), Some(2), "usage: {}", text(&out));
 }

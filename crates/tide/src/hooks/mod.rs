@@ -491,7 +491,25 @@ impl Hook<'_> {
             .read(|c| crate::service::held_by(c, session, None))
             .map_err(be)?;
         if held.is_empty() {
-            return Ok(Outcome::default());
+            if !headless {
+                return Ok(Outcome::default());
+            }
+            // Headless with no running task: only the safe list passes (spec §10.3).
+            let empty = Value::Null;
+            let call = PreToolUse {
+                tool_name: str_field(input, "tool_name").unwrap_or_default(),
+                tool_input: input.get("tool_input").unwrap_or(&empty),
+                cwd: Path::new(cwd),
+                agent_id: None,
+            };
+            let ctx = GateCtx {
+                headless,
+                ..GateCtx::default()
+            };
+            return Ok(match decide(&call, &ctx) {
+                Decision::Deny(why) | Decision::Unsure(why) => deny_headless(&why),
+                Decision::NoOpinion | Decision::Allow(_) => Outcome::default(),
+            });
         }
         // A worker's tool calls keep its lease alive.
         svc.renew(session).map_err(be)?;

@@ -99,6 +99,7 @@ pub struct SessionReport {
 pub enum RunError {
     /// Another `tide run` holds the board.
     Locked(String),
+    /// The board or the cwd cannot be run (not worktree mode, not running, another repo).
     Invalid(String),
     Failed(String),
 }
@@ -361,6 +362,9 @@ pub fn run(
         stop_claiming: false,
     };
     let result = r.drive(log);
+    // The merge thread watches this flag: set it on every exit (an Err from drive included)
+    // so a running gate is killed rather than waited on.
+    r.opts.stop.store(true, Ordering::SeqCst);
     // Whatever happened, no session outlives the runner.
     for s in std::mem::take(&mut r.active) {
         r.stop_session(s, log);
@@ -887,12 +891,11 @@ pub fn cli(argv: &[String]) -> i32 {
             }
             i32::from(rep.aborted.is_some())
         }
+        // Refused (another runner, a board it cannot run, the wrong repository) is 1, like an
+        // abort; 2 is only for usage errors, reported above.
         Err(e) => {
             say_err!("tide run: {e}");
-            match e {
-                RunError::Invalid(_) => 2,
-                _ => 1,
-            }
+            1
         }
     }
 }

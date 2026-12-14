@@ -30,6 +30,9 @@ pub struct WorktreeInfo {
     pub worktree: String,
     pub branch: Option<String>,
     pub head: Option<String>,
+    /// The repository's main worktree (the first `git worktree list` entry): the person's own
+    /// checkout, where a worktree-mode board never enqueues work.
+    pub main: bool,
 }
 
 /// One task for `task add`; it goes through the `add` edit op.

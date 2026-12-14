@@ -163,3 +163,88 @@ fn start_creates_worktree_on_target() {
         1
     );
 }
+
+/// Final review I2: `task done` in the person's main checkout is refused (the drain would commit,
+/// rebase and reset there); any linked worktree, tide's or Claude Code's, still enqueues.
+#[test]
+fn done_in_main_checkout_is_refused() {
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let b = board(
+        &svc,
+        &repo,
+        BoardMode::Worktree,
+        Some("main"),
+        &[("a", "src/a/**")],
+        None,
+    );
+    let a = task_by_key(&svc, &b, "a");
+    svc.start_task(&a.id, "s1", None, &repo.root).unwrap();
+
+    // The main checkout, on a branch of its own: still the person's checkout.
+    git(&repo.root, &["checkout", "-q", "-b", "mine"]);
+    write(&repo.root, "src/a/new.txt", "work\n");
+    commit_all(&repo.root, "work in main checkout");
+    let main = info(&repo.root);
+    assert!(main.main, "{main:?}");
+    let e = expect_err(svc.mark_review(&a.id, "s1", Some(&main)), Code::Conflict);
+    assert!(e.to_string().contains("tide task start"), "{e}");
+    assert_eq!(
+        svc.get_task(&a.id).unwrap().unwrap().status,
+        TaskStatus::Running
+    );
+    assert!(merge::queue::list(&svc, Some(&b)).unwrap().is_empty());
+
+    // A linked worktree tide did not make (Claude Code's isolation: "worktree") passes.
+    let cc = repo.dir.path().join("cc");
+    git(
+        &repo.root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "cc",
+            &cc.display().to_string(),
+            "main",
+        ],
+    );
+    let cc = dunce(&cc);
+    write(&cc, "src/a/cc.txt", "cc\n");
+    commit_all(&cc, "cc work");
+    let linked = info(&cc);
+    assert!(!linked.main, "{linked:?}");
+    let t = svc.mark_review(&a.id, "s1", Some(&linked)).unwrap();
+    assert_eq!(t.status, TaskStatus::Review);
+    assert_eq!(merge::queue::list(&svc, Some(&b)).unwrap().len(), 1);
+}
+
+/// Final review I2: `task claim` on a worktree-mode board points at `task start`.
+#[test]
+fn claim_on_worktree_board_hints_task_start() {
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let b = board(
+        &svc,
+        &repo,
+        BoardMode::Worktree,
+        Some("main"),
+        &[("a", "src/a/**")],
+        None,
+    );
+    let a = task_by_key(&svc, &b, "a");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_tide"))
+        .args(["task", "claim", &a.id, "--session", "w1"])
+        .current_dir(&repo.root)
+        .env("TIDE_BOARD_DB", f.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains(&format!("tide task start {}", a.id)),
+        "{text}"
+    );
+}

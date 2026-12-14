@@ -141,10 +141,24 @@ pub fn worktree_info(dir: &Path) -> Option<WorktreeInfo> {
         .run(&["rev-parse", "HEAD"])
         .ok()
         .map(|o| o.text().trim().to_owned());
+    let top = PathBuf::from(top.trim());
     Some(WorktreeInfo {
-        worktree: PathBuf::from(top.trim()).display().to_string(),
+        main: is_main_worktree(&top),
+        worktree: top.display().to_string(),
         branch: current_branch(dir),
         head,
+    })
+}
+
+/// True when `toplevel` is the repository's main worktree, the first `git worktree list`
+/// entry. Only a positive match counts: a git failure leaves it a linked worktree.
+pub fn is_main_worktree(toplevel: &Path) -> bool {
+    let Ok(list) = tide_git::worktree::list(&Git::new(toplevel)) else {
+        return false;
+    };
+    let canon = |p: &Path| std::fs::canonicalize(p).ok();
+    list.first().is_some_and(|first| {
+        !first.bare && canon(&first.path).is_some_and(|f| Some(f) == canon(toplevel))
     })
 }
 

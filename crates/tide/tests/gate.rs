@@ -475,10 +475,6 @@ fn non_worker_no_opinion() {
             env.pre(s, "Edit", edit("README.md"), &[]),
             (0, String::new())
         );
-        assert_eq!(
-            env.pre(s, "Edit", edit("README.md"), HEADLESS),
-            (0, String::new())
-        );
         let bash = json!({"command": "rm -rf ."});
         assert_eq!(env.pre(s, "Bash", bash, &[]), (0, String::new()));
     }
@@ -710,11 +706,52 @@ fn review_headless_tools_off_the_safe_list_denied() {
             "{tool}"
         );
     }
-    // Not a worker: no opinion, even headless.
+    // Not a worker, headless: only the safe list runs (final review I1).
+    let (code, out) = env.pre("planner", "Monitor", json!({}), HEADLESS);
     assert_eq!(
-        env.pre("planner", "Monitor", json!({}), HEADLESS),
+        (code, decision(&out).as_deref()),
+        (2, Some("deny")),
+        "{out}"
+    );
+    assert_eq!(
+        env.pre("planner", "Read", json!({}), HEADLESS),
         (0, String::new())
     );
+}
+
+/// Final review I1: a headless session holding no running task (never claimed, or its task
+/// blocked mid-session) must not fall back to Claude Code's own permissions.
+#[test]
+fn headless_session_without_task_denied() {
+    let env = Env::new(&[("a", &["src/**"])], "planner");
+    // Never held a task.
+    for (tool, input) in [
+        ("Edit", edit("src/a.ts")),
+        ("Write", json!({"file_path": "src/a.ts", "content": "x"})),
+        ("Bash", json!({"command": "echo x > src/a.ts"})),
+    ] {
+        let (code, out) = env.pre("w9", tool, input, HEADLESS);
+        assert_eq!(
+            (code, decision(&out).as_deref()),
+            (2, Some("deny")),
+            "{tool}: {out}"
+        );
+        assert!(out.contains("holds no running task"), "{out}");
+    }
+    // Held, then blocked mid-session.
+    env.claim("w1", "a");
+    let (_, out) = env.pre("w1", "Edit", edit("src/a.ts"), HEADLESS);
+    assert_eq!(decision(&out).as_deref(), Some("allow"), "{out}");
+    tide(&env, &["task", "block", &env.id("a"), "stuck"]);
+    let write = json!({"file_path": "src/a.ts", "content": "x"});
+    let (code, out) = env.pre("w1", "Write", write.clone(), HEADLESS);
+    assert_eq!(
+        (code, decision(&out).as_deref()),
+        (2, Some("deny")),
+        "{out}"
+    );
+    // Interactive: still no opinion.
+    assert_eq!(env.pre("w1", "Write", write, &[]), (0, String::new()));
 }
 
 #[test]

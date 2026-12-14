@@ -159,6 +159,7 @@ impl Shim {
             .env_remove("TIDE_BIN")
             .env_remove("CLAUDE_PLUGIN_OPTION_BINARYPATH")
             .env_remove("CLAUDE_PLUGIN_OPTION_binaryPath")
+            .env_remove("TIDE_HEADLESS")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -261,6 +262,24 @@ fn shim_execs_binary() {
         1,
         "PreToolUse reused the SessionStart check"
     );
+}
+
+/// Final review M4: a `tide run` session already gets every hook from the runner's
+/// `--settings`; the plugin's copy would run each one twice.
+#[test]
+fn shim_is_silent_in_headless_sessions() {
+    let Some(s) = Shim::new() else { return };
+    s.fake_tide("0.1.0");
+    for ev in EVENTS {
+        let o = s.run(ev, true, &[("TIDE_HEADLESS", "1")]);
+        assert!(o.status.success(), "{ev}: {o:?}");
+        assert_eq!(stdout(&o), "", "{ev}");
+        assert!(o.stderr.is_empty(), "{ev}: {o:?}");
+    }
+    assert_eq!(s.version_calls(), 0, "not even the version check");
+    // Any other value is not headless.
+    let o = s.run("Stop", true, &[("TIDE_HEADLESS", "0")]);
+    assert_eq!(stdout(&o), "fake-tide hook Stop\n{\"hook\":\"input\"}");
 }
 
 #[test]

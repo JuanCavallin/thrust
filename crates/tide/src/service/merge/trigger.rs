@@ -37,10 +37,15 @@ pub fn maybe_spawn(store: &Store) -> bool {
     spawn_detached(&exe, store.path()).is_ok()
 }
 
+/// The runner keeps only the DB it drains: a hook's `TIDE_HEADLESS` and `TIDE_SESSION` would
+/// reach the merge gate's verify commands, and `TIDE_SESSION` marks a process as that
+/// session's, for orphan recovery to kill.
 fn command(exe: &Path, db: &Path) -> Command {
     let mut cmd = Command::new(exe);
     cmd.args(["merge", "run", "--once"])
         .env("TIDE_BOARD_DB", db)
+        .env_remove("TIDE_HEADLESS")
+        .env_remove("TIDE_SESSION")
         .current_dir(db.parent().unwrap_or_else(|| Path::new(".")))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -98,4 +103,22 @@ fn spawn_detached(exe: &Path, db: &Path) -> std::io::Result<()> {
         });
     }
     cmd.spawn().map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_runner_drops_session_env() {
+        let cmd = command(Path::new("tide"), Path::new("/x/board.sqlite"));
+        let envs: Vec<_> = cmd.get_envs().collect();
+        for k in ["TIDE_HEADLESS", "TIDE_SESSION"] {
+            assert!(envs.contains(&(k.as_ref(), None)), "{k}: {envs:?}");
+        }
+        assert!(
+            envs.contains(&("TIDE_BOARD_DB".as_ref(), Some("/x/board.sqlite".as_ref()))),
+            "{envs:?}"
+        );
+    }
 }

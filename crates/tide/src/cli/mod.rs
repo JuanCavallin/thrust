@@ -1029,7 +1029,24 @@ impl Cx {
             self.a.nonempty("agent"),
         )?;
         match &t {
-            Some(t) => e.ok(t, || format!("claimed {}", task_line(t))),
+            Some(t) => {
+                // Worktree mode: `task done` from this checkout is refused; work in a task
+                // worktree instead.
+                let worktree = svc
+                    .get_board(&t.board_id)?
+                    .is_some_and(|b| b.mode == BoardMode::Worktree);
+                e.ok(t, || {
+                    let line = format!("claimed {}", task_line(t));
+                    if worktree {
+                        format!(
+                            "{line}\nthis board runs in worktree mode: run `tide task start {}` and work in the printed worktree",
+                            t.id
+                        )
+                    } else {
+                        line
+                    }
+                })
+            }
             None => e.with(&Value::Null, || "nothing to claim".to_owned(), 1),
         }
     }
@@ -1059,6 +1076,7 @@ impl Cx {
                     .filter(|s| !s.is_empty())
             };
             WorktreeInfo {
+                main: crate::service::merge::is_main_worktree(&h.toplevel),
                 worktree: h.toplevel.display().to_string(),
                 branch: out(&["rev-parse", "--abbrev-ref", "HEAD"]),
                 head: out(&["rev-parse", "HEAD"]),

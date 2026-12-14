@@ -343,6 +343,7 @@ fn mark_review_needs_the_holder_and_records_where_the_work_lives() {
         worktree: "/w/Feat".into(),
         branch: Some("feat".into()),
         head: Some("abc".into()),
+        main: false,
     };
     let r = svc.mark_review(&t.id, "s1", Some(&where_)).unwrap();
     assert_eq!(r.status, TaskStatus::Review);

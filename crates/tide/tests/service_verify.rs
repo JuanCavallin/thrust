@@ -144,6 +144,7 @@ fn verify_cwd_missing_conflict() {
         worktree: gone.to_string_lossy().into_owned(),
         branch: Some("feat".into()),
         head: Some("abc".into()),
+        main: false,
     };
     review(&svc, &id, &t.id, Some(&wt));
     let never = |_: &[String], _: &Path| -> RunResult { panic!("must not run") };
@@ -175,6 +176,7 @@ fn verify_cwd_missing_conflict() {
             worktree: here.to_string_lossy().into_owned(),
             branch: None,
             head: None,
+            main: false,
         }),
     )
     .unwrap();
@@ -272,6 +274,7 @@ fn verify_review_cycle_during_run_conflict() {
         worktree: here.clone(),
         branch: Some("feat".into()),
         head: Some(head.into()),
+        main: false,
     };
     review(&svc, &id, &t.id, Some(&at("abc")));
     let other = f.open_again();
