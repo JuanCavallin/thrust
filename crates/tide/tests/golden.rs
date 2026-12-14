@@ -13,8 +13,9 @@
 //! - a stdout that is JSON on every line matches when the parsed values are equal, since
 //!   stored plan and event JSON have serde's sorted key order.
 //!
-//! Hook scenarios (and CLI scenarios with hook steps) are pending until Task 12 implements
-//! `tide hook`; they are listed, not run.
+//! Hook steps get the recorder's stdin: an object `stdin` is sent as JSON in the scenario file's
+//! key order with `session_id` and `cwd` filled in, and the `cli` literal is the prefix
+//! `tide hook` prints (`tide_board::hooks::cli_prefix`).
 //!
 //! `GOLDEN_ONLY=a,b` runs only those scenarios; `GOLDEN_WRITE=<dir>` writes every actual
 //! output there in the expected format, for reviewing a divergence.
@@ -30,6 +31,7 @@ use std::sync::Mutex;
 
 use golden::{NormCtx, expand, normalize};
 use serde_json::{Map, Value, json};
+use tide_board::hooks::adapter::{raw_elements, raw_member, raw_members};
 use tide_store::rusqlite;
 
 const FIXED_DATE: &str = "2026-01-01T00:00:00+00:00";
@@ -119,6 +121,48 @@ fn expand_deep(v: &Value, ctx: &NormCtx) -> Value {
                 .collect(),
         ),
         other => other.clone(),
+    }
+}
+
+/// `JSON.stringify` of `v` with object keys in the scenario file's order (`raw`), then the
+/// keys record.mjs appends (`session_id`, `cwd`): serde_json's map sorts keys, and hooks that
+/// store raw input (TaskCreated, SendMessage) record the order they were sent in.
+fn stringify_in_order(v: &Value, raw: Option<&str>) -> String {
+    match v {
+        Value::Object(o) => {
+            let members = raw.and_then(raw_members).unwrap_or_default();
+            let mut keys: Vec<&str> = members
+                .iter()
+                .map(|(k, _)| k.as_str())
+                .filter(|k| o.contains_key(*k))
+                .collect();
+            for k in ["session_id", "cwd"]
+                .into_iter()
+                .chain(o.keys().map(String::as_str))
+            {
+                if o.contains_key(k) && !keys.contains(&k) {
+                    keys.push(k);
+                }
+            }
+            let parts: Vec<String> = keys
+                .iter()
+                .map(|k| {
+                    let sub = members.iter().find(|(m, _)| m == k).map(|(_, r)| *r);
+                    format!("{}:{}", json!(k), stringify_in_order(&o[*k], sub))
+                })
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        Value::Array(a) => {
+            let elems = raw.and_then(raw_elements).unwrap_or_default();
+            let parts: Vec<String> = a
+                .iter()
+                .enumerate()
+                .map(|(i, x)| stringify_in_order(x, elems.get(i).copied()))
+                .collect();
+            format!("[{}]", parts.join(","))
+        }
+        other => js_stringify(other),
     }
 }
 
@@ -305,7 +349,10 @@ fn unresolved(s: &str) -> Option<String> {
     None
 }
 
-fn run_scenario(scenario: &Value) -> Vec<Record> {
+fn run_scenario(scenario: &Value, raw: &str) -> Vec<Record> {
+    let raw_steps = raw_member(raw, "steps")
+        .and_then(raw_elements)
+        .unwrap_or_default();
     let raw_tmp = tempfile::Builder::new()
         .prefix("tide-golden-")
         .tempdir()
@@ -325,7 +372,10 @@ fn run_scenario(scenario: &Value) -> Vec<Record> {
         &tmp.join("board.sqlite"),
     );
     add_path_both(&mut ctx, "tmp", raw_tmp.path(), &tmp);
-    ctx.add_literal("cli", env!("CARGO_BIN_EXE_tide"));
+    ctx.add_literal(
+        "cli",
+        &tide_board::hooks::cli_prefix(Path::new(env!("CARGO_BIN_EXE_tide"))),
+    );
     let env = base_env(&tmp);
     let name = scenario["name"].as_str().unwrap();
     setup_repo(&tmp, scenario, &env, &mut ctx);
@@ -354,12 +404,32 @@ fn run_scenario(scenario: &Value) -> Vec<Record> {
                 .iter()
                 .map(|a| expand(a.as_str().unwrap(), &ctx))
                 .collect();
-            if !is_git && let Some(s) = step.get("session").and_then(Value::as_str) {
+            let is_hook = !is_git && argv.first().map(String::as_str) == Some("hook");
+            if !is_git
+                && !is_hook
+                && let Some(s) = step.get("session").and_then(Value::as_str)
+            {
                 argv.push("--session".into());
                 argv.push(s.into());
             }
             let input = match step.get("stdin") {
                 Some(Value::String(s)) => expand(s, &ctx),
+                // A hook's object stdin gets session_id and cwd filled in, as record.mjs does.
+                Some(o @ Value::Object(_)) => {
+                    let mut o = expand_deep(o, &ctx);
+                    if is_hook {
+                        if let Some(s) = step.get("session").and_then(Value::as_str)
+                            && o.get("session_id").is_none()
+                        {
+                            o["session_id"] = json!(s);
+                        }
+                        if o.get("cwd").is_none() {
+                            o["cwd"] = json!(cwd.display().to_string());
+                        }
+                    }
+                    let raw_stdin = raw_steps.get(n).and_then(|s| raw_member(s, "stdin"));
+                    stringify_in_order(&o, raw_stdin)
+                }
                 _ => String::new(),
             };
             if let Some(id) = unresolved(&format!("{} {input}", argv.join(" "))) {
@@ -405,49 +475,7 @@ fn run_scenario(scenario: &Value) -> Vec<Record> {
 
 /// Scenarios not run yet: they need `tide hook` (Task 12), whose work shrinks this list. Each
 /// must name a scenario; any other scenario runs and must match.
-const PENDING_TASK_12: &[&str] = &[
-    "cli-hook-malformed-stdin",
-    "cli-hook-unknown-flag",
-    "cli-worktree-shares-board",
-    "contract-msg-read-cursor",
-    "contract-two-boards-messages-evidence",
-    "hook-bad-input-silent",
-    "hook-board-after-session-start",
-    "hook-classify-commands",
-    "hook-commit-changed-paths",
-    "hook-commit-without-task",
-    "hook-delivers-messages-once",
-    "hook-draft-board-context",
-    "hook-ignores-non-bash",
-    "hook-managed-on-server",
-    "hook-native-task-events",
-    "hook-no-db-silent",
-    "hook-no-open-board",
-    "hook-outside-repo-silent",
-    "hook-pretooluse-bind-conflict",
-    "hook-pretooluse-binds-ready-task",
-    "hook-prompt-other-repo-no-board",
-    "hook-prompt-silent",
-    "hook-related-holder-skipped",
-    "hook-related-injected",
-    "hook-related-later-prompt",
-    "hook-related-no-hits",
-    "hook-related-once-per-session",
-    "hook-reminds-holder-stop-renews",
-    "hook-session-end-releases",
-    "hook-session-start-context",
-    "hook-session-start-worker",
-    "hook-test-and-commit-evidence",
-    "hook-tool-hooks-renew",
-    "hook-two-boards-evidence",
-    "svc-expired-lease-takeover",
-    "svc-no-verify-evidence-from-hooks",
-    "svc-notes-evidence-seq",
-    "svc-open-boards-listed",
-    "svc-related-commit-evidence",
-    "svc-release-session",
-    "svc-renew-without-held",
-];
+const PENDING_TASK_12: &[&str] = &[];
 
 /// Why a scenario is not run yet, if it is not.
 fn pending(scenario: &Value) -> Option<&'static str> {
@@ -570,8 +598,8 @@ fn golden_scenarios_match_the_ts_bundle() {
                     let Some(path) = queue.lock().unwrap().next() else {
                         return;
                     };
-                    let scenario: Value =
-                        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let scenario: Value = serde_json::from_str(&text).unwrap();
                     let name = scenario["name"].as_str().unwrap().to_owned();
                     if only.as_ref().is_some_and(|o| !o.contains(&name)) {
                         continue;
@@ -580,7 +608,7 @@ fn golden_scenarios_match_the_ts_bundle() {
                         results.lock().unwrap().push((name, Ok(why)));
                         continue;
                     }
-                    let got = run_scenario(&scenario);
+                    let got = run_scenario(&scenario, &text);
                     if let Some(dir) = &write_dir {
                         std::fs::create_dir_all(dir).unwrap();
                         let text = serde_json::to_string_pretty(&got).unwrap() + "\n";

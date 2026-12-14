@@ -106,8 +106,7 @@ impl Emit {
 pub fn run(argv: &[String]) -> i32 {
     match argv.first().map(String::as_str) {
         // Hooks must exit 0 whatever they are given: a non-zero exit can erase a user prompt.
-        // Their handlers arrive with Task 12; until then they stay silent.
-        Some("hook") => return 0,
+        Some("hook") => return crate::hooks::run(&argv[1..]),
         Some("--version" | "-V") if argv.len() == 1 => {
             print_out(&format!("tide {}", env!("CARGO_PKG_VERSION")));
             return 0;

@@ -1,0 +1,25 @@
+# Benchmarks
+
+## PreToolUse hook latency
+
+Every tool call in a Claude Code session runs `tide hook PreToolUse` as a fresh process, so its
+wall time is added to each call. Budget: **p95 ≤ 30 ms on Windows** (plan Global Constraints).
+
+Run: `cargo bench -p tide-board --bench hook` (add `TIDE_BENCH_ENFORCE=1` to exit 1 over
+budget). The bench builds a repo with 5 open boards of 32 tasks each and times 200 runs per case,
+after 10 warm-up runs, from process spawn to exit:
+
+- `hook_pretooluse_noop`: a session that holds no task edits a file; the hook has no opinion.
+- `hook_pretooluse_gate`: a worker edits a file inside its task's scope.
+
+| Date | Commit | Machine | Case | p50 | p95 | max |
+|---|---|---|---|---|---|---|
+| 2026-12-14 | Task 12 | Windows 11, gnu toolchain, release | noop | 11.2 ms | 11.9 ms | 13.7 ms |
+| 2026-12-14 | Task 12 | Windows 11, gnu toolchain, release | gate (renew only) | 14.0 ms | 14.7 ms | 16.3 ms |
+
+Profile notes:
+
+- A first version looked the repo up with `git rev-parse` plus `git config` on every call:
+  p95 132 ms. Each git process costs about 40 ms on this machine. PreToolUse for any tool but
+  Agent/Task now spawns no git at all.
+- `tide --version` alone (process start, no DB) is about 10 ms of the totals above.

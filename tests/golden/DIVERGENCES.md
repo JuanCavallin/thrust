@@ -54,12 +54,9 @@ reviewed by eye. Every other step of these scenarios is identical to `expected/`
   Board, task, message and context JSON keep the Node field order, so they match byte for byte;
   what can differ is JSON stored as a value (`verify`, `remote`, a plan's extra fields), which
   serde_json keeps with sorted keys. The harness reports scenarios that needed this.
-- **Hook scenarios** (`hook-*`, and the CLI scenarios with hook steps: `cli-hook-malformed-stdin`,
-  `cli-hook-unknown-flag`, `cli-worktree-shares-board`, `contract-msg-read-cursor`,
-  `contract-two-boards-messages-evidence`, `svc-expired-lease-takeover`,
-  `svc-no-verify-evidence-from-hooks`, `svc-notes-evidence-seq`, `svc-open-boards-listed`,
-  `svc-related-commit-evidence`, `svc-release-session`, `svc-renew-without-held`) are reported as
-  pending until Task 12 implements `tide hook`.
+- **Hook scenarios** (`hook-*`, and the CLI scenarios with hook steps) all run since Task 12.
+  The harness sends an object `stdin` in the scenario file's key order, as `JSON.stringify` did,
+  because hooks that store raw input (TaskCreated, SendMessage) keep the sender's order.
 
 ## Implementation-defined text (compare loosely or rewrite)
 
@@ -67,7 +64,8 @@ These outputs come from Node or from the bundle's packaging rather than from boa
 harness should normalize or skip them; `tide` is not expected to reproduce them byte for byte.
 
 - **CLI prefix.** Hook context names the CLI as `node --no-warnings "<bundle>"`, normalized to
-  `<cli>`. The harness registers `tide`'s own prefix as the `cli` literal.
+  `<cli>`. `tide` names its own path (in double quotes when it holds a space or a shell
+  character); the harness registers that as the `cli` literal.
 - **Usage text.** `usage: tide-board <command> ...` (every exit-2 stderr). `tide` prints its own
   binary name. Scenarios: every `contract-usage-*`, `cli-intent-usage`, `cli-claim-needs-session`.
 - **Node error messages** inside `INVALID: Cannot read <path>: ...` (JSON parse position text,
