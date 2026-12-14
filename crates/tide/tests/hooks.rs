@@ -80,7 +80,7 @@ fn hook_no_db_creates_nothing() {
         "SessionEnd",
     ] {
         let input = serde_json::json!({
-            "session_id": "s1", "cwd": cwd, "prompt": "/board",
+            "session_id": "s1", "cwd": cwd, "prompt": "hello",
             "tool_name": "Bash", "tool_input": {"command": "git commit -m x"},
         });
         let o = hook(event, &input.to_string(), &db, &repo, &[]);
@@ -111,4 +111,77 @@ fn hook_panic_exits_zero_and_logs() {
     assert_eq!(o.status.code(), Some(2));
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(out.contains("\"permissionDecision\":\"deny\""), "{out}");
+}
+
+#[test]
+fn prompt_trigger_blocks_with_map() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    git_repo(&repo);
+    let db = tmp.path().join("board.sqlite");
+    let prompt = |p: &str| {
+        let stdin = serde_json::json!({
+            "session_id": "s1", "cwd": repo.display().to_string(),
+            "hook_event_name": "UserPromptSubmit", "prompt": p,
+        })
+        .to_string();
+        let out = hook(
+            "UserPromptSubmit",
+            &stdin,
+            &db,
+            &repo,
+            &[("TIDE_ASCII", "1")],
+        );
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let parse = |s: &str| -> serde_json::Value { serde_json::from_str(s).unwrap() };
+
+    // No DB yet: the trigger still answers, and creates nothing.
+    let v = parse(&prompt("/board"));
+    assert_eq!(v["reason"], "no open board in this repository");
+    assert!(!db.exists());
+
+    let plan = serde_json::json!({
+        "request": "map", "tasks": [
+            {"key": "parser", "title": "Write the parser", "acceptance": "ok",
+             "writeScope": ["src/**"], "dependsOnKeys": [], "workflowId": "default"},
+        ],
+    });
+    let plan_path = tmp.path().join("plan.json");
+    std::fs::write(&plan_path, plan.to_string()).unwrap();
+    let ok = Command::new(env!("CARGO_BIN_EXE_tide"))
+        .args(["board", "create"])
+        .arg(&plan_path)
+        .args(["--session", "s1"])
+        .current_dir(&repo)
+        .env("TIDE_BOARD_DB", &db)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+
+    for p in ["/board", "  /tide-board:board\n"] {
+        let out = prompt(p);
+        // Key order is part of the contract Claude Code reads.
+        assert!(out.starts_with(r#"{"decision":"block","reason":"#), "{out}");
+        let v = parse(&out);
+        let reason = v["reason"].as_str().unwrap();
+        assert!(reason.contains("draft"), "{reason}");
+        // The map labels tasks by key, inside the untrusted fence.
+        assert!(
+            reason.contains("<untrusted-board-content>parser</untrusted-board-content>"),
+            "{reason}"
+        );
+        assert_eq!(
+            v["hookSpecificOutput"],
+            serde_json::json!({"hookEventName": "UserPromptSubmit", "suppressOriginalPrompt": true})
+        );
+    }
+    // Anything else is an ordinary prompt: no block.
+    for p in ["/board please", "show the /board"] {
+        let out = prompt(p);
+        assert!(!out.contains("\"decision\""), "{p}: {out}");
+    }
 }

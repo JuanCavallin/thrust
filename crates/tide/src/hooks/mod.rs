@@ -13,6 +13,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
+use tide_core::map::{MapTask, layout, render_text};
 use tide_core::related::{RelatedHit, RelatedQuery, Strength};
 use tide_git::{Git, RepoId};
 use tide_store::{EventType, OpenMode, Store, StoreError};
@@ -194,6 +195,35 @@ pub fn decision_json(decision: &str, reason: &str) -> String {
     })
 }
 
+/// Prompts that mean "show the board": the command as typed, short or namespaced.
+pub const BOARD_TRIGGERS: [&str; 2] = ["/board", "/tide-board:board"];
+
+/// Blocks a prompt and shows `reason` to the person instead; the original prompt is not echoed
+/// and nothing is sent to the model.
+pub fn block_prompt(reason: &str) -> Outcome {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Specific {
+        hook_event_name: &'static str,
+        suppress_original_prompt: bool,
+    }
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Out<'a> {
+        decision: &'static str,
+        reason: &'a str,
+        hook_specific_output: Specific,
+    }
+    Outcome::out(crate::cli::output::json_line(&Out {
+        decision: "block",
+        reason,
+        hook_specific_output: Specific {
+            hook_event_name: "UserPromptSubmit",
+            suppress_original_prompt: true,
+        },
+    }))
+}
+
 /// `TIDE_HOOK_DUMP=<dir>`: keep every payload, to capture real hook inputs as fixtures.
 fn dump(event: &str, input: &str) {
     let Some(dir) = std::env::var_os("TIDE_HOOK_DUMP").filter(|d| !d.is_empty()) else {
@@ -329,6 +359,16 @@ impl Hook<'_> {
             return self.pre_tool(&session, cwd, input);
         }
 
+        // Without the UI mod, `/board` reaches the core plugin as a prompt: answer it here with
+        // the map, shown to the person and sent in no request (spec §7).
+        if event == "UserPromptSubmit"
+            && let Some(p) = input.get("prompt").and_then(Value::as_str)
+            && BOARD_TRIGGERS.contains(&p.trim())
+        {
+            let cwd = cwd.as_deref().ok_or("hook input has no cwd")?;
+            return Ok(block_prompt(&self.map_text(Path::new(cwd))?));
+        }
+
         // Lifecycle events act on sessions, not on a repo.
         let needs_repo = !matches!(event, "Stop" | "SessionEnd");
         let mut root: Option<RepoId> = None;
@@ -384,6 +424,51 @@ impl Hook<'_> {
     }
 
     /// PreToolUse for any tool but Agent/Task: keeps a holder's lease alive.
+    /// What `tide board map` prints for the repo at `cwd`. Never creates the DB.
+    fn map_text(&self, cwd: &Path) -> R<String> {
+        const NONE: &str = "no open board in this repository";
+        let key = match tide_git::repo_key(cwd) {
+            Ok(Some(r)) => r,
+            Ok(None) => return Ok(NONE.to_owned()),
+            Err(e) => return Err(format!("git: {e}")),
+        };
+        let Some(store) = open_store(&self.env.db)? else {
+            return Ok(NONE.to_owned());
+        };
+        let svc = Service::new(&store, key.fold_case);
+        let Some(view) = svc.board_for_repo(&key.key).map_err(be)? else {
+            return Ok(NONE.to_owned());
+        };
+        let tasks: Vec<MapTask> = view
+            .tasks
+            .iter()
+            .map(|t| MapTask {
+                id: t.id.clone(),
+                key: t.key.clone(),
+                title: t.title.clone(),
+                status: t.status,
+                depends_on: t
+                    .depends_on
+                    .iter()
+                    .filter_map(|d| view.tasks.iter().position(|x| x.id == *d))
+                    .collect(),
+            })
+            .collect();
+        let width = std::env::var("COLUMNS")
+            .ok()
+            .and_then(|c| c.trim().parse::<u16>().ok())
+            .filter(|w| *w > 0)
+            .unwrap_or(80);
+        let ascii = std::env::var("TIDE_ASCII").is_ok_and(|v| !v.is_empty() && v != "0");
+        let text = render_text(&layout(&tasks, &[]), &tasks, width, ascii);
+        Ok(format!(
+            "{}  {}\n{}",
+            view.board.id,
+            view.board.status.as_str(),
+            text.trim_end_matches('\n')
+        ))
+    }
+
     /// PreToolUse for any tool but Agent/Task: the scope gate (spec §6).
     fn pre_tool(&self, session: &str, cwd: &str, input: &Value) -> R<Outcome> {
         let headless = self.env.headless;
