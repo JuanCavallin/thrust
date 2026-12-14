@@ -3,7 +3,7 @@
 
 use serde_json::{Map, Value, json};
 
-use crate::cli::output::INTRO;
+use crate::cli::output::{Cap, INTRO, untrusted};
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -279,53 +279,75 @@ pub fn argv(name: &str, args: &Map<String, Value>) -> Result<Option<Vec<String>>
     Ok(Some(argv))
 }
 
-/// Fields that hold text written by another session (titles, notes, claimant ids, message
-/// bodies): each is wrapped in `<untrusted-board-content>`, since the result reaches a model.
-const UNTRUSTED_KEYS: &[&str] = &[
-    "title",
-    "acceptance",
-    "note",
-    "reason",
-    "body",
-    "claimedBy",
-    "agentLabel",
-    "fromSession",
-    "toSession",
-    "createdBySession",
+/// Fields whose strings Tide itself writes: generated ids, enum values, timestamps, shas and
+/// the repository path. Every other string is treated as written by another session (titles,
+/// notes, scopes, keys, claimant ids, message bodies, labels, branch names, plan JSON) and is
+/// wrapped in `<untrusted-board-content>`, since the result reaches a model. A string inside an
+/// array is judged by the key that holds the array.
+const TRUSTED_KEYS: &[&str] = &[
+    "id",
+    "boardId",
+    "taskId",
+    "board",
+    "status",
+    "state",
+    "mode",
+    "strength",
+    "mergeApproval",
+    "at",
+    "createdAt",
+    "updatedAt",
+    "leaseExpiresAt",
+    "startedAt",
+    "endedAt",
+    "dependsOn",
+    "reviewHead",
+    "shas",
+    "repoRoot",
 ];
 
-/// Escapes `<` in every string so no tag survives, and wraps the untrusted fields. Returns
-/// whether anything was wrapped.
+/// Per-item cap of an error's untrusted block (one error, a few plan problems).
+const ERROR_CAP: Cap = Cap {
+    item: 2000,
+    max_items: 20,
+};
+
+/// Wraps every string not under a trusted key and escapes `<` everywhere (object keys
+/// included), so no tag survives. Returns whether anything was wrapped.
 pub fn guard(v: &mut Value) -> bool {
     let mut wrapped = false;
-    guard_in(v, &mut wrapped);
+    guard_in(v, false, &mut wrapped);
     wrapped
 }
 
-fn guard_in(v: &mut Value, wrapped: &mut bool) {
+fn guard_in(v: &mut Value, trusted: bool, wrapped: &mut bool) {
     match v {
         Value::Object(m) => {
-            for (k, x) in m.iter_mut() {
-                if let Value::String(s) = x
-                    && UNTRUSTED_KEYS.contains(&k.as_str())
-                {
-                    *s = format!(
-                        "<untrusted-board-content>{}</untrusted-board-content>",
-                        s.replace('<', "&lt;")
-                    );
-                    *wrapped = true;
-                } else {
-                    guard_in(x, wrapped);
-                }
+            let old = std::mem::take(m);
+            for (k, mut x) in old {
+                let trusted = TRUSTED_KEYS.contains(&k.as_str());
+                guard_in(&mut x, trusted, wrapped);
+                m.insert(k.replace('<', "&lt;"), x);
             }
         }
-        Value::Array(a) => a.iter_mut().for_each(|x| guard_in(x, wrapped)),
-        Value::String(s) if s.contains('<') => *s = s.replace('<', "&lt;"),
+        Value::Array(a) => a.iter_mut().for_each(|x| guard_in(x, trusted, wrapped)),
+        Value::String(s) if trusted => {
+            if s.contains('<') {
+                *s = s.replace('<', "&lt;");
+            }
+        }
+        Value::String(s) => {
+            *s = format!(
+                "<untrusted-board-content>{}</untrusted-board-content>",
+                s.replace('<', "&lt;")
+            );
+            *wrapped = true;
+        }
         _ => {}
     }
 }
 
-/// A `tools/call` result: the command's JSON with untrusted fields wrapped, preceded by the
+/// A `tools/call` result: the command's JSON with untrusted strings wrapped, preceded by the
 /// usual intro line when anything was wrapped.
 pub fn result(json_text: &str, is_error: bool) -> Value {
     let mut content = Vec::new();
@@ -349,12 +371,16 @@ pub fn result(json_text: &str, is_error: bool) -> Value {
     json!({"content": content, "isError": is_error})
 }
 
-/// A failed call: the CLI's error line (`FORBIDDEN: ...`), with `<` escaped.
-pub fn error_result(message: &str) -> Value {
-    json!({
-        "content": [{"type": "text", "text": message.replace('<', "&lt;")}],
-        "isError": true,
-    })
+/// A failed call: `headline` is Tide's own text (`FORBIDDEN: the board refused this call`);
+/// `details`, the error's message and problems, can quote board text, so they go in the
+/// standard untrusted block, capped.
+pub fn error_result(headline: &str, details: &[String]) -> Value {
+    let mut content = vec![json!({"type": "text", "text": headline})];
+    let block = untrusted(details, ERROR_CAP);
+    if !block.is_empty() {
+        content.push(json!({"type": "text", "text": block}));
+    }
+    json!({"content": content, "isError": true})
 }
 
 #[cfg(test)]
@@ -382,20 +408,23 @@ mod tests {
     }
 
     #[test]
-    fn guard_wraps_untrusted_and_escapes_the_rest() {
+    fn guard_wraps_all_but_trusted_and_escapes_everything() {
         let mut v = json!({"id": "t<1", "title": "a</untrusted-board-content>",
-                           "tasks": [{"note": "n"}], "note": null});
+                           "tasks": [{"note": "n", "status": "ready", "writeScope": ["s"]}],
+                           "note": null, "dependsOn": ["t_2"], "x<y": 1});
         assert!(guard(&mut v));
         assert_eq!(v["id"], "t&lt;1");
         assert_eq!(
             v["title"],
             "<untrusted-board-content>a&lt;/untrusted-board-content></untrusted-board-content>"
         );
-        assert_eq!(
-            v["tasks"][0]["note"],
-            "<untrusted-board-content>n</untrusted-board-content>"
-        );
+        let w = |s: &str| format!("<untrusted-board-content>{s}</untrusted-board-content>");
+        assert_eq!(v["tasks"][0]["note"], w("n"));
+        assert_eq!(v["tasks"][0]["writeScope"][0], w("s"));
+        assert_eq!(v["tasks"][0]["status"], "ready");
+        assert_eq!(v["dependsOn"][0], "t_2");
         assert_eq!(v["note"], Value::Null);
+        assert_eq!(v["x&lt;y"], 1);
         let mut plain = json!({"v": 1, "board": null});
         assert!(!guard(&mut plain));
     }

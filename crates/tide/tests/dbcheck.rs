@@ -220,3 +220,19 @@ fn dbcheck_usage_error_exit2() {
     assert_eq!(code, 2);
     assert!(err.starts_with("unknown command: db nope\n"), "{err}");
 }
+
+#[test]
+fn dbcheck_newer_schema_reports_it_and_skips_the_rest() {
+    let (d, db) = board();
+    let c = Connection::open(&db).unwrap();
+    c.execute("UPDATE meta SET value = '99' WHERE key = 'version'", [])
+        .unwrap();
+    // Drift that would be reported on a known schema.
+    c.execute("UPDATE tasks SET status = 'done' WHERE key = 'a'", [])
+        .unwrap();
+    drop(c);
+    let (code, v, _) = check(d.path(), &db);
+    assert_eq!(code, 1, "{v}");
+    assert_eq!(error_checks(&v), ["schema"]);
+    assert_eq!(v["schemaVersion"], 99);
+}

@@ -95,7 +95,8 @@ pub fn check(db: &Path) -> Report {
             };
             c.integrity();
             schema_version = c.schema(&mut warnings);
-            if schema_version.is_some_and(|v| v > 0) {
+            // A newer schema may have moved any of these tables: only integrity is safe.
+            if schema_version.is_some_and(|v| v > 0 && v <= SCHEMA_VERSION) {
                 c.seq_gaps();
                 c.orphans();
                 c.status_drift();

@@ -423,7 +423,9 @@ fn probe_db(path: &Path, errors: &mut Vec<String>, warnings: &mut Vec<String>) -
 }
 
 /// Whether another connection holds the write lock: `BEGIN IMMEDIATE` with no wait, then
-/// rolled back, so nothing is written. `None` when the probe itself fails.
+/// rolled back, so nothing is written. The connection is READ_WRITE (a lock needs it) but
+/// without CREATE, and no store is opened, so the file is never created or migrated. `None`
+/// when the probe cannot run, e.g. on a read-only filesystem or a file we may not write.
 fn write_locked(path: &Path) -> Option<bool> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(path, flags).ok()?;

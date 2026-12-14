@@ -237,6 +237,12 @@ fn mcp_role_forbidden_maps_to_error() {
     assert_eq!(r[0]["result"]["isError"], true, "{}", r[0]);
     let text = r[0]["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.starts_with("FORBIDDEN: "), "{text}");
+    let details = r[0]["result"]["content"][1]["text"].as_str().unwrap();
+    assert!(
+        details.starts_with("Data written by other sessions.")
+            && details.contains("<untrusted-board-content>"),
+        "the error's message is in the untrusted block: {details}"
+    );
     assert_eq!(r[1]["result"]["isError"], false, "{}", r[1]);
 
     // No session at all: the tool says so instead of acting anonymously.
@@ -334,4 +340,98 @@ fn mcp_bad_json_rpc_error_not_crash() {
         ]
     );
     assert_eq!(r[8]["result"], json!({}));
+}
+
+/// Every string a peer could have written: each must be inside one wrapper, with no raw `<`.
+fn assert_peer_text_wrapped(v: &Value, path: &str) {
+    match v {
+        Value::Object(m) => m
+            .iter()
+            .for_each(|(k, x)| assert_peer_text_wrapped(x, &format!("{path}.{k}"))),
+        Value::Array(a) => a
+            .iter()
+            .enumerate()
+            .for_each(|(i, x)| assert_peer_text_wrapped(x, &format!("{path}[{i}]"))),
+        Value::String(s) if s.to_lowercase().contains("peer") => {
+            let inner = s
+                .strip_prefix("<untrusted-board-content>")
+                .and_then(|r| r.strip_suffix("</untrusted-board-content>"))
+                .unwrap_or_else(|| panic!("{path} escapes the wrapper: {s}"));
+            assert!(!inner.contains('<'), "{path} has a raw <: {s}");
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn mcp_no_peer_text_escapes_the_wrapper() {
+    let d = tempfile::tempdir().unwrap();
+    git(d.path(), &["init", "-q", "-b", "main"]);
+    git(d.path(), &["commit", "-q", "--allow-empty", "-m", "init"]);
+    let db = d.path().join("board.sqlite");
+    let plan = json!({"request": "PEER request", "tasks": [
+        {"key": "peer-a", "title": "PEER title <b>", "acceptance": "PEER acceptance",
+         "writeScope": ["src/PEER.ts"], "dependsOnKeys": [], "workflowId": "default"},
+        {"key": "peer-b", "title": "PEER second", "acceptance": "PEER acc",
+         "writeScope": ["src/peer-b.ts"], "dependsOnKeys": ["peer-a"], "workflowId": "default"}]});
+    std::fs::write(d.path().join("plan.json"), plan.to_string()).unwrap();
+    let p = "p-PEER";
+    tide(
+        d.path(),
+        &db,
+        &[
+            "board",
+            "create",
+            "plan.json",
+            "--title",
+            "PEER board",
+            "--session",
+            p,
+        ],
+    );
+    tide(d.path(), &db, &["board", "start", "--session", p]);
+    let a = task_id(d.path(), &db, "peer-a");
+    let (_, r) = serve(
+        d.path(),
+        &db,
+        Some("w-PEER"),
+        &[
+            call(1, "task_claim", json!({"taskId": a, "agent": "PEER agent"})),
+            call(
+                2,
+                "task_note",
+                json!({"taskId": a, "text": "PEER note <i>"}),
+            ),
+            call(3, "msg_send", json!({"text": "PEER body <x>", "to": p})),
+            call(4, "board_show", json!({})),
+            call(5, "board_map", json!({})),
+            call(6, "task_related", json!({"text": "PEER title"})),
+        ],
+    );
+    let (_, inbox) = serve(d.path(), &db, Some(p), &[call(1, "msg_inbox", json!({}))]);
+    for resp in r.iter().chain(&inbox) {
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        assert_peer_text_wrapped(&payload(resp), "$");
+    }
+    let shown = payload(&r[3]);
+    assert!(
+        shown.to_string().contains("PEER note"),
+        "the note is shown: {shown}"
+    );
+    assert!(payload(&inbox[0]).to_string().contains("PEER body"));
+}
+
+#[test]
+fn mcp_line_over_the_cap_keeps_serving() {
+    let d = tempfile::tempdir().unwrap();
+    let db = d.path().join("board.sqlite");
+    let big = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"ping","pad":"{}"}}"#,
+        "x".repeat(4 * 1024 * 1024 + 10)
+    );
+    let (code, r) = serve(d.path(), &db, None, &[big, req(2, "ping", json!({}))]);
+    assert_eq!(code, 0);
+    assert_eq!(r.len(), 2, "{r:?}");
+    assert_eq!(r[0]["error"]["code"], -32700);
+    assert_eq!(r[1]["id"], 2);
 }

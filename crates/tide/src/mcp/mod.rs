@@ -47,7 +47,11 @@ pub fn run(args: &[String]) -> i32 {
     let session = std::env::var("TIDE_SESSION")
         .ok()
         .filter(|s| !s.trim().is_empty());
-    let server = Server { cwd, session };
+    let server = Server {
+        cwd,
+        session,
+        max_line: MAX_LINE,
+    };
     server.serve(std::io::stdin().lock(), std::io::stdout().lock());
     0
 }
@@ -55,6 +59,63 @@ pub fn run(args: &[String]) -> i32 {
 pub struct Server {
     pub cwd: PathBuf,
     pub session: Option<String>,
+    /// The longest message accepted, in bytes; [`MAX_LINE`] in `tide mcp`.
+    pub max_line: usize,
+}
+
+/// No tool takes more than a few KB of arguments; a client that sends more is broken or
+/// hostile, and buffering it all would let it take the machine's memory.
+pub const MAX_LINE: usize = 4 * 1024 * 1024;
+
+enum Line {
+    Eof,
+    Read,
+    /// Longer than the cap: the rest of it was discarded up to its newline.
+    TooLong,
+}
+
+/// Reads one line into `buf` (newline included), keeping at most `max` bytes. Past `max`
+/// the rest of the line is drained without being stored.
+fn read_line_capped(
+    input: &mut impl BufRead,
+    buf: &mut Vec<u8>,
+    max: usize,
+) -> std::io::Result<Line> {
+    let mut too_long = false;
+    let mut any = false;
+    loop {
+        let chunk = match input.fill_buf() {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if chunk.is_empty() {
+            break;
+        }
+        any = true;
+        let (part, done) = match chunk.iter().position(|&b| b == b'\n') {
+            Some(i) => (&chunk[..=i], true),
+            None => (chunk, false),
+        };
+        let n = part.len();
+        if !too_long {
+            if buf.len() + n > max {
+                too_long = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(part);
+            }
+        }
+        input.consume(n);
+        if done {
+            break;
+        }
+    }
+    Ok(match (any, too_long) {
+        (false, _) => Line::Eof,
+        (true, true) => Line::TooLong,
+        (true, false) => Line::Read,
+    })
 }
 
 impl Server {
@@ -63,15 +124,18 @@ impl Server {
         let mut buf = Vec::new();
         loop {
             buf.clear();
-            match input.read_until(b'\n', &mut buf) {
-                Ok(0) => return,
-                Ok(_) => {}
+            let resp = match read_line_capped(&mut input, &mut buf, self.max_line) {
                 // An unreadable stdin ends the session like EOF.
-                Err(_) => return,
-            }
-            let line = String::from_utf8_lossy(&buf);
-            let Some(resp) = self.handle(&line) else {
-                continue;
+                Ok(Line::Eof) | Err(_) => return,
+                Ok(Line::TooLong) => error(
+                    Value::Null,
+                    PARSE_ERROR,
+                    &format!("Parse error: message longer than {} bytes", self.max_line),
+                ),
+                Ok(Line::Read) => match self.handle(&String::from_utf8_lossy(&buf)) {
+                    Some(r) => r,
+                    None => continue,
+                },
             };
             let mut text = resp.to_string();
             text.push('\n');
@@ -170,6 +234,7 @@ impl Server {
         } else if !matches!(name, "board_show" | "board_map" | "task_related") {
             return Ok(tools::error_result(
                 "INVALID: no session; set TIDE_SESSION in this server's environment",
+                &[],
             ));
         }
         Ok(run_command(&self.cwd, &argv))
@@ -179,13 +244,16 @@ impl Server {
 fn run_command(cwd: &Path, argv: &[String]) -> Value {
     match crate::cli::exec(cwd, argv) {
         Ok((text, code)) => tools::result(&text, code != 0),
-        Err(CliError::Usage(m)) => tools::error_result(&format!("INVALID: {m}")),
+        Err(CliError::Usage(m)) => {
+            tools::error_result("INVALID: the command was refused as malformed", &[m])
+        }
         Err(CliError::Board(e)) => {
-            let mut s = e.to_string();
-            for p in &e.problems {
-                s.push_str(&format!("\n  {}", p.message));
-            }
-            tools::error_result(&s)
+            let mut details = vec![e.message.clone()];
+            details.extend(e.problems.iter().map(|p| p.message.clone()));
+            tools::error_result(
+                &format!("{}: the board refused this call", e.code.as_str()),
+                &details,
+            )
         }
     }
 }
@@ -219,6 +287,7 @@ mod tests {
         Server {
             cwd: std::env::temp_dir(),
             session: None,
+            max_line: MAX_LINE,
         }
     }
 
@@ -236,6 +305,34 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0]["error"]["code"], PARSE_ERROR);
         assert_eq!(lines[1]["id"], "a");
+        assert_eq!(lines[1]["result"], json!({}));
+    }
+
+    #[test]
+    fn a_line_past_the_cap_is_a_parse_error_and_serving_goes_on() {
+        let big = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"x\":\"{}\"}}",
+            "y".repeat(100)
+        );
+        let input = format!("{big}\n{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}}\n");
+        let mut out = Vec::new();
+        Server {
+            max_line: 64,
+            ..server()
+        }
+        .serve(
+            std::io::BufReader::with_capacity(8, input.as_bytes()),
+            &mut out,
+        );
+        let lines: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0]["error"]["code"], PARSE_ERROR);
+        assert_eq!(lines[0]["id"], Value::Null);
+        assert_eq!(lines[1]["id"], 2);
         assert_eq!(lines[1]["result"], json!({}));
     }
 
