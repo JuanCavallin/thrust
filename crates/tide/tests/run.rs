@@ -782,42 +782,108 @@ fn sigterm_stops_the_runner() {
     assert_eq!(env.open_runs(), 0, "the run is closed");
 }
 
+/// Starts `sleep 60` leading its own process group, with `TIDE_SESSION=<session>` when given,
+/// and records it as `sid`'s open session of a dead runner. A thread reaps it.
 #[cfg(unix)]
-#[test]
-fn recovery_kills_a_live_session_group() {
+fn orphan_session(
+    env: &Env,
+    sid: &str,
+    session: Option<&str>,
+) -> (u32, std::thread::JoinHandle<std::process::ExitStatus>) {
     use std::os::unix::process::CommandExt;
-    let env = Env::new(&[("a", "src/a/**")]);
     let svc = env.svc();
     let a = env.task("a");
-    let (_, wt) = svc
-        .start_task(&a.id, "orphan", None, &env.repo.root)
-        .unwrap();
-    // A session the dead runner left behind: it leads its own process group.
-    let mut orphan = Command::new("sleep")
-        .arg("60")
-        .process_group(0)
-        .spawn()
-        .unwrap();
+    let (_, wt) = svc.start_task(&a.id, sid, None, &env.repo.root).unwrap();
+    let mut c = Command::new("sleep");
+    c.arg("60").process_group(0);
+    if let Some(s) = session {
+        c.env("TIDE_SESSION", s);
+    }
+    let mut orphan = c.spawn().unwrap();
+    let pid = orphan.id();
     insert_run(
-        &env,
-        "orphan",
+        env,
+        sid,
         &a,
         &wt.path,
-        orphan.id(),
+        pid,
         "2026-01-01T00:00:00.000Z",
         false,
         0,
     );
-    let rec = recover::on_start(&svc, &env.board).unwrap();
+    (pid, std::thread::spawn(move || orphan.wait().unwrap()))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn recovery_kills_a_live_session_group() {
+    let env = Env::new(&[("a", "src/a/**")]);
+    let (_, reaped) = orphan_session(&env, "orphan", Some("orphan"));
+    let started = Instant::now();
+    let rec = recover::on_start(&env.svc(), &env.board).unwrap();
     assert_eq!(rec[0].action, RecoverAction::Requeued { interruptions: 1 });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while orphan.try_wait().unwrap().is_none() {
-        assert!(
-            Instant::now() < deadline,
-            "the orphan session was not killed"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(!reaped.join().unwrap().success(), "killed");
+}
+
+#[cfg(unix)]
+#[test]
+fn recovery_leaves_an_unproven_group_leader_alone() {
+    let env = Env::new(&[("a", "src/a/**")]);
+    // A reused pid: it leads a group, but it is not this session.
+    let (pid, _reaped) = orphan_session(&env, "orphan", Some("someone-else"));
+    let rec = recover::on_start(&env.svc(), &env.board).unwrap();
+    assert_eq!(rec[0].action, RecoverAction::StillAlive { pid });
+    assert!(tide_board::proc::pid_alive(pid));
+    let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+}
+
+#[cfg(unix)]
+#[test]
+fn inherited_sighup_ignore_is_kept() {
+    let env = Env::new(&[("a", "src/a/**")]);
+    let script = env.path("script.txt");
+    std::fs::write(&script, "init\nsleep 2000\nresult\n").unwrap();
+    // nohup-style: SIGHUP ignored before exec.
+    let mut child = Command::new("sh")
+        .args([
+            "-c",
+            &format!("trap '' HUP; exec \"$0\" run --board {}", env.board),
+            env!("CARGO_BIN_EXE_tide"),
+        ])
+        .current_dir(&env.repo.root)
+        .env("TIDE_BOARD_DB", &env.db)
+        .env("TIDE_CLAUDE_BIN", fake_claude::fake_claude())
+        .env("FAKE_CLAUDE_SCRIPT", &script)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    env.wait_session(30);
+    let _ = Command::new("kill")
+        .args(["-HUP", &child.id().to_string()])
+        .status();
+    assert!(wait_exit(&mut child, 30).success());
+    assert_eq!(env.sessions()[0].2.as_deref(), Some("done"), "not stopped");
+}
+
+#[test]
+fn closed_output_pipes_do_not_kill_the_runner() {
+    let env = Env::new(&[("a", "src/a/**")]);
+    let mut child = env
+        .command("init\nresult\n", &[])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Like a closed terminal or a reader that went away: every write fails.
+    drop(child.stdout.take());
+    drop(child.stderr.take());
+    let st = wait_exit(&mut child, 60);
+    assert_eq!(st.code(), Some(0));
+    assert_eq!(env.task("a").status, TaskStatus::Done);
+    assert_eq!(env.open_runs(), 0);
 }
 
 #[test]

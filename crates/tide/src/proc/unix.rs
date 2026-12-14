@@ -25,20 +25,32 @@ impl Tree {
     }
 }
 
-pub(super) fn kill_orphan_group(pid: u32) -> bool {
+pub(super) fn kill_orphan_group(pid: u32, session: &str) -> bool {
     let Ok(pid) = libc::pid_t::try_from(pid) else {
         return false;
     };
-    if pid <= 1 {
+    // SAFETY: getpgid has no memory-safety preconditions.
+    if pid <= 1 || unsafe { libc::getpgid(pid) } != pid || !is_session(pid, session) {
         return false;
     }
-    // SAFETY: getpgid and killpg have no memory-safety preconditions.
-    unsafe {
-        if libc::getpgid(pid) != pid {
-            return false;
-        }
-        libc::killpg(pid, libc::SIGKILL) == 0
-    }
+    // SAFETY: killpg has no memory-safety preconditions.
+    unsafe { libc::killpg(pid, libc::SIGKILL) == 0 }
+}
+
+/// Whether `pid`'s environment holds exactly `TIDE_SESSION=<session>`.
+#[cfg(target_os = "linux")]
+fn is_session(pid: libc::pid_t, session: &str) -> bool {
+    let Ok(env) = std::fs::read(format!("/proc/{pid}/environ")) else {
+        return false;
+    };
+    let want = format!("TIDE_SESSION={session}");
+    !session.is_empty() && env.split(|&b| b == 0).any(|kv| kv == want.as_bytes())
+}
+
+/// No identity proof without `/proc`: never kill.
+#[cfg(not(target_os = "linux"))]
+fn is_session(_pid: libc::pid_t, _session: &str) -> bool {
+    false
 }
 
 pub(super) fn spawn(cmd: &mut Command) -> io::Result<(Child, Tree)> {

@@ -51,6 +51,8 @@ const RENEW_EVERY: Duration = Duration::from_secs(30);
 const MERGE_RETRY: Duration = Duration::from_secs(2);
 /// How long a stopping runner waits for a killed session to exit.
 const KILL_WAIT: Duration = Duration::from_secs(5);
+/// How long an ending runner waits for its merge drain.
+const MERGE_JOIN_WAIT: Duration = Duration::from_secs(10);
 
 /// Set by the signal (console control) handler [`cli`] installs.
 static SIGNALLED: AtomicBool = AtomicBool::new(false);
@@ -224,7 +226,16 @@ fn merges_in_flight(store: &Store, board_id: &str) -> Result<bool, RunError> {
 
 /// Drains the board's merge queue on a thread with its own store, when the merge lock is free
 /// (a `tide merge run` elsewhere is just as good).
-fn spawn_merge(db: PathBuf, board_id: String, fold_case: bool) -> JoinHandle<()> {
+///
+/// `stop` ends the drain before its next item and kills a running gate's tree. A cancelled gate
+/// never returns: its result would be recorded as an environment failure, while the item left
+/// `running` is recovered properly by the next drain. The runner is exiting anyway.
+fn spawn_merge(
+    db: PathBuf,
+    board_id: String,
+    fold_case: bool,
+    stop: Arc<AtomicBool>,
+) -> JoinHandle<()> {
     std::thread::spawn(move || {
         use crate::service::merge::lock::{Acquire, MergeLock};
         let Ok(Acquire::Got(lock)) = MergeLock::acquire(&db) else {
@@ -237,6 +248,21 @@ fn spawn_merge(db: PathBuf, board_id: String, fold_case: bool) -> JoinHandle<()>
         let svc = Service::new(&store, fold_case);
         let mut o = crate::service::merge::runner::DrainOptions::new(true);
         o.board = Some(board_id);
+        o.stop = Some(stop.clone());
+        o.verify = Box::new(move |argv, cwd| {
+            let r = crate::service::merge::runner::real_verify_until(
+                argv,
+                cwd,
+                crate::service::DEFAULT_VERIFY_TIMEOUT,
+                &stop,
+            );
+            if stop.load(Ordering::SeqCst) {
+                loop {
+                    std::thread::park();
+                }
+            }
+            r
+        });
         let _ = crate::service::merge::runner::drain_with(&svc, &lock, o);
     })
 }
@@ -340,7 +366,18 @@ pub fn run(
         r.stop_session(s, log);
     }
     if let Some(h) = r.merge.take() {
-        let _ = h.join();
+        // A drain between git steps finishes them; one in a gate parks after its kill. Either
+        // way the runner does not wait past MERGE_JOIN_WAIT: an item left `running` is what
+        // the next drain recovers.
+        let deadline = Instant::now() + MERGE_JOIN_WAIT;
+        while !h.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if h.is_finished() {
+            let _ = h.join();
+        } else {
+            log("merge drain still busy; leaving it to the next drain");
+        }
     }
     let _ = store.write(|tx| {
         tx.execute(
@@ -363,6 +400,8 @@ impl Runner<'_> {
         let mut last_merge: Option<Instant> = None;
         loop {
             if self.stopping() {
+                // The merge thread watches this flag, not the signal.
+                self.opts.stop.store(true, Ordering::SeqCst);
                 log("stopping: sessions are killed and their tasks released");
                 self.report.aborted = Some("stopped".into());
                 return Ok(());
@@ -415,6 +454,7 @@ impl Runner<'_> {
                     self.opts.session.db.clone(),
                     self.board_id.clone(),
                     self.fold_case,
+                    self.opts.stop.clone(),
                 ));
                 last_merge = Some(Instant::now());
             }
@@ -640,6 +680,22 @@ impl Runner<'_> {
 
 // ---- CLI
 
+// `eprintln!`/`println!` panic when the write fails: a terminal gone after SIGHUP (EIO) or a
+// reader that went away (EPIPE). A panic would end the runner before it stops its sessions,
+// so the CLI's output ignores write errors.
+macro_rules! say_err {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr().lock(), $($t)*);
+    }};
+}
+macro_rules! say_out {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout().lock(), $($t)*);
+    }};
+}
+
 /// `30m`, `90s`, `2h`, `500ms`, or bare seconds.
 pub fn parse_timeout(s: &str) -> Option<Duration> {
     let s = s.trim();
@@ -658,17 +714,32 @@ pub fn parse_timeout(s: &str) -> Option<Duration> {
     }
 }
 
-/// Routes SIGINT, SIGTERM and SIGHUP (Windows: console control events) to a clean stop.
-fn install_stop_handlers() {
+/// Routes SIGINT, SIGTERM and SIGHUP (Windows: console control events) to a clean stop; a
+/// second one exits at once. A signal already ignored stays ignored. Returns the handlers that
+/// could not be installed.
+fn install_stop_handlers() -> Vec<String> {
+    #[allow(unused_mut)]
+    let mut failed = Vec::new();
     #[cfg(unix)]
     {
         extern "C" fn on_signal(_: libc::c_int) {
-            SIGNALLED.store(true, Ordering::SeqCst);
+            if SIGNALLED.swap(true, Ordering::SeqCst) {
+                // A second signal: the person wants out now.
+                // SAFETY: _exit is async-signal-safe.
+                unsafe { libc::_exit(130) };
+            }
         }
         let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
         for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-            // SAFETY: the handler only stores to an atomic, which is async-signal-safe.
-            unsafe { libc::signal(sig, handler) };
+            // SAFETY: the handler only touches an atomic and _exit, both async-signal-safe.
+            let prev = unsafe { libc::signal(sig, handler) };
+            if prev == libc::SIG_IGN {
+                // Ignored by whoever started us (nohup, `trap '' HUP`): keep it ignored.
+                // SAFETY: as above.
+                unsafe { libc::signal(sig, libc::SIG_IGN) };
+            } else if prev == libc::SIG_ERR {
+                failed.push(sig.to_string());
+            }
         }
     }
     #[cfg(windows)]
@@ -677,8 +748,14 @@ fn install_stop_handlers() {
             CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler,
         };
         unsafe extern "system" fn on_ctrl(kind: u32) -> windows_sys::core::BOOL {
-            SIGNALLED.store(true, Ordering::SeqCst);
-            if kind != CTRL_C_EVENT && kind != CTRL_BREAK_EVENT {
+            let again = SIGNALLED.swap(true, Ordering::SeqCst);
+            let interrupt = kind == CTRL_C_EVENT || kind == CTRL_BREAK_EVENT;
+            if again && interrupt {
+                // A second Ctrl-C: let the default handler end the process (the Job Objects
+                // end the sessions).
+                return 0;
+            }
+            if !interrupt {
                 // Close, logoff, shutdown: the process ends when this returns, so give the run
                 // a moment to release its tasks (the Job Objects kill the sessions regardless).
                 let deadline = Instant::now() + Duration::from_secs(4);
@@ -689,8 +766,11 @@ fn install_stop_handlers() {
             1
         }
         // SAFETY: registers a 'static handler; it runs on its own thread and touches atomics.
-        unsafe { SetConsoleCtrlHandler(Some(on_ctrl), 1) };
+        if unsafe { SetConsoleCtrlHandler(Some(on_ctrl), 1) } == 0 {
+            failed.push("console control".into());
+        }
     }
+    failed
 }
 
 const USAGE: &str =
@@ -704,7 +784,7 @@ pub fn cli(argv: &[String]) -> i32 {
     let mut timeout = Duration::from_secs(30 * 60);
     let mut json = false;
     let usage = |m: &str| {
-        eprintln!("tide run: {m}\n{USAGE}");
+        say_err!("tide run: {m}\n{USAGE}");
         2
     };
     let mut it = argv.iter();
@@ -730,19 +810,19 @@ pub fn cli(argv: &[String]) -> i32 {
     let cwd = match std::env::current_dir() {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("tide run: {e}");
+            say_err!("tide run: {e}");
             return 1;
         }
     };
     let db = crate::cli::db_path();
     if !db.exists() {
-        eprintln!("tide run: no board database at {}", db.display());
+        say_err!("tide run: no board database at {}", db.display());
         return 1;
     }
     let mut store = match Store::open(&db, OpenMode::ReadWrite) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("tide run: {e}");
+            say_err!("tide run: {e}");
             return 1;
         }
     };
@@ -760,7 +840,7 @@ pub fn cli(argv: &[String]) -> i32 {
             match Service::new(&store, fold_case).resolve_board(&r.key, None) {
                 Ok(b) => b.id,
                 Err(e) => {
-                    eprintln!("tide run: {e}");
+                    say_err!("tide run: {e}");
                     return 1;
                 }
             }
@@ -784,14 +864,18 @@ pub fn cli(argv: &[String]) -> i32 {
         cwd,
         stop: Arc::new(AtomicBool::new(false)),
     };
-    install_stop_handlers();
-    let mut log = |line: &str| eprintln!("tide run: {line}");
+    let mut log = |line: &str| say_err!("tide run: {line}");
+    for h in install_stop_handlers() {
+        log(&format!(
+            "could not install the {h} handler; that signal ends the run uncleanly"
+        ));
+    }
     match run(&store, fold_case, opts, &mut log) {
         Ok(rep) => {
             if json {
-                println!("{}", serde_json::to_string(&rep).unwrap_or_default());
+                say_out!("{}", serde_json::to_string(&rep).unwrap_or_default());
             } else {
-                println!(
+                say_out!(
                     "run {}: {} session(s){}",
                     rep.run_id,
                     rep.sessions.len(),
@@ -804,7 +888,7 @@ pub fn cli(argv: &[String]) -> i32 {
             i32::from(rep.aborted.is_some())
         }
         Err(e) => {
-            eprintln!("tide run: {e}");
+            say_err!("tide run: {e}");
             match e {
                 RunError::Invalid(_) => 2,
                 _ => 1,

@@ -5,6 +5,8 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -24,7 +26,7 @@ use super::{
     ensure_excluded, git_err, is_tide_branch, main_worktree, paused_at, run_ident, set_paused,
     unmerged_paths,
 };
-use crate::proc::{EnvPolicy, RunResult, RunSpec, run_bounded};
+use crate::proc::{EnvPolicy, RunResult, RunSpec, run_bounded_until};
 use crate::service::{
     Board, BoardMode, DEFAULT_VERIFY_TIMEOUT, Result, Service, StatusOpts, Task, TaskPatch,
     VERIFY_OUTPUT_CAP, list_tasks, must_board, must_task,
@@ -56,6 +58,8 @@ pub struct DrainOptions<'a> {
     /// A step to fail on purpose (tests): `stage_commit`.
     pub fail_at: Option<String>,
     pub poll: Duration,
+    /// Set by the caller to stop: the drain ends before its next item (`tide run` stopping).
+    pub stop: Option<Arc<AtomicBool>>,
 }
 
 impl DrainOptions<'_> {
@@ -67,6 +71,7 @@ impl DrainOptions<'_> {
             after_gate: None,
             fail_at: test_fault(),
             poll: Duration::from_secs(3),
+            stop: None,
         }
     }
 }
@@ -85,14 +90,27 @@ fn test_fault() -> Option<String> {
 
 /// The executor `task verify` uses: bounded, billing env stripped.
 pub fn real_verify(argv: &[String], cwd: &Path, timeout: Duration) -> RunResult {
-    let mut r = run_bounded(RunSpec {
-        argv: argv.iter().map(OsString::from).collect(),
-        cwd: cwd.to_path_buf(),
-        env: EnvPolicy::StripBilling,
-        stdin: None,
-        timeout,
-        output_cap: VERIFY_OUTPUT_CAP,
-    });
+    real_verify_until(argv, cwd, timeout, &AtomicBool::new(false))
+}
+
+/// [`real_verify`] that kills the verify tree once `cancel` is set (exit `EXIT_CANCELLED`).
+pub fn real_verify_until(
+    argv: &[String],
+    cwd: &Path,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> RunResult {
+    let mut r = run_bounded_until(
+        RunSpec {
+            argv: argv.iter().map(OsString::from).collect(),
+            cwd: cwd.to_path_buf(),
+            env: EnvPolicy::StripBilling,
+            stdin: None,
+            timeout,
+            output_cap: VERIFY_OUTPUT_CAP,
+        },
+        cancel,
+    );
     if r.timed_out {
         r.output_tail
             .push_str(&format!("\ntimed out after {}ms", timeout.as_millis()));
@@ -149,6 +167,10 @@ pub fn drain_with(
     let mut base_cache: HashMap<String, bool> = HashMap::new();
     let mut skip: Vec<String> = Vec::new();
     loop {
+        if o.stop.as_ref().is_some_and(|s| s.load(Ordering::SeqCst)) {
+            rep.stopped = Some("stopped".into());
+            break;
+        }
         let Some(it) = queue::next_skipping(svc, o.board.as_deref(), &skip)? else {
             if o.once || !any_open_worktree_board(svc, o.board.as_deref())? {
                 break;

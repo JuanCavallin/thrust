@@ -1,15 +1,17 @@
 //! Recovery when `tide run` starts (spec §10.5). Holding the runner lock proves the previous
 //! runner of the board is gone, so its open `run_sessions` rows are interrupted sessions.
 //!
-//! A session still alive is killed first when it leads its own process group (unix: what a
-//! runner session does, and the dead runner can no longer kill it); any other live pid is a
-//! reused one and is left alone. For each dead one: the worktree's leftovers are stashed
+//! A session still alive is killed first when it is provably that session (Linux: it leads its
+//! own process group and its environment holds `TIDE_SESSION=<id>`; see
+//! [`kill_orphan_group`]), then waited for. Any other live pid (a reused one, or a session on a
+//! system without that proof) is left alone. For each dead one: the worktree's leftovers are stashed
 //! (`git stash push -u -m tide-interrupted-<key>`), the task goes back to ready without
 //! counting an attempt, and the session's `interruptions` is set. A task interrupted more than
 //! [`MAX_INTERRUPTIONS`] times (since it was last retried) is blocked instead: something about
 //! it keeps killing runners.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use tide_core::state::TaskStatus;
 use tide_git::Git;
@@ -21,6 +23,8 @@ use crate::service::Service;
 
 /// Interruptions a task may have; the next one blocks it.
 pub const MAX_INTERRUPTIONS: i64 = 3;
+/// How long recovery waits for a killed orphan session to be gone.
+const ORPHAN_KILL_WAIT: Duration = Duration::from_secs(5);
 
 /// What recovery did with one open session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,9 +70,16 @@ pub fn on_start(svc: &Service<'_>, board_id: &str) -> Result<Vec<Recovered>, Str
     let mut out = Vec::new();
     for (sid, task_id, pid, worktree) in open {
         let pid = pid.and_then(|p| u32::try_from(p).ok());
-        if let Some(p) = pid
-            .filter(|&p| p != 0 && p != std::process::id() && pid_alive(p) && !kill_orphan_group(p))
+        let live = pid.filter(|&p| p != 0 && p != std::process::id() && pid_alive(p));
+        if let Some(p) = live
+            && kill_orphan_group(p, &sid)
         {
+            // Nothing may still write to the worktree when it is stash-reset.
+            let deadline = Instant::now() + ORPHAN_KILL_WAIT;
+            while pid_alive(p) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        } else if let Some(p) = live {
             out.push(Recovered {
                 session_id: sid,
                 task_id,

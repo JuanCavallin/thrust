@@ -15,6 +15,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -37,6 +38,8 @@ pub const EXIT_TIMEOUT: i32 = 124;
 pub const EXIT_SPAWN: i32 = 127;
 /// Exit code when the root was killed by a signal.
 pub const EXIT_SIGNAL: i32 = 128;
+/// Exit of a run cancelled by its caller ([`run_bounded_until`]).
+pub const EXIT_CANCELLED: i32 = 130;
 
 /// How long the pipes may stay open after the root exits.
 const PIPE_GRACE: Duration = Duration::from_secs(2);
@@ -410,12 +413,16 @@ impl TreeKiller {
     }
 }
 
-/// Kills the process group `pid` leads, for a session an earlier runner left behind. Only a
-/// process that leads its own group is killed (a runner session always does), so a reused pid
-/// of an unrelated process is left alone; `true` when a signal was sent. Windows needs nothing:
-/// the dead runner's Job Object already ended its sessions, so this returns `false`.
-pub fn kill_orphan_group(pid: u32) -> bool {
-    sys::kill_orphan_group(pid)
+/// Kills the process group of `pid` when it is provably session `session` an earlier runner
+/// left behind; `true` when the group was signalled.
+///
+/// Proof (Linux): `pid` leads its own group, as every runner session does, and its
+/// `/proc/<pid>/environ` holds exactly `TIDE_SESSION=<session>` (readable only for our own
+/// processes). Anything else is a reused pid and is left alone. Other unix systems have no
+/// such proof, and Windows needs none (the dead runner's Job Object already ended its
+/// sessions): both return `false`.
+pub fn kill_orphan_group(pid: u32, session: &str) -> bool {
+    sys::kill_orphan_group(pid, session)
 }
 
 /// Starts `argv` like [`run_bounded`] does (no shell, resolved program, `policy` env, plus
@@ -443,6 +450,12 @@ pub fn spawn_tree(
 /// 128 when killed by a signal, and 1 when no code is available. When the run ends, any
 /// process left in the tree is killed.
 pub fn run_bounded(spec: RunSpec) -> RunResult {
+    run_bounded_until(spec, &AtomicBool::new(false))
+}
+
+/// [`run_bounded`] that also ends, killing the tree, once `cancel` is set; the exit is then
+/// [`EXIT_CANCELLED`] and `timed_out` is false.
+pub fn run_bounded_until(spec: RunSpec, cancel: &AtomicBool) -> RunResult {
     let tail = Arc::new(Mutex::new(Tail::new(spec.output_cap)));
     let spawn_error = |msg: String| RunResult {
         exit: EXIT_SPAWN,
@@ -488,11 +501,17 @@ pub fn run_bounded(spec: RunSpec) -> RunResult {
 
     let deadline = Instant::now() + spec.timeout;
     let mut timed_out = false;
+    let mut cancelled = false;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) => {}
             Err(_) => break None,
+        }
+        if cancel.load(Ordering::SeqCst) {
+            cancelled = true;
+            tree.kill();
+            break wait_for(&mut child, KILL_WAIT);
         }
         let now = Instant::now();
         if now >= deadline {
@@ -528,7 +547,11 @@ pub fn run_bounded(spec: RunSpec) -> RunResult {
     let (code, signaled) = status.map(split_status).unwrap_or((None, false));
     let output_tail = std::mem::replace(&mut *lock(&tail), Tail::new(0)).into_string();
     RunResult {
-        exit: map_exit(code, signaled, timed_out),
+        exit: if cancelled {
+            EXIT_CANCELLED
+        } else {
+            map_exit(code, signaled, timed_out)
+        },
         output_tail,
         timed_out,
     }
@@ -703,6 +726,34 @@ mod tests {
 
         let r = run_bounded(spec(Vec::new(), Duration::from_secs(5)));
         assert_eq!(r.exit, 127);
+    }
+
+    #[test]
+    fn cancel_kills_the_tree() {
+        let body = if cfg!(windows) {
+            "Start-Sleep 60"
+        } else {
+            "sleep 60"
+        };
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let c2 = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            c2.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let start = Instant::now();
+        let r = run_bounded_until(spec(script(body), Duration::from_secs(60)), &cancel);
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(
+            (r.exit, r.timed_out),
+            (EXIT_CANCELLED, false),
+            "{}",
+            r.output_tail
+        );
     }
 
     #[test]

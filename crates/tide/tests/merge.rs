@@ -6,6 +6,8 @@ mod gitrepo;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use common::*;
 use gitrepo::*;
@@ -138,6 +140,37 @@ fn planner_inbox(svc: &Service<'_>, b: &str) -> Vec<String> {
         .into_iter()
         .map(|m| m.body)
         .collect()
+}
+
+#[test]
+fn stop_flag_ends_drain_between_items() {
+    let repo = Repo::new();
+    git(&repo.root, &["checkout", "-q", "--detach"]);
+    let f = setup();
+    let svc = f.svc();
+    let b = wboard(&svc, &repo, &[("a", "src/a/**"), ("b", "src/b/**")]);
+    let (a, _) = done(&svc, &repo, &b, "a", "s1", |wt| {
+        add_commit(wt, "src/a/new.txt", "new\n");
+    });
+    let (bt, _) = done(&svc, &repo, &b, "b", "s2", |wt| {
+        add_commit(wt, "src/b/new.txt", "new\n");
+    });
+    let stop = Arc::new(AtomicBool::new(false));
+    let s2 = stop.clone();
+    let mut o = opts(Box::new(move |_, _| {
+        // The runner is told to stop while the first gate runs.
+        s2.store(true, Ordering::SeqCst);
+        ran(0, "ok")
+    }));
+    o.stop = Some(stop);
+    let r = run(&svc, &f, o);
+    assert_eq!(r.stopped.as_deref(), Some("stopped"), "{r:?}");
+    assert_eq!(
+        item(&svc, &a).state,
+        ItemState::Landed,
+        "the item in hand finishes"
+    );
+    assert_eq!(item(&svc, &bt).state, ItemState::Queued, "the next waits");
 }
 
 #[test]

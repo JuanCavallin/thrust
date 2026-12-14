@@ -43,7 +43,7 @@ impl Tree {
 unsafe impl Send for Tree {}
 unsafe impl Sync for Tree {}
 
-pub(super) fn kill_orphan_group(_pid: u32) -> bool {
+pub(super) fn kill_orphan_group(_pid: u32, _session: &str) -> bool {
     false
 }
 
