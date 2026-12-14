@@ -218,13 +218,48 @@ fn clean(s: &str) -> String {
     out
 }
 
+/// Terminal columns taken by one char: 2 for common East Asian wide/fullwidth and emoji ranges,
+/// 0 for combining marks and controls, else 1. Small on purpose (no unicode-width dependency).
+fn display_width(c: char) -> usize {
+    match c as u32 {
+        0x0300..=0x036F => 0,
+        _ if c.is_control() => 0,
+        0x303F => 1,
+        0x1100..=0x115F
+        | 0x2E80..=0xA4CF
+        | 0xAC00..=0xD7A3
+        | 0xF900..=0xFAFF
+        | 0xFE30..=0xFE4F
+        | 0xFF00..=0xFF60
+        | 0xFFE0..=0xFFE6
+        | 0x1F300..=0x1F64F
+        | 0x1F900..=0x1F9FF
+        | 0x20000..=0x3FFFD => 2,
+        _ => 1,
+    }
+}
+
+fn str_width(s: &str) -> usize {
+    s.chars().map(display_width).sum()
+}
+
+/// Cut `s` to at most `max` columns, ending in a one-column marker when anything was cut.
 fn truncate(s: &str, max: usize, ascii: bool) -> String {
-    if s.chars().count() <= max {
+    if str_width(s) <= max {
         return s.to_string();
     }
     let mark = if ascii { '~' } else { '…' };
-    let keep = max.saturating_sub(1);
-    let mut out: String = s.chars().take(keep).collect();
+    let budget = max.saturating_sub(1);
+    let mut out = String::new();
+    let mut w = 0;
+    for c in s.chars() {
+        let cw = display_width(c);
+        if w + cw > budget {
+            break;
+        }
+        w += cw;
+        out.push(c);
+    }
     out.push(mark);
     out
 }
@@ -261,10 +296,14 @@ pub fn render_text(m: &MapModel, tasks: &[MapTask], width: u16, ascii: bool) -> 
     let crit = |i: usize| m.critical.contains(&i);
     let mark = if ascii { '>' } else { '▸' };
     let mut out = String::new();
-    let use_grid = m.layers.len() <= MAX_GRID_LAYERS && width >= MIN_GRID_WIDTH;
+    let grid = if m.layers.len() <= MAX_GRID_LAYERS && width >= MIN_GRID_WIDTH {
+        render_grid(m, tasks, width as usize, ascii, mark)
+    } else {
+        None
+    };
     out.push_str("<untrusted-board-content>\n");
-    if use_grid {
-        render_grid(&mut out, m, tasks, width as usize, ascii, mark);
+    if let Some(g) = grid {
+        out.push_str(&g);
     } else {
         for (li, layer) in m.layers.iter().enumerate() {
             out.push_str(&format!("layer {li}\n"));
@@ -293,22 +332,23 @@ pub fn render_text(m: &MapModel, tasks: &[MapTask], width: u16, ascii: bool) -> 
         out.push_str(&format!(
             "{mark} critical path ({}): <untrusted-board-content>{}</untrusted-board-content>\n",
             m.critical.len(),
-            path.join(" > ")
+            path.join(if ascii { " -> " } else { " → " })
         ));
     }
     out
 }
 
+/// The grid, or `None` when even one-column keys do not fit `width`.
 fn render_grid(
-    out: &mut String,
     m: &MapModel,
     tasks: &[MapTask],
     width: usize,
     ascii: bool,
     mark: char,
-) {
+) -> Option<String> {
+    let mut out = String::new();
     const SEP: &str = " | ";
-    let sep_w = SEP.chars().count();
+    let sep_w = SEP.len();
     let ncols = m.layers.len();
     let keys: Vec<String> = tasks.iter().map(|t| clean(&t.key)).collect();
     let suffix: Vec<String> = (0..tasks.len())
@@ -318,9 +358,8 @@ fn render_grid(
                 .unwrap_or_default()
         })
         .collect();
-    let max_key = keys.iter().map(|k| k.chars().count()).max().unwrap_or(1);
-    let cell_w =
-        |i: usize, k: usize| 2 + keys[i].chars().count().min(k) + suffix[i].chars().count();
+    let max_key = keys.iter().map(|k| str_width(k)).max().unwrap_or(1);
+    let cell_w = |i: usize, k: usize| 2 + str_width(&keys[i]).min(k) + str_width(&suffix[i]);
     let col_w = |k: usize| -> Vec<usize> {
         m.layers
             .iter()
@@ -336,11 +375,14 @@ fn render_grid(
     while k > 1 && total(k) > width {
         k -= 1;
     }
+    if total(k) > width {
+        return None;
+    }
     let widths = col_w(k);
     let rows = m.layers.iter().map(Vec::len).max().unwrap_or(0);
 
     let pad = |s: String, w: usize| {
-        let n = s.chars().count();
+        let n = str_width(&s);
         format!("{s}{}", " ".repeat(w.saturating_sub(n)))
     };
     let header: Vec<String> = (0..ncols)
@@ -365,13 +407,14 @@ fn render_grid(
         out.push_str(cells.join(SEP).trim_end());
         out.push('\n');
     }
+    Some(out)
 }
 
 /// JSON shape for the mod and `tide board map --json`. `"v"` is the schema version.
 pub fn render_json(m: &MapModel, tasks: &[MapTask], board: &str) -> Value {
     let task_ref = |i: usize| {
         let t = &tasks[i];
-        json!({"key": t.key, "title": t.title, "status": t.status.as_str()})
+        json!({"id": t.id, "key": t.key, "title": t.title, "status": t.status.as_str()})
     };
     json!({
         "v": 1,

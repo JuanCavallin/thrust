@@ -25,4 +25,4 @@ layer 9
   ·▸t9  Title of t9
 </untrusted-board-content>
 ✓ 1 done  ● 0 running  ◐ 0 review  ○ 0 ready  · 9 pending  ✗ 0 failed  ⊘ 0 blocked
-▸ critical path (9): <untrusted-board-content>t1 > t2 > t3 > t4 > t5 > t6 > t7 > t8 > t9</untrusted-board-content>
+▸ critical path (9): <untrusted-board-content>t1 → t2 → t3 → t4 → t5 → t6 → t7 → t8 → t9</untrusted-board-content>

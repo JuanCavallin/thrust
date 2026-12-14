@@ -41,6 +41,7 @@ expression: v
   "layers": [
     [
       {
+        "id": "id-root",
         "key": "root",
         "status": "done",
         "title": "Title of root"
@@ -48,11 +49,13 @@ expression: v
     ],
     [
       {
+        "id": "id-left",
         "key": "left",
         "status": "running",
         "title": "Title of left"
       },
       {
+        "id": "id-right",
         "key": "right",
         "status": "review",
         "title": "Title of right"
@@ -60,6 +63,7 @@ expression: v
     ],
     [
       {
+        "id": "id-join",
         "key": "join",
         "status": "pending",
         "title": "Title of join"

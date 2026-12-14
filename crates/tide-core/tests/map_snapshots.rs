@@ -173,3 +173,28 @@ fn hostile_title_and_key_stay_on_one_line() {
         assert_eq!(s.matches("</untrusted-board-content>").count(), 2); // grid/list block + critical path line
     }
 }
+
+#[test]
+fn map_cjk_keys() {
+    let tasks = vec![
+        t("認証サービス", Done, &[]),
+        t("billing", Running, &[0]),
+        t("😀emoji-key-long", Ready, &[1]),
+    ];
+    assert_snapshot!("map_cjk_keys_wide", text(&tasks, &[], 100, false));
+    let narrow = text(&tasks, &[], 40, false);
+    assert_snapshot!("map_cjk_keys_40", narrow);
+}
+
+#[test]
+fn grid_falls_back_to_list_when_one_column_keys_overflow() {
+    let tasks = vec![t("a", Done, &[]), t("b", Ready, &[0]), t("c", Ready, &[1])];
+    let merge: Vec<MapMerge> = (0..3)
+        .map(|i| MapMerge {
+            task: i,
+            state: "waiting-for-target-branch".into(),
+        })
+        .collect();
+    let s = text(&tasks, &merge, 40, false);
+    assert!(s.contains("layer 0"), "{s}");
+}

@@ -8,4 +8,4 @@ L0     | L1      | L2
        | ◐ right |
 </untrusted-board-content>
 ✓ 1 done  ● 1 running  ◐ 1 review  ○ 0 ready  · 1 pending  ✗ 0 failed  ⊘ 0 blocked
-▸ critical path (2): <untrusted-board-content>left > join</untrusted-board-content>
+▸ critical path (2): <untrusted-board-content>left → join</untrusted-board-content>
