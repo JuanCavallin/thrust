@@ -1,0 +1,76 @@
+---
+source: crates/tide-core/tests/map_snapshots.rs
+expression: v
+---
+{
+  "board": "b1",
+  "counts": {
+    "blocked": 0,
+    "cancelled": 0,
+    "done": 1,
+    "failed": 0,
+    "pending": 1,
+    "queued": 0,
+    "ready": 0,
+    "review": 1,
+    "running": 1,
+    "total": 4
+  },
+  "critical": [
+    "left",
+    "join"
+  ],
+  "edges": [
+    [
+      "root",
+      "left"
+    ],
+    [
+      "root",
+      "right"
+    ],
+    [
+      "left",
+      "join"
+    ],
+    [
+      "right",
+      "join"
+    ]
+  ],
+  "layers": [
+    [
+      {
+        "key": "root",
+        "status": "done",
+        "title": "Title of root"
+      }
+    ],
+    [
+      {
+        "key": "left",
+        "status": "running",
+        "title": "Title of left"
+      },
+      {
+        "key": "right",
+        "status": "review",
+        "title": "Title of right"
+      }
+    ],
+    [
+      {
+        "key": "join",
+        "status": "pending",
+        "title": "Title of join"
+      }
+    ]
+  ],
+  "merge": [
+    {
+      "key": "right",
+      "state": "queued"
+    }
+  ],
+  "v": 1
+}

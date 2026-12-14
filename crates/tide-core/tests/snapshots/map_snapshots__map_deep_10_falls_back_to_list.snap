@@ -1,0 +1,28 @@
+---
+source: crates/tide-core/tests/map_snapshots.rs
+expression: "text(&linear(10), &[], 100, false)"
+---
+<untrusted-board-content>
+layer 0
+  ✓ t0  Title of t0
+layer 1
+  ·▸t1  Title of t1
+layer 2
+  ·▸t2  Title of t2
+layer 3
+  ·▸t3  Title of t3
+layer 4
+  ·▸t4  Title of t4
+layer 5
+  ·▸t5  Title of t5
+layer 6
+  ·▸t6  Title of t6
+layer 7
+  ·▸t7  Title of t7
+layer 8
+  ·▸t8  Title of t8
+layer 9
+  ·▸t9  Title of t9
+</untrusted-board-content>
+✓ 1 done  ● 0 running  ◐ 0 review  ○ 0 ready  · 9 pending  ✗ 0 failed  ⊘ 0 blocked
+▸ critical path (9): <untrusted-board-content>t1 > t2 > t3 > t4 > t5 > t6 > t7 > t8 > t9</untrusted-board-content>

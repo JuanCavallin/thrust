@@ -15,6 +15,7 @@ clap = { version = "4", features = ["derive"] }
 assert_cmd = "2"
 thiserror = "2"
 proptest = "1"
+insta = { version = "1", features = ["json"] }
 fs4 = { version = "0.13", features = ["sync"] }
 tempfile = "3"
 serde = { version = "1", features = ["derive"] }

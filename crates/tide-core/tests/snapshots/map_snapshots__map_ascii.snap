@@ -1,0 +1,11 @@
+---
+source: crates/tide-core/tests/map_snapshots.rs
+expression: "text(&diamond(), &[], 100, true)"
+---
+<untrusted-board-content>
+L0     | L1      | L2
++ root | *>left  | .>join
+       | ~ right |
+</untrusted-board-content>
++ 1 done  * 1 running  ~ 1 review  o 0 ready  . 1 pending  x 0 failed  - 0 blocked
+> critical path (2): <untrusted-board-content>left > join</untrusted-board-content>

@@ -2,6 +2,7 @@
 
 pub mod edit;
 pub mod glob;
+pub mod map;
 pub mod plan;
 pub mod related;
 pub mod scope;

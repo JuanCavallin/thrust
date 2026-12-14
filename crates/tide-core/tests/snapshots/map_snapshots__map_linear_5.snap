@@ -1,0 +1,10 @@
+---
+source: crates/tide-core/tests/map_snapshots.rs
+expression: "text(&tasks, &[], 100, false)"
+---
+<untrusted-board-content>
+L0   | L1   | L2   | L3   | L4
+✓ t0 | ●▸t1 | ·▸t2 | ·▸t3 | ·▸t4
+</untrusted-board-content>
+✓ 1 done  ● 1 running  ◐ 0 review  ○ 0 ready  · 3 pending  ✗ 0 failed  ⊘ 0 blocked
+▸ critical path (4): <untrusted-board-content>t1 > t2 > t3 > t4</untrusted-board-content>
