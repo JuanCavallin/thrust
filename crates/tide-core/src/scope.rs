@@ -31,11 +31,15 @@ pub enum ScopeError {
     #[error("path must not contain a `..` segment")]
     DotDot,
     #[error("repo prefix must be a lowercase repo name, and only one")]
-    DoubleRepoPrefix,
+    BadRepoPrefix,
     #[error("glob expands to more than 256 alternatives")]
     TooManyAlternatives,
     #[error("glob has an unclosed `{{`")]
     UnbalancedBrace,
+    #[error("glob is longer than 4096 bytes")]
+    TooLong,
+    #[error("glob nests braces deeper than 32 levels")]
+    TooDeep,
 }
 
 /// A validated, normalised repo path: no empty or `.` segments, no `..`, optionally
@@ -127,7 +131,7 @@ pub(crate) fn normalize_rel(rest: &str) -> Result<String, ScopeError> {
     match segs.first() {
         None => Err(ScopeError::Empty),
         // A second prefix (`api:web:x`) or a non-repo one (`API:x`).
-        Some(first) if first.contains(':') => Err(ScopeError::DoubleRepoPrefix),
+        Some(first) if first.contains(':') => Err(ScopeError::BadRepoPrefix),
         Some(_) => Ok(segs.join("/")),
     }
 }
@@ -194,7 +198,7 @@ pub fn overlaps(a: &Scope, b: &Scope) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::glob::expand_braces;
+    use crate::glob::{MAX_BRACE_DEPTH, MAX_GLOB_LEN, expand_braces};
 
     fn scope(globs: &[&str], fold: bool) -> Scope {
         Scope::parse(globs, fold).unwrap_or_else(|e| panic!("{globs:?}: {e}"))
@@ -238,6 +242,14 @@ mod tests {
             ("apps/docs/x.ts", "apps/{web,api}/**", false),
             ("src/a.ts", "./src/a.ts", true),
             ("src/a.ts", "src//a.ts", true),
+            // Slash-less is decided on the raw glob, as in TS: these stay anchored.
+            ("deep/foo.ts", "./foo.ts", false),
+            ("foo.ts", "./foo.ts", true),
+            ("x/a", "{a,b/c}", false),
+            ("a", "{a,b/c}", true),
+            ("b/c", "{a,b/c}", true),
+            ("deep/foo", "foo/", false),
+            ("foo/x", "foo/", false),
             // Repo qualifiers.
             ("api:src/a.ts", "api:src/**", true),
             ("app:src/a.ts", "api:src/**", false),
@@ -273,6 +285,8 @@ mod tests {
             ("index.ts", "src/a/index.ts", true),
             ("README.md", "src/**", true),
             ("src/a/x.ts", "src/a/y.ts", false),
+            ("./foo.ts", "deep/foo.ts", false),
+            ("{a,b/c}", "x/a", false),
             // Repo qualifiers.
             ("src/**", "api:src/**", true),
             ("api:src/**", "src/**", true),
@@ -349,8 +363,8 @@ mod tests {
             ("c:x", ScopeError::Drive),
             ("src/../x", ScopeError::DotDot),
             ("..", ScopeError::DotDot),
-            ("api:web:src/a.ts", ScopeError::DoubleRepoPrefix),
-            ("API:src/a.ts", ScopeError::DoubleRepoPrefix),
+            ("api:web:src/a.ts", ScopeError::BadRepoPrefix),
+            ("API:src/a.ts", ScopeError::BadRepoPrefix),
         ];
         for &(raw, want) in cases {
             assert_eq!(to_repo_path(raw), Err(want), "to_repo_path({raw:?})");
@@ -382,8 +396,17 @@ mod tests {
             ("{/etc,src}/x", ScopeError::Absolute),
             ("{..,src}/x", ScopeError::DotDot),
             ("C:/**", ScopeError::Drive),
-            ("api:web:**", ScopeError::DoubleRepoPrefix),
+            ("api:web:**", ScopeError::BadRepoPrefix),
             ("src/{a,b", ScopeError::UnbalancedBrace),
+            (&"a".repeat(MAX_GLOB_LEN + 1), ScopeError::TooLong),
+            (
+                &format!(
+                    "{}{}",
+                    "{".repeat(MAX_BRACE_DEPTH + 1),
+                    "}".repeat(MAX_BRACE_DEPTH + 1)
+                ),
+                ScopeError::TooDeep,
+            ),
             (
                 "{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}",
                 ScopeError::TooManyAlternatives,
@@ -413,5 +436,26 @@ mod tests {
         let huge = "{a,b,c,d,e,f,g,h,i,j}".repeat(40);
         assert_eq!(expand_braces(&huge), Err(ScopeError::TooManyAlternatives));
         assert_eq!(expand_braces("{a"), Err(ScopeError::UnbalancedBrace));
+        // Deep nesting is refused, never a stack overflow.
+        assert_eq!(
+            expand_braces(&"{".repeat(100_000)),
+            Err(ScopeError::TooLong)
+        );
+        let deep = format!("{}a{}", "{".repeat(4000), "}".repeat(4000));
+        assert_eq!(expand_braces(&deep), Err(ScopeError::TooLong));
+        let at_cap = format!(
+            "{}a{}",
+            "{".repeat(MAX_BRACE_DEPTH),
+            "}".repeat(MAX_BRACE_DEPTH)
+        );
+        assert_eq!(expand_braces(&at_cap).unwrap(), vec!["a"]);
+        let over = format!(
+            "{}a{}",
+            "{".repeat(MAX_BRACE_DEPTH + 1),
+            "}".repeat(MAX_BRACE_DEPTH + 1)
+        );
+        assert_eq!(expand_braces(&over), Err(ScopeError::TooDeep));
+        let long_deep = "{".repeat(2000);
+        assert_eq!(expand_braces(&long_deep), Err(ScopeError::TooDeep));
     }
 }

@@ -6,7 +6,8 @@ mod scope {
     use proptest::prelude::*;
     use tide_core::scope::{RepoPath, Scope, overlaps, to_repo_path};
 
-    const TOKENS: &[&str] = &["a", "b", "*", "**", "?", "{a,b}"];
+    // `A` is a mixed-case token, so `fold = true` changes what matches.
+    const TOKENS: &[&str] = &["a", "b", "A", "*", "**", "?", "{a,b}"];
     const PATH_SEGMENTS: &[&str] = &["a", "b", "ab"];
 
     /// One segment: one to three tokens, so `a*`, `**b`, `?{a,b}` and plain `**` all occur.

@@ -11,6 +11,13 @@ use crate::scope::{ScopeError, normalize_rel, split_repo};
 /// than built, so a hostile scope cannot blow up memory.
 pub const MAX_ALTERNATIVES: usize = 256;
 
+/// Longest glob accepted, in bytes. Bounds parse time on a hostile scope.
+pub const MAX_GLOB_LEN: usize = 4096;
+
+/// Deepest brace nesting accepted. Parsing recurses per `{`, so this bounds the stack:
+/// a gate that overflowed its stack would abort instead of deciding.
+pub const MAX_BRACE_DEPTH: usize = 32;
+
 /// One parsed glob, optionally qualified with its repo (`api:src/**`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Glob {
@@ -35,12 +42,16 @@ impl Glob {
             return Err(ScopeError::Backslash);
         }
         let (repo, rest) = split_repo(raw);
+        // Slash-less is decided on the glob as written, before `./` stripping and brace
+        // expansion, as TS does: `./foo.ts`, `foo/` and `{a,b/c}` stay anchored, so a
+        // scope never widens to a basename anywhere by accident.
+        let basename = !rest.contains('/');
         let mut alts = Vec::new();
         for alt in expand_braces(rest)? {
             let norm = normalize_rel(&alt)?;
             let norm = if fold_case { norm.to_lowercase() } else { norm };
             let mut segs: Vec<String> = norm.split('/').map(str::to_owned).collect();
-            if segs.len() == 1 {
+            if basename {
                 segs.insert(0, "**".to_owned());
             }
             alts.push(segs);
@@ -98,11 +109,15 @@ impl Glob {
 }
 
 /// `{a,b}x` -> `["ax", "bx"]`, nested braces recursively. A `}` or `,` outside braces is
-/// literal. Refuses an unclosed `{` and more than [`MAX_ALTERNATIVES`] results.
+/// literal. Refuses an unclosed `{`, more than [`MAX_ALTERNATIVES`] results, more than
+/// [`MAX_GLOB_LEN`] bytes and nesting deeper than [`MAX_BRACE_DEPTH`].
 pub fn expand_braces(glob: &str) -> Result<Vec<String>, ScopeError> {
+    if glob.len() > MAX_GLOB_LEN {
+        return Err(ScopeError::TooLong);
+    }
     let chars: Vec<char> = glob.chars().collect();
     let mut i = 0;
-    let seq = parse_seq(&chars, &mut i, false)?;
+    let seq = parse_seq(&chars, &mut i, 0)?;
     expand_seq(&seq)
 }
 
@@ -111,8 +126,9 @@ enum Token {
     Alt(Vec<Vec<Token>>),
 }
 
-/// Read tokens until the end, or (inside braces) until an unconsumed `,` or `}`.
-fn parse_seq(chars: &[char], i: &mut usize, nested: bool) -> Result<Vec<Token>, ScopeError> {
+/// Read tokens until the end, or (inside braces, `depth > 0`) until an unconsumed `,` or `}`.
+fn parse_seq(chars: &[char], i: &mut usize, depth: usize) -> Result<Vec<Token>, ScopeError> {
+    let nested = depth > 0;
     let mut seq = Vec::new();
     let mut lit = String::new();
     while *i < chars.len() {
@@ -125,12 +141,15 @@ fn parse_seq(chars: &[char], i: &mut usize, nested: bool) -> Result<Vec<Token>, 
             lit.push(c);
             continue;
         }
+        if depth >= MAX_BRACE_DEPTH {
+            return Err(ScopeError::TooDeep);
+        }
         if !lit.is_empty() {
             seq.push(Token::Lit(std::mem::take(&mut lit)));
         }
         let mut options = Vec::new();
         loop {
-            options.push(parse_seq(chars, i, true)?);
+            options.push(parse_seq(chars, i, depth + 1)?);
             match chars.get(*i) {
                 Some(',') => *i += 1,
                 Some('}') => {
