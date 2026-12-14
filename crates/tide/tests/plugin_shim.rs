@@ -64,6 +64,8 @@ struct Shim {
     /// The directory of the shell's own tools (mkdir, mv, tr), kept on the fake PATH.
     tools: OsString,
     tmp: tempfile::TempDir,
+    /// The shim to run: the repo's, or a copy (see `shim_runs_from_a_path_with_spaces`).
+    run_sh: PathBuf,
 }
 
 impl Shim {
@@ -83,7 +85,13 @@ impl Shim {
         };
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("bin")).unwrap();
-        Some(Shim { sh, tools, tmp })
+        let run_sh = repo().join("plugins/tide-board/hooks/run.sh");
+        Some(Shim {
+            sh,
+            tools,
+            tmp,
+            run_sh,
+        })
     }
 
     fn bin(&self) -> PathBuf {
@@ -121,14 +129,14 @@ impl Shim {
             path.push(if cfg!(windows) { ";" } else { ":" });
         }
         path.push(&self.tools);
-        let run_sh = sh_path(&repo().join("plugins/tide-board/hooks/run.sh"));
         let mut cmd = Command::new(&self.sh);
-        cmd.arg(run_sh)
+        cmd.arg(sh_path(&self.run_sh))
             .arg(event)
             .env("PATH", path)
             .env("TIDE_HOME", sh_path(&self.tmp.path().join("home")))
             .env_remove("TIDE_BIN")
             .env_remove("CLAUDE_PLUGIN_OPTION_BINARYPATH")
+            .env_remove("CLAUDE_PLUGIN_OPTION_binaryPath")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -246,6 +254,51 @@ fn shim_prefers_tide_bin_then_binary_path_option() {
             "{var}: {o:?}"
         );
     }
+}
+
+#[test]
+fn shim_compares_versions_by_field_without_octal() {
+    let Some(s) = Shim::new() else { return };
+    // required-version is >=0.0.1 <0.2.0; a leading zero must not read as octal.
+    for (version, runs) in [
+        ("0.1.08", true),
+        ("0.1.999", true),
+        ("0.0.1", true),
+        ("0.1.9-rc1", true),
+        ("0.09.0", false),
+        ("0.2.0", false),
+        ("0.0.0", false),
+        ("1.0", false),
+    ] {
+        s.fake_tide(version);
+        let o = s.run("SessionStart", true, &[]);
+        assert!(o.status.success(), "{version}: {o:?}");
+        assert!(o.stderr.is_empty(), "{version}: {o:?}");
+        assert_eq!(
+            stdout(&o).starts_with("fake-tide hook SessionStart"),
+            runs,
+            "{version}: {o:?}"
+        );
+    }
+}
+
+#[test]
+fn shim_runs_from_a_path_with_spaces() {
+    let Some(mut s) = Shim::new() else { return };
+    s.fake_tide("0.1.0");
+    let hooks = s.tmp.path().join("plugin root with spaces/hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    let src = repo().join("plugins/tide-board/hooks");
+    for f in ["run.sh", "required-version"] {
+        std::fs::copy(src.join(f), hooks.join(f)).unwrap();
+    }
+    s.run_sh = hooks.join("run.sh");
+    let o = s.run("PreToolUse", true, &[]);
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(
+        stdout(&o),
+        "fake-tide hook PreToolUse\n{\"hook\":\"input\"}"
+    );
 }
 
 #[test]

@@ -245,3 +245,30 @@ test('refresh_after_board_changing_tools', async ($, on) => {
   await clock.settle()
   expect(runs.length).toBe(1)
 })
+
+test('timer_not_stacked_across_session_starts', async ($, on) => {
+  const clock = engine(on)
+  const runs = tide(on, DIAMOND)
+  on('ui.panes', () => ({
+    value: [{ id: 'tide-board', title: 'Board', isShown: true, isFocused: false, isPlaced: true }],
+  }))
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.settle()
+  const before = runs.length
+  await clock.advance(2000)
+  expect(runs.length).toBe(before + 1)
+})
+
+test('exit_127_reads_as_not_installed', async ($, on) => {
+  engine(on)
+  tide(on, '', 127, 'tide: command not found')
+
+  const r = await $.command.run(typed('tide-board:board'))
+
+  expect(r.text).toContain('cargo install tide-board')
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text' }))?.text).toBe('tide: not installed (see /plugin)')
+  await ui.unmount()
+})

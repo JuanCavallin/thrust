@@ -14,25 +14,41 @@ hint() {
 }
 
 # Lookup order: $TIDE_BIN, the plugin's binaryPath option (Claude Code exports userConfig
-# values to hooks as CLAUDE_PLUGIN_OPTION_<KEY uppercased>), then PATH.
+# values to hooks as CLAUDE_PLUGIN_OPTION_<KEY uppercased>; the key as spelled is a fallback),
+# then PATH.
 bin=
-for c in "${TIDE_BIN:-}" "${CLAUDE_PLUGIN_OPTION_BINARYPATH:-}"; do
+for c in "${TIDE_BIN:-}" "${CLAUDE_PLUGIN_OPTION_BINARYPATH:-}" "${CLAUDE_PLUGIN_OPTION_binaryPath:-}"; do
   if [ -n "$c" ] && [ -f "$c" ] && [ -x "$c" ]; then bin=$c; break; fi
 done
 [ -n "$bin" ] || bin=$(command -v tide 2>/dev/null) || bin=
 [ -n "$bin" ] || hint "the tide binary was not found (TIDE_BIN, the binaryPath option, PATH). Install it with $install."
 
-read -r lo hi < "${0%/*}/required-version" 2>/dev/null || { lo='>=0.0.0'; hi='<999.0.0'; }
+# The range file may lack a trailing newline; a missing file means any version.
+lo= hi=
+{ read -r lo hi || [ -n "$hi" ]; } 2>/dev/null < "${0%/*}/required-version" || { lo='>=0.0.0'; hi='<999999.0.0'; }
 
-# x.y.z (prerelease and build suffixes dropped) as one comparable number; empty if malformed.
-num() {
+# x.y.z (prerelease and build suffixes dropped) as "x y z", leading zeros stripped so no field
+# reads as octal; fails if malformed.
+parts() {
   v=${1%%[-+]*}
   case $v in *[!0-9.]* | '' | .* | *. | *..*) return 1 ;; esac
-  IFS=. read -r a b c rest <<EOF
+  IFS=. read -r a b c rest <<END
 $v
-EOF
+END
   [ -n "$c" ] && [ -z "$rest" ] || return 1
-  echo $(((a * 1000 + b) * 1000 + c))
+  for x in "$a" "$b" "$c"; do
+    x=${x#"${x%%[!0]*}"}
+    printf '%s ' "${x:-0}"
+  done
+}
+
+# lt "x y z" "x y z": the first is lower, compared field by field.
+lt() {
+  # shellcheck disable=SC2086 # split the two triples into six fields on purpose
+  set -- $1 $2
+  [ "$1" -ne "$4" ] && { [ "$1" -lt "$4" ]; return; }
+  [ "$2" -ne "$5" ] && { [ "$2" -lt "$5" ]; return; }
+  [ "$3" -lt "$6" ]
 }
 
 # The cache holds one line, bin|range|result|version. SessionStart always re-checks; other
@@ -47,8 +63,8 @@ if [ -z "$res" ]; then
   ver=${out##* }
   ver=$(printf '%s' "$ver" | tr -cd '0-9A-Za-z.+-')
   res=bad
-  n=$(num "$ver") && l=$(num "${lo#>=}") && h=$(num "${hi#<}") &&
-    [ "$n" -ge "$l" ] && [ "$n" -lt "$h" ] && res=ok
+  n=$(parts "$ver") && l=$(parts "${lo#>=}") && h=$(parts "${hi#<}") &&
+    ! lt "$n" "$l" && lt "$n" "$h" && res=ok
   mkdir -p "$home" 2>/dev/null &&
     printf '%s|%s|%s|%s\n' "$bin" "$lo $hi" "$res" "$ver" > "$cache.$$" 2>/dev/null &&
     mv -f "$cache.$$" "$cache" 2>/dev/null

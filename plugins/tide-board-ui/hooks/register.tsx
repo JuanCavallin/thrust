@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register, Timer } from 'claude-code'
 
 import type { MapJson, MapTaskRef, TaskStatus } from '../types'
 
@@ -48,6 +48,8 @@ const cut = (s: string, n: number) => (s.length > n ? s.slice(0, n - 1) + '…' 
 
 /** Turns one `$.process.run` result into a map or the reason there is none. */
 function parse(r: { exitCode: number; stdout: string; stderr: string }): Read {
+  // 127 (sh) and 9009 (cmd) are "command not found" when a host runs argv through a shell.
+  if (r.exitCode === 127 || r.exitCode === 9009) return { map: null, error: NOT_INSTALLED }
   if (r.exitCode !== 0) {
     const why = r.stderr.trim().split('\n')[0] || `exit ${r.exitCode}`
     return { map: null, error: `tide board map failed: ${why}` }
@@ -136,6 +138,14 @@ export function bandText(m: MapJson): string {
 // Module state: set by `register` from the options, and reset by a reload like any variable.
 let bin = 'tide'
 let inFlight: Promise<Read> | null = null
+// The pane's refresh timer: one per module, cancelled before a new session.start sets another
+// (a resume or /clear raises session.start again) and at session.end.
+let timer: Timer | null = null
+
+function stopTimer(): void {
+  timer?.cancel()
+  timer = null
+}
 
 /** Reads the map once (concurrent callers share the run) and stores it. Never throws. */
 function refresh($: EngineInterface): Promise<Read> {
@@ -196,8 +206,14 @@ export const register: Register = (on, options) => {
       name: ALIAS,
       description: 'Show the board map (no tokens); `/tide-board pane` opens it in a pane',
     })
-    $.clock.every(2000, () => void tick($))
+    stopTimer()
+    timer = $.clock.every(2000, () => void tick($))
     void refresh($)
+    return next(e)
+  })
+
+  on('session.end', ($, e, next) => {
+    stopTimer()
     return next(e)
   })
 
@@ -221,12 +237,15 @@ export const register: Register = (on, options) => {
     return display($, e.presentation?.columns ?? 80)
   })
 
-  // Refresh after a tool that may change the board; the call itself is never held or refused.
+  // Refresh after a tool that may change the board; the call itself is never held or refused,
+  // and `next` runs exactly once: a failure beneath is passed up unchanged.
   on('tool.call', async ($, e, next) => {
-    const ran = await next(e)
-    if (AFTER_TOOLS.test(String(e.tool))) void refresh($)
-    return ran
-  }).catch(($, e, next) => next(e))
+    try {
+      return await next(e)
+    } finally {
+      if (AFTER_TOOLS.test(String(e.tool))) void refresh($)
+    }
+  })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text } = $.ui.resolve(e)
@@ -246,10 +265,10 @@ export const register: Register = (on, options) => {
       <Box flexDirection="column">
         <Text bold>{bandText(map)}</Text>
         {map.layers.map((layer, i) => (
-          <Box flexDirection="row" flexWrap="wrap" gap={1}>
+          <Box key={`layer-${i}`} flexDirection="row" flexWrap="wrap" gap={1}>
             <Text dimColor>L{i}</Text>
             {layer.map(t => (
-              <Text color={COLOR[t.status]} bold={critical.has(t.key)}>
+              <Text key={t.id} color={COLOR[t.status]} bold={critical.has(t.key)}>
                 {GLYPH[t.status]} {t.key}
               </Text>
             ))}
