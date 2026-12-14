@@ -205,3 +205,15 @@ fn repo_key_reports_real_errors() {
         other => panic!("expected Failed, got {other:?}"),
     }
 }
+
+#[test]
+fn git_runs_in_the_c_locale() {
+    // Callers match English stderr ("not a git repository", "index.lock"), so a translated
+    // git would break them; the child env pins the C locale whatever the user's is.
+    let dir = init_repo();
+    let out = git(
+        dir.path(),
+        &["-c", "alias.loc=!echo \"$LC_ALL|$LANGUAGE|$LANG\"", "loc"],
+    );
+    assert_eq!(out.text(), "C|C|C");
+}

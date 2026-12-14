@@ -6,6 +6,7 @@
 
 mod cmd;
 mod repo;
+pub mod worktree;
 
 pub use cmd::{Git, Output, cleanup};
 pub use repo::{RepoId, normalize_repo_path, repo_key};

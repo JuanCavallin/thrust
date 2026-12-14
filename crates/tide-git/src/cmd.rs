@@ -109,6 +109,11 @@ impl Git {
         cmd.args(args)
             .current_dir(&self.cwd)
             .env("GIT_TERMINAL_PROMPT", "0")
+            // Callers match stderr text ("not a git repository", "index.lock"), so git must
+            // speak untranslated English whatever the user's locale is.
+            .env("LC_ALL", "C")
+            .env("LANGUAGE", "C")
+            .env("LANG", "C")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
