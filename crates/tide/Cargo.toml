@@ -11,9 +11,21 @@ description = "Board, scope gate and merge queue for Claude Code sessions"
 name = "tide"
 path = "src/main.rs"
 
+[features]
+# Lets `TIDE_TEST_NOW` override the clock (golden scenarios, tests). Never in a release build.
+test-clock = []
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+tide-core = { path = "../tide-core" }
+tide-git = { path = "../tide-git" }
+tide-store = { path = "../tide-store" }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
