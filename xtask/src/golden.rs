@@ -11,7 +11,8 @@
 //!    scenario; other uuids become `<uuid>`;
 //! 3. ISO-8601 timestamps become `<ts>`.
 
-// The Task 11 harness is the first caller; until then only the tests use this module.
+// Used by the tide golden harness (`#[path]`-included there) and by this crate's tests; the
+// xtask binary itself does not call it yet.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::collections::HashMap;
@@ -438,10 +439,13 @@ mod tests {
     /// The shared vectors the JS normalizer also checks before every recording.
     #[test]
     fn shared_vectors_match_the_js_normalizer() {
-        let file = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../tests/golden/normalize-cases.json"
-        );
+        // The first ancestor holding the vectors: this module is also compiled into the
+        // `tide` golden harness (`crates/tide/tests/golden.rs`), two levels deeper.
+        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .map(|d| d.join("tests/golden/normalize-cases.json"))
+            .find(|f| f.is_file())
+            .expect("tests/golden/normalize-cases.json above the crate");
         let text = std::fs::read_to_string(file).expect("read normalize-cases.json");
         let cases: serde_json::Value = serde_json::from_str(&text).expect("parse vectors");
         // `[[name, value], ...]`: pairs, so registration order survives parsing.

@@ -16,8 +16,6 @@ path = "src/main.rs"
 test-clock = []
 
 [dependencies]
-anyhow.workspace = true
-clap.workspace = true
 jiff.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -26,6 +24,7 @@ uuid.workspace = true
 tide-core = { path = "../tide-core" }
 tide-git = { path = "../tide-git" }
 tide-store = { path = "../tide-store" }
+ureq.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true

@@ -15,13 +15,50 @@ Each row names the scenario that shows the difference. Spec section 9 is the aut
 | 5 | Single instance per long-running operation | New in `tide`. | none |
 | 6 | Claim tokens | New in `tide`; adds `tasks.claim_token` (v4) but no CLI text. | none |
 
-## Other intentional differences (service layer, Tasks 8-10)
+## Other intentional differences (core and service layer)
 
 | Difference | TS behaviour recorded | Scenario |
 |---|---|---|
 | `task verify` runs the board's verify argv with billing variables stripped (`EnvPolicy::StripBilling`), so an inherited `ANTHROPIC_API_KEY` never reaches a `claude` in a verify command (plan-limit first, spec §10.4). | `runCommand` inherited the whole environment. No recorded output depends on it. | none |
 | An empty creator session is stored as NULL (`created_by_session`). | `BoardService.createBoard` stored `""` when handed one; the TS CLI never did (its falsy `--session` was dropped), so CLI output is the same. | none |
 | `task verify` refuses a result when the task was resubmitted or re-claimed while the command ran (claim token, review worktree or review HEAD changed): `CONFLICT: task changed during verify: it was resubmitted; verify again`. | TS compared the status only, so a review -> running -> review cycle during the run let the stale result land. | none |
+| Scope `foo/` (trailing slash) matches the file `foo` as well as everything under it. | `foo/` matched nothing for the file `foo`. | none |
+| A scope with a `..` segment (`a/../b`) is refused as `BAD_SCOPE`. | TS normalized it to `b`. | none |
+| `**` inside a segment (`a**b`) acts as `*` (only a whole segment `**` spans directories). | Not pinned by any recording. | none |
+| `board show` of a pushed board puts the server's results (titles, branches, failure causes) inside `<untrusted-board-content>`. | TS printed them in the open. | none (the reachable-server case is not recorded) |
+| `board create --target <branch>` without `--mode worktree` is `INVALID: --target needs --mode worktree`. | No such flag. | none |
+
+## Scenarios compared against `expected-rust/` (Task 11)
+
+The golden harness (`crates/tide/tests/golden.rs`) compares these scenarios against
+`expected-rust/<name>.json`, generated from `tide`'s output after each difference below was
+reviewed by eye. Every other step of these scenarios is identical to `expected/`.
+
+| Scenario | Step | Difference and why |
+|---|---|---|
+| `cli-board-list-escapes` | 2 | `board list` prints `<id>  <status>` lines, then the titles inside `<untrusted-board-content>`. TS printed `<id>  <status>  <title>` with the title outside any block (escaped, but still session text in the open). The plan's global constraint puts untrusted text only inside the block. |
+| `contract-board-lifecycle` | 3, 12 | The same `board list` text. |
+| `roles-worker-own-task` | 11 | The same `board list` text. |
+| `cli-show-remote-unreachable` | 3 | `results unavailable: connection refused` instead of Node's `fetch failed`. Transport errors are named by their io kind so the text is the same on every OS. |
+| `cli-verify-missing-binary` | 8 | The verify evidence output reads `tide: command not found: <cmd>`: the process runner (Task 10a) prefixes its own messages with `tide: ` so they cannot be mistaken for the command's output. |
+| `contract-plan-check-invalid` | 5, 9 | Plan-file read errors: serde_json's parse message (`key must be a string at line 1 column 2`) instead of V8's, and `no such file` instead of Node's `ENOENT: no such file or directory, open '<path>'`. Io errors are named by kind, the same on every OS. |
+| `div-case-scope-overlap`, `div-case-scope-glob` | 6 | Spec section 9 fix 1: `SRC/a.ts` and `src/a.ts` overlap, so the second claim is refused with `CONFLICT: scope overlaps running task <t1> on board <b1>`. This applies only where git sets `core.ignorecase` (Windows, macOS); on Linux the harness compares these two against `expected/`, where TS and `tide` agree. |
+
+## Comparisons the harness loosens for every scenario
+
+- **Usage text.** On an exit-2 step the message before `\nusage:` must match exactly; after it,
+  `tide` prints its own usage (`usage: tide <command> ...`, with `board map`, `board create
+  --mode/--target` added) where TS printed `usage: tide-board ...`.
+- **JSON key order.** A stdout whose every line is JSON matches when the parsed values are equal.
+  Board, task, message and context JSON keep the Node field order, so they match byte for byte;
+  what can differ is JSON stored as a value (`verify`, `remote`, a plan's extra fields), which
+  serde_json keeps with sorted keys. The harness reports scenarios that needed this.
+- **Hook scenarios** (`hook-*`, and the CLI scenarios with hook steps: `cli-hook-malformed-stdin`,
+  `cli-hook-unknown-flag`, `cli-worktree-shares-board`, `contract-msg-read-cursor`,
+  `contract-two-boards-messages-evidence`, `svc-expired-lease-takeover`,
+  `svc-no-verify-evidence-from-hooks`, `svc-notes-evidence-seq`, `svc-open-boards-listed`,
+  `svc-related-commit-evidence`, `svc-release-session`, `svc-renew-without-held`) are reported as
+  pending until Task 12 implements `tide hook`.
 
 ## Implementation-defined text (compare loosely or rewrite)
 
