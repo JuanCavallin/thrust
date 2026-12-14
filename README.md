@@ -33,6 +33,30 @@ cargo build --release
 ./target/release/tide --version
 ```
 
+## Board modes
+
+- **shared** (default): workers commit on the checked-out branch or in Claude Code
+  `isolation: "worktree"` checkouts. `tide task done <id>` moves a task to review and
+  `tide task verify <id>` runs the board's verify command where it was done; green is done.
+- **worktree** (`tide board create plan.json --mode worktree [--target <branch>]
+  [--approval auto|manual]`): each task gets its own worktree and a merge queue lands it.
+  - `tide task start <id>` claims the task and creates its worktree (`.tide/worktrees/<key>`, on
+    branch `tide/<board>/<key>` from the target's tip). Work and commit there, then run
+    `tide task done <id>` from inside it: that enqueues a merge item. `task done` in the main
+    checkout is refused, since the queue commits, rebases and resets the recorded worktree.
+  - `tide merge run [--board <id>] [--once]` drains the queue: rebase onto the target, run the
+    board's verify, then fast-forward the target. Conflicts and red verifies become fix tasks.
+    `TaskCompleted` and `Stop` hooks start it in the background; it is safe to run by hand.
+  - `tide merge status` lists items. With `--approval manual`, a green item waits for
+    `tide merge approve <taskId>` (or `tide merge reject <taskId> <reason>`).
+  - `task verify` does not apply: the merge queue's verify is the gate.
+- **`tide run --board <id> [--workers N] [--turn-cap N] [--timeout 30m]`** works a worktree-mode
+  board unattended: it starts headless `claude -p` sessions (default 2 workers, 30 minutes
+  each), one task worktree per session, and drains the merge queue as tasks finish. It spends
+  your own Claude plan through your `claude` login and never uses an API key: a session that
+  reports API-key billing is killed and its task blocked. Exit 0 when the run ends, 1 when it
+  is refused or aborted, 2 on a usage error.
+
 ## Plugins
 
 The repo is its own Claude Code marketplace (`.claude-plugin/marketplace.json`):

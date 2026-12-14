@@ -30,7 +30,12 @@ The optional `tide-board-ui` mod from the same marketplace draws `/board` withou
 - `/tide-board:inbox`: read messages left for this session.
 
 The `board` and `board-worker` skills teach Claude the plan format and the claim, note, done and
-verify loop.
+verify loop, and on worktree-mode boards the `task start`, `task done` and merge-queue loop
+(`tide merge run | status | approve | reject`). `tide run` works a worktree-mode board with
+headless `claude` sessions on your own plan (never an API key); see the repository README.
+
+In a `tide run` session (`TIDE_HEADLESS=1`) the plugin's hooks exit at once: the runner
+installs the same hooks itself.
 
 ## How the hooks find `tide`
 

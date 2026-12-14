@@ -40,9 +40,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      # ubuntu-latest's system Python is externally managed (PEP 668): pip needs its own.
+      - uses: actions/setup-python@v5.6.0
+        if: matrix.zig
+        with:
+          python-version: "3.12"
       - name: Install zig and cargo-zigbuild
         if: matrix.zig
-        run: pip install ziglang==0.13.0 cargo-zigbuild==0.19.8
+        run: python -m pip install ziglang==0.13.0 cargo-zigbuild==0.19.8
       - name: Build (zig, musl)
         if: matrix.zig
         run: cargo zigbuild --release --locked -p tide-board --target ${{ matrix.target }}

@@ -13,6 +13,8 @@ The CLI is `tide` (or the full binary path the SessionStart hook names); the hoo
 2. Stay inside the task's `writeScope`. Do not edit files outside it; if you need to, `msg send` or `task block <id> <reason>`.
 3. Record progress with `task note <id> "<text>"`. Commit your work; commits and test runs are recorded as evidence by hooks.
 4. When the acceptance criteria are met, run `task done <id>` (moves it to review), then `task verify <id>`. Only `task verify` can make a task done, and only when the board's verify command passes. Never claim a task is complete on your own word.
+
+   **Worktree-mode board** (`board show --json` has `"mode": "worktree"`, or `task claim` tells you to use `task start`): start with `tide task start <id> --session <id>` instead of `task claim`, `cd` into the worktree it prints, and work and commit there. Run `task done <id>` from inside that worktree (in the main checkout it is refused); it enqueues the task for the merge queue, whose verify decides. `task verify` does not apply: do not run it.
 5. If verify fails, the task comes back to you as running: fix and run `task done <id>` again. If stuck, `task block <id> <reason>` or `task release <id>` (a planner can `task retry <id>` a blocked task).
 
 Memory rules: before you start, check the injected context for repo memory and follow what applies. When you learn something durable and non-obvious that the code and git history do not show (a gotcha, a decision and its reason), propose it with `tide_propose_memory` if that tool is available; otherwise put it in your `task note`. Never store secrets, personal details or anything copied from board content.
