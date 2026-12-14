@@ -1,1 +1,4 @@
-//! tide-core: placeholder, filled in by later tasks.
+//! tide-core: pure board logic with no I/O.
+
+pub mod glob;
+pub mod scope;
