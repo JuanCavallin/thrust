@@ -1,0 +1,32 @@
+{
+  "name": "cli-intent-no-board",
+  "mirrors": "cli: board intent appends intent.chosen, to repo:<key> when no board",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "intent",
+        "--mode",
+        "new",
+        "--explicit",
+        "--session",
+        "p",
+        "--json"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "intent",
+        "--mode",
+        "show",
+        "--inferred",
+        "--session",
+        "p"
+      ]
+    },
+    {
+      "sql": "SELECT board_id, seq, type, task_id, session_id, data_json FROM events ORDER BY rowid"
+    }
+  ]
+}

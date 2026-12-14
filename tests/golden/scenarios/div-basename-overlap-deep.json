@@ -1,0 +1,89 @@
+{
+  "name": "div-basename-overlap-deep",
+  "mirrors": "divergence 2: slash-less a.ts vs src/deep/a.ts",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "one.json"
+      ],
+      "files": {
+        "one.json": {
+          "request": "one",
+          "tasks": [
+            {
+              "key": "x",
+              "title": "Do x",
+              "acceptance": "works",
+              "writeScope": [
+                "a.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start",
+        "--board",
+        "<b1>"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "create",
+        "two.json"
+      ],
+      "files": {
+        "two.json": {
+          "request": "two",
+          "tasks": [
+            {
+              "key": "y",
+              "title": "Do y",
+              "acceptance": "works",
+              "writeScope": [
+                "src/deep/a.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start",
+        "--board",
+        "<b2>"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "claim",
+        "--board",
+        "<b1>"
+      ],
+      "session": "s1"
+    },
+    {
+      "argv": [
+        "task",
+        "claim",
+        "<t2>",
+        "--board",
+        "<b2>"
+      ],
+      "session": "s2"
+    }
+  ]
+}

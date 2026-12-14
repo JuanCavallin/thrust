@@ -1,0 +1,94 @@
+{
+  "name": "svc-retry-on-done-board",
+  "mirrors": "service: retryTask on a done board is a CONFLICT",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "verify": [
+            "git",
+            "show-ref",
+            "--verify",
+            "--quiet",
+            "refs/heads/main"
+          ],
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Task a",
+              "acceptance": "do a",
+              "writeScope": [
+                "src/a/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            },
+            {
+              "key": "b",
+              "title": "Task b",
+              "acceptance": "do b",
+              "writeScope": [
+                "src/b/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "cancel",
+        "<t2>"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "claim"
+      ],
+      "session": "s1"
+    },
+    {
+      "argv": [
+        "task",
+        "done",
+        "<t1>"
+      ],
+      "session": "s1"
+    },
+    {
+      "argv": [
+        "task",
+        "verify",
+        "<t1>"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "retry",
+        "<t2>"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "show"
+      ]
+    }
+  ]
+}

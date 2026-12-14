@@ -1,0 +1,39 @@
+{
+  "name": "cli-intent-usage",
+  "mirrors": "cli: board intent needs exactly one of --explicit/--inferred",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "intent",
+        "--mode",
+        "show",
+        "--session",
+        "p"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "intent",
+        "--mode",
+        "show",
+        "--session",
+        "p",
+        "--explicit",
+        "--inferred"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "intent",
+        "--mode",
+        "nope",
+        "--explicit",
+        "--session",
+        "p"
+      ]
+    }
+  ]
+}

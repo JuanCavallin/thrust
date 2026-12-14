@@ -1,0 +1,126 @@
+{
+  "name": "svc-acceptance-drops-criteria",
+  "mirrors": "service: a new acceptance drops criteria; the same acceptance or a title edit keeps them",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "request": "b",
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Task a",
+              "acceptance": "do a",
+              "writeScope": [
+                "src/a/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default",
+              "criteria": [
+                {
+                  "id": "c1",
+                  "text": "works",
+                  "test": "src/x.test.ts"
+                }
+              ]
+            },
+            {
+              "key": "b",
+              "title": "Task b",
+              "acceptance": "do b",
+              "writeScope": [
+                "src/b/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default",
+              "criteria": [
+                {
+                  "id": "c1",
+                  "text": "works",
+                  "test": "src/x.test.ts"
+                }
+              ]
+            },
+            {
+              "key": "c",
+              "title": "Task c",
+              "acceptance": "do c",
+              "writeScope": [
+                "src/c/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default",
+              "criteria": [
+                {
+                  "id": "c1",
+                  "text": "works",
+                  "test": "src/x.test.ts"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "edit",
+        "ops.json",
+        "--json"
+      ],
+      "files": {
+        "ops.json": [
+          {
+            "op": "update",
+            "taskId": "<t1>",
+            "acceptance": "a now does more"
+          },
+          {
+            "op": "update",
+            "taskId": "<t2>",
+            "acceptance": "do b"
+          },
+          {
+            "op": "update",
+            "taskId": "<t3>",
+            "title": "c renamed"
+          }
+        ]
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "edit",
+        "next.json",
+        "--json"
+      ],
+      "files": {
+        "next.json": [
+          {
+            "op": "update",
+            "taskId": "<t1>",
+            "criteria": [
+              {
+                "id": "c2",
+                "text": "more",
+                "test": "src/y.test.ts"
+              }
+            ]
+          },
+          {
+            "op": "update",
+            "taskId": "<t2>",
+            "criteria": null
+          }
+        ]
+      }
+    }
+  ]
+}

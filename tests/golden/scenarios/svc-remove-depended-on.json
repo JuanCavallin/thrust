@@ -1,0 +1,74 @@
+{
+  "name": "svc-remove-depended-on",
+  "mirrors": "service: remove of a task others depend on is CONFLICT naming them, and passes with dependsOn in the same batch",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Task a",
+              "acceptance": "do a",
+              "writeScope": [
+                "src/a/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            },
+            {
+              "key": "b",
+              "title": "Task b",
+              "acceptance": "do b",
+              "writeScope": [
+                "src/b/**"
+              ],
+              "dependsOnKeys": [
+                "a"
+              ],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "rm",
+        "<t1>"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "edit",
+        "ops.json"
+      ],
+      "files": {
+        "ops.json": [
+          {
+            "op": "remove",
+            "taskId": "<t1>"
+          },
+          {
+            "op": "update",
+            "taskId": "<t2>",
+            "dependsOn": []
+          }
+        ]
+      }
+    }
+  ]
+}

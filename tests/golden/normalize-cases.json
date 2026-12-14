@@ -1,0 +1,95 @@
+[
+  {
+    "name": "windows paths, ids, timestamps and the cli literal",
+    "paths": [
+      [
+        "repo",
+        "C:\\T\\g-1\\repo"
+      ],
+      [
+        "db",
+        "C:\\T\\g-1\\board.sqlite"
+      ],
+      [
+        "tmp",
+        "C:\\T\\g-1"
+      ],
+      [
+        "wt1",
+        "C:\\T\\g-1\\wt1"
+      ]
+    ],
+    "literals": [
+      [
+        "cli",
+        "node --no-warnings \"C:\\b\\tide-board.mjs\""
+      ]
+    ],
+    "inputs": [
+      "ran [\"git\"] in C:\\T\\g-1\\repo\\sub\nverified",
+      "{\"reviewWorktree\":\"C:\\\\T\\\\g-1\\\\wt1\",\"x\":\"C:\\\\T\\\\g-1\\\\wt1\\\\a.txt\\n\"}",
+      "{\"input\":\"{\\\"cwd\\\":\\\"C:\\\\\\\\T\\\\\\\\g-1\\\\\\\\repo\\\\\\\\sub\\\"}\"}",
+      "key c:/t/g-1/repo/.git and C:/T/g-1/board.sqlite",
+      "log C:\\T\\g-1\\home\\x; done",
+      "b_0f8c3a8e-1d2b-4c3d-9e4f-5a6b7c8d9e0f t_11111111-2222-4333-8444-555555555555 b_0f8c3a8e-1d2b-4c3d-9e4f-5a6b7c8d9e0f:t_aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+      "t_aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee t_bbbbbbbb-cccc-4ddd-8eee-ffffffffffff request 123e4567-e89b-42d3-a456-426614174000 done xb_11111111-2222-4333-8444-555555555555",
+      "at 2026-12-14T10:00:00.000Z, lease 2026-12-14T10:30:00Z, off 2026-01-01T00:00:00+00:00, date 2026-01-01 only, 12026-01-01T00:00:00Z",
+      "Tide board CLI: node --no-warnings \"C:\\b\\tide-board.mjs\" <command>",
+      "{\"additionalContext\":\"CLI: node --no-warnings \\\"C:\\\\b\\\\tide-board.mjs\\\" x\"}"
+    ],
+    "expected": [
+      "ran [\"git\"] in <repo>/sub\nverified",
+      "{\"reviewWorktree\":\"<wt1>\",\"x\":\"<wt1>/a.txt\\n\"}",
+      "{\"input\":\"{\\\"cwd\\\":\\\"<repo>/sub\\\"}\"}",
+      "key <repo>/.git and <db>",
+      "log <tmp>/home/x; done",
+      "<b1> <t1> <b1>:<t2>",
+      "<t2> <t3> request <uuid> done xb_<uuid>",
+      "at <ts>, lease <ts>, off <ts>, date 2026-01-01 only, 12026-01-01T00:00:00Z",
+      "Tide board CLI: <cli> <command>",
+      "{\"additionalContext\":\"CLI: <cli> x\"}"
+    ],
+    "expand": [
+      [
+        "task claim <t2> --cwd <wt1>",
+        "task claim t_aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee --cwd C:\\T\\g-1\\wt1"
+      ],
+      [
+        "<untrusted-board-content> <zz9> <b1>",
+        "<untrusted-board-content> <zz9> b_0f8c3a8e-1d2b-4c3d-9e4f-5a6b7c8d9e0f"
+      ]
+    ]
+  },
+  {
+    "name": "posix paths",
+    "paths": [
+      [
+        "repo",
+        "/tmp/tide-golden-x/repo"
+      ],
+      [
+        "db",
+        "/tmp/tide-golden-x/board.sqlite"
+      ],
+      [
+        "tmp",
+        "/tmp/tide-golden-x"
+      ]
+    ],
+    "literals": [],
+    "inputs": [
+      "ran in /tmp/tide-golden-x/repo/sub\n",
+      "/TMP/tide-golden-x/repo/.git /tmp/tide-golden-x/plain"
+    ],
+    "expected": [
+      "ran in <repo>/sub\n",
+      "<repo>/.git <tmp>/plain"
+    ],
+    "expand": [
+      [
+        "cd <repo>",
+        "cd /tmp/tide-golden-x/repo"
+      ]
+    ]
+  }
+]

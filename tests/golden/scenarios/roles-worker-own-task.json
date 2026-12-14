@@ -1,0 +1,169 @@
+{
+  "name": "roles-worker-own-task",
+  "mirrors": "roles: worker acts only on its own task",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "session": "planner-1",
+      "files": {
+        "plan.json": {
+          "request": "roles",
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Do a",
+              "acceptance": "works",
+              "writeScope": [
+                "src/a.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            },
+            {
+              "key": "b",
+              "title": "Do b",
+              "acceptance": "works",
+              "writeScope": [
+                "src/b.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "claim",
+        "--json"
+      ],
+      "session": "w1"
+    },
+    {
+      "argv": [
+        "task",
+        "note",
+        "<t1>",
+        "mine"
+      ],
+      "session": "w1"
+    },
+    {
+      "argv": [
+        "task",
+        "done",
+        "<t2>"
+      ],
+      "session": "w1"
+    },
+    {
+      "argv": [
+        "task",
+        "claim"
+      ],
+      "session": "w1"
+    },
+    {
+      "argv": [
+        "task",
+        "release",
+        "<t2>"
+      ],
+      "session": "w1"
+    },
+    {
+      "argv": [
+        "task",
+        "block",
+        "<t2>",
+        "nope"
+      ],
+      "session": "w1"
+    },
+    {
+      "argv": [
+        "task",
+        "verify",
+        "<t2>"
+      ],
+      "session": "w1"
+    },
+    {
+      "argv": [
+        "board",
+        "show"
+      ],
+      "session": "w1"
+    },
+    {
+      "argv": [
+        "board",
+        "list"
+      ],
+      "session": "w1"
+    },
+    {
+      "argv": [
+        "board",
+        "intent",
+        "--mode",
+        "show",
+        "--explicit"
+      ],
+      "session": "w1"
+    },
+    {
+      "argv": [
+        "plan",
+        "check",
+        "plan.json"
+      ],
+      "session": "w1"
+    },
+    {
+      "argv": [
+        "task",
+        "related",
+        "--text",
+        "anything"
+      ],
+      "session": "w1"
+    },
+    {
+      "argv": [
+        "msg",
+        "send",
+        "hi"
+      ],
+      "session": "w1"
+    },
+    {
+      "argv": [
+        "msg",
+        "inbox"
+      ],
+      "session": "w1"
+    },
+    {
+      "argv": [
+        "task",
+        "block",
+        "<t1>",
+        "stuck"
+      ],
+      "session": "w1"
+    }
+  ]
+}

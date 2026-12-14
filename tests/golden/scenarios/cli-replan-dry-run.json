@@ -1,0 +1,154 @@
+{
+  "name": "cli-replan-dry-run",
+  "mirrors": "cli: board replan --dry-run prints adds, updates and removes by key and changes nothing",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "request": "edits",
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Do a",
+              "acceptance": "works",
+              "writeScope": [
+                "src/a.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            },
+            {
+              "key": "b",
+              "title": "Do b",
+              "acceptance": "works",
+              "writeScope": [
+                "src/b.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            },
+            {
+              "key": "c",
+              "title": "Do c",
+              "acceptance": "works",
+              "writeScope": [
+                "src/c.ts"
+              ],
+              "dependsOnKeys": [
+                "a"
+              ],
+              "workflowId": "default"
+            },
+            {
+              "key": "legacy",
+              "title": "Do legacy",
+              "acceptance": "works",
+              "writeScope": [
+                "src/legacy.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "replan",
+        "replan.json",
+        "--dry-run",
+        "--json"
+      ],
+      "files": {
+        "replan.json": {
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Do a better",
+              "acceptance": "works",
+              "writeScope": [
+                "src/a.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            },
+            {
+              "key": "b",
+              "title": "Do b",
+              "acceptance": "works",
+              "writeScope": [
+                "src/b.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            },
+            {
+              "key": "n1",
+              "title": "Do n1",
+              "acceptance": "works",
+              "writeScope": [
+                "src/n1.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            },
+            {
+              "key": "c",
+              "title": "Do c",
+              "acceptance": "works",
+              "writeScope": [
+                "src/c.ts"
+              ],
+              "dependsOnKeys": [
+                "a"
+              ],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "replan",
+        "replan.json",
+        "--dry-run"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "show",
+        "--json"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "replan",
+        "replan.json"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "show",
+        "--json"
+      ]
+    }
+  ]
+}

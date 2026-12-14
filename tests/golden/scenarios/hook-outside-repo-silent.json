@@ -1,0 +1,35 @@
+{
+  "name": "hook-outside-repo-silent",
+  "mirrors": "hooks: SessionStart outside a git repo is silent",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "list"
+      ]
+    },
+    {
+      "argv": [
+        "hook",
+        "SessionStart"
+      ],
+      "session": "s0",
+      "stdin": {},
+      "cwd": "plain"
+    },
+    {
+      "argv": [
+        "hook",
+        "UserPromptSubmit"
+      ],
+      "session": "s0",
+      "stdin": {
+        "prompt": "hi"
+      },
+      "cwd": "plain"
+    },
+    {
+      "sql": "SELECT id, repo_root, cwd, transcript_path, branch, ended_at, last_read_msg FROM sessions ORDER BY id"
+    }
+  ]
+}

@@ -1,0 +1,167 @@
+{
+  "name": "contract-plan-check-invalid",
+  "mirrors": "contract: plan check and board create on invalid plans",
+  "steps": [
+    {
+      "argv": [
+        "plan",
+        "check",
+        "cycle.json"
+      ],
+      "files": {
+        "cycle.json": {
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Do a",
+              "acceptance": "works",
+              "writeScope": [
+                "src/a.ts"
+              ],
+              "dependsOnKeys": [
+                "b"
+              ],
+              "workflowId": "default"
+            },
+            {
+              "key": "b",
+              "title": "Do b",
+              "acceptance": "works",
+              "writeScope": [
+                "src/b.ts"
+              ],
+              "dependsOnKeys": [
+                "a"
+              ],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "plan",
+        "check",
+        "cycle.json",
+        "--json"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "create",
+        "cycle.json"
+      ]
+    },
+    {
+      "argv": [
+        "plan",
+        "check",
+        "empty.json"
+      ],
+      "files": {
+        "empty.json": {
+          "tasks": []
+        }
+      }
+    },
+    {
+      "argv": [
+        "plan",
+        "check",
+        "broken.json"
+      ],
+      "files": {
+        "broken.json": "{not json"
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "create",
+        "badverify.json"
+      ],
+      "files": {
+        "badverify.json": {
+          "verify": "npm test",
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Do a",
+              "acceptance": "works",
+              "writeScope": [
+                "src/a.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "create",
+        "badtask.json"
+      ],
+      "files": {
+        "badtask.json": {
+          "tasks": [
+            {
+              "key": "a",
+              "title": "x"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "plan",
+        "check",
+        "array.json"
+      ],
+      "files": {
+        "array.json": [
+          {
+            "key": "a",
+            "title": "Do a",
+            "acceptance": "works",
+            "writeScope": [
+              "src/a.ts"
+            ],
+            "dependsOnKeys": [],
+            "workflowId": "default"
+          },
+          {
+            "key": "b",
+            "title": "Do b",
+            "acceptance": "works",
+            "writeScope": [
+              "src/b.ts"
+            ],
+            "dependsOnKeys": [
+              "a"
+            ],
+            "workflowId": "default"
+          }
+        ]
+      }
+    },
+    {
+      "argv": [
+        "plan",
+        "check",
+        "missing.json"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "list"
+      ]
+    }
+  ]
+}

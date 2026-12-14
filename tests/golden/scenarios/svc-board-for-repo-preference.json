@@ -1,0 +1,150 @@
+{
+  "name": "svc-board-for-repo-preference",
+  "mirrors": "service: boardForRepo prefers running, then paused, then draft, newest within each",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "p.json"
+      ],
+      "files": {
+        "p.json": {
+          "request": "paused",
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Task a",
+              "acceptance": "do a",
+              "writeScope": [
+                "src/a/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start",
+        "--board",
+        "<b1>"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "pause",
+        "--board",
+        "<b1>"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "create",
+        "r.json"
+      ],
+      "files": {
+        "r.json": {
+          "request": "running",
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Task a",
+              "acceptance": "do a",
+              "writeScope": [
+                "src/a/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start",
+        "--board",
+        "<b2>"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "create",
+        "d.json"
+      ],
+      "files": {
+        "d.json": {
+          "request": "draft",
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Task a",
+              "acceptance": "do a",
+              "writeScope": [
+                "src/a/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "show"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "pause",
+        "--board",
+        "<b2>"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "show"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "cancel",
+        "--board",
+        "<b2>"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "show"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "cancel",
+        "--board",
+        "<b1>"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "show"
+      ]
+    }
+  ]
+}

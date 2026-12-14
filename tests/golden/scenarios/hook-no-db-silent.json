@@ -1,0 +1,35 @@
+{
+  "name": "hook-no-db-silent",
+  "mirrors": "hooks: stays silent and creates no DB when none exists",
+  "steps": [
+    {
+      "argv": [
+        "hook",
+        "SessionStart"
+      ],
+      "session": "s0",
+      "stdin": {}
+    },
+    {
+      "argv": [
+        "hook",
+        "UserPromptSubmit"
+      ],
+      "session": "s0",
+      "stdin": {
+        "prompt": "hi"
+      }
+    },
+    {
+      "argv": [
+        "hook",
+        "SessionEnd"
+      ],
+      "session": "s0",
+      "stdin": {}
+    },
+    {
+      "sql": "SELECT 1 AS one"
+    }
+  ]
+}

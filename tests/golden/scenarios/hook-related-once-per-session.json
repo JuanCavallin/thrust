@@ -1,0 +1,76 @@
+{
+  "name": "hook-related-once-per-session",
+  "mirrors": "hooks: shows each related task once per session",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "request": "R",
+          "tasks": [
+            {
+              "key": "hooks",
+              "title": "Webhook delivery retries with exponential backoff",
+              "acceptance": "works",
+              "writeScope": [
+                "src/webhooks/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            },
+            {
+              "key": "other",
+              "title": "Unrelated parser work",
+              "acceptance": "works",
+              "writeScope": [
+                "src/other.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "hook",
+        "UserPromptSubmit"
+      ],
+      "session": "r1",
+      "stdin": {
+        "prompt": "please make webhook deliveries retry with backoff"
+      }
+    },
+    {
+      "argv": [
+        "hook",
+        "UserPromptSubmit"
+      ],
+      "session": "r1",
+      "stdin": {
+        "prompt": "please make webhook deliveries retry with backoff"
+      }
+    },
+    {
+      "argv": [
+        "hook",
+        "UserPromptSubmit"
+      ],
+      "session": "r2",
+      "stdin": {
+        "prompt": "please make webhook deliveries retry with backoff"
+      }
+    }
+  ]
+}

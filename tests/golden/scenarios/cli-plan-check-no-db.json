@@ -1,0 +1,48 @@
+{
+  "name": "cli-plan-check-no-db",
+  "mirrors": "cli: checks a plan without a database",
+  "steps": [
+    {
+      "argv": [
+        "plan",
+        "check",
+        "plan.json",
+        "--json"
+      ],
+      "files": {
+        "plan.json": {
+          "request": "demo",
+          "verify": [
+            "git",
+            "show-ref",
+            "--verify",
+            "--quiet",
+            "refs/heads/main"
+          ],
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Do A",
+              "acceptance": "works",
+              "writeScope": [
+                "src/a.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "plan",
+        "check",
+        "plan.json"
+      ]
+    },
+    {
+      "sql": "SELECT 1 AS one"
+    }
+  ]
+}

@@ -1,0 +1,120 @@
+{
+  "name": "hook-tool-hooks-renew",
+  "mirrors": "hooks: PostToolUse, PreToolUse and Subagent hooks renew the leases of a session holding a task",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "request": "Late",
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Late task",
+              "acceptance": "works",
+              "writeScope": [
+                "src/a.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "claim"
+      ],
+      "session": "sl"
+    },
+    {
+      "argv": [
+        "hook",
+        "PostToolUse"
+      ],
+      "session": "sl",
+      "stdin": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "ls"
+        }
+      }
+    },
+    {
+      "argv": [
+        "hook",
+        "PostToolUseFailure"
+      ],
+      "session": "sl",
+      "stdin": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "ls"
+        }
+      }
+    },
+    {
+      "argv": [
+        "hook",
+        "PostToolUse"
+      ],
+      "session": "sl",
+      "stdin": {
+        "tool_name": "SendMessage",
+        "tool_input": {
+          "to": "x",
+          "message": "hi"
+        }
+      }
+    },
+    {
+      "argv": [
+        "hook",
+        "PreToolUse"
+      ],
+      "session": "sl",
+      "stdin": {
+        "tool_name": "Agent",
+        "tool_input": {
+          "prompt": "x"
+        }
+      }
+    },
+    {
+      "argv": [
+        "hook",
+        "SubagentStart"
+      ],
+      "session": "sl",
+      "stdin": {
+        "agent_id": "a1",
+        "agent_type": "general-purpose"
+      }
+    },
+    {
+      "argv": [
+        "hook",
+        "SubagentStop"
+      ],
+      "session": "sl",
+      "stdin": {
+        "agent_id": "a1"
+      }
+    },
+    {
+      "sql": "SELECT board_id, seq, type, task_id, session_id, data_json FROM events ORDER BY rowid"
+    }
+  ]
+}

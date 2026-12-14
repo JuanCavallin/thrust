@@ -1,0 +1,13 @@
+{
+  "name": "cli-outside-repo",
+  "mirrors": "cli: exits 2 outside a git repository",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "show"
+      ],
+      "cwd": "plain"
+    }
+  ]
+}

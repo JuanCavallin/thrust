@@ -1,0 +1,61 @@
+{
+  "name": "cli-show-remote-unreachable",
+  "mirrors": "cli: show still succeeds with a note when the remote server is unreachable (the reachable-server it needs an HTTP server and is not recorded)",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "request": "demo",
+          "verify": [
+            "git",
+            "show-ref",
+            "--verify",
+            "--quiet",
+            "refs/heads/main"
+          ],
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Do A",
+              "acceptance": "works",
+              "writeScope": [
+                "src/a.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "sql": "UPDATE boards SET remote_json = '{\"url\":\"http://127.0.0.1:1\",\"boardId\":\"rb1\",\"started\":true}'"
+    },
+    {
+      "argv": [
+        "board",
+        "show"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "claim"
+      ],
+      "session": "s1"
+    },
+    {
+      "argv": [
+        "board",
+        "push",
+        "--api",
+        "http://127.0.0.1:1"
+      ]
+    }
+  ]
+}

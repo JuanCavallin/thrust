@@ -1,0 +1,22 @@
+[
+  {
+    "exit": 0,
+    "stdout": "no boards\n",
+    "stderr": ""
+  },
+  {
+    "exit": 0,
+    "stdout": "{\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"additionalContext\":\"Tide board CLI: <cli> <command> --session s0. No open board here; modes: show, new, plan.\"}}\n",
+    "stderr": ""
+  },
+  {
+    "exit": 0,
+    "stdout": "",
+    "stderr": ""
+  },
+  {
+    "exit": 0,
+    "stdout": "{\"branch\":\"main\",\"cwd\":\"<repo>\",\"ended_at\":null,\"id\":\"s0\",\"last_read_msg\":0,\"repo_root\":\"<repo>/.git\",\"transcript_path\":null}\n",
+    "stderr": ""
+  }
+]

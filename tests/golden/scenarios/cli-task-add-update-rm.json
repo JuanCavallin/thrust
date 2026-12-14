@@ -1,0 +1,115 @@
+{
+  "name": "cli-task-add-update-rm",
+  "mirrors": "cli: task add/update/rm drive edit ops",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "request": "edits",
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Do a",
+              "acceptance": "works",
+              "writeScope": [
+                "src/a.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            },
+            {
+              "key": "b",
+              "title": "Do b",
+              "acceptance": "works",
+              "writeScope": [
+                "src/b.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            },
+            {
+              "key": "c",
+              "title": "Do c",
+              "acceptance": "works",
+              "writeScope": [
+                "src/c.ts"
+              ],
+              "dependsOnKeys": [
+                "a"
+              ],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "add",
+        "--title",
+        "Extra work",
+        "--acceptance",
+        "done",
+        "--scope",
+        "src/x/**,src/y/**",
+        "--after",
+        "a",
+        "--json"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "add",
+        "--title",
+        "Extra work",
+        "--acceptance",
+        "d",
+        "--scope",
+        "src/z/**",
+        "--related",
+        "<t4>",
+        "--reason",
+        "same title on purpose, tests key suffixing",
+        "--json"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "update",
+        "<t4>",
+        "--title",
+        "Renamed",
+        "--scope",
+        "src/q/**"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "rm",
+        "<t5>"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "show",
+        "--json"
+      ]
+    }
+  ]
+}

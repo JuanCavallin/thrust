@@ -1,0 +1,81 @@
+{
+  "name": "cli-end-to-end",
+  "mirrors": "cli: runs create -> start -> claim -> done -> verify end to end",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "request": "demo",
+          "verify": [
+            "git",
+            "show-ref",
+            "--verify",
+            "--quiet",
+            "refs/heads/main"
+          ],
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Do A",
+              "acceptance": "works",
+              "writeScope": [
+                "src/a.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ],
+      "cwd": "repo/sub"
+    },
+    {
+      "argv": [
+        "task",
+        "claim",
+        "--json"
+      ],
+      "session": "s1"
+    },
+    {
+      "argv": [
+        "board",
+        "show"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "done",
+        "<t1>"
+      ],
+      "session": "s1"
+    },
+    {
+      "argv": [
+        "task",
+        "verify",
+        "<t1>"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "show",
+        "--json"
+      ],
+      "cwd": "repo/sub"
+    }
+  ]
+}

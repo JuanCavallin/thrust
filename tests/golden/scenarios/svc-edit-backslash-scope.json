@@ -1,0 +1,62 @@
+{
+  "name": "svc-edit-backslash-scope",
+  "mirrors": "service: refuses backslash scopes",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Task a",
+              "acceptance": "do a",
+              "writeScope": [
+                "src/a/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "update",
+        "<t1>",
+        "--scope",
+        "src\\a.ts"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "edit",
+        "ops.json"
+      ],
+      "files": {
+        "ops.json": [
+          {
+            "op": "scope",
+            "taskId": "<t1>",
+            "writeScope": [
+              "src\\a.ts"
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,89 @@
+{
+  "name": "svc-notes-evidence-seq",
+  "mirrors": "service: records notes and evidence, and events form a gap-free seq per board",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Task a",
+              "acceptance": "do a",
+              "writeScope": [
+                "src/a/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "claim"
+      ],
+      "session": "s1"
+    },
+    {
+      "argv": [
+        "task",
+        "note",
+        "<t1>",
+        "halfway"
+      ],
+      "session": "s1"
+    },
+    {
+      "argv": [
+        "hook",
+        "PostToolUse"
+      ],
+      "session": "s1",
+      "stdin": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "pnpm test"
+        }
+      }
+    },
+    {
+      "argv": [
+        "task",
+        "done",
+        "<t1>"
+      ],
+      "session": "s1"
+    },
+    {
+      "argv": [
+        "hook",
+        "SessionEnd"
+      ],
+      "session": "s1",
+      "stdin": {}
+    },
+    {
+      "sql": "SELECT key, status, reason, claimed_by, agent_label, note, review_worktree, review_branch, review_head FROM tasks ORDER BY rowid"
+    },
+    {
+      "sql": "SELECT task_id, session_id, kind, ok, data_json FROM evidence ORDER BY id"
+    },
+    {
+      "sql": "SELECT board_id, seq, type, task_id, session_id, data_json FROM events ORDER BY rowid"
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+[
+  {
+    "exit": 0,
+    "stdout": "",
+    "stderr": ""
+  },
+  {
+    "exit": 0,
+    "stdout": "",
+    "stderr": ""
+  },
+  {
+    "exit": 0,
+    "stdout": "",
+    "stderr": ""
+  },
+  {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "no database\n"
+  }
+]

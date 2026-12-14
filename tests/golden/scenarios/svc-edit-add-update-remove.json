@@ -1,0 +1,135 @@
+{
+  "name": "svc-edit-add-update-remove",
+  "mirrors": "service: editBoard rejects removing a running task, supports add/update/remove",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Task a",
+              "acceptance": "do a",
+              "writeScope": [
+                "src/a/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            },
+            {
+              "key": "b",
+              "title": "Task b",
+              "acceptance": "do b",
+              "writeScope": [
+                "src/b/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "claim",
+        "<t1>"
+      ],
+      "session": "s1"
+    },
+    {
+      "argv": [
+        "task",
+        "rm",
+        "<t1>"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "edit",
+        "ops.json"
+      ],
+      "files": {
+        "ops.json": [
+          {
+            "op": "add",
+            "tasks": [
+              {
+                "key": "c",
+                "title": "Task c",
+                "acceptance": "do c",
+                "writeScope": [
+                  "src/c/**"
+                ],
+                "dependsOnKeys": [
+                  "a"
+                ],
+                "workflowId": "default"
+              }
+            ]
+          },
+          {
+            "op": "update",
+            "taskId": "<t2>",
+            "title": "Renamed"
+          }
+        ]
+      }
+    },
+    {
+      "argv": [
+        "task",
+        "rm",
+        "<t2>"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "edit",
+        "bad.json"
+      ],
+      "files": {
+        "bad.json": [
+          {
+            "op": "add",
+            "tasks": [
+              {
+                "key": "d",
+                "title": "Task d",
+                "acceptance": "do d",
+                "writeScope": [
+                  "src/d/**"
+                ],
+                "dependsOnKeys": [
+                  "nope"
+                ],
+                "workflowId": "default"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "show",
+        "--json"
+      ]
+    }
+  ]
+}

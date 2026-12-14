@@ -1,0 +1,60 @@
+{
+  "name": "svc-add-weak-match-passes",
+  "mirrors": "service: addTask passes a weak match",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "request": "B",
+          "tasks": [
+            {
+              "key": "hooks",
+              "title": "Webhook delivery retries with exponential backoff",
+              "acceptance": "failed deliveries retry with exponential backoff",
+              "writeScope": [
+                "src/webhooks/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            },
+            {
+              "key": "rate",
+              "title": "Add rate limiting",
+              "acceptance": "requests are limited",
+              "writeScope": [
+                "src/auth/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "add",
+        "--key",
+        "logout",
+        "--title",
+        "Fix logout redirect",
+        "--acceptance",
+        "logout lands on the home page",
+        "--scope",
+        "src/auth/**"
+      ]
+    }
+  ]
+}

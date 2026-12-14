@@ -1,0 +1,101 @@
+{
+  "name": "svc-claim-needs-running-board",
+  "mirrors": "service: claim requires a running board and an eligible task",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Task a",
+              "acceptance": "do a",
+              "writeScope": [
+                "src/a/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            },
+            {
+              "key": "b",
+              "title": "Task b",
+              "acceptance": "do b",
+              "writeScope": [
+                "src/b/**"
+              ],
+              "dependsOnKeys": [
+                "a"
+              ],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "task",
+        "claim"
+      ],
+      "session": "s1"
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "claim",
+        "<t2>"
+      ],
+      "session": "s1"
+    },
+    {
+      "argv": [
+        "task",
+        "claim"
+      ],
+      "session": "s1"
+    },
+    {
+      "argv": [
+        "task",
+        "claim"
+      ],
+      "session": "s2"
+    },
+    {
+      "argv": [
+        "board",
+        "pause"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "claim"
+      ],
+      "session": "s2"
+    },
+    {
+      "argv": [
+        "board",
+        "resume"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "show"
+      ]
+    }
+  ]
+}

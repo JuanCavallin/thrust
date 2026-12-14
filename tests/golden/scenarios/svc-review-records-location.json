@@ -1,0 +1,80 @@
+{
+  "name": "svc-review-records-location",
+  "mirrors": "service: markReview records where the work lives; without a location it clears the old one (the CLI always has one)",
+  "repo": {
+    "worktrees": [
+      "wt1"
+    ]
+  },
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "verify": [
+            "git",
+            "show-ref",
+            "--verify",
+            "--quiet",
+            "refs/heads/main"
+          ],
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Task a",
+              "acceptance": "do a",
+              "writeScope": [
+                "src/a/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "claim"
+      ],
+      "session": "s1"
+    },
+    {
+      "argv": [
+        "task",
+        "done",
+        "<t1>",
+        "--json"
+      ],
+      "session": "s1",
+      "cwd": "repo/sub"
+    },
+    {
+      "sql": "UPDATE tasks SET status = 'running'"
+    },
+    {
+      "argv": [
+        "task",
+        "done",
+        "<t1>",
+        "--json"
+      ],
+      "session": "s1",
+      "cwd": "wt1"
+    },
+    {
+      "sql": "SELECT key, status, reason, claimed_by, agent_label, note, review_worktree, review_branch, review_head FROM tasks ORDER BY rowid"
+    }
+  ]
+}

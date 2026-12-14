@@ -1,0 +1,129 @@
+{
+  "name": "svc-related-commit-evidence",
+  "mirrors": "service: related finds tasks and commit evidence",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "request": "B",
+          "tasks": [
+            {
+              "key": "hooks",
+              "title": "Webhook retries backoff",
+              "acceptance": "webhook deliveries retry with backoff",
+              "writeScope": [
+                "src/webhooks/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            },
+            {
+              "key": "lib",
+              "title": "Shared helper library",
+              "acceptance": "helpers exist",
+              "writeScope": [
+                "src/lib/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "claim",
+        "<t2>"
+      ],
+      "session": "s1"
+    },
+    {
+      "git": [
+        "add",
+        "src/lib/retry.ts"
+      ],
+      "files": {
+        "src/lib/retry.ts": "export const retry = 1;\n"
+      }
+    },
+    {
+      "git": [
+        "commit",
+        "-q",
+        "-m",
+        "retry helper"
+      ]
+    },
+    {
+      "argv": [
+        "hook",
+        "PostToolUse"
+      ],
+      "session": "s1",
+      "stdin": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "git commit -m \"retry helper\""
+        }
+      }
+    },
+    {
+      "argv": [
+        "task",
+        "done",
+        "<t2>"
+      ],
+      "session": "s1"
+    },
+    {
+      "argv": [
+        "task",
+        "related",
+        "--text",
+        "retry webhook deliveries backoff",
+        "--json"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "related",
+        "--paths",
+        "src/lib/retry.ts",
+        "--json"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "related",
+        "--paths",
+        "src/lib/retry.ts"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "related",
+        "--symbols",
+        "retry"
+      ]
+    },
+    {
+      "sql": "SELECT task_id, session_id, kind, ok, data_json FROM evidence ORDER BY id"
+    }
+  ]
+}

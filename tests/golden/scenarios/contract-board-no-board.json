@@ -1,0 +1,54 @@
+{
+  "name": "contract-board-no-board",
+  "mirrors": "contract: commands that need a board in a repo with none",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "list"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "show"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "claim"
+      ],
+      "session": "s1"
+    },
+    {
+      "argv": [
+        "board",
+        "context",
+        "--json"
+      ],
+      "session": "s1"
+    },
+    {
+      "argv": [
+        "board",
+        "context"
+      ],
+      "session": "s1"
+    },
+    {
+      "argv": [
+        "task",
+        "related",
+        "--text",
+        "anything"
+      ]
+    }
+  ]
+}

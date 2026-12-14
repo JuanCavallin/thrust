@@ -1,0 +1,58 @@
+{
+  "name": "svc-amend-refuses-done",
+  "mirrors": "service: amend refuses a done task",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "request": "B",
+          "tasks": [
+            {
+              "key": "hooks",
+              "title": "Webhook delivery retries with exponential backoff",
+              "acceptance": "failed deliveries retry with exponential backoff",
+              "writeScope": [
+                "src/webhooks/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            },
+            {
+              "key": "rate",
+              "title": "Add rate limiting",
+              "acceptance": "requests are limited",
+              "writeScope": [
+                "src/auth/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "sql": "UPDATE tasks SET status = 'done' WHERE key = 'hooks'"
+    },
+    {
+      "argv": [
+        "task",
+        "amend",
+        "<t1>",
+        "more"
+      ],
+      "session": "s-new"
+    }
+  ]
+}

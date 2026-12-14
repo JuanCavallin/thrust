@@ -1,0 +1,71 @@
+{
+  "name": "hook-commit-without-task",
+  "mirrors": "hooks: commit evidence skips git when the session holds no task",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "request": "R",
+          "tasks": [
+            {
+              "key": "hooks",
+              "title": "Webhook delivery retries with exponential backoff",
+              "acceptance": "works",
+              "writeScope": [
+                "src/webhooks/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            },
+            {
+              "key": "other",
+              "title": "Unrelated parser work",
+              "acceptance": "works",
+              "writeScope": [
+                "src/other.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "git": [
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "x"
+      ]
+    },
+    {
+      "argv": [
+        "hook",
+        "PostToolUse"
+      ],
+      "session": "r5",
+      "stdin": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "git commit -m x"
+        }
+      }
+    },
+    {
+      "sql": "SELECT task_id, session_id, kind, ok, data_json FROM evidence ORDER BY id"
+    }
+  ]
+}

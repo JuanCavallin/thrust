@@ -1,0 +1,126 @@
+{
+  "name": "cli-task-related",
+  "mirrors": "cli: task related prints hits inside the untrusted block",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "request": "demo",
+          "verify": [
+            "git",
+            "show-ref",
+            "--verify",
+            "--quiet",
+            "refs/heads/main"
+          ],
+          "tasks": [
+            {
+              "key": "w",
+              "title": "Webhook retries backoff",
+              "acceptance": "deliveries retry with backoff",
+              "writeScope": [
+                "src/webhooks/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "related",
+        "--text",
+        "retry webhook deliveries backoff",
+        "--json"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "related",
+        "--text",
+        "retry webhook deliveries backoff"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "related"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "add",
+        "--title",
+        "Retry webhook deliveries with backoff",
+        "--acceptance",
+        "retry deliveries",
+        "--scope",
+        "src/webhooks/**",
+        "--related",
+        "<t1>"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "add",
+        "--title",
+        "Retry webhook deliveries with backoff",
+        "--acceptance",
+        "retry deliveries",
+        "--scope",
+        "src/webhooks/**"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "add",
+        "--title",
+        "Retry webhook deliveries with backoff",
+        "--acceptance",
+        "retry deliveries",
+        "--scope",
+        "src/webhooks/**",
+        "--related",
+        "<t1>",
+        "--reason",
+        "separate queue"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "amend",
+        "<t1>",
+        "also",
+        "cover",
+        "429"
+      ],
+      "session": "s-new"
+    },
+    {
+      "argv": [
+        "board",
+        "show",
+        "--json"
+      ]
+    }
+  ]
+}

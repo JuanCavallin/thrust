@@ -1,0 +1,62 @@
+{
+  "name": "hook-managed-on-server",
+  "mirrors": "hooks: a board pushed to a server is shown as managed there, with nothing claimable",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "request": "M",
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Managed task",
+              "acceptance": "works",
+              "writeScope": [
+                "src/a.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "sql": "UPDATE boards SET remote_json = '{\"url\":\"http://srv:9\",\"boardId\":\"rb\",\"started\":true}'"
+    },
+    {
+      "argv": [
+        "hook",
+        "SessionStart"
+      ],
+      "session": "sm",
+      "stdin": {}
+    },
+    {
+      "argv": [
+        "task",
+        "claim"
+      ],
+      "session": "sm"
+    },
+    {
+      "argv": [
+        "board",
+        "context",
+        "--json"
+      ],
+      "session": "sm"
+    }
+  ]
+}

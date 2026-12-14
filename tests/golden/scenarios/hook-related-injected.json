@@ -1,0 +1,59 @@
+{
+  "name": "hook-related-injected",
+  "mirrors": "hooks: injects related tasks for a session holding none",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "request": "R",
+          "tasks": [
+            {
+              "key": "hooks",
+              "title": "Webhook delivery retries with exponential backoff",
+              "acceptance": "works",
+              "writeScope": [
+                "src/webhooks/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            },
+            {
+              "key": "other",
+              "title": "Unrelated parser work",
+              "acceptance": "works",
+              "writeScope": [
+                "src/other.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "hook",
+        "UserPromptSubmit"
+      ],
+      "session": "r1",
+      "stdin": {
+        "prompt": "please make webhook deliveries retry with backoff"
+      }
+    },
+    {
+      "sql": "SELECT board_id, seq, type, task_id, session_id, data_json FROM events ORDER BY rowid"
+    }
+  ]
+}

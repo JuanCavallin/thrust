@@ -1,0 +1,73 @@
+{
+  "name": "cli-worktree-shares-board",
+  "mirrors": "cli: a worktree sees the main checkout board for show, claim and SessionStart",
+  "repo": {
+    "worktrees": [
+      "wt1"
+    ]
+  },
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "request": "wt",
+          "verify": [
+            "git",
+            "cat-file",
+            "-e",
+            "HEAD:only-in-wt.txt"
+          ],
+          "tasks": [
+            {
+              "key": "w",
+              "title": "Worktree task",
+              "acceptance": "works",
+              "writeScope": [
+                "only-in-wt.txt"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "show",
+        "--json"
+      ],
+      "cwd": "wt1"
+    },
+    {
+      "argv": [
+        "hook",
+        "SessionStart"
+      ],
+      "session": "wt-s",
+      "stdin": {},
+      "cwd": "wt1"
+    },
+    {
+      "argv": [
+        "task",
+        "claim",
+        "--json"
+      ],
+      "session": "wt-s",
+      "cwd": "wt1"
+    }
+  ]
+}

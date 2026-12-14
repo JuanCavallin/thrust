@@ -1,0 +1,96 @@
+{
+  "name": "svc-cancel-board-retry",
+  "mirrors": "service: cancelBoard cancels every non-terminal task; retryTask re-readies",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "request": "B",
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Task a",
+              "acceptance": "do a",
+              "writeScope": [
+                "src/a/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            },
+            {
+              "key": "b",
+              "title": "Task b",
+              "acceptance": "do b",
+              "writeScope": [
+                "src/b/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "cancel",
+        "--json"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "retry",
+        "<t1>"
+      ]
+    },
+    {
+      "sql": "SELECT key, status, reason, claimed_by, agent_label, note, review_worktree, review_branch, review_head FROM tasks ORDER BY rowid"
+    },
+    {
+      "argv": [
+        "board",
+        "create",
+        "c.json"
+      ],
+      "files": {
+        "c.json": {
+          "request": "C",
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Task a",
+              "acceptance": "do a",
+              "writeScope": [
+                "src/a/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "task",
+        "block",
+        "<t3>",
+        "waiting",
+        "--json"
+      ]
+    }
+  ]
+}

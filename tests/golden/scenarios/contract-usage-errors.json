@@ -1,0 +1,175 @@
+{
+  "name": "contract-usage-errors",
+  "mirrors": "contract: every usage error exits 2 with the usage text",
+  "steps": [
+    {
+      "argv": []
+    },
+    {
+      "argv": [
+        "board",
+        "frob"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "show",
+        "--bogus"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json",
+        "--title"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "create"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "edit"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "replan"
+      ]
+    },
+    {
+      "argv": [
+        "plan",
+        "check"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "release"
+      ],
+      "session": "s1"
+    },
+    {
+      "argv": [
+        "task",
+        "note"
+      ],
+      "session": "s1"
+    },
+    {
+      "argv": [
+        "task",
+        "release",
+        "t_x"
+      ]
+    },
+    {
+      "argv": [
+        "msg",
+        "inbox"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "context"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "intent",
+        "--mode",
+        "show",
+        "--explicit"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "add",
+        "--acceptance",
+        "a",
+        "--scope",
+        "s"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "add",
+        "--title",
+        "t",
+        "--scope",
+        "s"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "add",
+        "--title",
+        "t",
+        "--acceptance",
+        "a"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "add",
+        "--title",
+        "t",
+        "--acceptance",
+        "a",
+        "--scope",
+        ","
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "update",
+        "t_x"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "verify"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "retry"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "cancel"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "block"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "amend"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,66 @@
+{
+  "name": "svc-edit-unknown-task",
+  "mirrors": "service: unknown task is NOT_FOUND",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Task a",
+              "acceptance": "do a",
+              "writeScope": [
+                "src/a/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "rm",
+        "t_nope"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "update",
+        "t_nope",
+        "--title",
+        "x"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "edit",
+        "ops.json"
+      ],
+      "files": {
+        "ops.json": [
+          {
+            "op": "remove",
+            "taskId": "t_nope"
+          }
+        ]
+      }
+    }
+  ]
+}

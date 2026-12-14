@@ -1,0 +1,62 @@
+{
+  "name": "svc-amend-refuses-cancelled",
+  "mirrors": "service: amend refuses a cancelled task",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "request": "B",
+          "tasks": [
+            {
+              "key": "hooks",
+              "title": "Webhook delivery retries with exponential backoff",
+              "acceptance": "failed deliveries retry with exponential backoff",
+              "writeScope": [
+                "src/webhooks/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            },
+            {
+              "key": "rate",
+              "title": "Add rate limiting",
+              "acceptance": "requests are limited",
+              "writeScope": [
+                "src/auth/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "cancel",
+        "<t1>"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "amend",
+        "<t1>",
+        "more"
+      ],
+      "session": "s-new"
+    }
+  ]
+}

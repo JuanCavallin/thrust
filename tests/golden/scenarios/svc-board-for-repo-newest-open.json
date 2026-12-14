@@ -1,0 +1,92 @@
+{
+  "name": "svc-board-for-repo-newest-open",
+  "mirrors": "service: boardForRepo returns the newest non-terminal board",
+  "repo": {
+    "others": [
+      "other"
+    ]
+  },
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "one.json"
+      ],
+      "files": {
+        "one.json": {
+          "request": "1",
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Task a",
+              "acceptance": "do a",
+              "writeScope": [
+                "src/a/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "cancel"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "context",
+        "--json"
+      ],
+      "session": "p"
+    },
+    {
+      "argv": [
+        "board",
+        "show"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "create",
+        "two.json"
+      ],
+      "files": {
+        "two.json": {
+          "request": "2",
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Task a",
+              "acceptance": "do a",
+              "writeScope": [
+                "src/a/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "show"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "show"
+      ],
+      "cwd": "other"
+    }
+  ]
+}

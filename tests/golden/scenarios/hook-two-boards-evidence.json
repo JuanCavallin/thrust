@@ -1,0 +1,103 @@
+{
+  "name": "hook-two-boards-evidence",
+  "mirrors": "hooks: records evidence on a held task of the second board",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "one.json"
+      ],
+      "files": {
+        "one.json": {
+          "request": "one",
+          "tasks": [
+            {
+              "key": "a",
+              "title": "A",
+              "acceptance": "works",
+              "writeScope": [
+                "src/a.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start",
+        "--board",
+        "<b1>"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "create",
+        "two.json"
+      ],
+      "files": {
+        "two.json": {
+          "request": "two",
+          "tasks": [
+            {
+              "key": "b",
+              "title": "B",
+              "acceptance": "works",
+              "writeScope": [
+                "src/b.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start",
+        "--board",
+        "<b2>"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "claim",
+        "--board",
+        "<b2>"
+      ],
+      "session": "s9"
+    },
+    {
+      "argv": [
+        "hook",
+        "PostToolUse"
+      ],
+      "session": "s9",
+      "stdin": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "pnpm test"
+        }
+      }
+    },
+    {
+      "argv": [
+        "hook",
+        "SessionStart"
+      ],
+      "session": "s9",
+      "stdin": {}
+    },
+    {
+      "sql": "SELECT task_id, session_id, kind, ok, data_json FROM evidence ORDER BY id"
+    }
+  ]
+}

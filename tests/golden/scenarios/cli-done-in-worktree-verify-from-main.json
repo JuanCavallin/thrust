@@ -1,0 +1,98 @@
+{
+  "name": "cli-done-in-worktree-verify-from-main",
+  "mirrors": "cli: task done in the worktree, then verify from the main checkout runs in the worktree",
+  "repo": {
+    "worktrees": [
+      "wt1"
+    ]
+  },
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "request": "wt",
+          "verify": [
+            "git",
+            "cat-file",
+            "-e",
+            "HEAD:only-in-wt.txt"
+          ],
+          "tasks": [
+            {
+              "key": "w",
+              "title": "Worktree task",
+              "acceptance": "works",
+              "writeScope": [
+                "only-in-wt.txt"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "claim",
+        "--json"
+      ],
+      "session": "wt-s",
+      "cwd": "wt1"
+    },
+    {
+      "git": [
+        "add",
+        "only-in-wt.txt"
+      ],
+      "cwd": "wt1",
+      "files": {
+        "only-in-wt.txt": "x"
+      }
+    },
+    {
+      "git": [
+        "commit",
+        "-q",
+        "-m",
+        "wt work"
+      ],
+      "cwd": "wt1"
+    },
+    {
+      "argv": [
+        "task",
+        "done",
+        "<t1>",
+        "--json"
+      ],
+      "session": "wt-s",
+      "cwd": "wt1"
+    },
+    {
+      "argv": [
+        "task",
+        "verify",
+        "<t1>"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "show"
+      ]
+    }
+  ]
+}

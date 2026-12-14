@@ -1,0 +1,69 @@
+{
+  "name": "svc-edit-running-conflict",
+  "mirrors": "service: scope/update on a running task is CONFLICT with the server message",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Task a",
+              "acceptance": "do a",
+              "writeScope": [
+                "src/a/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "claim"
+      ],
+      "session": "s1"
+    },
+    {
+      "argv": [
+        "task",
+        "update",
+        "<t1>",
+        "--scope",
+        "src/z/**"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "update",
+        "<t1>",
+        "--title",
+        "x"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "update",
+        "<t1>",
+        "--acceptance",
+        "y"
+      ]
+    }
+  ]
+}

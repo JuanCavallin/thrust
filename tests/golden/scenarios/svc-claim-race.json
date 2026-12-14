@@ -1,0 +1,58 @@
+{
+  "name": "svc-claim-race",
+  "mirrors": "service: two connections claiming the same task: exactly one wins, the other gets CONFLICT",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Task a",
+              "acceptance": "do a",
+              "writeScope": [
+                "src/a/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "claim",
+        "<t1>"
+      ],
+      "session": "sA"
+    },
+    {
+      "argv": [
+        "task",
+        "claim",
+        "<t1>"
+      ],
+      "session": "sB"
+    },
+    {
+      "argv": [
+        "board",
+        "show",
+        "--json"
+      ]
+    }
+  ]
+}

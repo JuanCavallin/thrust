@@ -1,0 +1,52 @@
+[
+  {
+    "exit": 1,
+    "stdout": "plan invalid:\n  CYCLE: dependency cycle: a -> b -> a\n",
+    "stderr": ""
+  },
+  {
+    "exit": 1,
+    "stdout": "{\"ok\":false,\"problems\":[{\"code\":\"CYCLE\",\"message\":\"dependency cycle: a -> b -> a\",\"keys\":[\"a\",\"b\"]}],\"waves\":[]}\n",
+    "stderr": ""
+  },
+  {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "invalid plan: dependency cycle: a -> b -> a\n  CYCLE: dependency cycle: a -> b -> a\n"
+  },
+  {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "INVALID: <repo>/empty.json: must hold 1 to 32 tasks (an array, or {\"request\", \"tasks\"}).\n"
+  },
+  {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "INVALID: Cannot read <repo>/broken.json: Expected property name or '}' in JSON at position 1 (line 1 column 2)\n"
+  },
+  {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "INVALID: <repo>/badverify.json: \"verify\" must be an array of commands.\n"
+  },
+  {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "INVALID: <repo>/badtask.json: task 1 is invalid: acceptance Invalid input: expected string, received undefined\n"
+  },
+  {
+    "exit": 0,
+    "stdout": "plan ok: 2 tasks in 2 waves\n",
+    "stderr": ""
+  },
+  {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "INVALID: Cannot read <repo>/missing.json: ENOENT: no such file or directory, open '<repo>/missing.json'\n"
+  },
+  {
+    "exit": 0,
+    "stdout": "no boards\n",
+    "stderr": ""
+  }
+]

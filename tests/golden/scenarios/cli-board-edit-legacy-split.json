@@ -1,0 +1,111 @@
+{
+  "name": "cli-board-edit-legacy-split",
+  "mirrors": "cli: board edit accepts a legacy ops file and refuses split",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "request": "edits",
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Do a",
+              "acceptance": "works",
+              "writeScope": [
+                "src/a.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            },
+            {
+              "key": "b",
+              "title": "Do b",
+              "acceptance": "works",
+              "writeScope": [
+                "src/b.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            },
+            {
+              "key": "c",
+              "title": "Do c",
+              "acceptance": "works",
+              "writeScope": [
+                "src/c.ts"
+              ],
+              "dependsOnKeys": [
+                "a"
+              ],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "edit",
+        "legacy.json"
+      ],
+      "files": {
+        "legacy.json": [
+          {
+            "op": "add",
+            "task": {
+              "key": "legacy",
+              "title": "Do legacy",
+              "acceptance": "works",
+              "writeScope": [
+                "src/legacy.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          },
+          {
+            "op": "update",
+            "taskId": "<t2>",
+            "writeScope": [
+              "src/b2/**"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "show",
+        "--json"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "edit",
+        "split.json"
+      ],
+      "files": {
+        "split.json": [
+          {
+            "op": "split",
+            "taskId": "x"
+          }
+        ]
+      }
+    }
+  ]
+}

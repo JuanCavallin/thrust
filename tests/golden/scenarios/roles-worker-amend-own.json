@@ -1,0 +1,82 @@
+{
+  "name": "roles-worker-amend-own",
+  "mirrors": "roles: workers may amend only their own task",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "session": "planner-1",
+      "files": {
+        "plan.json": {
+          "request": "roles",
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Do a",
+              "acceptance": "works",
+              "writeScope": [
+                "src/a.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            },
+            {
+              "key": "b",
+              "title": "Do b",
+              "acceptance": "works",
+              "writeScope": [
+                "src/b.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "claim",
+        "--json"
+      ],
+      "session": "w1"
+    },
+    {
+      "argv": [
+        "task",
+        "amend",
+        "<t2>",
+        "more"
+      ],
+      "session": "w1"
+    },
+    {
+      "argv": [
+        "task",
+        "amend",
+        "<t1>",
+        "more"
+      ],
+      "session": "w1"
+    },
+    {
+      "argv": [
+        "task",
+        "amend",
+        "<t2>",
+        "more"
+      ],
+      "session": "planner-1"
+    }
+  ]
+}

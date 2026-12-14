@@ -1,0 +1,86 @@
+{
+  "name": "svc-expired-lease-takeover",
+  "mirrors": "service: an expired lease can be claimed by another session; renew keeps it",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Task a",
+              "acceptance": "do a",
+              "writeScope": [
+                "src/a/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "claim"
+      ],
+      "session": "s1"
+    },
+    {
+      "argv": [
+        "task",
+        "claim"
+      ],
+      "session": "s2"
+    },
+    {
+      "argv": [
+        "hook",
+        "Stop"
+      ],
+      "session": "s1",
+      "stdin": {}
+    },
+    {
+      "argv": [
+        "task",
+        "claim"
+      ],
+      "session": "s2"
+    },
+    {
+      "sql": "UPDATE tasks SET lease_expires_at = '2000-01-01T00:00:00.000Z'"
+    },
+    {
+      "argv": [
+        "task",
+        "claim",
+        "--json"
+      ],
+      "session": "s2"
+    },
+    {
+      "argv": [
+        "task",
+        "done",
+        "<t1>"
+      ],
+      "session": "s1"
+    },
+    {
+      "sql": "SELECT board_id, seq, type, task_id, session_id, data_json FROM events ORDER BY rowid"
+    }
+  ]
+}

@@ -1,0 +1,61 @@
+{
+  "name": "cli-push-unreachable",
+  "mirrors": "cli: push to an unreachable server exits 1 and leaves the board unpushed",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "request": "demo",
+          "verify": [
+            "git",
+            "show-ref",
+            "--verify",
+            "--quiet",
+            "refs/heads/main"
+          ],
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Do A",
+              "acceptance": "works",
+              "writeScope": [
+                "src/a.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "push",
+        "--api",
+        "http://127.0.0.1:1"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "push",
+        "--api",
+        "http://127.0.0.1:1",
+        "--plan-only"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "show",
+        "--json"
+      ]
+    }
+  ]
+}

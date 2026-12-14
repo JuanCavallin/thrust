@@ -1,0 +1,184 @@
+{
+  "name": "contract-board-lifecycle",
+  "mirrors": "contract: create --title, start, pause, resume, cancel, list, show",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plans/my-plan.json"
+      ],
+      "files": {
+        "plans/my-plan.json": {
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Do a",
+              "acceptance": "works",
+              "writeScope": [
+                "src/a.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            },
+            {
+              "key": "b",
+              "title": "Do b",
+              "acceptance": "works",
+              "writeScope": [
+                "src/b.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "create",
+        "p2.json",
+        "--title",
+        "Custom"
+      ],
+      "files": {
+        "p2.json": {
+          "tasks": [
+            {
+              "key": "x",
+              "title": "Do x",
+              "acceptance": "works",
+              "writeScope": [
+                "src/x.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "list"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "start",
+        "--board",
+        "<b1>"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "pause",
+        "--board",
+        "<b1>"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "claim",
+        "--board",
+        "<b1>"
+      ],
+      "session": "s1"
+    },
+    {
+      "argv": [
+        "board",
+        "resume",
+        "--board",
+        "<b1>"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "resume",
+        "--board",
+        "<b1>"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "cancel",
+        "--board",
+        "<b1>"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "start",
+        "--board",
+        "<b1>"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "list",
+        "--json"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "list",
+        "--all"
+      ],
+      "cwd": "plain"
+    },
+    {
+      "argv": [
+        "board",
+        "list"
+      ],
+      "cwd": "plain"
+    },
+    {
+      "argv": [
+        "board",
+        "show",
+        "--board",
+        "<b1>",
+        "--json"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "show"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "cancel"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "show"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "show",
+        "--board",
+        "b_nope"
+      ]
+    }
+  ]
+}

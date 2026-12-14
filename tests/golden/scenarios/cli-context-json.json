@@ -1,0 +1,85 @@
+{
+  "name": "cli-context-json",
+  "mirrors": "cli: board context --json reports role, held, counts and allowed modes",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "session": "p",
+      "files": {
+        "plan.json": {
+          "request": "roles",
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Do a",
+              "acceptance": "works",
+              "writeScope": [
+                "src/a.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            },
+            {
+              "key": "b",
+              "title": "Do b",
+              "acceptance": "works",
+              "writeScope": [
+                "src/b.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "claim",
+        "--json"
+      ],
+      "session": "w"
+    },
+    {
+      "argv": [
+        "board",
+        "context",
+        "--json"
+      ],
+      "session": "w"
+    },
+    {
+      "argv": [
+        "board",
+        "context",
+        "--json"
+      ],
+      "session": "p"
+    },
+    {
+      "argv": [
+        "board",
+        "context"
+      ],
+      "session": "w"
+    },
+    {
+      "argv": [
+        "board",
+        "context"
+      ],
+      "session": "p"
+    }
+  ]
+}

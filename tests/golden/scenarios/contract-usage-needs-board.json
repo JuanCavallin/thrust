@@ -1,0 +1,87 @@
+{
+  "name": "contract-usage-needs-board",
+  "mirrors": "contract: usage errors that need a board to reach them",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "request": "demo",
+          "verify": [
+            "git",
+            "show-ref",
+            "--verify",
+            "--quiet",
+            "refs/heads/main"
+          ],
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Do A",
+              "acceptance": "works",
+              "writeScope": [
+                "src/a.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "claim"
+      ],
+      "session": "s1"
+    },
+    {
+      "argv": [
+        "task",
+        "note",
+        "<t1>"
+      ],
+      "session": "s1"
+    },
+    {
+      "argv": [
+        "task",
+        "block",
+        "<t1>"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "amend",
+        "<t1>"
+      ],
+      "session": "s1"
+    },
+    {
+      "argv": [
+        "msg",
+        "send"
+      ],
+      "session": "s1"
+    },
+    {
+      "argv": [
+        "task",
+        "done"
+      ],
+      "session": "s1"
+    }
+  ]
+}

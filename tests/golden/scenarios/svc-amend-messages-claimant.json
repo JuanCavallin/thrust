@@ -1,0 +1,87 @@
+{
+  "name": "svc-amend-messages-claimant",
+  "mirrors": "service: amend appends to note and messages the claimant",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "request": "B",
+          "tasks": [
+            {
+              "key": "hooks",
+              "title": "Webhook delivery retries with exponential backoff",
+              "acceptance": "failed deliveries retry with exponential backoff",
+              "writeScope": [
+                "src/webhooks/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            },
+            {
+              "key": "rate",
+              "title": "Add rate limiting",
+              "acceptance": "requests are limited",
+              "writeScope": [
+                "src/auth/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "claim",
+        "<t1>"
+      ],
+      "session": "s-worker"
+    },
+    {
+      "argv": [
+        "task",
+        "amend",
+        "<t1>",
+        "also",
+        "cover",
+        "429",
+        "responses",
+        "--json"
+      ],
+      "session": "s-new"
+    },
+    {
+      "argv": [
+        "task",
+        "amend",
+        "<t1>",
+        "and",
+        "503"
+      ],
+      "session": "s-new"
+    },
+    {
+      "argv": [
+        "msg",
+        "inbox"
+      ],
+      "session": "s-worker"
+    },
+    {
+      "sql": "SELECT board_id, seq, type, task_id, session_id, data_json FROM events ORDER BY rowid"
+    }
+  ]
+}

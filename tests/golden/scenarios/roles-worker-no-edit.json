@@ -1,0 +1,175 @@
+{
+  "name": "roles-worker-no-edit",
+  "mirrors": "roles: worker may not edit or replan the board",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "session": "planner-1",
+      "files": {
+        "plan.json": {
+          "request": "roles",
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Do a",
+              "acceptance": "works",
+              "writeScope": [
+                "src/a.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            },
+            {
+              "key": "b",
+              "title": "Do b",
+              "acceptance": "works",
+              "writeScope": [
+                "src/b.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "claim",
+        "--json"
+      ],
+      "session": "w1"
+    },
+    {
+      "argv": [
+        "task",
+        "add",
+        "--title",
+        "t",
+        "--acceptance",
+        "a",
+        "--scope",
+        "src/q.ts"
+      ],
+      "session": "w1"
+    },
+    {
+      "argv": [
+        "task",
+        "update",
+        "<t1>",
+        "--title",
+        "t"
+      ],
+      "session": "w1"
+    },
+    {
+      "argv": [
+        "task",
+        "rm",
+        "<t1>"
+      ],
+      "session": "w1"
+    },
+    {
+      "argv": [
+        "board",
+        "edit",
+        "ops.json"
+      ],
+      "session": "w1",
+      "files": {
+        "ops.json": []
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "replan",
+        "plan.json"
+      ],
+      "session": "w1"
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ],
+      "session": "w1"
+    },
+    {
+      "argv": [
+        "board",
+        "pause"
+      ],
+      "session": "w1"
+    },
+    {
+      "argv": [
+        "board",
+        "resume"
+      ],
+      "session": "w1"
+    },
+    {
+      "argv": [
+        "board",
+        "cancel"
+      ],
+      "session": "w1"
+    },
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "session": "w1"
+    },
+    {
+      "argv": [
+        "board",
+        "push",
+        "--api",
+        "http://127.0.0.1:1"
+      ],
+      "session": "w1"
+    },
+    {
+      "argv": [
+        "task",
+        "retry",
+        "<t2>"
+      ],
+      "session": "w1"
+    },
+    {
+      "argv": [
+        "task",
+        "cancel",
+        "<t2>"
+      ],
+      "session": "w1"
+    },
+    {
+      "argv": [
+        "board",
+        "replan",
+        "plan.json",
+        "--dry-run"
+      ],
+      "session": "planner-1"
+    }
+  ]
+}

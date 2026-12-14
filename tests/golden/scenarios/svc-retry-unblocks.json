@@ -1,0 +1,98 @@
+{
+  "name": "svc-retry-unblocks",
+  "mirrors": "service: retryTask un-blocks a blocked task: ready when deps are done, else pending",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Task a",
+              "acceptance": "do a",
+              "writeScope": [
+                "src/a/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            },
+            {
+              "key": "b",
+              "title": "Task b",
+              "acceptance": "do b",
+              "writeScope": [
+                "src/b/**"
+              ],
+              "dependsOnKeys": [
+                "a"
+              ],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "block",
+        "<t1>",
+        "stuck"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "block",
+        "<t2>",
+        "stuck"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "retry",
+        "<t1>"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "retry",
+        "<t2>"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "block",
+        "<t1>",
+        "again"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "pause"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "retry",
+        "<t1>"
+      ]
+    }
+  ]
+}

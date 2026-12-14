@@ -1,0 +1,216 @@
+{
+  "name": "contract-two-boards-messages-evidence",
+  "mirrors": "contract: two boards, a dependent task, notes, messages, test and commit evidence",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "one.json"
+      ],
+      "session": "planner",
+      "files": {
+        "one.json": {
+          "request": "first board",
+          "verify": [
+            "git",
+            "show-ref",
+            "--verify",
+            "--quiet",
+            "refs/heads/main"
+          ],
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Alpha",
+              "acceptance": "works",
+              "writeScope": [
+                "src/a.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            },
+            {
+              "key": "b",
+              "title": "Beta",
+              "acceptance": "works",
+              "writeScope": [
+                "src/b.ts"
+              ],
+              "dependsOnKeys": [
+                "a"
+              ],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start",
+        "--board",
+        "<b1>"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "create",
+        "two.json"
+      ],
+      "files": {
+        "two.json": {
+          "request": "second board",
+          "tasks": [
+            {
+              "key": "c",
+              "title": "Gamma",
+              "acceptance": "works",
+              "writeScope": [
+                "docs/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start",
+        "--board",
+        "<b2>"
+      ]
+    },
+    {
+      "argv": [
+        "hook",
+        "SessionStart"
+      ],
+      "session": "worker",
+      "stdin": {}
+    },
+    {
+      "argv": [
+        "task",
+        "claim",
+        "<t1>",
+        "--board",
+        "<b1>"
+      ],
+      "session": "worker"
+    },
+    {
+      "argv": [
+        "task",
+        "note",
+        "<t1>",
+        "halfway",
+        "there"
+      ],
+      "session": "worker"
+    },
+    {
+      "git": [
+        "add",
+        "src/a.ts"
+      ],
+      "files": {
+        "src/a.ts": "export const a = 1;\n"
+      }
+    },
+    {
+      "git": [
+        "commit",
+        "-q",
+        "-m",
+        "alpha"
+      ]
+    },
+    {
+      "argv": [
+        "hook",
+        "PostToolUse"
+      ],
+      "session": "worker",
+      "stdin": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "git commit -m alpha"
+        }
+      }
+    },
+    {
+      "argv": [
+        "hook",
+        "PostToolUse"
+      ],
+      "session": "worker",
+      "stdin": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "pnpm test"
+        }
+      }
+    },
+    {
+      "argv": [
+        "task",
+        "done",
+        "<t1>"
+      ],
+      "session": "worker"
+    },
+    {
+      "argv": [
+        "task",
+        "verify",
+        "<t1>"
+      ]
+    },
+    {
+      "argv": [
+        "msg",
+        "send",
+        "--board",
+        "<b1>",
+        "--to",
+        "worker",
+        "thanks"
+      ],
+      "session": "planner"
+    },
+    {
+      "argv": [
+        "msg",
+        "send",
+        "--board",
+        "<b2>",
+        "broadcast",
+        "on",
+        "two"
+      ],
+      "session": "planner"
+    },
+    {
+      "argv": [
+        "task",
+        "claim",
+        "--board",
+        "<b2>"
+      ],
+      "session": "other"
+    },
+    {
+      "argv": [
+        "board",
+        "show",
+        "--json"
+      ]
+    }
+  ]
+}

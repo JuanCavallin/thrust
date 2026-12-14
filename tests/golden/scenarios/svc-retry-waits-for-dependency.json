@@ -1,0 +1,97 @@
+{
+  "name": "svc-retry-waits-for-dependency",
+  "mirrors": "service: retryTask keeps a task pending while its dependency is unfinished",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Task a",
+              "acceptance": "do a",
+              "writeScope": [
+                "src/a/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            },
+            {
+              "key": "b",
+              "title": "Task b",
+              "acceptance": "do b",
+              "writeScope": [
+                "src/b/**"
+              ],
+              "dependsOnKeys": [
+                "a"
+              ],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "cancel",
+        "<t2>"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "retry",
+        "<t2>"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "claim"
+      ],
+      "session": "s1"
+    },
+    {
+      "argv": [
+        "task",
+        "claim"
+      ],
+      "session": "s2"
+    },
+    {
+      "argv": [
+        "task",
+        "claim",
+        "<t2>"
+      ],
+      "session": "s2"
+    },
+    {
+      "argv": [
+        "task",
+        "cancel",
+        "<t1>"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "retry",
+        "<t1>"
+      ]
+    }
+  ]
+}

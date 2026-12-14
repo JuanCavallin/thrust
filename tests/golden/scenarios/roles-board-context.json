@@ -1,0 +1,70 @@
+{
+  "name": "roles-board-context",
+  "mirrors": "roles: buildBoardContext reports role, held, counts and allowed modes",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "session": "planner-1",
+      "files": {
+        "plan.json": {
+          "request": "roles",
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Do a",
+              "acceptance": "works",
+              "writeScope": [
+                "src/a.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            },
+            {
+              "key": "b",
+              "title": "Do b",
+              "acceptance": "works",
+              "writeScope": [
+                "src/b.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "claim",
+        "--json"
+      ],
+      "session": "w1"
+    },
+    {
+      "argv": [
+        "board",
+        "context",
+        "--json"
+      ],
+      "session": "w1"
+    },
+    {
+      "argv": [
+        "board",
+        "context"
+      ],
+      "session": "w1"
+    }
+  ]
+}

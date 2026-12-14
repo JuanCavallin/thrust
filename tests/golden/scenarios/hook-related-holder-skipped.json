@@ -1,0 +1,64 @@
+{
+  "name": "hook-related-holder-skipped",
+  "mirrors": "hooks: no related block for a session holding a task",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "request": "R",
+          "tasks": [
+            {
+              "key": "hooks",
+              "title": "Webhook delivery retries with exponential backoff",
+              "acceptance": "works",
+              "writeScope": [
+                "src/webhooks/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            },
+            {
+              "key": "other",
+              "title": "Unrelated parser work",
+              "acceptance": "works",
+              "writeScope": [
+                "src/other.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "claim",
+        "<t2>"
+      ],
+      "session": "r3"
+    },
+    {
+      "argv": [
+        "hook",
+        "UserPromptSubmit"
+      ],
+      "session": "r3",
+      "stdin": {
+        "prompt": "please make webhook deliveries retry with backoff"
+      }
+    }
+  ]
+}

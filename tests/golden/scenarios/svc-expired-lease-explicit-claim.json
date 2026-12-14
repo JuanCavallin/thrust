@@ -1,0 +1,56 @@
+{
+  "name": "svc-expired-lease-explicit-claim",
+  "mirrors": "service: claim at t0, +1,001 ms: second session takes over",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Task a",
+              "acceptance": "do a",
+              "writeScope": [
+                "src/a/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "claim"
+      ],
+      "session": "s1"
+    },
+    {
+      "sql": "UPDATE tasks SET lease_expires_at = '2000-01-01T00:00:00.000Z'"
+    },
+    {
+      "argv": [
+        "task",
+        "claim",
+        "<t1>"
+      ],
+      "session": "s2"
+    },
+    {
+      "sql": "SELECT key, status, reason, claimed_by, agent_label, note, review_worktree, review_branch, review_head FROM tasks ORDER BY rowid"
+    }
+  ]
+}

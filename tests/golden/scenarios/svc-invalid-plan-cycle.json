@@ -1,0 +1,58 @@
+{
+  "name": "svc-invalid-plan-cycle",
+  "mirrors": "service: rejects an invalid plan with problems attached",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "request": "B",
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Task a",
+              "acceptance": "do a",
+              "writeScope": [
+                "src/a/**"
+              ],
+              "dependsOnKeys": [
+                "b"
+              ],
+              "workflowId": "default"
+            },
+            {
+              "key": "b",
+              "title": "Task b",
+              "acceptance": "do b",
+              "writeScope": [
+                "src/b/**"
+              ],
+              "dependsOnKeys": [
+                "a"
+              ],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json",
+        "--json"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "list"
+      ]
+    }
+  ]
+}

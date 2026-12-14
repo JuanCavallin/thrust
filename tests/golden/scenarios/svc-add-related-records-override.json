@@ -1,0 +1,69 @@
+{
+  "name": "svc-add-related-records-override",
+  "mirrors": "service: addTask with related records the override",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "request": "B",
+          "tasks": [
+            {
+              "key": "hooks",
+              "title": "Webhook delivery retries with exponential backoff",
+              "acceptance": "failed deliveries retry with exponential backoff",
+              "writeScope": [
+                "src/webhooks/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            },
+            {
+              "key": "rate",
+              "title": "Add rate limiting",
+              "acceptance": "requests are limited",
+              "writeScope": [
+                "src/auth/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "add",
+        "--key",
+        "retry",
+        "--title",
+        "Retry webhook deliveries with backoff",
+        "--acceptance",
+        "deliveries are retried with backoff",
+        "--scope",
+        "src/webhooks/**",
+        "--related",
+        "<t1>",
+        "--reason",
+        "separate queue",
+        "--json"
+      ],
+      "session": "s-new"
+    },
+    {
+      "sql": "SELECT board_id, seq, type, task_id, session_id, data_json FROM events ORDER BY rowid"
+    }
+  ]
+}

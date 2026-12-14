@@ -1,0 +1,81 @@
+{
+  "name": "cli-verify-missing-binary",
+  "mirrors": "cli: runCommand returns 127 for a missing binary, never rejecting (timeout 124 not recorded: needs a slow portable command)",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "verify": [
+            "definitely-not-a-binary-xyz"
+          ],
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Do a",
+              "acceptance": "works",
+              "writeScope": [
+                "src/a.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "claim"
+      ],
+      "session": "s1"
+    },
+    {
+      "argv": [
+        "task",
+        "done",
+        "<t1>"
+      ],
+      "session": "s1"
+    },
+    {
+      "argv": [
+        "task",
+        "verify",
+        "<t1>"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "verify",
+        "<t1>",
+        "--timeout",
+        "0"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "verify",
+        "<t1>",
+        "--timeout",
+        "soon"
+      ]
+    },
+    {
+      "sql": "SELECT task_id, session_id, kind, ok, data_json FROM evidence ORDER BY id"
+    }
+  ]
+}

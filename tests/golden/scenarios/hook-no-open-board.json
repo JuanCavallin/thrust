@@ -1,0 +1,33 @@
+{
+  "name": "hook-no-open-board",
+  "mirrors": "hooks: no open board but a DB: one line with the CLI and modes; a prompt stays silent",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "list"
+      ]
+    },
+    {
+      "argv": [
+        "hook",
+        "SessionStart"
+      ],
+      "session": "s0",
+      "stdin": {}
+    },
+    {
+      "argv": [
+        "hook",
+        "UserPromptSubmit"
+      ],
+      "session": "s0",
+      "stdin": {
+        "prompt": "hi"
+      }
+    },
+    {
+      "sql": "SELECT id, repo_root, cwd, transcript_path, branch, ended_at, last_read_msg FROM sessions ORDER BY id"
+    }
+  ]
+}

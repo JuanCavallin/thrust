@@ -1,0 +1,100 @@
+{
+  "name": "cli-worker-sibling",
+  "mirrors": "cli: a second-terminal worker cannot edit a sibling",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "session": "p",
+      "files": {
+        "plan.json": {
+          "request": "roles",
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Do a",
+              "acceptance": "works",
+              "writeScope": [
+                "src/a.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            },
+            {
+              "key": "b",
+              "title": "Do b",
+              "acceptance": "works",
+              "writeScope": [
+                "src/b.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "claim",
+        "--json"
+      ],
+      "session": "w"
+    },
+    {
+      "argv": [
+        "task",
+        "update",
+        "<t2>",
+        "--title",
+        "x"
+      ],
+      "session": "w"
+    },
+    {
+      "argv": [
+        "board",
+        "replan",
+        "plan.json"
+      ],
+      "session": "w"
+    },
+    {
+      "argv": [
+        "task",
+        "note",
+        "<t2>",
+        "hi"
+      ],
+      "session": "w"
+    },
+    {
+      "argv": [
+        "task",
+        "note",
+        "<t1>",
+        "hi"
+      ],
+      "session": "w"
+    },
+    {
+      "argv": [
+        "task",
+        "update",
+        "<t2>",
+        "--title",
+        "ok"
+      ]
+    }
+  ]
+}

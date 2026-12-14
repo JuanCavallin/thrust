@@ -1,0 +1,64 @@
+{
+  "name": "svc-add-depends-on-id",
+  "mirrors": "service: add may depend on an existing task id",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Task a",
+              "acceptance": "do a",
+              "writeScope": [
+                "src/a/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "edit",
+        "ops.json",
+        "--json"
+      ],
+      "files": {
+        "ops.json": [
+          {
+            "op": "add",
+            "tasks": [
+              {
+                "key": "c",
+                "title": "Task c",
+                "acceptance": "do c",
+                "writeScope": [
+                  "src/c/**"
+                ],
+                "dependsOnKeys": [
+                  "<t1>"
+                ],
+                "workflowId": "default"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

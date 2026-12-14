@@ -1,0 +1,17 @@
+[
+  {
+    "exit": 0,
+    "stdout": "{\"ok\":true,\"problems\":[],\"waves\":[[\"a\"]]}\n",
+    "stderr": ""
+  },
+  {
+    "exit": 0,
+    "stdout": "plan ok: 1 tasks in 1 waves\n",
+    "stderr": ""
+  },
+  {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "no database\n"
+  }
+]

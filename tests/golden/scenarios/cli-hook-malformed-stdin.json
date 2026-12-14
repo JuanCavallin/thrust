@@ -1,0 +1,51 @@
+{
+  "name": "cli-hook-malformed-stdin",
+  "mirrors": "cli: hook command exits 0 with empty stdout on malformed stdin",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "request": "demo",
+          "verify": [
+            "git",
+            "show-ref",
+            "--verify",
+            "--quiet",
+            "refs/heads/main"
+          ],
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Do A",
+              "acceptance": "works",
+              "writeScope": [
+                "src/a.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "hook",
+        "SessionStart"
+      ],
+      "stdin": "not json"
+    },
+    {
+      "argv": [
+        "hook",
+        "SessionStart"
+      ],
+      "stdin": ""
+    }
+  ]
+}

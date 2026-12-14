@@ -1,0 +1,77 @@
+{
+  "name": "svc-add-refuses-strong-duplicate",
+  "mirrors": "service: addTask refuses a strong duplicate and names the way forward",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "request": "B",
+          "tasks": [
+            {
+              "key": "hooks",
+              "title": "Webhook delivery retries with exponential backoff",
+              "acceptance": "failed deliveries retry with exponential backoff",
+              "writeScope": [
+                "src/webhooks/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            },
+            {
+              "key": "rate",
+              "title": "Add rate limiting",
+              "acceptance": "requests are limited",
+              "writeScope": [
+                "src/auth/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "add",
+        "--key",
+        "retry",
+        "--title",
+        "Retry webhook deliveries with backoff",
+        "--acceptance",
+        "deliveries are retried with backoff",
+        "--scope",
+        "src/webhooks/**"
+      ],
+      "session": "s-new"
+    },
+    {
+      "argv": [
+        "task",
+        "add",
+        "--key",
+        "retry",
+        "--title",
+        "Retry webhook deliveries with backoff",
+        "--acceptance",
+        "deliveries are retried with backoff",
+        "--scope",
+        "src/webhooks/**",
+        "--json"
+      ],
+      "session": "s-new"
+    }
+  ]
+}

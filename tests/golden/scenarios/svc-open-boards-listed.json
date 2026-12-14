@@ -1,0 +1,316 @@
+{
+  "name": "svc-open-boards-listed",
+  "mirrors": "service: two running boards are both listed, cap 5",
+  "repo": {
+    "others": [
+      "other"
+    ]
+  },
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "b0.json"
+      ],
+      "files": {
+        "b0.json": {
+          "request": "b0",
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Task a",
+              "acceptance": "do a",
+              "writeScope": [
+                "src/a/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start",
+        "--board",
+        "<b1>"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "create",
+        "b1.json"
+      ],
+      "files": {
+        "b1.json": {
+          "request": "b1",
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Task a",
+              "acceptance": "do a",
+              "writeScope": [
+                "src/a/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start",
+        "--board",
+        "<b2>"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "create",
+        "b2.json"
+      ],
+      "files": {
+        "b2.json": {
+          "request": "b2",
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Task a",
+              "acceptance": "do a",
+              "writeScope": [
+                "src/a/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start",
+        "--board",
+        "<b3>"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "create",
+        "b3.json"
+      ],
+      "files": {
+        "b3.json": {
+          "request": "b3",
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Task a",
+              "acceptance": "do a",
+              "writeScope": [
+                "src/a/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start",
+        "--board",
+        "<b4>"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "create",
+        "b4.json"
+      ],
+      "files": {
+        "b4.json": {
+          "request": "b4",
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Task a",
+              "acceptance": "do a",
+              "writeScope": [
+                "src/a/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start",
+        "--board",
+        "<b5>"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "create",
+        "b5.json"
+      ],
+      "files": {
+        "b5.json": {
+          "request": "b5",
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Task a",
+              "acceptance": "do a",
+              "writeScope": [
+                "src/a/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start",
+        "--board",
+        "<b6>"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "create",
+        "b6.json"
+      ],
+      "files": {
+        "b6.json": {
+          "request": "b6",
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Task a",
+              "acceptance": "do a",
+              "writeScope": [
+                "src/a/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start",
+        "--board",
+        "<b7>"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "create",
+        "draft.json"
+      ],
+      "files": {
+        "draft.json": {
+          "request": "draft",
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Task a",
+              "acceptance": "do a",
+              "writeScope": [
+                "src/a/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "create",
+        "o.json"
+      ],
+      "cwd": "other",
+      "files": {
+        "o.json": {
+          "request": "o",
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Task a",
+              "acceptance": "do a",
+              "writeScope": [
+                "src/a/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "context",
+        "--json"
+      ],
+      "session": "p"
+    },
+    {
+      "argv": [
+        "board",
+        "context"
+      ],
+      "session": "p"
+    },
+    {
+      "argv": [
+        "hook",
+        "SessionStart"
+      ],
+      "session": "p",
+      "stdin": {}
+    },
+    {
+      "argv": [
+        "board",
+        "context",
+        "--json"
+      ],
+      "session": "p",
+      "cwd": "other"
+    }
+  ]
+}

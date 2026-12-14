@@ -1,0 +1,190 @@
+{
+  "name": "roles-worker-vs-planner",
+  "mirrors": "roles: a holder on a board it did not create is a worker; a NULL creator is not",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "session": "planner-1",
+      "files": {
+        "plan.json": {
+          "request": "roles",
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Do a",
+              "acceptance": "works",
+              "writeScope": [
+                "src/a.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            },
+            {
+              "key": "b",
+              "title": "Do b",
+              "acceptance": "works",
+              "writeScope": [
+                "src/b.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "claim",
+        "--json"
+      ],
+      "session": "w1"
+    },
+    {
+      "argv": [
+        "board",
+        "context"
+      ],
+      "session": "w1"
+    },
+    {
+      "argv": [
+        "board",
+        "context"
+      ],
+      "session": "other"
+    },
+    {
+      "argv": [
+        "board",
+        "cancel"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "create",
+        "nocreator.json"
+      ],
+      "files": {
+        "nocreator.json": {
+          "request": "roles",
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Do a",
+              "acceptance": "works",
+              "writeScope": [
+                "src/a.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            },
+            {
+              "key": "b",
+              "title": "Do b",
+              "acceptance": "works",
+              "writeScope": [
+                "src/b.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "claim"
+      ],
+      "session": "w1"
+    },
+    {
+      "argv": [
+        "board",
+        "context"
+      ],
+      "session": "w1"
+    },
+    {
+      "argv": [
+        "board",
+        "cancel"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "create",
+        "mine.json"
+      ],
+      "session": "w1",
+      "files": {
+        "mine.json": {
+          "request": "roles",
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Do a",
+              "acceptance": "works",
+              "writeScope": [
+                "src/a.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            },
+            {
+              "key": "b",
+              "title": "Do b",
+              "acceptance": "works",
+              "writeScope": [
+                "src/b.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "claim"
+      ],
+      "session": "w1"
+    },
+    {
+      "argv": [
+        "board",
+        "context"
+      ],
+      "session": "w1"
+    }
+  ]
+}

@@ -1,0 +1,109 @@
+{
+  "name": "svc-cross-board-overlap",
+  "mirrors": "service: claim refuses cross-board overlap with a running task",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "a.json"
+      ],
+      "files": {
+        "a.json": {
+          "request": "A",
+          "tasks": [
+            {
+              "key": "x",
+              "title": "Task x",
+              "acceptance": "do x",
+              "writeScope": [
+                "src/shared/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start",
+        "--board",
+        "<b1>"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "create",
+        "b.json"
+      ],
+      "files": {
+        "b.json": {
+          "request": "B",
+          "tasks": [
+            {
+              "key": "y",
+              "title": "Task y",
+              "acceptance": "do y",
+              "writeScope": [
+                "src/shared/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            },
+            {
+              "key": "z",
+              "title": "Task z",
+              "acceptance": "do z",
+              "writeScope": [
+                "src/other/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start",
+        "--board",
+        "<b2>"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "claim",
+        "--board",
+        "<b1>"
+      ],
+      "session": "s1"
+    },
+    {
+      "argv": [
+        "task",
+        "claim",
+        "<t2>",
+        "--board",
+        "<b2>"
+      ],
+      "session": "s2"
+    },
+    {
+      "argv": [
+        "task",
+        "claim",
+        "<t3>",
+        "--board",
+        "<b2>"
+      ],
+      "session": "s2"
+    }
+  ]
+}

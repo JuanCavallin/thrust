@@ -1,0 +1,4 @@
+bundle: plugins/tide-board/dist/tide-board.mjs
+sha256: 401a16f7458dd260a3cc8ca463fb79ffdb308a1a0b195ade4af0d02ff10507b6
+tide commit: 582f0ed15c3d4a96148079159a1d652408d1efe4
+node: v25.2.1

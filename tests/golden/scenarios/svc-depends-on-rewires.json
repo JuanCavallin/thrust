@@ -1,0 +1,82 @@
+{
+  "name": "svc-depends-on-rewires",
+  "mirrors": "service: update.dependsOn rewires and re-pends a ready task",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Task a",
+              "acceptance": "do a",
+              "writeScope": [
+                "src/a/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            },
+            {
+              "key": "b",
+              "title": "Task b",
+              "acceptance": "do b",
+              "writeScope": [
+                "src/b/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "edit",
+        "ops.json",
+        "--json"
+      ],
+      "files": {
+        "ops.json": [
+          {
+            "op": "update",
+            "taskId": "<t2>",
+            "dependsOn": [
+              "<t1>"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "edit",
+        "bad.json"
+      ],
+      "files": {
+        "bad.json": [
+          {
+            "op": "update",
+            "taskId": "<t2>",
+            "dependsOn": [
+              "t_zz"
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

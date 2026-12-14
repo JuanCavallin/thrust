@@ -1,0 +1,67 @@
+{
+  "name": "svc-renew-without-held",
+  "mirrors": "service: renew without held tasks takes no write lock (observable: Stop for a session holding nothing changes nothing)",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Task a",
+              "acceptance": "do a",
+              "writeScope": [
+                "src/a/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "hook",
+        "Stop"
+      ],
+      "session": "nobody",
+      "stdin": {}
+    },
+    {
+      "argv": [
+        "hook",
+        "UserPromptSubmit"
+      ],
+      "session": "nobody",
+      "stdin": {
+        "prompt": "hi"
+      }
+    },
+    {
+      "argv": [
+        "hook",
+        "Stop"
+      ],
+      "session": "nobody",
+      "stdin": {}
+    },
+    {
+      "sql": "SELECT id, repo_root, cwd, transcript_path, branch, ended_at, last_read_msg FROM sessions ORDER BY id"
+    },
+    {
+      "sql": "SELECT key, status, reason, claimed_by, agent_label, note, review_worktree, review_branch, review_head FROM tasks ORDER BY rowid"
+    }
+  ]
+}

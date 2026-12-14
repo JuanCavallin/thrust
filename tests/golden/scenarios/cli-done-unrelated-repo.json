@@ -1,0 +1,75 @@
+{
+  "name": "cli-done-unrelated-repo",
+  "mirrors": "cli: task done from an unrelated repository is refused and changes nothing",
+  "repo": {
+    "worktrees": [
+      "wt1"
+    ],
+    "others": [
+      "other"
+    ]
+  },
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "request": "wt",
+          "verify": [
+            "git",
+            "cat-file",
+            "-e",
+            "HEAD:only-in-wt.txt"
+          ],
+          "tasks": [
+            {
+              "key": "w",
+              "title": "Worktree task",
+              "acceptance": "works",
+              "writeScope": [
+                "only-in-wt.txt"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "claim",
+        "--json"
+      ],
+      "session": "wt-s",
+      "cwd": "wt1"
+    },
+    {
+      "argv": [
+        "task",
+        "done",
+        "<t1>"
+      ],
+      "session": "wt-s",
+      "cwd": "other"
+    },
+    {
+      "argv": [
+        "board",
+        "show",
+        "--json"
+      ]
+    }
+  ]
+}

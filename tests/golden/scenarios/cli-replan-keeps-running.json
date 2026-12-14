@@ -1,0 +1,104 @@
+{
+  "name": "cli-replan-keeps-running",
+  "mirrors": "cli: board replan leaves a running task that the plan dropped and lists it",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "request": "edits",
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Do a",
+              "acceptance": "works",
+              "writeScope": [
+                "src/a.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            },
+            {
+              "key": "b",
+              "title": "Do b",
+              "acceptance": "works",
+              "writeScope": [
+                "src/b.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            },
+            {
+              "key": "c",
+              "title": "Do c",
+              "acceptance": "works",
+              "writeScope": [
+                "src/c.ts"
+              ],
+              "dependsOnKeys": [
+                "a"
+              ],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "claim",
+        "--json"
+      ],
+      "session": "s9"
+    },
+    {
+      "argv": [
+        "board",
+        "replan",
+        "drop.json",
+        "--json"
+      ],
+      "files": {
+        "drop.json": {
+          "tasks": [
+            {
+              "key": "zzz",
+              "title": "Do zzz",
+              "acceptance": "works",
+              "writeScope": [
+                "src/zzz.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "replan",
+        "drop.json"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "show",
+        "--json"
+      ]
+    }
+  ]
+}

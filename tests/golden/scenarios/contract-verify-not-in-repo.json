@@ -1,0 +1,69 @@
+{
+  "name": "contract-verify-not-in-repo",
+  "mirrors": "contract: verify with no recorded worktree outside a repo",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "verify": [
+            "git",
+            "show-ref",
+            "--verify",
+            "--quiet",
+            "refs/heads/main"
+          ],
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Do a",
+              "acceptance": "works",
+              "writeScope": [
+                "src/a.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "claim"
+      ],
+      "session": "s1"
+    },
+    {
+      "sql": "UPDATE tasks SET status = 'review'"
+    },
+    {
+      "argv": [
+        "task",
+        "verify",
+        "<t1>",
+        "--board",
+        "<b1>"
+      ],
+      "cwd": "plain"
+    },
+    {
+      "argv": [
+        "task",
+        "verify",
+        "<t1>"
+      ]
+    }
+  ]
+}

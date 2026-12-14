@@ -1,0 +1,121 @@
+{
+  "name": "contract-release-retry-cancel-block",
+  "mirrors": "contract: release, retry, cancel and block",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Do a",
+              "acceptance": "works",
+              "writeScope": [
+                "src/a.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            },
+            {
+              "key": "b",
+              "title": "Do b",
+              "acceptance": "works",
+              "writeScope": [
+                "src/b.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "claim",
+        "<t1>",
+        "--agent",
+        "helper",
+        "--json"
+      ],
+      "session": "s1"
+    },
+    {
+      "argv": [
+        "task",
+        "release",
+        "<t1>"
+      ],
+      "session": "s2"
+    },
+    {
+      "argv": [
+        "task",
+        "release",
+        "<t1>"
+      ],
+      "session": "s1"
+    },
+    {
+      "argv": [
+        "task",
+        "block",
+        "<t2>",
+        "waiting",
+        "on",
+        "review"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "retry",
+        "<t2>"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "cancel",
+        "<t2>"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "retry",
+        "<t2>",
+        "--json"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "retry",
+        "<t1>"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "cancel",
+        "t_nope"
+      ]
+    },
+    {
+      "sql": "SELECT key, status, reason, claimed_by, agent_label, note, review_worktree, review_branch, review_head FROM tasks ORDER BY rowid"
+    }
+  ]
+}

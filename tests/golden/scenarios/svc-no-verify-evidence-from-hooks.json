@@ -1,0 +1,71 @@
+{
+  "name": "svc-no-verify-evidence-from-hooks",
+  "mirrors": "service: recordEvidence refuses verify evidence (not reachable from the CLI: hooks only record test and commit)",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Task a",
+              "acceptance": "do a",
+              "writeScope": [
+                "src/a/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "claim"
+      ],
+      "session": "s1"
+    },
+    {
+      "argv": [
+        "hook",
+        "PostToolUse"
+      ],
+      "session": "s1",
+      "stdin": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "tide-board task verify t_x"
+        }
+      }
+    },
+    {
+      "argv": [
+        "hook",
+        "PostToolUse"
+      ],
+      "session": "s1",
+      "stdin": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "pnpm test"
+        }
+      }
+    },
+    {
+      "sql": "SELECT task_id, session_id, kind, ok, data_json FROM evidence ORDER BY id"
+    }
+  ]
+}

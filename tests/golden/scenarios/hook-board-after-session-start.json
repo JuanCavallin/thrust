@@ -1,0 +1,69 @@
+{
+  "name": "hook-board-after-session-start",
+  "mirrors": "hooks: a session opened before the board gets the full context once on its next prompt",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "list"
+      ]
+    },
+    {
+      "argv": [
+        "hook",
+        "SessionStart"
+      ],
+      "session": "sl",
+      "stdin": {}
+    },
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "request": "Late",
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Late task",
+              "acceptance": "works",
+              "writeScope": [
+                "src/a.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "hook",
+        "UserPromptSubmit"
+      ],
+      "session": "sl",
+      "stdin": {}
+    },
+    {
+      "argv": [
+        "hook",
+        "UserPromptSubmit"
+      ],
+      "session": "sl",
+      "stdin": {}
+    },
+    {
+      "sql": "SELECT board_id, seq, type, task_id, session_id, data_json FROM events ORDER BY rowid"
+    }
+  ]
+}

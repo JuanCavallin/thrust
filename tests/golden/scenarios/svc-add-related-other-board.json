@@ -1,0 +1,89 @@
+{
+  "name": "svc-add-related-other-board",
+  "mirrors": "service: addTask refuses a related task from another board",
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "request": "B",
+          "tasks": [
+            {
+              "key": "hooks",
+              "title": "Webhook delivery retries with exponential backoff",
+              "acceptance": "failed deliveries retry with exponential backoff",
+              "writeScope": [
+                "src/webhooks/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            },
+            {
+              "key": "rate",
+              "title": "Add rate limiting",
+              "acceptance": "requests are limited",
+              "writeScope": [
+                "src/auth/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "create",
+        "other.json"
+      ],
+      "files": {
+        "other.json": {
+          "request": "O",
+          "tasks": [
+            {
+              "key": "x",
+              "title": "Zebra",
+              "acceptance": "zebra",
+              "writeScope": [
+                "z/**"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "task",
+        "add",
+        "--key",
+        "solo",
+        "--title",
+        "Totally different quartz",
+        "--acceptance",
+        "quartz",
+        "--scope",
+        "q/**",
+        "--related",
+        "<t3>",
+        "--reason",
+        "why"
+      ],
+      "session": "s-new"
+    }
+  ]
+}

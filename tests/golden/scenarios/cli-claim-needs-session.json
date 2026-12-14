@@ -1,0 +1,12 @@
+{
+  "name": "cli-claim-needs-session",
+  "mirrors": "cli: claim without --session is a usage error",
+  "steps": [
+    {
+      "argv": [
+        "task",
+        "claim"
+      ]
+    }
+  ]
+}

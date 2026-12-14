@@ -1,0 +1,94 @@
+{
+  "name": "contract-verify-cwd-missing",
+  "mirrors": "contract: verify when the worktree recorded by task done is gone, then --cwd",
+  "repo": {
+    "worktrees": [
+      "wt1"
+    ]
+  },
+  "steps": [
+    {
+      "argv": [
+        "board",
+        "create",
+        "plan.json"
+      ],
+      "files": {
+        "plan.json": {
+          "verify": [
+            "git",
+            "show-ref",
+            "--verify",
+            "--quiet",
+            "refs/heads/main"
+          ],
+          "tasks": [
+            {
+              "key": "a",
+              "title": "Do a",
+              "acceptance": "works",
+              "writeScope": [
+                "src/a.ts"
+              ],
+              "dependsOnKeys": [],
+              "workflowId": "default"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "argv": [
+        "board",
+        "start"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "claim"
+      ],
+      "session": "s1",
+      "cwd": "wt1"
+    },
+    {
+      "argv": [
+        "task",
+        "done",
+        "<t1>"
+      ],
+      "session": "s1",
+      "cwd": "wt1"
+    },
+    {
+      "git": [
+        "worktree",
+        "remove",
+        "--force",
+        "<wt1>"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "verify",
+        "<t1>"
+      ]
+    },
+    {
+      "argv": [
+        "task",
+        "verify",
+        "<t1>",
+        "--cwd",
+        "."
+      ]
+    },
+    {
+      "argv": [
+        "board",
+        "show"
+      ]
+    }
+  ]
+}
