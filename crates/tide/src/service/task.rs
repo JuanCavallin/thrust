@@ -90,11 +90,6 @@ fn utf16_len(s: &str) -> usize {
     s.encode_utf16().count()
 }
 
-/// Running tasks `session` holds on open boards, anywhere.
-fn held(c: &Conn, session: &str) -> Result<Vec<Task>> {
-    held_by(c, session, None)
-}
-
 impl<'s> Service<'s> {
     // ---- claims
 
@@ -235,13 +230,13 @@ impl<'s> Service<'s> {
     /// Extends the lease of every task the session holds; returns how many. Hooks call this a
     /// lot, so a session holding nothing is answered from a read, without the write lock.
     pub fn renew(&self, session: &str) -> Result<usize> {
-        if self.read(|c| held(c, session))?.is_empty() {
+        if self.read(|c| held_by(c, session, None))?.is_empty() {
             return Ok(0);
         }
         self.tx(|tx| {
             let lease = self.lease_from(Self::now(tx)?)?;
             // Re-read under the lock: a claim may have been taken over since the check.
-            let tasks = held(tx, session)?;
+            let tasks = held_by(tx, session, None)?;
             for t in &tasks {
                 Self::patch(
                     tx,
@@ -270,7 +265,7 @@ impl<'s> Service<'s> {
     /// Releases every task the session holds on open boards; returns how many.
     pub fn release_session(&self, session: &str) -> Result<usize> {
         self.tx(|tx| {
-            let tasks = held(tx, session)?;
+            let tasks = held_by(tx, session, None)?;
             for t in &tasks {
                 Self::release_task(tx, t, session)?;
             }
@@ -706,8 +701,10 @@ fn evidence_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<Evidence> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicI64, Ordering};
 
+    use jiff::Timestamp;
     use tide_core::plan::{PlanFile, PlannedTask};
     use tide_git::RepoId;
     use tide_store::{OpenMode, Store};
@@ -715,22 +712,20 @@ mod tests {
     use super::*;
     use crate::service::BoardMode;
 
-    /// `TIDE_TEST_NOW` is process-wide; only tests holding this lock touch it.
-    static ENV: Mutex<()> = Mutex::new(());
-
-    fn set_now(v: &str) {
-        // SAFETY: the variable is only read by `Clock::now`, and every test that sets it holds
-        // `ENV`; no other code in this test binary reads or writes it.
-        unsafe { std::env::set_var("TIDE_TEST_NOW", v) };
-    }
-
     #[test]
     fn expired_lease_takeover_bumps_token() {
-        let _g = ENV.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(&dir.path().join("b.sqlite"), OpenMode::ReadWrite).unwrap();
-        crate::clock::install(&mut store);
-        set_now("2026-03-01T10:00:00.000Z");
+        let t0: Timestamp = "2026-03-01T10:00:00.000Z".parse().unwrap();
+        let ms = Arc::new(AtomicI64::new(t0.as_millisecond()));
+        let m = ms.clone();
+        store.set_clock(move || {
+            clock::iso(Timestamp::from_millisecond(m.load(Ordering::SeqCst)).unwrap())
+        });
+        let set = |iso: &str| {
+            let t: Timestamp = iso.parse().unwrap();
+            ms.store(t.as_millisecond(), Ordering::SeqCst);
+        };
         let svc = Service::new(&store, false);
         let repo = RepoId {
             key: "/r".into(),
@@ -766,12 +761,10 @@ mod tests {
         assert_eq!(first.updated_at, "2026-03-01T10:00:00.000Z");
 
         // Exactly at the lease end it is still held; a millisecond later it can be taken over.
-        set_now("2026-03-01T10:30:00.000Z");
+        set("2026-03-01T10:30:00.000Z");
         assert!(svc.claim(&id, "s2", None, None).unwrap().is_none());
-        set_now("2026-03-01T10:30:00.001Z");
+        set("2026-03-01T10:30:00.001Z");
         let taken = svc.claim(&id, "s2", None, None).unwrap().unwrap();
-        // SAFETY: as in `set_now`.
-        unsafe { std::env::remove_var("TIDE_TEST_NOW") };
         assert_eq!(taken.id, first.id);
         assert_eq!(taken.status, TaskStatus::Running);
         assert_eq!(taken.claimed_by.as_deref(), Some("s2"));

@@ -47,4 +47,29 @@ mod tests {
         assert_eq!(parse_iso(&iso(t)), Some(t));
         assert_eq!(parse_iso("not a time"), None);
     }
+
+    /// Child half of `test_now_env_freezes_the_clock`: runs only in the re-executed test binary,
+    /// whose environment was set at spawn, so no thread ever mutates the process environment.
+    #[test]
+    #[ignore = "run by test_now_env_freezes_the_clock in a child process"]
+    fn print_now_child() {
+        println!("NOW={}", iso(Clock::now()));
+    }
+
+    #[test]
+    fn test_now_env_freezes_the_clock() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "clock::tests::print_now_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("TIDE_TEST_NOW", "2026-03-01T10:00:00.5Z")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{stdout}");
+        assert!(stdout.contains("NOW=2026-03-01T10:00:00.500Z"), "{stdout}");
+    }
 }

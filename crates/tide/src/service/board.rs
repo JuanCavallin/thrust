@@ -6,8 +6,8 @@ use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 use serde_json::json;
 use tide_core::edit::{EditOp, PlanDiff, TaskChange, apply_edits, plan_diff};
-use tide_core::plan::{PlanFile, PlannedTask, check_plan, check_scope};
-use tide_core::scope::{Scope, overlaps};
+use tide_core::plan::{PlanFile, PlannedTask, WaveNode, check_plan, check_scope, plan_waves};
+use tide_core::scope::Scope;
 use tide_core::state::{BoardStatus, TaskStatus, board_can_transition};
 use tide_git::RepoId;
 use tide_store::{Conn, EventType, Tx, rusqlite};
@@ -400,34 +400,35 @@ impl<'s> Service<'s> {
     /// a fresh draft never hides live work.
     pub fn open_boards(&self, repo: &str) -> Result<Vec<BoardView>> {
         self.read(|c| {
-            let mut boards = list_boards(c, Some(repo), true)?;
-            boards.reverse();
-            boards.sort_by_key(|b| match b.status {
-                BoardStatus::Running => 0,
-                BoardStatus::Paused => 1,
-                BoardStatus::Draft => 2,
-                _ => 3,
-            });
-            boards.iter().map(|b| self.view(c, &b.id)).collect()
+            ranked_open_boards(c, repo)?
+                .iter()
+                .map(|b| self.view(c, &b.id))
+                .collect()
         })
     }
 
+    /// The first of [`Service::open_boards`]; only that board's view is built.
     pub fn board_for_repo(&self, repo: &str) -> Result<Option<BoardView>> {
-        Ok(self.open_boards(repo)?.into_iter().next())
+        self.read(|c| match ranked_open_boards(c, repo)?.first() {
+            Some(b) => Ok(Some(self.view(c, &b.id)?)),
+            None => Ok(None),
+        })
     }
 
     /// `explicit` if given (it must exist); else the first open board; else the newest board;
-    /// else NOT_FOUND.
+    /// else NOT_FOUND. Reads board rows only: hooks call this often.
     pub fn resolve_board(&self, repo: &str, explicit: Option<&str>) -> Result<Board> {
-        if let Some(id) = explicit {
-            return self.read(|c| must_board(c, id));
-        }
-        if let Some(v) = self.board_for_repo(repo)? {
-            return Ok(v.board);
-        }
-        self.list(Some(repo))?
-            .pop()
-            .ok_or_else(|| BoardError::new(Code::NotFound, "no board for this repository"))
+        self.read(|c| {
+            if let Some(id) = explicit {
+                return must_board(c, id);
+            }
+            if let Some(b) = ranked_open_boards(c, repo)?.into_iter().next() {
+                return Ok(b);
+            }
+            list_boards(c, Some(repo), false)?
+                .pop()
+                .ok_or_else(|| BoardError::new(Code::NotFound, "no board for this repository"))
+        })
     }
 
     pub(crate) fn view(&self, c: &Conn, id: &str) -> Result<BoardView> {
@@ -446,41 +447,39 @@ impl<'s> Service<'s> {
         })
     }
 
-    /// TS `planWaves` over the stored tasks: greedy in task order, a task joins a wave once its
-    /// known dependencies are placed and it overlaps nobody in the wave.
+    /// TS `planWaves` over the stored tasks, by plan key.
     fn waves(&self, tasks: &[Task]) -> Vec<Vec<String>> {
         let scopes: Vec<Option<Scope>> = tasks
             .iter()
             .map(|t| Scope::parse(&t.write_scope, self.fold_case).ok())
             .collect();
-        let overlap = |i: usize, j: usize| match (&scopes[i], &scopes[j]) {
-            (Some(a), Some(b)) => overlaps(a, b),
-            _ => true,
-        };
-        let known = |id: &str| tasks.iter().any(|t| t.id == id);
-        let mut placed: Vec<&str> = Vec::new();
-        let mut remaining: Vec<usize> = (0..tasks.len()).collect();
-        let mut waves = Vec::new();
-        while !remaining.is_empty() {
-            let mut wave: Vec<usize> = Vec::new();
-            for &i in &remaining {
-                let ready = tasks[i]
-                    .depends_on
+        // Dependencies are task ids; the waves speak in keys. An unknown id stays as it is and
+        // is ignored by `plan_waves`.
+        let deps: Vec<Vec<String>> = tasks
+            .iter()
+            .map(|t| {
+                t.depends_on
                     .iter()
-                    .all(|d| placed.contains(&d.as_str()) || !known(d));
-                if ready && !wave.iter().any(|&w| overlap(w, i)) {
-                    wave.push(i);
-                }
-            }
-            // Only a cycle leaves nothing placeable; stop rather than loop.
-            if wave.is_empty() {
-                break;
-            }
-            remaining.retain(|i| !wave.contains(i));
-            placed.extend(wave.iter().map(|&i| tasks[i].id.as_str()));
-            waves.push(wave.iter().map(|&i| tasks[i].key.clone()).collect());
-        }
-        waves
+                    .map(|d| {
+                        tasks
+                            .iter()
+                            .find(|x| x.id == *d)
+                            .map_or_else(|| d.clone(), |x| x.key.clone())
+                    })
+                    .collect()
+            })
+            .collect();
+        let nodes: Vec<WaveNode<'_>> = tasks
+            .iter()
+            .zip(&deps)
+            .zip(&scopes)
+            .map(|((t, d), s)| WaveNode {
+                id: &t.key,
+                deps: d,
+                scope: s.as_ref(),
+            })
+            .collect();
+        plan_waves(&nodes)
     }
 
     // ---- internals
@@ -560,6 +559,20 @@ impl<'s> Service<'s> {
             )
         })
     }
+}
+
+/// Open boards of a repo ranked running, paused, draft; newest first within each.
+fn ranked_open_boards(c: &Conn, repo: &str) -> Result<Vec<Board>> {
+    let mut boards = list_boards(c, Some(repo), true)?;
+    // Oldest first from the store; the stable sort keeps newest first per status.
+    boards.reverse();
+    boards.sort_by_key(|b| match b.status {
+        BoardStatus::Running => 0,
+        BoardStatus::Paused => 1,
+        BoardStatus::Draft => 2,
+        _ => 3,
+    });
+    Ok(boards)
 }
 
 pub(crate) fn new_task_id() -> String {

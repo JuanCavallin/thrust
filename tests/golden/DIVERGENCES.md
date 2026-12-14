@@ -15,6 +15,14 @@ Each row names the scenario that shows the difference. Spec section 9 is the aut
 | 5 | Single instance per long-running operation | New in `tide`. | none |
 | 6 | Claim tokens | New in `tide`; adds `tasks.claim_token` (v4) but no CLI text. | none |
 
+## Other intentional differences (service layer, Tasks 8-10)
+
+| Difference | TS behaviour recorded | Scenario |
+|---|---|---|
+| `task verify` runs the board's verify argv with billing variables stripped (`EnvPolicy::StripBilling`), so an inherited `ANTHROPIC_API_KEY` never reaches a `claude` in a verify command (plan-limit first, spec §10.4). | `runCommand` inherited the whole environment. No recorded output depends on it. | none |
+| An empty creator session is stored as NULL (`created_by_session`). | `BoardService.createBoard` stored `""` when handed one; the TS CLI never did (its falsy `--session` was dropped), so CLI output is the same. | none |
+| `task verify` refuses a result when the task was resubmitted or re-claimed while the command ran (claim token, review worktree or review HEAD changed): `CONFLICT: task changed during verify: it was resubmitted; verify again`. | TS compared the status only, so a review -> running -> review cycle during the run let the stale result land. | none |
+
 ## Implementation-defined text (compare loosely or rewrite)
 
 These outputs come from Node or from the bundle's packaging rather than from board logic. The

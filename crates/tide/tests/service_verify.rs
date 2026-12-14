@@ -261,3 +261,60 @@ fn verify_runs_the_real_command() {
     assert_ne!(out.exit, 0);
     assert_eq!(out.task.status, TaskStatus::Running);
 }
+
+#[test]
+fn verify_review_cycle_during_run_conflict() {
+    let (f, id) = started(vec![planned("a", &[])], Some(&["x"]));
+    let svc = f.svc();
+    let t = task_by_key(&svc, &id, "a");
+    let here = f.dir.path().to_string_lossy().into_owned();
+    let at = |head: &str| WorktreeInfo {
+        worktree: here.clone(),
+        branch: Some("feat".into()),
+        head: Some(head.into()),
+    };
+    review(&svc, &id, &t.id, Some(&at("abc")));
+    let other = f.open_again();
+
+    // The claimant resubmits a new HEAD while the old one is being verified.
+    let e = expect_err(
+        svc.verify_with(&t.id, None, None, |_, _| {
+            force_status(&other, &t.id, "running");
+            Service::new(&other, false)
+                .mark_review(&t.id, "s1", Some(&at("def")))
+                .unwrap();
+            ran(0, "ok")
+        }),
+        Code::Conflict,
+    );
+    assert_eq!(
+        e.message,
+        "task changed during verify: it was resubmitted; verify again"
+    );
+    assert!(svc.list_evidence(&t.id).unwrap().is_empty());
+    assert_eq!(task_by_key(&svc, &id, "a").status, TaskStatus::Review);
+
+    // Re-claimed by another session (new claim token) and resubmitted at the same place.
+    let e = expect_err(
+        svc.verify_with(&t.id, None, None, |_, _| {
+            force_status(&other, &t.id, "ready");
+            let o = Service::new(&other, false);
+            o.claim(&id, "s2", Some(&t.id), None).unwrap().unwrap();
+            o.mark_review(&t.id, "s2", Some(&at("def"))).unwrap();
+            ran(0, "ok")
+        }),
+        Code::Conflict,
+    );
+    assert!(
+        e.message.starts_with("task changed during verify"),
+        "{}",
+        e.message
+    );
+
+    // An undisturbed run lands.
+    assert!(
+        svc.verify_with(&t.id, None, None, |_, _| ran(0, ""))
+            .unwrap()
+            .ok
+    );
+}

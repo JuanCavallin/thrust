@@ -55,7 +55,9 @@ impl Service<'_> {
             let mut r = run_bounded(RunSpec {
                 argv: argv.iter().map(OsString::from).collect(),
                 cwd: cwd.to_path_buf(),
-                env: EnvPolicy::Inherit,
+                // Plan-limit first: a verify argv may run `claude`, which an inherited
+                // ANTHROPIC_API_KEY would bill to an API account. TS inherited everything.
+                env: EnvPolicy::StripBilling,
                 stdin: None,
                 timeout,
                 output_cap: VERIFY_OUTPUT_CAP,
@@ -76,7 +78,16 @@ impl Service<'_> {
         toplevel: Option<&Path>,
         run: impl FnOnce(&[String], &Path) -> RunResult,
     ) -> Result<VerifyOutcome> {
-        let recorded = self.get_task(task_id)?.and_then(|t| t.review_worktree);
+        // One snapshot: the row checked before the run is the row compared after it.
+        let (before, argv) = self.read(|c| {
+            let t = super::get_task(c, task_id)?;
+            let argv = match &t {
+                Some(t) => must_board(c, &t.board_id)?.verify_argv(),
+                None => None,
+            };
+            Ok((t, argv))
+        })?;
+        let recorded = before.as_ref().and_then(|t| t.review_worktree.clone());
         let cwd = match (cwd_override, recorded) {
             (Some(dir), _) => dir.to_path_buf(),
             (None, Some(wt)) => {
@@ -95,19 +106,16 @@ impl Service<'_> {
                 .map(Path::to_path_buf)
                 .ok_or_else(|| BoardError::new(Code::Invalid, "not inside a git repository"))?,
         };
-
-        let argv = self.read(|c| {
-            let t = must_task(c, task_id)?;
-            if t.status != TaskStatus::Review {
-                return err(
-                    Code::Conflict,
-                    format!("task is {}, verify needs review", t.status),
-                );
-            }
-            must_board(c, &t.board_id)?
-                .verify_argv()
-                .ok_or_else(|| BoardError::new(Code::Invalid, "board has no verify command"))
-        })?;
+        let before =
+            before.ok_or_else(|| BoardError::new(Code::NotFound, format!("no task {task_id}")))?;
+        if before.status != TaskStatus::Review {
+            return err(
+                Code::Conflict,
+                format!("task is {}, verify needs review", before.status),
+            );
+        }
+        let argv =
+            argv.ok_or_else(|| BoardError::new(Code::Invalid, "board has no verify command"))?;
 
         // Outside any transaction: the command can take minutes.
         let result = run(&argv, &cwd);
@@ -120,6 +128,17 @@ impl Service<'_> {
                 return err(
                     Code::Conflict,
                     format!("task changed to {} during verify", t.status),
+                );
+            }
+            // Back in review, but not the review that was verified: re-claimed (new token) or
+            // resubmitted from another worktree or HEAD. The result is about other code.
+            if t.claim_token != before.claim_token
+                || t.review_worktree != before.review_worktree
+                || t.review_head != before.review_head
+            {
+                return err(
+                    Code::Conflict,
+                    "task changed during verify: it was resubmitted; verify again",
                 );
             }
             Self::write_evidence(

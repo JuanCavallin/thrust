@@ -582,9 +582,25 @@ fn ancestors<'a>(i: usize, nodes: &[Node<'a>]) -> Vec<&'a str> {
     seen
 }
 
-/// Greedy in input order: a node joins the current wave when its known dependencies are placed
-/// and it overlaps nobody already in the wave. Call only without a cycle.
-fn plan_waves(nodes: &[Node<'_>]) -> Vec<Vec<String>> {
+/// One task for [`plan_waves`]. `scope: None` is a scope that did not parse: it counts as
+/// overlapping everything (overlap may give false positives, never false negatives).
+#[derive(Debug, Clone, Copy)]
+pub struct WaveNode<'a> {
+    /// The name the waves list (a plan key).
+    pub id: &'a str,
+    /// Ids this node waits for; ids that are not nodes are ignored.
+    pub deps: &'a [String],
+    pub scope: Option<&'a Scope>,
+}
+
+/// Greedy in input order (TS `planWaves`): a node joins the current wave when its known
+/// dependencies are placed and it overlaps nobody already in the wave. On a cycle the nodes
+/// left unplaced are dropped rather than looping.
+pub fn plan_waves(nodes: &[WaveNode<'_>]) -> Vec<Vec<String>> {
+    let overlap = |a: &WaveNode<'_>, b: &WaveNode<'_>| match (a.scope, b.scope) {
+        (Some(x), Some(y)) => overlaps(x, y),
+        _ => true,
+    };
     let mut placed: Vec<&str> = Vec::new();
     let mut remaining: Vec<usize> = (0..nodes.len()).collect();
     let mut waves = Vec::new();
@@ -595,8 +611,8 @@ fn plan_waves(nodes: &[Node<'_>]) -> Vec<Vec<String>> {
             let ready = n
                 .deps
                 .iter()
-                .all(|d| placed.contains(&d.as_str()) || !nodes.iter().any(|m| m.key == d));
-            if ready && !wave.iter().any(|&w| overlaps(&nodes[w].scope, &n.scope)) {
+                .all(|d| placed.contains(&d.as_str()) || !nodes.iter().any(|m| m.id == d));
+            if ready && !wave.iter().any(|&w| overlap(&nodes[w], n)) {
                 wave.push(i);
             }
         }
@@ -605,8 +621,8 @@ fn plan_waves(nodes: &[Node<'_>]) -> Vec<Vec<String>> {
             break;
         }
         remaining.retain(|i| !wave.contains(i));
-        placed.extend(wave.iter().map(|&i| nodes[i].key));
-        waves.push(wave.iter().map(|&i| nodes[i].key.to_owned()).collect());
+        placed.extend(wave.iter().map(|&i| nodes[i].id));
+        waves.push(wave.iter().map(|&i| nodes[i].id.to_owned()).collect());
     }
     waves
 }
@@ -683,7 +699,15 @@ pub fn check_plan(tasks: &[PlannedTask], fold_case: bool) -> PlanReport {
         waves: if cycle.is_some() {
             None
         } else {
-            Some(plan_waves(&nodes))
+            let wave_nodes: Vec<WaveNode<'_>> = nodes
+                .iter()
+                .map(|n| WaveNode {
+                    id: n.key,
+                    deps: n.deps,
+                    scope: Some(&n.scope),
+                })
+                .collect();
+            Some(plan_waves(&wave_nodes))
         },
     }
 }
@@ -1032,5 +1056,47 @@ mod tests {
         let file = parse_plan_file(&serde_json::to_string(&json!({"tasks": [t.clone()]})).unwrap())
             .unwrap();
         assert_eq!(serde_json::to_value(&file.tasks[0]).unwrap(), t);
+    }
+}
+
+#[cfg(test)]
+mod wave_tests {
+    use super::*;
+
+    #[test]
+    fn plan_waves_unparsed_scope_overlaps_everything() {
+        let a = Scope::parse(&["src/a/**"], false).unwrap();
+        let b = Scope::parse(&["src/b/**"], false).unwrap();
+        let none: [String; 0] = [];
+        let deps_a = ["a".to_string(), "t_gone".to_string()];
+        let nodes = [
+            WaveNode {
+                id: "a",
+                deps: &none,
+                scope: Some(&a),
+            },
+            WaveNode {
+                id: "b",
+                deps: &none,
+                scope: Some(&b),
+            },
+            WaveNode {
+                id: "c",
+                deps: &deps_a,
+                scope: Some(&b),
+            },
+            WaveNode {
+                id: "x",
+                deps: &none,
+                scope: None,
+            },
+        ];
+        assert_eq!(
+            plan_waves(&nodes),
+            vec![vec!["a", "b"], vec!["c"], vec!["x"]]
+                .into_iter()
+                .map(|w| w.into_iter().map(String::from).collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        );
     }
 }
