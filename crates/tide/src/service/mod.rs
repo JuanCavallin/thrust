@@ -6,6 +6,7 @@
 //! [`crate::clock`].
 
 mod board;
+pub mod merge;
 mod messages;
 mod roles;
 mod task;
@@ -27,6 +28,7 @@ use tide_store::{Conn, EventType, Store, StoreError, Tx, rusqlite};
 use crate::clock;
 
 pub use board::{BoardMode, BoardView, Counts, Replan};
+pub use merge::{ItemState, MergeItem, StartedWorktree};
 pub use messages::{Message, Session};
 pub use roles::{
     BoardAction, ModeBoard, ModeState, Role, RouteMode, SessionRole, allowed_modes, authorize,

@@ -57,6 +57,7 @@ actions! {
     TaskUpdate => "task.update",
     TaskRm => "task.rm",
     TaskClaim => "task.claim",
+    TaskStart => "task.start",
     TaskRelease => "task.release",
     TaskNote => "task.note",
     TaskDone => "task.done",
@@ -148,7 +149,8 @@ pub fn authorize(r: &SessionRole, action: BoardAction, task_id: Option<&str>) ->
             format!("workers may only act on their own task {own}"),
         ))
     };
-    if action == BoardAction::TaskClaim {
+    // `task start` is a claim plus a worktree.
+    if matches!(action, BoardAction::TaskClaim | BoardAction::TaskStart) {
         return if r.own_tasks.is_empty() {
             Ok(())
         } else {

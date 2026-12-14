@@ -46,6 +46,7 @@ pub const USAGE: &str = "usage: tide <command> [--json] [--session <id>] [--boar
   task update <id> [--title <t>] [--acceptance <a>] [--scope <a,b>] | rm <id>
   task related [--text <t>] [--paths a,b] [--symbols a,b]
   task claim [<taskId>] [--agent <label>] | release <id> | note <id> <text> | done <id>
+  task start <id> [--agent <label>]  (worktree mode: claims it and prints its worktree)
   task verify <id> [--cwd <dir>] [--timeout <ms>] | retry <id> | cancel <id> | block <id> <reason>
   msg send [--to <sessionId>] <text> | inbox
   db check [--json]                 (exit 1 on errors)
@@ -535,6 +536,7 @@ impl Cx {
                 e.ok(&t, || task_line(&t))
             }
             A::TaskDone => self.task_done(&e),
+            A::TaskStart => self.task_start(&e),
             A::TaskNote | A::TaskAmend => {
                 let sid = self.session()?;
                 let id = self.a.need(2, "task id")?.to_owned();
@@ -642,13 +644,25 @@ impl Cx {
             Some(m) => BoardMode::parse(m)
                 .ok_or_else(|| usage("--mode must be one of shared, worktree"))?,
         };
+        // Worktree mode merges into the branch checked out here unless --target names one.
+        let target = match (mode, self.a.value("target")) {
+            (BoardMode::Worktree, None) => Some(
+                crate::service::merge::current_branch(&self.cwd).ok_or_else(|| {
+                    board_err(
+                        Code::Invalid,
+                        "HEAD is detached here; pass --target <branch> for the merge target",
+                    )
+                })?,
+            ),
+            (_, t) => t.map(str::to_owned),
+        };
         let v = self.svc()?.create_board(
             &repo,
             &plan,
             self.a.value("title"),
             &file_name(&file),
             mode,
-            self.a.value("target"),
+            target.as_deref(),
             self.a.nonempty("session"),
         )?;
         e.ok(&v, || summary(&v))
@@ -974,6 +988,24 @@ impl Cx {
         });
         let t = svc.mark_review(&id, &sid, wt.as_ref())?;
         e.ok(&t, || task_line(&t))
+    }
+
+    fn task_start(&self, e: &Emit) -> Out {
+        let sid = self.session()?;
+        let id = self.a.need(2, "task id")?.to_owned();
+        let svc = self.svc()?;
+        let (t, wt) = svc.start_task(&id, &sid, self.a.nonempty("agent"), &self.cwd)?;
+        e.ok(
+            &json!({ "task": t, "worktree": wt.path, "branch": wt.branch, "created": wt.created }),
+            || {
+                format!(
+                    "started {}\nworktree: {}\nbranch: {}\ncd into the worktree and work there; task done from inside it",
+                    task_line(&t),
+                    wt.path.display(),
+                    wt.branch
+                )
+            },
+        )
     }
 
     fn task_verify(&self, e: &Emit) -> Out {

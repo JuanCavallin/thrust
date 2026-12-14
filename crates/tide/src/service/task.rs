@@ -1,6 +1,8 @@
 //! Tasks: claims and leases, release, review, notes, evidence, retry/cancel/block, the
 //! related-work guard on `task add`, and amend.
 
+use std::path::Path;
+
 use serde::Serialize;
 use serde_json::{Value, json};
 use tide_core::edit::EditOp;
@@ -9,10 +11,12 @@ use tide_core::related::{
     RelatedCommit, RelatedHit, RelatedQuery, RelatedTask, Strength, find_related,
 };
 use tide_core::state::{BoardStatus, TaskStatus};
+use tide_git::Git;
 use tide_store::{Conn, EventType, Tx, rusqlite};
 
+use super::merge::{self, StartedWorktree};
 use super::{
-    Board, BoardError, Code, Result, Service, StatusOpts, Task, TaskPatch, err, held_by,
+    Board, BoardError, BoardMode, Code, Result, Service, StatusOpts, Task, TaskPatch, err, held_by,
     list_boards, list_tasks, must_board, must_task,
 };
 use crate::clock;
@@ -304,8 +308,81 @@ impl<'s> Service<'s> {
         Ok(ready)
     }
 
+    /// Claims a task on a worktree-mode board and gives it a worktree: `.tide/worktrees/<key>`
+    /// on branch `tide/<boardShort>/<key>` from the target's tip. A task that already has a
+    /// recorded worktree (a fix task, staged on the failed task's branch) gets that one back.
+    /// `cwd` is any checkout of the board's repo. A failure after the claim releases it.
+    pub fn start_task(
+        &self,
+        task_id: &str,
+        session: &str,
+        agent: Option<&str>,
+        cwd: &Path,
+    ) -> Result<(Task, StartedWorktree)> {
+        let (task, board) = self.read(|c| {
+            let t = must_task(c, task_id)?;
+            let b = must_board(c, &t.board_id)?;
+            Ok((t, b))
+        })?;
+        if board.mode != BoardMode::Worktree {
+            return err(
+                Code::Conflict,
+                "task start needs a worktree-mode board (board create --mode worktree); use task claim",
+            );
+        }
+        let target = board
+            .target_ref
+            .clone()
+            .ok_or_else(|| BoardError::new(Code::Invalid, "the board has no target branch"))?;
+        let git = Git::new(cwd);
+        let base = merge::branch_sha(&git, &target)?.ok_or_else(|| {
+            BoardError::new(
+                Code::Conflict,
+                format!("the target branch {target} does not exist"),
+            )
+        })?;
+        // A second `task start` by the holder only prints the worktree again.
+        let held =
+            task.status == TaskStatus::Running && task.claimed_by.as_deref() == Some(session);
+        let claimed = if held {
+            task.clone()
+        } else {
+            self.claim(&board.id, session, Some(&task.id), agent)?
+                .ok_or_else(|| BoardError::new(Code::Conflict, "task could not be claimed"))?
+        };
+        let recorded = task
+            .review_worktree
+            .as_deref()
+            .zip(task.review_branch.as_deref())
+            .filter(|(wt, _)| Path::new(wt).is_dir());
+        let made = match recorded {
+            Some((wt, branch)) => Ok(StartedWorktree {
+                path: wt.into(),
+                branch: branch.to_owned(),
+                created: false,
+            }),
+            None => merge::make_task_worktree(
+                &git,
+                &task.key,
+                &merge::task_branch(&board.id, &task.key),
+                &base,
+            ),
+        };
+        match made {
+            Ok(w) => Ok((claimed, w)),
+            Err(e) => {
+                // No worktree, no claim: leave the task ready for another try.
+                if !held {
+                    let _ = self.release(&task.id, session);
+                }
+                Err(e)
+            }
+        }
+    }
+
     /// running -> review. `wt` is where the work lives, so verify runs on the work itself;
     /// without one the columns are cleared rather than left pointing at an earlier review.
+    /// On a worktree-mode board the review also enqueues a merge item, in the same transaction.
     pub fn mark_review(
         &self,
         task_id: &str,
@@ -316,6 +393,13 @@ impl<'s> Service<'s> {
             let t = must_task(tx, task_id)?;
             if t.status != TaskStatus::Running || t.claimed_by.as_deref() != Some(session) {
                 return err(Code::Conflict, "task is not held by this session");
+            }
+            let board = must_board(tx, &t.board_id)?;
+            if board.mode == BoardMode::Worktree {
+                let target = board.target_ref.as_deref().ok_or_else(|| {
+                    BoardError::new(Code::Invalid, "the board has no target branch")
+                })?;
+                merge::queue::enqueue(tx, &t, wt, target)?;
             }
             Self::set_status(
                 tx,

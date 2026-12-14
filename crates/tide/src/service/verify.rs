@@ -82,7 +82,17 @@ impl Service<'_> {
         let (before, argv) = self.read(|c| {
             let t = super::get_task(c, task_id)?;
             let argv = match &t {
-                Some(t) => must_board(c, &t.board_id)?.verify_argv(),
+                Some(t) => {
+                    let b = must_board(c, &t.board_id)?;
+                    // Done there means landed: the merge gate runs verify on the rebased branch.
+                    if b.mode == super::BoardMode::Worktree {
+                        return err(
+                            Code::Conflict,
+                            "a worktree-mode task is verified by the merge gate (tide merge run)",
+                        );
+                    }
+                    b.verify_argv()
+                }
                 None => None,
             };
             Ok((t, argv))

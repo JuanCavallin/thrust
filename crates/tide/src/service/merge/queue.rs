@@ -1,0 +1,263 @@
+//! The `merge_items` rows: enqueue (from `task done` on a worktree-mode board), FIFO order and
+//! state changes. One item per review of a task; its claim token pins it to that review.
+
+use rusqlite::OptionalExtension;
+use serde::Serialize;
+use tide_store::{Conn, Tx, rusqlite};
+
+use crate::service::{BoardError, Code, Result, Service, Task, WorktreeInfo, err};
+
+/// `merge_items.state` (spec §3 v4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemState {
+    Queued,
+    Running,
+    AwaitingApproval,
+    Landed,
+    Conflict,
+    Red,
+    Held,
+    Stale,
+}
+
+impl ItemState {
+    pub const ALL: [ItemState; 8] = [
+        ItemState::Queued,
+        ItemState::Running,
+        ItemState::AwaitingApproval,
+        ItemState::Landed,
+        ItemState::Conflict,
+        ItemState::Red,
+        ItemState::Held,
+        ItemState::Stale,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ItemState::Queued => "queued",
+            ItemState::Running => "running",
+            ItemState::AwaitingApproval => "awaiting_approval",
+            ItemState::Landed => "landed",
+            ItemState::Conflict => "conflict",
+            ItemState::Red => "red",
+            ItemState::Held => "held",
+            ItemState::Stale => "stale",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<ItemState> {
+        ItemState::ALL.into_iter().find(|x| x.as_str() == s)
+    }
+
+    /// Nothing more happens to the item on its own.
+    pub fn is_final(self) -> bool {
+        matches!(
+            self,
+            ItemState::Landed | ItemState::Conflict | ItemState::Red | ItemState::Stale
+        )
+    }
+}
+
+impl std::fmt::Display for ItemState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A `merge_items` row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeItem {
+    pub id: String,
+    pub board_id: String,
+    pub task_id: String,
+    pub claim_token: i64,
+    pub branch: String,
+    pub head_sha: String,
+    pub gate_sha: Option<String>,
+    pub state: ItemState,
+    pub attempt: i64,
+    /// The first task of a fix chain (the task whose merge failed first), for a fix task's item.
+    pub fix_of: Option<String>,
+    pub reason: Option<String>,
+    pub runner_pid: Option<i64>,
+    pub started_at: Option<String>,
+    pub updated_at: String,
+}
+
+const COLS: &str = "id, board_id, task_id, claim_token, branch, head_sha, gate_sha, state, \
+     attempt, fix_of, reason, runner_pid, started_at, updated_at";
+
+fn item_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<MergeItem> {
+    let state: String = r.get(7)?;
+    Ok(MergeItem {
+        id: r.get(0)?,
+        board_id: r.get(1)?,
+        task_id: r.get(2)?,
+        claim_token: r.get(3)?,
+        branch: r.get(4)?,
+        head_sha: r.get(5)?,
+        gate_sha: r.get(6)?,
+        state: ItemState::parse(&state).ok_or_else(|| {
+            rusqlite::Error::FromSqlConversionFailure(
+                7,
+                rusqlite::types::Type::Text,
+                format!("bad merge item state: {state}").into(),
+            )
+        })?,
+        attempt: r.get(8)?,
+        fix_of: r.get(9)?,
+        reason: r.get(10)?,
+        runner_pid: r.get(11)?,
+        started_at: r.get(12)?,
+        updated_at: r.get(13)?,
+    })
+}
+
+/// The reason a failed merge leaves on its item and task: `merge_conflict → <fix key>`.
+pub(crate) fn fix_reason(kind: &str, fix_key: &str) -> String {
+    format!("{kind} → {fix_key}")
+}
+
+/// Inserts the item for a task that just went to review on a worktree-mode board. Runs inside
+/// `mark_review`'s transaction, so the review and its item exist together or not at all.
+pub(crate) fn enqueue(
+    tx: &Tx,
+    t: &Task,
+    wt: Option<&WorktreeInfo>,
+    target: &str,
+) -> Result<MergeItem> {
+    let Some(wt) = wt else {
+        return err(
+            Code::Conflict,
+            "a worktree-mode task is done inside its worktree (tide task start prints it)",
+        );
+    };
+    let (Some(branch), Some(head)) = (wt.branch.as_deref(), wt.head.as_deref()) else {
+        return err(
+            Code::Conflict,
+            "task done needs a branch checked out in the worktree (HEAD is detached)",
+        );
+    };
+    if branch == "HEAD" {
+        return err(
+            Code::Conflict,
+            "task done needs a branch checked out in the worktree (HEAD is detached)",
+        );
+    }
+    let short_target = target.strip_prefix("refs/heads/").unwrap_or(target);
+    if branch == short_target {
+        return err(
+            Code::Conflict,
+            format!(
+                "task done ran on the target branch {short_target}; run it in the task's worktree"
+            ),
+        );
+    }
+    let token = t
+        .claim_token
+        .ok_or_else(|| BoardError::new(Code::Conflict, "task has no claim token"))?;
+    // A fix task's item links to the start of its chain: the failed item whose reason names it.
+    let parent: Option<(String, Option<String>)> = tx
+        .query_row(
+            "SELECT task_id, fix_of FROM merge_items
+             WHERE board_id = ?1 AND state IN ('conflict', 'red') AND (reason = ?2 OR reason = ?3)
+             ORDER BY rowid DESC LIMIT 1",
+            rusqlite::params![
+                t.board_id,
+                fix_reason("merge_conflict", &t.key),
+                fix_reason("gate_red", &t.key)
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let fix_of = parent.map(|(task, root)| root.unwrap_or(task));
+    let id = format!("m_{}", uuid::Uuid::new_v4());
+    tx.execute(
+        "INSERT INTO merge_items (id, board_id, task_id, claim_token, branch, head_sha, state,
+           attempt, fix_of, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', 1, ?7, ?8)",
+        rusqlite::params![id, t.board_id, t.id, token, branch, head, fix_of, tx.now()],
+    )?;
+    must(tx, &id)
+}
+
+pub(crate) fn get(c: &Conn, id: &str) -> Result<Option<MergeItem>> {
+    Ok(c.query_row(
+        &format!("SELECT {COLS} FROM merge_items WHERE id = ?1"),
+        [id],
+        item_from,
+    )
+    .optional()?)
+}
+
+pub(crate) fn must(c: &Conn, id: &str) -> Result<MergeItem> {
+    get(c, id)?.ok_or_else(|| BoardError::new(Code::NotFound, format!("no merge item {id}")))
+}
+
+/// Items of one board (or all), in enqueue order.
+pub(crate) fn list_in(
+    c: &Conn,
+    board: Option<&str>,
+    state: Option<ItemState>,
+) -> Result<Vec<MergeItem>> {
+    let mut st = c.prepare_cached(&format!(
+        "SELECT {COLS} FROM merge_items WHERE (?1 IS NULL OR board_id = ?1)
+           AND (?2 IS NULL OR state = ?2) ORDER BY rowid"
+    ))?;
+    let rows = st.query_map(
+        rusqlite::params![board, state.map(ItemState::as_str)],
+        item_from,
+    )?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Every item of one board (or all boards), oldest first.
+pub fn list(svc: &Service<'_>, board: Option<&str>) -> Result<Vec<MergeItem>> {
+    svc.read(|c| list_in(c, board, None))
+}
+
+/// The oldest queued item (of one board, when given) whose board is not in `skip`.
+pub fn next(svc: &Service<'_>, board: Option<&str>) -> Result<Option<MergeItem>> {
+    next_skipping(svc, board, &[])
+}
+
+pub(crate) fn next_skipping(
+    svc: &Service<'_>,
+    board: Option<&str>,
+    skip: &[String],
+) -> Result<Option<MergeItem>> {
+    Ok(svc
+        .read(|c| list_in(c, board, Some(ItemState::Queued)))?
+        .into_iter()
+        .find(|i| !skip.contains(&i.board_id)))
+}
+
+/// Sets an item's state and reason (`None` clears it).
+pub fn set_state(
+    svc: &Service<'_>,
+    id: &str,
+    state: ItemState,
+    reason: Option<&str>,
+) -> Result<MergeItem> {
+    svc.tx(|tx| set_state_in(tx, id, state, reason))
+}
+
+pub(crate) fn set_state_in(
+    tx: &Tx,
+    id: &str,
+    state: ItemState,
+    reason: Option<&str>,
+) -> Result<MergeItem> {
+    let n = tx.execute(
+        "UPDATE merge_items SET state = ?1, reason = ?2, updated_at = ?3,
+           runner_pid = CASE WHEN ?1 = 'running' THEN runner_pid END
+         WHERE id = ?4",
+        rusqlite::params![state.as_str(), reason, tx.now(), id],
+    )?;
+    if n == 0 {
+        return err(Code::NotFound, format!("no merge item {id}"));
+    }
+    must(tx, id)
+}

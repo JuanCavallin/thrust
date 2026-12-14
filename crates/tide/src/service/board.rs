@@ -500,7 +500,7 @@ impl<'s> Service<'s> {
         Ok(())
     }
 
-    fn insert_planned(
+    pub(crate) fn insert_planned(
         &self,
         tx: &Tx,
         board_id: &str,
