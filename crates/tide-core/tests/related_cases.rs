@@ -59,10 +59,13 @@ fn fixture_actions_match() {
             ),
             // new: nothing is strong enough for the add guard to steer the request away.
             ("new", None) => assert!(
-                hits.first().is_none_or(|h| h.strength != Strength::Strong),
+                hits.iter().all(|h| h.strength != Strength::Strong),
                 "{}: false strong {:?}",
                 c.id,
-                hits.first().map(|h| &h.task_id)
+                hits.iter()
+                    .filter(|h| h.strength == Strength::Strong)
+                    .map(|h| &h.task_id)
+                    .collect::<Vec<_>>()
             ),
             (a, t) => panic!("{}: malformed expectation {a} {t:?}", c.id),
         }
