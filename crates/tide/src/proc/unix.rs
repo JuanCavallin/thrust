@@ -36,13 +36,20 @@ pub(super) fn is_runnable(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
-#[cfg(test)]
 pub(super) fn pid_alive(pid: u32) -> bool {
+    // pid 0 would address our own process group.
     let Ok(pid) = libc::pid_t::try_from(pid) else {
         return false;
     };
+    if pid <= 0 {
+        return false;
+    }
     // A zombie still answers signal 0. Killed grandchildren are reparented to init, which
     // reaps them; in a container without a reaping init they would read as alive.
     // SAFETY: signal 0 only checks for existence.
-    unsafe { libc::kill(pid, 0) == 0 }
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return true;
+    }
+    // EPERM: the process exists but belongs to another user.
+    io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }

@@ -150,6 +150,17 @@ fn build_env(
     }
 }
 
+/// Whether a process with this pid is running (unix `kill(pid, 0)`, Windows
+/// `OpenProcess` + `GetExitCodeProcess`). A pid that the OS has reused reads as alive.
+pub fn pid_alive(pid: u32) -> bool {
+    sys::pid_alive(pid)
+}
+
+/// The names of the variables that would make a CLI bill an API account.
+pub fn billing_env_vars() -> &'static [&'static str] {
+    BILLING_ENV_VARS
+}
+
 /// Resolve `argv0` to a file that can run without a shell, searching `path_env` when it is a
 /// bare name; a relative path is taken from the current directory. On Windows the `PATHEXT`
 /// extensions are tried and an npm `.cmd`/`.bat` shim is resolved to the `.exe` or JS entry it

@@ -140,9 +140,8 @@ pub(super) fn is_runnable(path: &Path) -> bool {
     path.is_file()
 }
 
-#[cfg(test)]
 pub(super) fn pid_alive(pid: u32) -> bool {
-    use windows_sys::Win32::Foundation::STILL_ACTIVE;
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, GetLastError, STILL_ACTIVE};
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     };
@@ -150,7 +149,8 @@ pub(super) fn pid_alive(pid: u32) -> bool {
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if h.is_null() {
-            return false;
+            // A protected process exists but refuses even a limited query.
+            return GetLastError() == ERROR_ACCESS_DENIED;
         }
         let mut code = 0u32;
         let ok = GetExitCodeProcess(h, &mut code);

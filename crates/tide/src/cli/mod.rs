@@ -3,6 +3,8 @@
 //! board create modes. `--json` prints one line.
 
 pub mod args;
+pub mod dbcheck;
+pub mod doctor;
 pub mod output;
 mod remote;
 
@@ -46,6 +48,8 @@ pub const USAGE: &str = "usage: tide <command> [--json] [--session <id>] [--boar
   task claim [<taskId>] [--agent <label>] | release <id> | note <id> <text> | done <id>
   task verify <id> [--cwd <dir>] [--timeout <ms>] | retry <id> | cancel <id> | block <id> <reason>
   msg send [--to <sessionId>] <text> | inbox
+  db check [--json]                 (exit 1 on errors)
+  doctor [--json]
 Given --session, a session that holds a task on a board another session created is a worker and
 may only act on its own task; editing and replanning are the planner's.";
 
@@ -469,6 +473,12 @@ impl Cx {
         let action_name = format!("{group}.{cmd}");
         if action_name == "board.map" {
             return self.board_map(&e);
+        }
+        if action_name == "db.check" {
+            return dbcheck::cmd(&e, &db_path());
+        }
+        if action_name == "doctor." {
+            return doctor::cmd(&e, &self.cwd, &db_path());
         }
         let Ok(action) = BoardAction::from_str(&action_name) else {
             return Err(usage(if self.a.pos.is_empty() {
