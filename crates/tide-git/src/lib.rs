@@ -34,6 +34,20 @@ pub enum GitError {
     InvalidRev(String),
     #[error("{0}")]
     Io(#[from] std::io::Error),
+    /// Not a linked worktree of this repo (the main worktree included): never removed.
+    #[error("{} is not a linked worktree of this repo", .0.display())]
+    NotLinkedWorktree(std::path::PathBuf),
+    /// `git worktree lock`ed: someone asked that it stay; unlock it first.
+    #[error("worktree {} is locked", .0.display())]
+    WorktreeLocked(std::path::PathBuf),
+    /// Git could not delete the worktree (a file in use) and neither could the retries.
+    #[error("could not remove worktree {}: {source} (git: {git_stderr})", path.display())]
+    RemoveDir {
+        path: std::path::PathBuf,
+        #[source]
+        source: std::io::Error,
+        git_stderr: String,
+    },
 }
 
 /// Rejects a revision a caller got from untrusted input before it reaches argv: a leading

@@ -274,3 +274,61 @@ fn remove_retries_locked_dir() {
     assert_eq!(list.len(), 1, "the entry is pruned: {list:?}");
     assert!(!branch_exists(repo.path(), "side"));
 }
+
+#[test]
+fn remove_refuses_main_worktree() {
+    let repo = init_repo();
+    let g = Git::new(repo.path());
+    let head = git(repo.path(), &["rev-parse", "main"]);
+    let r = worktree::remove(&g, repo.path(), false);
+    assert!(
+        matches!(r, Err(GitError::NotLinkedWorktree(_))),
+        "got {r:?}"
+    );
+    assert!(repo.path().join("a.txt").is_file());
+    assert!(repo.path().join(".git").exists());
+    assert_eq!(git(repo.path(), &["rev-parse", "main"]), head);
+}
+
+#[test]
+fn remove_refuses_unknown_dir() {
+    let repo = init_repo();
+    let other = tempfile::tempdir().unwrap();
+    fs::write(other.path().join("keep.txt"), "x\n").unwrap();
+    let g = Git::new(repo.path());
+    let r = worktree::remove(&g, other.path(), false);
+    assert!(
+        matches!(r, Err(GitError::NotLinkedWorktree(_))),
+        "got {r:?}"
+    );
+    assert!(other.path().join("keep.txt").is_file());
+}
+
+#[test]
+fn remove_refuses_locked_worktree() {
+    let repo = init_repo();
+    let holder = tempfile::tempdir().unwrap();
+    let g = Git::new(repo.path());
+    let wt = holder.path().join("wt");
+    worktree::add(&g, &wt, "side", "main").unwrap();
+    git(
+        repo.path(),
+        &["worktree", "lock", "--", wt.to_str().unwrap()],
+    );
+    let r = worktree::remove(&g, &wt, false);
+    assert!(matches!(r, Err(GitError::WorktreeLocked(_))), "got {r:?}");
+    assert!(wt.join("a.txt").is_file());
+    assert!(branch_exists(repo.path(), "side"));
+}
+
+#[test]
+fn remove_resolves_relative_path_against_repo_cwd() {
+    let repo = init_repo();
+    let g = Git::new(repo.path());
+    let rel = Path::new(".tide").join("worktrees").join("k1");
+    worktree::add(&g, &repo.path().join(&rel), "tide/b/k1", "main").unwrap();
+    // The process cwd is not the repo, so this only works if `rel` is joined to `g.cwd()`.
+    worktree::remove(&g, &rel, false).unwrap();
+    assert!(!repo.path().join(&rel).exists());
+    assert!(!branch_exists(repo.path(), "tide/b/k1"));
+}

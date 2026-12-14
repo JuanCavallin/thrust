@@ -43,39 +43,65 @@ pub fn add(repo: &Git, path: &Path, branch: &str, base: &str) -> Result<(), GitE
     Ok(())
 }
 
-/// Removes the linked worktree at `path`, even if it is dirty, and deletes its branch unless
-/// `keep_branch`. When `git worktree remove` fails (a file held open on Windows), the
-/// directory is deleted directly, retried 5 times with backoff, and the entry is pruned.
-/// Never touches a path that is not a linked worktree of this repo, nor the main worktree.
+/// Removes the linked worktree at `path`, even if it is dirty: uncommitted work in it is
+/// lost. Unless `keep_branch`, its branch is then force-deleted (`branch -D`), which also
+/// drops commits not merged anywhere. A relative `path` is taken against `repo`'s cwd.
+///
+/// Refuses, before touching anything, a path that is not a linked worktree of this repo
+/// ([`GitError::NotLinkedWorktree`], which includes the main worktree) and a locked one
+/// ([`GitError::WorktreeLocked`]). When git fails only because a file is in use (Windows: an
+/// editor, an indexer or an antivirus scan holds a handle), the directory is deleted directly,
+/// retried 5 times with backoff, and the entry is pruned.
 pub fn remove(repo: &Git, path: &Path, keep_branch: bool) -> Result<(), GitError> {
-    let p = path_str(path)?;
+    let path = repo.cwd().join(path);
     let entries = list(repo)?;
     // The first entry is the main worktree (or the bare repo), never ours to delete.
-    let entry = entries.iter().skip(1).find(|e| same_path(&e.path, path));
-    let removed = repo.run_admin(&["worktree", "remove", "--force", "--", p]);
-    if let Err(git_err) = removed {
-        let Some(entry) = entry else {
-            return Err(git_err);
-        };
-        // `remove_dir_with_retries` treats a missing directory as done.
-        if let Err(e) = remove_dir_with_retries(&entry.path) {
-            // Drop the admin entry if git already took the `.git` file; keep the error.
-            let _ = repo.run_admin(&["worktree", "prune"]);
-            return Err(GitError::Io(io::Error::new(
-                e.kind(),
-                format!(
-                    "remove {}: {e} (after git: {git_err})",
-                    entry.path.display()
-                ),
-            )));
-        }
-        repo.run_admin(&["worktree", "prune"])?;
+    let Some(entry) = entries.iter().skip(1).find(|e| same_path(&e.path, &path)) else {
+        return Err(GitError::NotLinkedWorktree(path));
+    };
+    if entry.locked {
+        return Err(GitError::WorktreeLocked(entry.path.clone()));
     }
-    if !keep_branch && let Some(branch) = entry.and_then(|e| e.branch.as_deref()) {
+    if entry.prunable || !entry.path.exists() {
+        repo.run_admin(&["worktree", "prune"])?;
+    } else {
+        let p = path_str(&entry.path)?;
+        match repo.run_admin(&["worktree", "remove", "--force", "--", p]) {
+            Ok(_) => {}
+            Err(GitError::Failed { stderr, .. }) if is_file_in_use(&stderr) => {
+                if let Err(source) = remove_dir_with_retries(&entry.path) {
+                    // Drop the admin entry if git already took the `.git` file; keep the error.
+                    let _ = repo.run_admin(&["worktree", "prune"]);
+                    return Err(GitError::RemoveDir {
+                        path: entry.path.clone(),
+                        source,
+                        git_stderr: stderr,
+                    });
+                }
+                repo.run_admin(&["worktree", "prune"])?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if !keep_branch && let Some(branch) = entry.branch.as_deref() {
         validate_rev(branch)?;
         repo.run(&["branch", "-D", "--", branch])?;
     }
     Ok(())
+}
+
+/// Git got as far as deleting files and something held one open. Any other failure (a bad
+/// path, a lock, a corrupt repo) must reach the caller, not be bulldozed by `remove_dir_all`.
+fn is_file_in_use(stderr: &str) -> bool {
+    [
+        "failed to delete",
+        "Permission denied",
+        "Directory not empty",
+        "Invalid argument",
+        "being used by another process",
+    ]
+    .iter()
+    .any(|m| stderr.contains(m))
 }
 
 /// `git worktree list --porcelain -z`, main worktree first. Never runs `status`.
