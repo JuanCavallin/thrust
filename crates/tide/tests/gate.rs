@@ -951,3 +951,41 @@ fn review3_bypasses_denied_headless() {
         assert_eq!(decision(&out).as_deref(), Some("allow"), "{cmd}: {out}");
     }
 }
+
+/// Review round 4 (u10-findings-r4.md), end to end, headless.
+#[test]
+fn review4_bypasses_denied_headless() {
+    let env = Env::new(&[("a", &["src/**"])], "planner");
+    env.claim("w1", "a");
+    let other = env.root.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("CLAUDE.md"), "x").unwrap();
+    for cmd in [
+        // 1.
+        "cd ../other && pytest",
+        "cd ../other && git commit -am x",
+        // 2.
+        "dotnet test -- RunConfiguration.DotnetHostPath=/abs/other/tool",
+        // 4: the destination exists as a file now, and may be a directory by the time
+        // the copy runs.
+        "rm src/a.ts && mkdir src/a.ts && cp ../other/CLAUDE.md src/a.ts",
+        "cp ../other/CLAUDE.md src/a.ts",
+        // 5.
+        "pytest -- -p some_module",
+    ] {
+        let (code, out) = env.pre("w1", "Bash", json!({ "command": cmd }), HEADLESS);
+        assert_eq!(
+            (code, decision(&out).as_deref()),
+            (2, Some("deny")),
+            "{cmd}: {out}"
+        );
+    }
+    std::fs::write(other.join("b.ts"), "x").unwrap();
+    let (_, out) = env.pre(
+        "w1",
+        "Bash",
+        json!({"command": "cp ../other/b.ts src/a.ts"}),
+        HEADLESS,
+    );
+    assert_eq!(decision(&out).as_deref(), Some("allow"), "{out}");
+}

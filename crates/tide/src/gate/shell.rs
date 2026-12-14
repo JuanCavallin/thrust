@@ -1069,6 +1069,11 @@ fn is_module(s: &str) -> bool {
 /// Runner operands that name files or directories: they must resolve inside the worktree
 /// (checked by the gate), so a runner cannot be pointed at another project.
 fn within(ops: &[&str]) -> One {
+    // `Key=value` settings (`RunConfiguration.DotnetHostPath=...`) and option-like words
+    // (`-p plugin` after `--`) are not paths.
+    if ops.iter().any(|o| o.contains('=') || o.starts_with('-')) {
+        return One::Unknown;
+    }
     if ops.is_empty() {
         One::ReadOnly
     } else {
@@ -1091,6 +1096,11 @@ fn runner_args(args: &[&str], o: &Opts, f: impl Fn(&[&str]) -> Option<One>) -> O
 /// ignored dirs. The gate is not a sandbox: a runner runs project code a worker may have
 /// written (spec §6). `None`: not an allowed runner call.
 fn runner(words: &[&str]) -> Option<One> {
+    // After `--` a runner passes words on to the tool it runs (dotnet's test host settings,
+    // pytest's plugins): only cargo's libtest passthrough is read, below.
+    if words[0] != "cargo" && words.contains(&"--") {
+        return None;
+    }
     let sub = words.get(1).copied().unwrap_or("");
     let rest = words.get(2..).unwrap_or(&[]);
     let no_operands = |ops: &[&str]| ops.is_empty().then_some(One::ReadOnly);
@@ -2252,7 +2262,8 @@ fn ps_one(words: &[&str], piped: bool, windows: bool) -> One {
     // Off Windows, PowerShell drops these aliases and the native programs run, with POSIX
     // arguments (`sort -o out`).
     if !windows {
-        match w0 {
+        // Case-insensitive file systems (macOS) find `/usr/bin/sort` for `Sort` too.
+        match lw.as_str() {
             "cat" | "cp" | "diff" | "ls" | "mv" | "rm" | "rmdir" | "sleep" | "sort" | "tee" => {
                 return posix_one(words);
             }
@@ -2467,8 +2478,6 @@ fn write_targets_on(cmd: &str, dialect: Dialect, windows: bool) -> ShellVerdict 
         return ShellVerdict::Unknown;
     };
     let mut writes: Vec<Target> = Vec::new();
-    // A target is relative to the cwd the command runs in; after a `cd` that is not ours.
-    let mut moved = false;
     for c in cmds {
         for r in &c.redirects {
             if r.expands || r.glob {
@@ -2508,9 +2517,10 @@ fn write_targets_on(cmd: &str, dialect: Dialect, windows: bool) -> ShellVerdict 
         if dialect == Dialect::PowerShell && words.len() == 1 && words[0].quoted {
             continue;
         }
+        // A directory change anywhere makes the whole command unknown: every relative
+        // path after it, and the project a runner builds, are no longer the ones checked.
         if is_cd(texts[0], dialect) {
-            moved = true;
-            continue;
+            return ShellVerdict::Unknown;
         }
         let one = match dialect {
             Dialect::Bash => posix_one(&texts),
@@ -2529,8 +2539,6 @@ fn write_targets_on(cmd: &str, dialect: Dialect, windows: bool) -> ShellVerdict 
     }
     if writes.is_empty() {
         ShellVerdict::ReadOnly
-    } else if moved {
-        ShellVerdict::Unknown
     } else {
         ShellVerdict::Writes(writes)
     }
@@ -2562,6 +2570,10 @@ mod tests {
         assert_eq!(off("cp -r ../x src/"), Unknown);
         assert_eq!(off("rm -rf src/old"), w(&["src/old"]));
         assert_eq!(off("kill 1"), Unknown);
+        // Round 4, finding 3: names in any case.
+        assert_eq!(off("Sort -o ../../CLAUDE.md src/a.ts"), Unknown);
+        assert_eq!(off("SORT -o x a"), Unknown);
+        assert_eq!(off("Rm -rf src/old"), Unknown);
         assert_eq!(off("Get-ChildItem -Recurse"), ReadOnly);
         // On Windows the same words are PowerShell's aliases.
         assert_eq!(write_targets_on("sort a", P, true), ReadOnly);
@@ -3006,6 +3018,38 @@ mod tests {
             ("npx eslint --format ./evil.js src", B, Unknown),
             ("npx eslint --format=../x.js src", B, Unknown),
             ("npx eslint --format json src", B, inside(&["src"])),
+            // Review round 4 (u10-findings-r4.md): each bypass, as reported.
+            // 1. A directory change anywhere makes the whole command unknown.
+            ("cd ../../other && pytest", B, Unknown),
+            ("cd ../../other && cargo test", B, Unknown),
+            ("cd ../../other && npm test", B, Unknown),
+            ("cd ../../other && mvn test", B, Unknown),
+            ("cd ../../other && go test ./...", B, Unknown),
+            ("cd ../../other && tsc --noEmit", B, Unknown),
+            ("cd ../../other && git commit -am x", B, Unknown),
+            ("pushd ../../other; pytest; popd", B, Unknown),
+            ("cd src", B, Unknown),
+            ("Set-Location ..\\..\\other; cargo test", P, Unknown),
+            ("sl ..; npm test", P, Unknown),
+            ("chdir ..; git status", P, Unknown),
+            // 2 and 5. No `--` passthrough for runners but cargo's libtest; no `=` or `-`
+            // operands.
+            (
+                "dotnet test -- RunConfiguration.DotnetHostPath=/abs/other/tool",
+                B,
+                Unknown,
+            ),
+            (
+                "dotnet test -- RunConfiguration.TestAdaptersPaths=/x",
+                B,
+                Unknown,
+            ),
+            ("dotnet test RunConfiguration.DotnetHostPath=/x", B, Unknown),
+            ("pytest -- -p some_module", B, Unknown),
+            ("pytest -- tests", B, Unknown),
+            ("go test -- ./...", B, Unknown),
+            ("cargo test -- --nocapture", B, ReadOnly),
+            // 3. Off-Windows native names, any case: see powershell_off_windows_runs_native_tools.
         ];
         assert!(rows.len() >= 60, "{} rows", rows.len());
         let bad: Vec<String> = rows

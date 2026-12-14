@@ -161,13 +161,9 @@ fn into_targets(cwd: &Path, dest: &str, names: &[String]) -> Result<Vec<String>,
             "{dest}: several sources into what is not a directory"
         ));
     }
-    // A missing `dest` may be made a directory before the copy runs (`mkdir d && cp x d`):
-    // judge both what it names and what it would hold.
-    let mut out = vec![dest.to_owned()];
-    if !cwd.join(&native).exists() {
-        out.push(format!("{dest}/{}", names[0]));
-    }
-    Ok(out)
+    // `dest` may become a directory before the copy runs (`mkdir d && cp x d`, or a file
+    // removed and remade as one): judge both what it names and what it would hold.
+    Ok(vec![dest.to_owned(), format!("{dest}/{}", names[0])])
 }
 
 /// The decision for one call. See the module docs.
