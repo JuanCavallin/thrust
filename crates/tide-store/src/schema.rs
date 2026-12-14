@@ -55,6 +55,20 @@ pub const MIGRATIONS: &[&str] = &[
      started_at TEXT, updated_at TEXT NOT NULL);
    CREATE INDEX merge_items_board ON merge_items(board_id, state);
    INSERT INTO meta (key, value) VALUES ('claim_seq', '0') ON CONFLICT(key) DO NOTHING;"#,
+    // v5: the headless runner (`tide run`). One `runs` row per runner process, one
+    // `run_sessions` row per spawned session; `pid` is NULL until the child is spawned, and the
+    // counters drive the interrupted/plan-limit requeue limits per task.
+    r#"CREATE TABLE runs (
+     id TEXT PRIMARY KEY, board_id TEXT NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+     pid INTEGER NOT NULL, started_at TEXT NOT NULL, ended_at TEXT, workers INTEGER NOT NULL);
+   CREATE INDEX runs_board ON runs(board_id);
+   CREATE TABLE run_sessions (
+     id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+     task_id TEXT NOT NULL, pid INTEGER, worktree TEXT NOT NULL, started_at TEXT NOT NULL,
+     ended_at TEXT, outcome TEXT, interruptions INTEGER NOT NULL DEFAULT 0,
+     plan_limit_requeues INTEGER NOT NULL DEFAULT 0);
+   CREATE INDEX run_sessions_run ON run_sessions(run_id);
+   CREATE INDEX run_sessions_task ON run_sessions(task_id);"#,
 ];
 
 /// The schema version this binary writes.

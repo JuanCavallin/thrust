@@ -112,7 +112,7 @@ fn dbcheck_clean_exit0() {
     let (code, v, err) = check(d.path(), &db);
     assert_eq!(code, 0, "{v} {err}");
     assert_eq!(v["ok"], true);
-    assert_eq!(v["schemaVersion"], 4);
+    assert_eq!(v["schemaVersion"], 5);
     assert_eq!(v["errors"], serde_json::json!([]));
 
     let (code, out, _) = tide(d.path(), &db, &["db", "check"]);

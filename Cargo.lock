@@ -135,6 +135,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "fake-claude"
+version = "0.0.1"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "fallible-iterator"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

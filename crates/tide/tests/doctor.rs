@@ -109,8 +109,8 @@ fn doctor_reports_db_version() {
     let (_, out, _) = doctor(home.path(), &[], &["--json"]);
     let v = json(&out);
     assert_eq!(v["db"]["exists"], true);
-    assert_eq!(v["db"]["version"], 4);
-    assert_eq!(v["db"]["binaryVersion"], 4);
+    assert_eq!(v["db"]["version"], 5);
+    assert_eq!(v["db"]["binaryVersion"], 5);
     assert_eq!(v["db"]["writeLocked"], false);
 }
 

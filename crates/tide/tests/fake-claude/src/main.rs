@@ -1,0 +1,355 @@
+//! A stand-in for `claude -p --output-format stream-json --verbose`, driven by a script file, for
+//! `tide run`'s tests. It never talks to a model and never bills anything.
+//!
+//! The script is the file named by `FAKE_CLAUDE_SCRIPT`, one step per line (blank lines and
+//! `#` comments skipped). With no script it runs `init` then `result`. Steps:
+//!
+//! - `init [apiKeySource]`: the `system/init` line (`none` by default).
+//! - `text <words>`: an assistant text message.
+//! - `tool <Name> <json input>`: an assistant `tool_use`, then the `PreToolUse` hooks from
+//!   `--settings` run with Claude's hook stdin. A deny (exit 2, or `permissionDecision: deny`)
+//!   becomes an error `tool_result` carrying the reason; otherwise `PostToolUse` hooks run and
+//!   the result is `ok`.
+//! - `raw <text>` / `stderr <text>`: a non-JSON line on stdout / a line on stderr (the CLI's own
+//!   output, where plan-limit text appears).
+//! - `ratelimit <resetsAt>`: a rejected `rate_limit_event`.
+//! - `limit <text>`: an error result with subtype `success` and that text (how the CLI reports
+//!   an API-level limit), then exit 1.
+//! - `result [subtype] [text]`: the final result (`success` by default); exits 0 on success,
+//!   1 otherwise.
+//! - `sleep <ms>` / `hang`: wait (forever for `hang`).
+//! - `child <pidfile>`: start a grandchild that hangs and write its pid (process-tree kills).
+//! - `env <path>` / `args <path>` / `stdin <path>`: dump the environment, argv or the prompt
+//!   read from stdin as JSON (`stdin` as text).
+//! - `exit <code>`: exit now.
+//!
+//! The prompt is read from stdin to EOF before the first step, as `claude -p` does.
+
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::process::{Command, ExitCode, Stdio};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+fn main() -> ExitCode {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    match argv.first().map(String::as_str) {
+        Some("--fake-hang") => hang(),
+        // A hook command for tests of this fake: prints a PreToolUse deny with the reason.
+        Some("--fake-hook-deny") => {
+            let mut sink = String::new();
+            let _ = std::io::stdin().read_to_string(&mut sink);
+            let reason = argv.get(1).cloned().unwrap_or_default();
+            println!(
+                "{}",
+                json!({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                    "permissionDecision": "deny", "permissionDecisionReason": reason}})
+            );
+            return ExitCode::SUCCESS;
+        }
+        _ => {}
+    }
+    let mut prompt = String::new();
+    let _ = std::io::stdin().read_to_string(&mut prompt);
+    let fake = Fake::new(argv, prompt);
+    let script = match std::env::var_os("FAKE_CLAUDE_SCRIPT") {
+        Some(p) => match std::fs::read_to_string(&p) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!(
+                    "fake-claude: cannot read {}: {e}",
+                    PathBuf::from(p).display()
+                );
+                return ExitCode::from(3);
+            }
+        },
+        None => "init\nresult".to_owned(),
+    };
+    fake.run(&script)
+}
+
+fn hang() -> ! {
+    loop {
+        std::thread::sleep(Duration::from_secs(3600));
+    }
+}
+
+struct Fake {
+    argv: Vec<String>,
+    prompt: String,
+    session: String,
+    settings: Value,
+    cwd: String,
+    tool_seq: u32,
+}
+
+impl Fake {
+    fn new(argv: Vec<String>, prompt: String) -> Fake {
+        let flag = |name: &str| {
+            argv.iter()
+                .position(|a| a == name)
+                .and_then(|i| argv.get(i + 1).cloned())
+        };
+        let settings = flag("--settings")
+            .map(|s| {
+                let text = if s.trim_start().starts_with('{') {
+                    s
+                } else {
+                    std::fs::read_to_string(&s).unwrap_or_default()
+                };
+                serde_json::from_str(&text).unwrap_or(Value::Null)
+            })
+            .unwrap_or(Value::Null);
+        Fake {
+            session: flag("--session-id").unwrap_or_else(|| "fake-session".to_owned()),
+            prompt,
+            settings,
+            cwd: std::env::current_dir()
+                .map(|d| d.display().to_string())
+                .unwrap_or_default(),
+            tool_seq: 0,
+            argv,
+        }
+    }
+
+    fn run(mut self, script: &str) -> ExitCode {
+        for line in script.lines().map(str::trim) {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (op, rest) = line.split_once(' ').unwrap_or((line, ""));
+            let rest = rest.trim();
+            match op {
+                "init" => self.out(json!({
+                    "type": "system", "subtype": "init", "session_id": self.session,
+                    "model": "fake-model", "cwd": self.cwd, "tools": ["Bash", "Edit", "Write"],
+                    "apiKeySource": if rest.is_empty() { "none" } else { rest },
+                })),
+                "text" => self.out(json!({
+                    "type": "assistant", "session_id": self.session,
+                    "message": {"id": "msg_fake", "role": "assistant",
+                        "content": [{"type": "text", "text": rest}]},
+                })),
+                "tool" => self.tool(rest),
+                "raw" => {
+                    println!("{rest}");
+                    flush();
+                }
+                "stderr" => eprintln!("{rest}"),
+                "ratelimit" => self.out(json!({
+                    "type": "rate_limit_event",
+                    "rate_limit_info": {"status": "rejected",
+                        "resetsAt": rest.parse::<i64>().unwrap_or(0)},
+                })),
+                "limit" => {
+                    self.result("success", true, rest);
+                    return ExitCode::from(1);
+                }
+                "result" => {
+                    let (subtype, text) = rest.split_once(' ').unwrap_or((rest, ""));
+                    let subtype = if subtype.is_empty() {
+                        "success"
+                    } else {
+                        subtype
+                    };
+                    let ok = subtype == "success";
+                    self.result(subtype, !ok, if text.is_empty() { "done" } else { text });
+                    return if ok {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(1)
+                    };
+                }
+                "sleep" => std::thread::sleep(Duration::from_millis(rest.parse().unwrap_or(0))),
+                "hang" => hang(),
+                // Never waited on: the grandchild must outlive this process unless the runner
+                // kills the whole tree.
+                #[allow(clippy::zombie_processes)]
+                "child" => {
+                    let exe = std::env::current_exe().expect("current exe");
+                    let child = Command::new(exe)
+                        .arg("--fake-hang")
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                        .expect("spawn grandchild");
+                    write(rest, &child.id().to_string());
+                }
+                "env" => {
+                    let env: serde_json::Map<String, Value> = std::env::vars_os()
+                        .map(|(k, v)| {
+                            let v = v.to_string_lossy().into_owned();
+                            (k.to_string_lossy().into_owned(), Value::String(v))
+                        })
+                        .collect();
+                    write(rest, &Value::Object(env).to_string());
+                }
+                "args" => write(rest, &json!(self.argv).to_string()),
+                "stdin" => write(rest, &self.prompt),
+                "exit" => return ExitCode::from(rest.parse::<u8>().unwrap_or(0)),
+                other => {
+                    eprintln!("fake-claude: unknown step {other:?}");
+                    return ExitCode::from(3);
+                }
+            }
+        }
+        ExitCode::SUCCESS
+    }
+
+    fn out(&self, v: Value) {
+        println!("{v}");
+        flush();
+    }
+
+    fn result(&self, subtype: &str, is_error: bool, text: &str) {
+        self.out(json!({
+            "type": "result", "subtype": subtype, "is_error": is_error, "num_turns": 2,
+            "session_id": self.session, "result": text, "total_cost_usd": 0.0,
+            "usage": {"input_tokens": 100, "output_tokens": 20},
+        }));
+    }
+
+    fn tool(&mut self, rest: &str) {
+        let (name, input) = rest.split_once(' ').unwrap_or((rest, "{}"));
+        let input: Value = serde_json::from_str(input).unwrap_or_else(|_| json!({}));
+        self.tool_seq += 1;
+        let id = format!("toolu_fake_{}", self.tool_seq);
+        self.out(json!({
+            "type": "assistant", "session_id": self.session,
+            "message": {"id": format!("msg_tool_{}", self.tool_seq), "role": "assistant",
+                "content": [{"type": "tool_use", "id": id, "name": name, "input": input}]},
+        }));
+        let hook_input = |event: &str| {
+            let mut v = json!({
+                "session_id": self.session, "transcript_path": "", "cwd": self.cwd,
+                "permission_mode": "default", "hook_event_name": event,
+                "tool_name": name, "tool_input": input, "tool_use_id": id,
+            });
+            if event == "PostToolUse" {
+                v["tool_response"] = json!({"success": true});
+            }
+            v
+        };
+        let denied = self
+            .hooks("PreToolUse", name)
+            .into_iter()
+            .find_map(|cmd| run_hook(&cmd, &hook_input("PreToolUse")));
+        let (is_error, content) = match denied {
+            Some(reason) => (true, reason),
+            None => {
+                for cmd in self.hooks("PostToolUse", name) {
+                    let _ = run_hook(&cmd, &hook_input("PostToolUse"));
+                }
+                (false, "ok".to_owned())
+            }
+        };
+        self.out(json!({
+            "type": "user", "session_id": self.session,
+            "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": id,
+                "is_error": is_error, "content": content}]},
+        }));
+    }
+
+    /// The commands registered for `event` whose matcher covers `tool`.
+    fn hooks(&self, event: &str, tool: &str) -> Vec<String> {
+        let Some(groups) = self.settings.pointer(&format!("/hooks/{event}")) else {
+            return Vec::new();
+        };
+        groups
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|g| {
+                let m = g.get("matcher").and_then(Value::as_str).unwrap_or("");
+                m.is_empty() || m == "*" || m.split('|').any(|t| t == tool)
+            })
+            .flat_map(|g| {
+                g.get("hooks")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+            })
+            .filter_map(|h| h.get("command").and_then(Value::as_str).map(str::to_owned))
+            .collect()
+    }
+}
+
+/// Runs one hook command (split on whitespace, double quotes grouping; no shell) with `input`
+/// on stdin. `Some(reason)` when it denies the tool call.
+fn run_hook(cmd: &str, input: &Value) -> Option<String> {
+    let argv = split_command(cmd);
+    let (prog, args) = argv.split_first()?;
+    let mut child = match Command::new(prog)
+        .args(args)
+        .env(
+            "CLAUDE_PROJECT_DIR",
+            std::env::current_dir().unwrap_or_default(),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("fake-claude: hook {cmd:?} failed to start: {e}");
+            return None;
+        }
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(input.to_string().as_bytes());
+    }
+    let out = child.wait_with_output().ok()?;
+    if out.status.code() == Some(2) {
+        return Some(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+    }
+    let v: Value = serde_json::from_slice(&out.stdout).ok()?;
+    let hso = v.get("hookSpecificOutput")?;
+    (hso.get("permissionDecision").and_then(Value::as_str) == Some("deny")).then(|| {
+        hso.get("permissionDecisionReason")
+            .and_then(Value::as_str)
+            .unwrap_or("denied by hook")
+            .to_owned()
+    })
+}
+
+fn split_command(cmd: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    let mut any = false;
+    for c in cmd.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                any = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if any {
+                    out.push(std::mem::take(&mut cur));
+                    any = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                any = true;
+            }
+        }
+    }
+    if any {
+        out.push(cur);
+    }
+    out
+}
+
+fn write(path: &str, content: &str) {
+    if let Err(e) = std::fs::write(path, content) {
+        eprintln!("fake-claude: cannot write {path}: {e}");
+    }
+}
+
+fn flush() {
+    let _ = std::io::stdout().flush();
+}

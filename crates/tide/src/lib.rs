@@ -6,4 +6,5 @@ pub mod gate;
 pub mod hooks;
 pub mod mcp;
 pub mod proc;
+pub mod runner;
 pub mod service;

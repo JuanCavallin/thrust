@@ -61,12 +61,12 @@ const V3_TABLES: &[&str] = &[
 ];
 
 #[test]
-fn fresh_db_reaches_v4() {
+fn fresh_db_reaches_v5() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("nested/dir/board.sqlite");
     let store = Store::open(&path, OpenMode::ReadWrite).unwrap();
-    assert_eq!(SCHEMA_VERSION, 4);
-    assert_eq!(store.schema_version().unwrap(), 4);
+    assert_eq!(SCHEMA_VERSION, 5);
+    assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
     assert_eq!(meta(&store, "claim_seq").as_deref(), Some("0"));
     let (jm, fk, bt, sync): (String, i64, i64, i64) = store
         .read(|c| {
@@ -92,7 +92,7 @@ fn fresh_db_reaches_v4() {
     drop(store);
     // Reopening an up-to-date file is a no-op.
     let store = Store::open(&path, OpenMode::NoCreate).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 4);
+    assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
 }
 
 #[test]
@@ -123,7 +123,7 @@ fn opens_node_v3_db_fixture() {
     assert_eq!(counts, vec![2, 5, 30, 0, 2, 3]);
 
     let store = Store::open(&path, OpenMode::ReadWrite).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 4);
+    assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
     store
         .read(|c| {
             for (t, (cols, want)) in V3_TABLES.iter().zip(&before) {
@@ -195,7 +195,7 @@ fn newer_db_refused() {
                 err,
                 StoreError::Newer {
                     file: 99,
-                    binary: 4
+                    binary: SCHEMA_VERSION
                 }
             ),
             "{err:?}"
@@ -354,7 +354,7 @@ fn read_only_cannot_write() {
     let path = dir.path().join("board.sqlite");
     drop(Store::open(&path, OpenMode::ReadWrite).unwrap());
     let ro = Store::open(&path, OpenMode::ReadOnly).unwrap();
-    assert_eq!(ro.schema_version().unwrap(), 4);
+    assert_eq!(ro.schema_version().unwrap(), SCHEMA_VERSION);
     let r = ro.write(|tx| tx.next_claim_token());
     assert!(matches!(r, Err(StoreError::ReadOnly)), "{r:?}");
 }
@@ -452,7 +452,7 @@ fn negative_version_is_an_error() {
 }
 
 #[test]
-fn migrates_v1_to_v4_and_rewrites_repo_root() {
+fn migrates_v1_to_latest_and_rewrites_repo_root() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("board.sqlite");
     {
@@ -468,7 +468,7 @@ fn migrates_v1_to_v4_and_rewrites_repo_root() {
         .unwrap();
     }
     let store = Store::open(&path, OpenMode::ReadWrite).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 4);
+    assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
     let (root, created_by, mode): (String, Option<String>, String) = store
         .read(|c| {
             Ok(c.query_row(
@@ -481,4 +481,101 @@ fn migrates_v1_to_v4_and_rewrites_repo_root() {
     assert_eq!(root, "/r/.git");
     assert_eq!(created_by, None);
     assert_eq!(mode, "shared");
+}
+
+#[test]
+fn v4_db_migrates_to_v5() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("board.sqlite");
+    {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        for sql in &tide_store::MIGRATIONS[..4] {
+            c.execute_batch(sql).unwrap();
+        }
+        c.execute_batch(
+            "INSERT INTO meta (key, value) VALUES ('version', '4');
+             INSERT INTO boards (id, repo_root, title, status, created_at, updated_at, mode)
+               VALUES ('b1', '/r/.git', 't', 'running', 'x', 'x', 'worktree');
+             INSERT INTO merge_items (id, board_id, task_id, claim_token, branch, head_sha, state,
+               updated_at) VALUES ('m1', 'b1', 't1', 1, 'tide/a', 'abc', 'queued', 'x');",
+        )
+        .unwrap();
+    }
+    let store = Store::open(&path, OpenMode::ReadWrite).unwrap();
+    assert_eq!(store.schema_version().unwrap(), 5);
+    store
+        .read(|c| {
+            assert_eq!(
+                columns(c, "runs"),
+                ["id", "board_id", "pid", "started_at", "ended_at", "workers"]
+            );
+            assert_eq!(
+                columns(c, "run_sessions"),
+                [
+                    "id",
+                    "run_id",
+                    "task_id",
+                    "pid",
+                    "worktree",
+                    "started_at",
+                    "ended_at",
+                    "outcome",
+                    "interruptions",
+                    "plan_limit_requeues"
+                ]
+            );
+            let mode: String =
+                c.query_row("SELECT mode FROM boards WHERE id = 'b1'", [], |r| r.get(0))?;
+            assert_eq!(mode, "worktree", "v4 rows preserved");
+            let items: i64 = c.query_row("SELECT count(*) FROM merge_items", [], |r| r.get(0))?;
+            assert_eq!(items, 1);
+            Ok(())
+        })
+        .unwrap();
+
+    // A run and a session insert with the counters defaulting to 0, and go with their board.
+    store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO runs (id, board_id, pid, started_at, workers)
+                 VALUES ('r1', 'b1', 42, 'x', 2)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO run_sessions (id, run_id, task_id, pid, worktree, started_at)
+                 VALUES ('s1', 'r1', 't1', 43, '/w', 'x')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let counters: (i64, i64) = store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT interruptions, plan_limit_requeues FROM run_sessions WHERE id = 's1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(counters, (0, 0));
+    store
+        .write(|tx| {
+            tx.execute("DELETE FROM boards WHERE id = 'b1'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let left: (i64, i64) = store
+        .read(|c| {
+            Ok((
+                c.query_row("SELECT count(*) FROM runs", [], |r| r.get(0))?,
+                c.query_row("SELECT count(*) FROM run_sessions", [], |r| r.get(0))?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(
+        left,
+        (0, 0),
+        "runs and their sessions cascade with the board"
+    );
 }
