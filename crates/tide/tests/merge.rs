@@ -1330,3 +1330,37 @@ fn board_can_still_be_edited_with_a_fix_task() {
     );
     assert!(added.is_ok(), "{added:?}");
 }
+
+#[test]
+fn approve_after_rebase_lands_not_stale() {
+    let repo = Repo::new();
+    git(&repo.root, &["checkout", "-q", "--detach"]);
+    let f = setup();
+    let svc = f.svc();
+    let b = wboard(&svc, &repo, &[("a", "src/a/**")]);
+    svc.set_merge_approval(&b, "manual").unwrap();
+    let (a, wt) = done(&svc, &repo, &b, "a", "s1", |wt| {
+        add_commit(wt, "src/a/new.txt", "new\n");
+    });
+    let done_head = git(&wt, &["rev-parse", "HEAD"]);
+    // The target moves before the gate, so the merge really rebases (rewrites) the branch.
+    bump_main(&repo.root);
+    let calls: Calls = Default::default();
+    run(&svc, &f, opts(red_file_verify(&calls)));
+    let parked = item(&svc, &a);
+    assert_eq!(parked.state, ItemState::AwaitingApproval);
+    let rebased = git(&wt, &["rev-parse", "HEAD"]);
+    assert_ne!(rebased, done_head, "the branch was rebased");
+    assert!(
+        !git_raw(&wt, &["merge-base", "--is-ancestor", &done_head, &rebased])
+            .status
+            .success()
+    );
+
+    merge::approve(&svc, &a).unwrap();
+    run(&svc, &f, opts(red_file_verify(&calls)));
+    let it = item(&svc, &a);
+    assert_eq!(it.state, ItemState::Landed, "{:?}", it.reason);
+    assert_eq!(repo.sha("refs/heads/main"), it.gate_sha.unwrap());
+    assert_eq!(calls.borrow().len(), 2);
+}
