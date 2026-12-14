@@ -374,9 +374,13 @@ impl Hook<'_> {
         let mut root: Option<RepoId> = None;
         if needs_repo {
             let cwd = cwd.as_deref().ok_or("hook input has no cwd")?;
+            // A headless Agent/Task dispatch fails closed like every other PreToolUse.
+            let strict = event == "PreToolUse" && self.env.headless;
             match tide_git::repo_key(Path::new(cwd)) {
                 Ok(Some(r)) => root = Some(r),
+                Ok(None) if strict => return Err("not in a git repository".into()),
                 Ok(None) => return Ok(Outcome::default()),
+                Err(e) if strict => return Err(format!("git: {e}")),
                 // TS treated any git failure as "not a repo"; the reason is still worth a line.
                 Err(e) => {
                     self.log(&format!("git: {e}"));
@@ -386,6 +390,9 @@ impl Hook<'_> {
         }
         // No DB means no board and no session to update; opening would create one.
         let Some(store) = open_store(&self.env.db)? else {
+            if event == "PreToolUse" && self.env.headless {
+                return Err("no board database".into());
+            }
             return Ok(Outcome::default());
         };
         let fold = root
@@ -423,7 +430,6 @@ impl Hook<'_> {
         }
     }
 
-    /// PreToolUse for any tool but Agent/Task: keeps a holder's lease alive.
     /// What `tide board map` prints for the repo at `cwd`. Never creates the DB.
     fn map_text(&self, cwd: &Path) -> R<String> {
         const NONE: &str = "no open board in this repository";
@@ -538,9 +544,15 @@ impl Hook<'_> {
         };
         Ok(match decide(&call, &ctx) {
             Decision::NoOpinion => Outcome::default(),
-            Decision::Allow => Outcome::out(decision_json("allow", "inside the task's writeScope")),
+            Decision::Allow(why) => Outcome::out(decision_json("allow", &why)),
             Decision::Deny(why) if headless => deny_headless(&why),
             Decision::Deny(why) => Outcome::out(deny_json(&why)),
+            Decision::Unsure(why) if headless => deny_headless(&format!("tide gate: {why}")),
+            // Interactive: Claude Code's own permission flow decides; the reason is logged.
+            Decision::Unsure(why) => {
+                self.log(&format!("gate: no opinion: {why}"));
+                Outcome::default()
+            }
         })
     }
 
@@ -817,8 +829,9 @@ impl Cx<'_> {
 }
 
 /// The task an Agent call bound with `[tide-task:<id>]` that no subagent has started for yet:
-/// binds after the session's last attached SubagentStart. Only when exactly one: two agents
-/// dispatched together cannot be told apart, and the gate then falls back to its other rules.
+/// the dispatches since the session's last SubagentStart. Only when exactly one Agent call,
+/// tagged, is waiting: with two (tagged or not) the starting subagent could be either, and the
+/// gate then falls back to its other rules.
 fn pending_bind(svc: &Service<'_>, session: &str) -> R<Option<String>> {
     svc.read(|c| {
         let last: i64 = c.query_row(
@@ -827,16 +840,20 @@ fn pending_bind(svc: &Service<'_>, session: &str) -> R<Option<String>> {
             [session],
             |r| r.get(0),
         )?;
+        // Agent PreToolUse records `agentLabel`; SubagentStart records `agent_id`.
         let mut st = c.prepare_cached(
-            "SELECT DISTINCT json_extract(data_json, '$.taskId') FROM events
+            "SELECT json_extract(data_json, '$.taskId') FROM events
              WHERE type = 'agent.started' AND session_id = ?1 AND rowid > ?2
-               AND json_extract(data_json, '$.taskId') IS NOT NULL
+               AND json_extract(data_json, '$.agentLabel') IS NOT NULL
                AND json_extract(data_json, '$.agent_id') IS NULL",
         )?;
-        let ids: Vec<String> = st
+        let waiting: Vec<Option<String>> = st
             .query_map(tide_store::rusqlite::params![session, last], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
-        Ok((ids.len() == 1).then(|| ids[0].clone()))
+        Ok(match waiting.as_slice() {
+            [Some(id)] => Some(id.clone()),
+            _ => None,
+        })
     })
     .map_err(be)
 }

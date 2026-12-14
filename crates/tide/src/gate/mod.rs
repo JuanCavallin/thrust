@@ -8,7 +8,8 @@
 //!
 //! Interactive: inside scope is no opinion, outside is deny, an unknown shell command or an
 //! internal error is no opinion (logged). Headless (`TIDE_HEADLESS=1`): only a decided allow
-//! allows; no opinion from a worker, unknown shell, any error and a missing DB all deny.
+//! allows; an unknown shell command, a tool off the safe list, any error and a missing DB all
+//! deny.
 
 pub mod contain;
 pub mod hot;
@@ -17,7 +18,7 @@ pub mod shell;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
-use tide_core::scope::Scope;
+use tide_core::scope::{RepoPath, Scope, to_repo_path};
 
 use crate::service::Task;
 use shell::{Dialect, ShellVerdict, write_targets};
@@ -36,8 +37,11 @@ pub struct PreToolUse<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
     NoOpinion,
-    Allow,
+    /// Headless only: an explicit allow, with the reason shown.
+    Allow(String),
     Deny(String),
+    /// The gate cannot tell: headless denies, interactive logs and has no opinion.
+    Unsure(String),
 }
 
 /// A task the session holds, with what the gate needs about its board.
@@ -118,42 +122,42 @@ fn targets(input: &PreToolUse<'_>) -> Result<Option<Vec<String>>, String> {
 
 /// The decision for one call. See the module docs.
 pub fn decide(input: &PreToolUse<'_>, ctx: &GateCtx) -> Decision {
-    if ctx.held.is_empty() || !GATED_TOOLS.contains(&input.tool_name) {
+    if ctx.held.is_empty() {
         return Decision::NoOpinion;
     }
-    let pass = || {
+    let pass = |why: &str| {
         if ctx.headless {
-            Decision::Allow
+            Decision::Allow(why.to_owned())
         } else {
             Decision::NoOpinion
         }
     };
-    let unsure = |why: String| {
-        if ctx.headless {
-            Decision::Deny(format!("tide gate: {why}"))
-        } else {
+    if !GATED_TOOLS.contains(&input.tool_name) {
+        // Headless, a worker runs only tools known not to write: anything else (Monitor, an
+        // MCP server's write tools, a tool added later) could write outside its scope.
+        return if !ctx.headless || headless_safe(input.tool_name) {
             Decision::NoOpinion
-        }
-    };
+        } else {
+            Decision::Unsure(format!(
+                "{} is not a tool a headless worker may use",
+                if input.tool_name.is_empty() {
+                    "(no tool name)"
+                } else {
+                    input.tool_name
+                }
+            ))
+        };
+    }
     let targets = match targets(input) {
-        Ok(None) => return pass(),
+        Ok(None) => return pass("a command that writes no file"),
         Ok(Some(t)) => t,
-        Err(why) => return unsure(why),
+        Err(why) => return Decision::Unsure(why),
     };
     let Some(wt) = &ctx.worktree else {
-        return Decision::Deny(
-            "tide gate: you hold a task, and this call runs outside any repository".into(),
+        return Decision::Unsure(
+            "you hold a task, and this call runs outside any repository".into(),
         );
     };
-
-    // Containment first: a path outside the worktree is denied whatever the task.
-    let mut paths = Vec::new();
-    for raw in &targets {
-        match contain::check(&wt.toplevel, input.cwd, raw, ctx.fold_case) {
-            Ok(p) => paths.push((raw.as_str(), p)),
-            Err(contain::Deny(why)) => return Decision::Deny(format!("tide gate: {why}")),
-        }
-    }
 
     // Which task the call belongs to: the subagent's bound task, else the only one held,
     // else the one whose recorded worktree is this one; else ambiguous.
@@ -191,34 +195,152 @@ pub fn decide(input: &PreToolUse<'_>, ctx: &GateCtx) -> Decision {
             task.task.id
         ));
     }
+    // The containment root: the task's recorded worktree when it has one, else the toplevel
+    // of the call's cwd.
+    let root = task
+        .task
+        .review_worktree
+        .as_deref()
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| wt.toplevel.clone());
+
+    // Containment: a path outside the worktree is denied whatever the scope.
+    let mut paths = Vec::new();
+    for raw in &targets {
+        match contain::check(&root, input.cwd, raw, ctx.fold_case) {
+            Ok(p) => paths.push((raw.as_str(), p)),
+            Err(contain::Refusal::Deny(why)) => {
+                return Decision::Deny(format!("tide gate: {why}"));
+            }
+            Err(contain::Refusal::Error(why)) => return Decision::Unsure(why),
+        }
+    }
     let scope = match Scope::parse(&task.task.write_scope, ctx.fold_case) {
         Ok(s) => s,
         Err(e) => {
-            return unsure(format!(
+            return Decision::Unsure(format!(
                 "task {} has an unreadable scope: {e}",
                 task.task.id
             ));
         }
     };
     let shown = task.task.write_scope.join(", ");
+    let shell = matches!(input.tool_name, "Bash" | "PowerShell");
     for (raw, p) in &paths {
-        if !scope.matches(p) {
-            return Decision::Deny(format!(
-                "tide gate: {raw} is outside the writeScope of task {} ({shown})",
-                task.task.id
-            ));
-        }
-        if hot::is_hot(p.as_str()) {
-            let exists = wt.toplevel.join(p.as_str()).exists();
-            if !hot::granted(&scope, p, exists) {
+        // A shell command on a directory (`rm -rf docs`, `mv src x`) touches every file in
+        // it: judge each one.
+        let dir = root.join(p.as_str());
+        let files = if shell && dir.is_dir() {
+            match dir_files(&dir, p) {
+                Ok(f) => f,
+                Err(why) => return Decision::Unsure(format!("{raw}: {why}")),
+            }
+        } else {
+            vec![p.clone()]
+        };
+        for f in &files {
+            if let Some(seg) = contain::protected_segment(f.as_str(), ctx.fold_case) {
                 return Decision::Deny(format!(
-                    "tide gate: {raw} is a shared manifest or lockfile; only a task whose writeScope names it literally may change it (task {} has {shown})",
+                    "tide gate: {raw} holds {f}, which is protected ({seg}): no worker may write it"
+                ));
+            }
+            if !scope.matches(f) {
+                return Decision::Deny(format!(
+                    "tide gate: {raw} is outside the writeScope of task {} ({shown})",
                     task.task.id
                 ));
             }
+            if hot::is_hot(f.as_str()) {
+                let exists = root.join(f.as_str()).exists();
+                if !hot::granted(&scope, f, exists) {
+                    return Decision::Deny(format!(
+                        "tide gate: {raw} is a shared manifest or lockfile; only a task whose writeScope names it literally may change it (task {} has {shown})",
+                        task.task.id
+                    ));
+                }
+            }
         }
     }
-    pass()
+    pass("inside the task's writeScope")
+}
+
+/// Most files a directory target may hold before the gate stops listing them.
+const DIR_WALK_MAX: usize = 5000;
+
+/// Every file and directory under `dir` (repo path `base`), without following links.
+fn dir_files(dir: &Path, base: &RepoPath) -> Result<Vec<RepoPath>, String> {
+    let mut out = Vec::new();
+    let mut stack = vec![(dir.to_path_buf(), base.as_str().to_owned())];
+    while let Some((d, rel)) = stack.pop() {
+        let entries = std::fs::read_dir(&d).map_err(|e| format!("cannot list: {e}"))?;
+        for e in entries {
+            let e = e.map_err(|e| format!("cannot list: {e}"))?;
+            let name = e.file_name().to_string_lossy().into_owned();
+            let child = format!("{rel}/{name}");
+            let ft = e.file_type().map_err(|e| format!("cannot list: {e}"))?;
+            if ft.is_dir() {
+                stack.push((e.path(), child.clone()));
+            }
+            out.push(to_repo_path(&child).map_err(|e| e.to_string())?);
+            if out.len() > DIR_WALK_MAX {
+                return Err(format!("more than {DIR_WALK_MAX} files under it"));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Tools a headless worker may run without the gate judging them: they write no file.
+const HEADLESS_SAFE: &[&str] = &[
+    "Read",
+    "Glob",
+    "Grep",
+    "LS",
+    "NotebookRead",
+    "TodoWrite",
+    "TodoRead",
+    "WebFetch",
+    "WebSearch",
+    "Agent",
+    "Task",
+    "TaskCreate",
+    "TaskUpdate",
+    "TaskList",
+    "TaskGet",
+    "TaskOutput",
+    "SendMessage",
+    "ToolSearch",
+    "Skill",
+    "BashOutput",
+    "KillShell",
+    "KillBash",
+    "ExitPlanMode",
+    "ListMcpResourcesTool",
+    "ReadMcpResourceTool",
+];
+
+/// The board's own MCP tools (spec §8): they write the board DB, never the worktree.
+const BOARD_MCP_TOOLS: &[&str] = &[
+    "board",
+    "board_show",
+    "board_map",
+    "task_claim",
+    "task_note",
+    "task_done",
+    "task_related",
+    "msg_send",
+    "msg_inbox",
+];
+
+fn headless_safe(tool: &str) -> bool {
+    if HEADLESS_SAFE.contains(&tool) {
+        return true;
+    }
+    // `mcp__<server>__<tool>`, where the server is tide's.
+    tool.strip_prefix("mcp__")
+        .and_then(|rest| rest.rsplit_once("__"))
+        .is_some_and(|(server, name)| server.contains("tide") && BOARD_MCP_TOOLS.contains(&name))
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {

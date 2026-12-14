@@ -35,6 +35,8 @@ struct Word {
     text: String,
     /// An unquoted part held one of `{`, `~` (at the start) or `$`.
     expands: bool,
+    /// An unquoted part held a glob character (`*`, `?`, `[`): the shell may expand it.
+    glob: bool,
     /// It began with a quote: in PowerShell, a string expression rather than a command name.
     quoted: bool,
 }
@@ -42,12 +44,17 @@ struct Word {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Tok {
     Word(Word),
-    /// `;`, `&&`, `||`, `|`, `&`, newline.
+    /// `;`, `&&`, `||`, `&`, newline.
     Sep,
-    /// An output redirection (`>`, `>>`, `>|`, `&>`, `2>`); the next word is its file.
+    /// `|`: the next command reads this one's output.
+    Pipe,
+    /// An output redirection (`>`, `>>`, `>|`, `&>`, `2>`, `>&file`, `<>`); the next word is its
+    /// file.
     RedirOut,
-    /// `2>&1`-style fd duplication or an input redirection: its operand is not written.
-    RedirOther,
+    /// An input redirection (`<`, `<&word`): its operand is read, not written.
+    RedirIn,
+    /// `2>&1`, `>&-`: fd duplication or closing, with no file operand.
+    Dup,
 }
 
 struct Unresolvable;
@@ -88,8 +95,15 @@ fn posix_tokens(s: &str) -> Toks {
                     continue;
                 }
                 flush(&mut cur, &mut out);
-                out.push(Tok::Sep);
-                i += if c.get(i + 1) == Some(&ch) { 2 } else { 1 };
+                let double = c.get(i + 1) == Some(&ch);
+                // `|&` pipes stderr too.
+                let pipe_amp = ch == '|' && c.get(i + 1) == Some(&'&');
+                out.push(if ch == '|' && !double {
+                    Tok::Pipe
+                } else {
+                    Tok::Sep
+                });
+                i += if double || pipe_amp { 2 } else { 1 };
             }
             '>' | '<' => {
                 // A word of digits right before is the fd (`2>`); anything else ends the word.
@@ -106,8 +120,22 @@ fn posix_tokens(s: &str) -> Toks {
                     if matches!(c.get(i + 1), Some('<' | '(')) {
                         return Err(Unresolvable);
                     }
-                    out.push(Tok::RedirOther);
+                    // `<>file` opens the file read-write, creating it.
+                    if c.get(i + 1) == Some(&'>') {
+                        out.push(Tok::RedirOut);
+                        i += 2;
+                        continue;
+                    }
                     i += 1;
+                    if c.get(i) == Some(&'&') {
+                        if let Some(end) = dup_end(&c, i + 1) {
+                            out.push(Tok::Dup);
+                            i = end;
+                            continue;
+                        }
+                        i += 1;
+                    }
+                    out.push(Tok::RedirIn);
                     continue;
                 }
                 if c.get(i + 1) == Some(&'(') {
@@ -118,10 +146,13 @@ fn posix_tokens(s: &str) -> Toks {
                     i += 1;
                 }
                 if c.get(i) == Some(&'&') {
-                    // `>&2`, `2>&1`: duplication, no file.
-                    out.push(Tok::RedirOther);
+                    // `>&2`, `2>&1`, `>&-`: duplication, no file. `>&word` writes `word`.
+                    if let Some(end) = dup_end(&c, i + 1) {
+                        out.push(Tok::Dup);
+                        i = end;
+                        continue;
+                    }
                     i += 1;
-                    continue;
                 }
                 out.push(Tok::RedirOut);
             }
@@ -182,6 +213,9 @@ fn posix_tokens(s: &str) -> Toks {
                 if x == '$' || x == '{' || (x == '~' && w.text.is_empty()) {
                     w.expands = true;
                 }
+                if matches!(x, '*' | '?' | '[') {
+                    w.glob = true;
+                }
                 w.text.push(x);
                 i += 1;
             }
@@ -191,10 +225,27 @@ fn posix_tokens(s: &str) -> Toks {
     Ok(out)
 }
 
+/// After `>&` / `<&` at `start`: the end of an fd number or `-` when that is the whole
+/// operand (a duplication), `None` when the operand is a file name.
+fn dup_end(c: &[char], start: usize) -> Option<usize> {
+    let mut j = start;
+    while j < c.len() && c[j].is_ascii_digit() {
+        j += 1;
+    }
+    if j == start && c.get(j) == Some(&'-') {
+        j += 1;
+    }
+    let boundary = c
+        .get(j)
+        .is_none_or(|x| matches!(x, ' ' | '\t' | '\n' | ';' | '|' | '&' | '<' | '>' | ')'));
+    (j > start && boundary).then_some(j)
+}
+
 fn empty_word() -> Word {
     Word {
         text: String::new(),
         expands: false,
+        glob: false,
         quoted: false,
     }
 }
@@ -225,12 +276,13 @@ fn powershell_tokens(s: &str) -> Toks {
             }
             '\n' | ';' | '|' => {
                 flush(&mut cur, &mut out);
-                out.push(Tok::Sep);
-                i += if ch == '|' && c.get(i + 1) == Some(&'|') {
-                    2
+                if ch == '|' && c.get(i + 1) == Some(&'|') {
+                    out.push(Tok::Sep);
+                    i += 2;
                 } else {
-                    1
-                };
+                    out.push(if ch == '|' { Tok::Pipe } else { Tok::Sep });
+                    i += 1;
+                }
             }
             '&' => {
                 // `&&` separates; a lone `&` is the call operator or a background job.
@@ -256,12 +308,12 @@ fn powershell_tokens(s: &str) -> Toks {
                     i += 1;
                 }
                 if c.get(i) == Some(&'&') {
-                    out.push(Tok::RedirOther);
-                    i += 1;
-                    // The fd after `>&`.
-                    while i < c.len() && c[i].is_ascii_digit() {
-                        i += 1;
-                    }
+                    // PowerShell only merges streams (`2>&1`); anything else is out of reach.
+                    let Some(end) = dup_end(&c, i + 1) else {
+                        return Err(Unresolvable);
+                    };
+                    out.push(Tok::Dup);
+                    i = end;
                     continue;
                 }
                 out.push(Tok::RedirOut);
@@ -325,8 +377,7 @@ fn powershell_tokens(s: &str) -> Toks {
             {
                 out.push(Tok::Word(Word {
                     text: "$null".into(),
-                    expands: false,
-                    quoted: false,
+                    ..empty_word()
                 }));
                 i += 5;
             }
@@ -362,42 +413,37 @@ fn is_sink(target: &str, d: Dialect) -> bool {
 }
 
 /// One simple command: its words and the redirect targets it writes.
+#[derive(Default)]
 struct Cmd {
     words: Vec<Word>,
     redirects: Vec<Word>,
+    /// It reads the previous command's output (`a | b`): PowerShell binds paths from it.
+    piped: bool,
 }
 
 fn split(toks: Vec<Tok>) -> Result<Vec<Cmd>, Unresolvable> {
     let mut cmds = Vec::new();
-    let mut cur = Cmd {
-        words: Vec::new(),
-        redirects: Vec::new(),
-    };
-    let mut it = toks.into_iter().peekable();
+    let mut cur = Cmd::default();
+    let mut it = toks.into_iter();
     while let Some(t) = it.next() {
         match t {
             Tok::Word(w) => cur.words.push(w),
-            Tok::Sep => {
+            Tok::Sep | Tok::Pipe => {
                 if !cur.words.is_empty() || !cur.redirects.is_empty() {
-                    cmds.push(std::mem::replace(
-                        &mut cur,
-                        Cmd {
-                            words: Vec::new(),
-                            redirects: Vec::new(),
-                        },
-                    ));
+                    cmds.push(std::mem::take(&mut cur));
                 }
+                cur.piped = t == Tok::Pipe;
             }
             Tok::RedirOut => match it.next() {
                 Some(Tok::Word(w)) => cur.redirects.push(w),
                 _ => return Err(Unresolvable),
             },
-            Tok::RedirOther => {
-                // An input file or nothing; skip its operand if it has one.
-                if let Some(Tok::Word(_)) = it.peek() {
-                    it.next();
+            Tok::RedirIn => {
+                if !matches!(it.next(), Some(Tok::Word(_))) {
+                    return Err(Unresolvable);
                 }
             }
+            Tok::Dup => {}
         }
     }
     if !cur.words.is_empty() || !cur.redirects.is_empty() {
@@ -412,7 +458,7 @@ enum One {
     Unknown,
 }
 
-/// Commands that never write a worktree file (build tools write ignored output only).
+/// Commands that never write a file, given the option checks in [`posix_read_only`].
 const POSIX_READ_ONLY: &[&str] = &[
     "ls",
     "cat",
@@ -437,8 +483,6 @@ const POSIX_READ_ONLY: &[&str] = &[
     "uniq",
     "cut",
     "tr",
-    "less",
-    "more",
     "true",
     "false",
     "test",
@@ -467,9 +511,74 @@ const POSIX_READ_ONLY: &[&str] = &[
     "hostname",
 ];
 
+/// A short-option cluster (`-ro`) holding one of `letters`.
+fn short_has(a: &str, letters: &[char]) -> bool {
+    a.starts_with('-') && !a.starts_with("--") && a[1..].chars().any(|c| letters.contains(&c))
+}
+
+/// `Some` for a command on [`POSIX_READ_ONLY`]: read-only, unless an option makes it write a
+/// file or run a program.
+fn posix_read_only(w0: &str, args: &[&str]) -> Option<One> {
+    if !POSIX_READ_ONLY.contains(&w0) {
+        return None;
+    }
+    let any = |f: &dyn Fn(&str) -> bool| args.iter().any(|a| f(a));
+    let writes = match w0 {
+        // `sort -o out`.
+        "sort" => any(&|a| a.starts_with("--output") || short_has(a, &['o'])),
+        // `uniq in out`.
+        "uniq" => operands(args).len() > 1,
+        // `tree -o out`, `tree -R` (writes 00Tree.html files).
+        "tree" => any(&|a| a.starts_with("--output") || short_has(a, &['o', 'R'])),
+        // `fd -x cmd`.
+        "fd" => any(&|a| a.starts_with("--exec") || short_has(a, &['x', 'X'])),
+        // `rg --pre cmd`, `ag --pager cmd`.
+        "rg" => any(&|a| a == "--pre" || a.starts_with("--pre=")),
+        "ag" => any(&|a| a.starts_with("--pager")),
+        // `file -C` compiles a magic file.
+        "file" => any(&|a| a == "--compile" || short_has(a, &['C'])),
+        _ => false,
+    };
+    Some(if writes { One::Unknown } else { One::ReadOnly })
+}
+
+/// Options that make a build or test runner write somewhere of the caller's choosing, update
+/// files in place, or build another project.
+fn runner_writes(args: &[&str]) -> bool {
+    const PREFIXES: &[&str] = &[
+        "--out",
+        "--junit",
+        "--report",
+        "--basetemp",
+        "--target-dir",
+        "--artifact-dir",
+        "--manifest-path",
+        "--fix",
+        "--update",
+        "--cache",
+        "--result-log",
+        "--resultlog",
+        "--log-file",
+        "--coverage",
+        "--cov",
+        "--html",
+        "--xml",
+        "--write",
+    ];
+    args.iter().any(|a| {
+        let name = a.split('=').next().unwrap_or(a);
+        PREFIXES.iter().any(|p| name.starts_with(p))
+            || (name.starts_with("--") && name.contains("report"))
+            || matches!(name, "-o" | "-u")
+    })
+}
+
 /// Build and test runners: read-only for the gate (their output goes to ignored dirs).
 fn runner_read_only(words: &[&str]) -> bool {
     let sub = words.get(1).copied().unwrap_or("");
+    if runner_writes(&words[1..]) {
+        return false;
+    }
     match words[0] {
         "cargo" => matches!(
             sub,
@@ -492,52 +601,95 @@ fn runner_read_only(words: &[&str]) -> bool {
                         Some(&("test" | "lint" | "build" | "typecheck"))
                     ))
         }
-        "go" => matches!(sub, "test" | "build" | "vet" | "version" | "list"),
-        "pytest" | "vitest" | "jest" | "tsc" | "mypy" | "ruff" if !words.contains(&"--fix") => true,
-        "npx" | "pnpx" => {
-            matches!(sub, "vitest" | "jest" | "tsc" | "eslint") && !words.contains(&"--fix")
-        }
+        // `go build` drops a binary in the cwd; `go test -c` too.
+        "go" => matches!(sub, "test" | "vet" | "version" | "list") && !words.contains(&"-c"),
+        "pytest" | "vitest" | "jest" | "mypy" => true,
+        // tsc emits next to the sources unless told not to.
+        "tsc" => words[1..]
+            .iter()
+            .any(|a| matches!(*a, "--noEmit" | "--version" | "-v")),
+        // `ruff format` and `ruff check --fix` rewrite sources.
+        "ruff" => matches!(sub, "check" | "--version"),
+        "npx" | "pnpx" => matches!(sub, "vitest" | "jest" | "eslint"),
         "python" | "python3" | "py" => {
             sub == "-m" && matches!(words.get(2), Some(&("pytest" | "unittest" | "mypy")))
         }
-        "dotnet" | "mvn" | "gradle" | "./gradlew" | "gradlew" => sub == "test",
+        // `-f other/pom.xml`, `-p other`: another project's build dir.
+        "dotnet" | "mvn" | "gradle" | "./gradlew" | "gradlew" => {
+            sub == "test"
+                && !words[1..].iter().any(|a| {
+                    matches!(*a, "-f" | "--file" | "-p" | "--project-dir")
+                        || a.starts_with("--file=")
+                        || a.starts_with("--project-dir=")
+                })
+        }
         "node" | "deno" => matches!(sub, "--version" | "-v"),
         _ => false,
     }
 }
 
+/// A git pathspec the gate cannot read as a literal path: globs, `:(magic)`, `:/`.
+fn pathspec_magic(p: &str) -> bool {
+    p.starts_with(':') || p.contains(['*', '?', '['])
+}
+
 /// `git <sub>`: read-only, the paths it writes, or unknown.
 fn git(words: &[&str]) -> One {
-    // Global options before the subcommand (`git -C dir`, `-c k=v`) change what paths mean.
+    // `--no-pager` changes nothing; any other global option (`-C dir`, `-c k=v`,
+    // `--git-dir`) changes what paths and config mean.
+    let words: Vec<&str> = words
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(i, w)| !(*i == 1 && matches!(*w, "--no-pager" | "-P")))
+        .map(|(_, w)| w)
+        .collect();
     let Some(&sub) = words.get(1) else {
         return One::ReadOnly;
     };
     let rest = &words[2..];
+    // Options that write a file or run a program: `--output=f`, `-O<pager>`, `--ext-diff`.
+    if rest.iter().any(|a| {
+        a.starts_with("--output")
+            || a.starts_with("-O")
+            || a.starts_with("--open-files-in-pager")
+            || a.starts_with("--ext-diff")
+            || a.starts_with("--pathspec-from-file")
+            || a.starts_with("--exec")
+    }) {
+        return One::Unknown;
+    }
     match sub {
         "status" | "log" | "diff" | "show" | "blame" | "grep" | "ls-files" | "rev-parse"
-        | "shortlog" | "describe" | "fetch" | "remote" | "config" | "add" | "commit" | "tag"
-        | "branch" | "worktree" | "cat-file" | "ls-tree" | "merge-base" | "reflog"
-        | "--version" => One::ReadOnly,
+        | "cat-file" | "ls-tree" | "merge-base" | "describe" | "shortlog" | "--version"
+        | "version" | "add" | "commit" => One::ReadOnly,
         // Only the path forms: `git checkout -- <paths>`, `git restore <paths>`.
         "checkout" => match rest.iter().position(|w| *w == "--") {
             Some(i) if i == 0 || rest[..i].iter().all(|w| w.starts_with('-')) => {
-                paths_or_readonly(&rest[i + 1..])
+                git_paths(&rest[i + 1..])
             }
             _ => One::Unknown,
         },
         "restore" | "rm" | "mv" => {
-            let paths: Vec<&str> = rest
-                .iter()
-                .copied()
-                .filter(|w| !w.starts_with('-'))
-                .collect();
-            if rest.iter().any(|w| w.starts_with("--source") || *w == "-s") && sub == "restore" {
+            if sub == "restore"
+                && rest
+                    .iter()
+                    .any(|w| w.starts_with("--source") || w.starts_with("-s"))
+            {
                 return One::Unknown;
             }
-            paths_or_readonly(&paths)
+            let paths: Vec<&str> = operands(rest);
+            git_paths(&paths)
         }
         _ => One::Unknown,
     }
+}
+
+fn git_paths(paths: &[&str]) -> One {
+    if paths.iter().any(|p| pathspec_magic(p)) {
+        return One::Unknown;
+    }
+    paths_or_readonly(paths)
 }
 
 fn paths_or_readonly(paths: &[&str]) -> One {
@@ -567,23 +719,210 @@ fn operands<'a>(args: &[&'a str]) -> Vec<&'a str> {
     out
 }
 
+/// `sed`: parses its options, then its script, which must not hold a command that writes a
+/// file or runs one (`w`, `W`, `e`, `s///w`, `s///e`). Returns the files `-i` rewrites.
+fn sed(args: &[&str]) -> One {
+    let mut scripts: Vec<&str> = Vec::new();
+    let mut files: Vec<&str> = Vec::new();
+    let mut in_place = false;
+    let mut ended = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i];
+        i += 1;
+        if ended || !a.starts_with('-') || a == "-" {
+            files.push(a);
+            continue;
+        }
+        if a == "--" {
+            ended = true;
+            continue;
+        }
+        if let Some(long) = a.strip_prefix("--") {
+            let (name, value) = match long.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (long, None),
+            };
+            match name {
+                "in-place" => in_place = true,
+                "expression" => match value.or_else(|| args.get(i).copied()) {
+                    Some(v) => {
+                        if value.is_none() {
+                            i += 1;
+                        }
+                        scripts.push(v);
+                    }
+                    None => return One::Unknown,
+                },
+                "quiet" | "silent" | "regexp-extended" | "posix" | "separate" | "unbuffered"
+                | "null-data" | "zero-terminated" | "debug" | "sandbox" => {}
+                // `--file` hides the script; anything else is unknown.
+                _ => return One::Unknown,
+            }
+            continue;
+        }
+        // A short cluster: flags, then `i[SUFFIX]`, or `e`/`f` taking the rest or the next word.
+        let cl: Vec<char> = a[1..].chars().collect();
+        let mut k = 0;
+        while k < cl.len() {
+            match cl[k] {
+                'n' | 's' | 'u' | 'z' | 'E' | 'r' => k += 1,
+                'i' => {
+                    in_place = true;
+                    // The rest is a backup suffix: a file name of its own.
+                    if k + 1 < cl.len() {
+                        return One::Unknown;
+                    }
+                    k += 1;
+                }
+                'e' => {
+                    let attached: String = cl[k + 1..].iter().collect();
+                    if attached.is_empty() {
+                        match args.get(i) {
+                            Some(v) => {
+                                scripts.push(v);
+                                i += 1;
+                            }
+                            None => return One::Unknown,
+                        }
+                    } else {
+                        // Borrowed from `a`: the attached script is a suffix of it.
+                        scripts.push(&a[a.len() - attached.len()..]);
+                    }
+                    k = cl.len();
+                }
+                _ => return One::Unknown,
+            }
+        }
+    }
+    if scripts.is_empty() {
+        if files.is_empty() {
+            return One::Unknown;
+        }
+        scripts.push(files.remove(0));
+    }
+    if !scripts.iter().all(|s| sed_script_safe(s)) {
+        return One::Unknown;
+    }
+    if !in_place {
+        return One::ReadOnly;
+    }
+    if files.contains(&"-") {
+        return One::Unknown;
+    }
+    paths_or_readonly(&files)
+}
+
+/// True when a sed script has no command that writes a file or runs one. Unsure is false.
+fn sed_script_safe(script: &str) -> bool {
+    let c: Vec<char> = script.chars().collect();
+    let mut i = 0;
+    // Skips a delimited part starting after the delimiter; returns the index after its end.
+    let skip_part = |mut j: usize, d: char| -> Option<usize> {
+        while j < c.len() {
+            if c[j] == '\\' {
+                j += 2;
+            } else if c[j] == d {
+                return Some(j + 1);
+            } else if c[j] == '\n' {
+                return None;
+            } else {
+                j += 1;
+            }
+        }
+        None
+    };
+    while i < c.len() {
+        // Separators and blanks.
+        if matches!(c[i], ' ' | '\t' | '\n' | ';' | '}') {
+            i += 1;
+            continue;
+        }
+        // Addresses: numbers, `$`, `/re/`, `\cREc`, `,`, `~`, `+`, `!`.
+        loop {
+            match c.get(i) {
+                Some(x) if x.is_ascii_digit() || matches!(x, '$' | ',' | '~' | '+' | '!' | ' ') => {
+                    i += 1
+                }
+                Some('/') => match skip_part(i + 1, '/') {
+                    Some(j) => {
+                        i = j;
+                        // `I`/`M` address flags.
+                        while matches!(c.get(i), Some('I' | 'M')) {
+                            i += 1;
+                        }
+                    }
+                    None => return false,
+                },
+                Some('\\') => {
+                    let Some(&d) = c.get(i + 1) else { return false };
+                    match skip_part(i + 2, d) {
+                        Some(j) => i = j,
+                        None => return false,
+                    }
+                }
+                _ => break,
+            }
+        }
+        let Some(&cmd) = c.get(i) else {
+            return true;
+        };
+        i += 1;
+        match cmd {
+            '{' => {}
+            // No argument.
+            '=' | 'd' | 'D' | 'g' | 'G' | 'h' | 'H' | 'l' | 'n' | 'N' | 'p' | 'P' | 'x' | 'z'
+            | 'F' => {}
+            // To the end of the line: text, labels, quit codes, files read.
+            'a' | 'i' | 'c' | 'b' | 't' | 'T' | ':' | 'q' | 'Q' | 'r' | 'R' | 'L' => {
+                while i < c.len()
+                    && c[i] != '\n'
+                    && !(matches!(cmd, 'b' | 't' | 'T' | 'q' | 'Q') && c[i] == ';')
+                {
+                    i += 1;
+                }
+            }
+            's' | 'y' => {
+                let Some(&d) = c.get(i) else { return false };
+                if d == '\\' || d == '\n' {
+                    return false;
+                }
+                let Some(j) = skip_part(i + 1, d) else {
+                    return false;
+                };
+                let Some(j) = skip_part(j, d) else {
+                    return false;
+                };
+                i = j;
+                // Flags: `w file` and `e` write or run.
+                while let Some(&f) = c.get(i) {
+                    match f {
+                        'g' | 'p' | 'i' | 'I' | 'm' | 'M' => i += 1,
+                        x if x.is_ascii_digit() => i += 1,
+                        ';' | '\n' | '}' | ' ' | '\t' => break,
+                        _ => return false,
+                    }
+                }
+            }
+            // `w`, `W`, `e` and anything unknown.
+            _ => return false,
+        }
+    }
+    true
+}
+
 fn posix_one(words: &[&str]) -> One {
     let w0 = words[0];
     let args = &words[1..];
-    if POSIX_READ_ONLY.contains(&w0) {
-        return One::ReadOnly;
+    if let Some(one) = posix_read_only(w0, args) {
+        return one;
     }
     if runner_read_only(words) {
         return One::ReadOnly;
     }
     match w0 {
         "git" => git(words),
-        "rm" | "rmdir" | "touch" | "mkdir" | "unlink" | "truncate" => {
-            if w0 == "truncate" {
-                return One::Unknown;
-            }
-            paths_or_readonly(&operands(args))
-        }
+        "rm" | "rmdir" | "touch" | "mkdir" | "unlink" => paths_or_readonly(&operands(args)),
         "tee" => {
             let ops = operands(args);
             if ops.is_empty() {
@@ -592,26 +931,26 @@ fn posix_one(words: &[&str]) -> One {
                 One::Writes(ops.iter().map(|s| s.to_string()).collect())
             }
         }
-        "mv" => {
-            if args
-                .iter()
-                .any(|a| *a == "-t" || a.starts_with("--target-directory"))
-            {
-                return One::Unknown;
-            }
-            paths_or_readonly(&operands(args))
-        }
-        "cp" => {
-            if args
-                .iter()
-                .any(|a| *a == "-t" || a.starts_with("--target-directory"))
-            {
+        "mv" | "cp" => {
+            // `-t dir`; `-l`/`-s` make links, which later writes would go through.
+            if args.iter().any(|a| {
+                *a == "-t"
+                    || a.starts_with("--target-directory")
+                    || a.starts_with("--link")
+                    || a.starts_with("--symbolic-link")
+                    || (w0 == "cp" && short_has(a, &['l', 's', 't']))
+                    || (w0 == "mv" && short_has(a, &['t']))
+            }) {
                 return One::Unknown;
             }
             let ops = operands(args);
-            match ops.last() {
-                Some(d) if ops.len() >= 2 => One::Writes(vec![d.to_string()]),
-                _ => One::Unknown,
+            if ops.len() < 2 {
+                return One::Unknown;
+            }
+            if w0 == "mv" {
+                paths_or_readonly(&ops)
+            } else {
+                One::Writes(vec![ops[ops.len() - 1].to_string()])
             }
         }
         "chmod" => {
@@ -622,43 +961,7 @@ fn posix_one(words: &[&str]) -> One {
                 One::Unknown
             }
         }
-        "sed" => {
-            let in_place = args.iter().any(|a| {
-                *a == "--in-place"
-                    || a.starts_with("--in-place=")
-                    || (a.starts_with("-i") && !a.starts_with("--"))
-                    || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('i'))
-            });
-            if !in_place {
-                return One::ReadOnly;
-            }
-            // The script is the first operand unless -e/-f gave it.
-            let scripted = args
-                .iter()
-                .any(|a| matches!(*a, "-e" | "-f" | "--expression" | "--file"));
-            if scripted {
-                // -e takes the next word: drop it before collecting files.
-                let mut files = Vec::new();
-                let mut skip = false;
-                for a in args {
-                    if skip {
-                        skip = false;
-                    } else if matches!(*a, "-e" | "-f" | "--expression" | "--file") {
-                        skip = true;
-                    } else if !a.starts_with('-') {
-                        files.push(*a);
-                    }
-                }
-                paths_or_readonly(&files)
-            } else {
-                let ops = operands(args);
-                if ops.len() >= 2 {
-                    paths_or_readonly(&ops[1..])
-                } else {
-                    One::Unknown
-                }
-            }
-        }
+        "sed" => sed(args),
         "find" => {
             if args.iter().any(|a| {
                 matches!(
@@ -669,6 +972,7 @@ fn posix_one(words: &[&str]) -> One {
                         | "-okdir"
                         | "-delete"
                         | "-fprint"
+                        | "-fprint0"
                         | "-fprintf"
                         | "-fls"
                 )
@@ -781,7 +1085,7 @@ fn ps_params(
     }
 }
 
-fn ps_one(words: &[&str]) -> One {
+fn ps_one(words: &[&str], piped: bool) -> One {
     let w0 = words[0];
     let lw = w0.to_ascii_lowercase();
     // Another PowerShell or a shell with a command string: encoded or not, out of reach.
@@ -816,9 +1120,17 @@ fn ps_one(words: &[&str]) -> One {
         "" => One::Unknown,
         "ro" => One::ReadOnly,
         _ => {
+            // Remove/Move/Copy/New-Item bind paths from pipeline input (`Get-Item x | Move-Item
+            // -Destination y` moves x): which ones is out of reach.
+            if piped && matches!(cmd, "remove-item" | "move-item" | "copy-item" | "new-item") {
+                return One::Unknown;
+            }
             let (targets, values, switches) = ps_params(cmd);
             let mut named: Vec<String> = Vec::new();
             let mut positional: Vec<String> = Vec::new();
+            // `-Path` and positional paths are wildcard patterns; only `-LiteralPath` is not.
+            let mut patterns: Vec<String> = Vec::new();
+            let mut source = false;
             let mut i = 1;
             while i < words.len() {
                 let w = words[i];
@@ -843,13 +1155,34 @@ fn ps_one(words: &[&str]) -> One {
                         if is(targets) {
                             named.extend(v.split(',').map(str::to_owned));
                         }
+                        if name != "literalpath" && name != "destination" && is(targets) {
+                            patterns.push(v.to_owned());
+                        }
+                        if matches!(name.as_str(), "path" | "literalpath") {
+                            source = true;
+                        }
+                        // `New-Item -ItemType HardLink|SymbolicLink|Junction`: later writes go
+                        // through the link.
+                        if matches!(name.as_str(), "itemtype" | "type")
+                            && !matches!(v.to_ascii_lowercase().as_str(), "file" | "directory")
+                        {
+                            return One::Unknown;
+                        }
                     } else if !is(switches) {
                         return One::Unknown;
                     }
                 } else {
                     positional.push(w.to_owned());
+                    patterns.push(w.to_owned());
                 }
                 i += 1;
+            }
+            if patterns.iter().any(|p| p.contains(['*', '?', '['])) {
+                return One::Unknown;
+            }
+            // Move-Item with no source of its own moves whatever the pipeline names.
+            if cmd == "move-item" && !source && positional.is_empty() {
+                return One::Unknown;
             }
             // Positional binding: Path first; Copy/Move also take Destination second;
             // Set-Content's second positional is its Value.
@@ -890,6 +1223,25 @@ fn is_cd(w: &str, d: Dialect) -> bool {
     }
 }
 
+/// Environment assignments that change only output or logging, never which program runs or
+/// which repository and config it uses.
+const SAFE_ENV: &[&str] = &[
+    "RUST_LOG",
+    "RUST_BACKTRACE",
+    "CARGO_TERM_COLOR",
+    "CI",
+    "NODE_ENV",
+    "FORCE_COLOR",
+    "NO_COLOR",
+    "TERM",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+    "DEBUG",
+    "PYTHONUNBUFFERED",
+    "PYTHONDONTWRITEBYTECODE",
+];
+
 /// Classifies `cmd`. See the module docs.
 pub fn write_targets(cmd: &str, dialect: Dialect) -> ShellVerdict {
     let toks = match dialect {
@@ -904,24 +1256,31 @@ pub fn write_targets(cmd: &str, dialect: Dialect) -> ShellVerdict {
     let mut moved = false;
     for c in cmds {
         for r in &c.redirects {
-            if r.expands {
+            if r.expands || r.glob {
                 return ShellVerdict::Unknown;
             }
             if !is_sink(&r.text, dialect) {
                 writes.push(r.text.clone());
             }
         }
-        // `VAR=value cmd`: the assignments only set the command's environment.
-        let words: Vec<&Word> = c
-            .words
-            .iter()
-            .skip_while(|w| {
-                dialect == Dialect::Bash
-                    && w.text.split_once('=').is_some_and(|(k, _)| {
-                        !k.is_empty() && k.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-                    })
-            })
-            .collect();
+        // `VAR=value cmd`: only variables that cannot redirect a program (`GIT_DIR`,
+        // `LD_PRELOAD`, `PATH`, `GIT_CONFIG_*` all can) are skipped.
+        let mut words: Vec<&Word> = Vec::new();
+        for w in &c.words {
+            let assign = dialect == Dialect::Bash
+                && words.is_empty()
+                && w.text.split_once('=').is_some_and(|(k, _)| {
+                    !k.is_empty() && k.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                });
+            if !assign {
+                words.push(w);
+                continue;
+            }
+            let key = w.text.split_once('=').map_or("", |(k, _)| k);
+            if !SAFE_ENV.contains(&key) {
+                return ShellVerdict::Unknown;
+            }
+        }
         if words.is_empty() {
             continue;
         }
@@ -939,10 +1298,12 @@ pub fn write_targets(cmd: &str, dialect: Dialect) -> ShellVerdict {
         }
         let one = match dialect {
             Dialect::Bash => posix_one(&texts),
-            Dialect::PowerShell => ps_one(&texts),
+            Dialect::PowerShell => ps_one(&texts, c.piped),
         };
         match one {
             One::ReadOnly => {}
+            // A glob names files the gate cannot list.
+            One::Writes(_) if words.iter().any(|w| w.glob) => return ShellVerdict::Unknown,
             One::Writes(w) => writes.extend(w.into_iter().filter(|t| !is_sink(t, dialect))),
             One::Unknown => return ShellVerdict::Unknown,
         }
@@ -994,7 +1355,9 @@ mod tests {
             ("find . -name '*.rs'", B, ReadOnly),
             ("sed -n 1,5p src/a.ts", B, ReadOnly),
             ("wc -l < src/a.ts", B, ReadOnly),
-            ("FOO=1 cargo test", B, ReadOnly),
+            ("FOO=1 cargo test", B, Unknown),
+            ("CI=1 cargo test", B, ReadOnly),
+            ("sed -i.bak -e 's/a/b/' src/a.ts", B, Unknown),
             ("# just a comment", B, ReadOnly),
             // writes
             ("echo x > ../y", B, w(&["../y"])),
@@ -1011,7 +1374,7 @@ mod tests {
             ("mkdir -p src/x/y", B, w(&["src/x/y"])),
             ("sed -i 's/a/b/' src/a.ts", B, w(&["src/a.ts"])),
             (
-                "sed -i.bak -e 's/a/b/' src/a.ts src/b.ts",
+                "sed -i -e 's/a/b/' src/a.ts src/b.ts",
                 B,
                 w(&["src/a.ts", "src/b.ts"]),
             ),
@@ -1096,6 +1459,136 @@ mod tests {
             ("New-Item -Name x.ts", P, Unknown),
             ("Remove-Item -Bogus x", P, Unknown),
             ("cmd /c del x", P, Unknown),
+            // Review round 1 (u10-findings-r1.md): each bypass, as reported.
+            // 1. `>&word` writes `word`.
+            (
+                "echo pwned >& ../../outside.txt",
+                B,
+                w(&["../../outside.txt"]),
+            ),
+            ("cat x >&CLAUDE.md", B, w(&["CLAUDE.md"])),
+            ("echo x >&2", B, ReadOnly),
+            ("echo x 1>&2 2>&-", B, ReadOnly),
+            ("cat <> f", B, w(&["f"])),
+            ("Get-Content a >&x", P, Unknown),
+            // 2. git subcommands and options that write or run.
+            ("git diff --output=../../x", B, Unknown),
+            ("git log --output=CLAUDE.md", B, Unknown),
+            ("git config core.hooksPath ../h", B, Unknown),
+            ("git config core.fsmonitor ./x.sh", B, Unknown),
+            ("git branch -f main HEAD", B, Unknown),
+            ("git tag -d v1", B, Unknown),
+            ("git worktree remove --force ../other", B, Unknown),
+            ("git remote set-url origin x", B, Unknown),
+            ("git reflog expire --all", B, Unknown),
+            ("git grep -O\"sh -c 'rm x'\" foo", B, Unknown),
+            ("git grep --open-files-in-pager=vi foo", B, Unknown),
+            ("git fetch", B, Unknown),
+            ("git --no-pager diff", B, ReadOnly),
+            ("git -C ../other status", B, Unknown),
+            // 3. sed's attached script forms.
+            (
+                "sed -i -es/x/y/ CLAUDE.md src/a.ts",
+                B,
+                w(&["CLAUDE.md", "src/a.ts"]),
+            ),
+            (
+                "sed -i --expression=s/x/y/ ../../etc/f src/a.ts",
+                B,
+                w(&["../../etc/f", "src/a.ts"]),
+            ),
+            ("sed -i -f script.sed src/a.ts", B, Unknown),
+            ("sed -ie s/x/y/ src/a.ts", B, Unknown),
+            // 4. read-only commands with options that write or run.
+            ("sort -o ../x a", B, Unknown),
+            ("sort -ro ../x a", B, Unknown),
+            ("sort a", B, ReadOnly),
+            ("uniq a ../x", B, Unknown),
+            ("uniq a", B, ReadOnly),
+            ("tree -o ../x", B, Unknown),
+            ("find . -fprint0 ../x", B, Unknown),
+            ("fd . -x rm", B, Unknown),
+            ("rg --pre ./evil.sh x", B, Unknown),
+            ("sed 's/a/b/w ../../x' f", B, Unknown),
+            ("sed 's/.*/rm x/e' f", B, Unknown),
+            ("sed -n '1w out' f", B, Unknown),
+            ("sed -n '/x/p;s/a/b/g' f", B, ReadOnly),
+            ("ruff format", B, Unknown),
+            ("ruff check --fix-only", B, Unknown),
+            ("ruff check src", B, ReadOnly),
+            ("vitest -u", B, Unknown),
+            ("jest -u", B, Unknown),
+            ("npx eslint -o ../x", B, Unknown),
+            ("go build -o ../x", B, Unknown),
+            ("go build ./...", B, Unknown),
+            ("tsc --outDir ../x", B, Unknown),
+            ("tsc --noEmit", B, ReadOnly),
+            ("cargo build --target-dir ../t", B, Unknown),
+            ("pytest --junitxml=../r.xml", B, Unknown),
+            // 5. environment prefixes that redirect git or the loader.
+            (
+                "GIT_WORK_TREE=../other git checkout -- src/a.ts",
+                B,
+                Unknown,
+            ),
+            ("GIT_EXTERNAL_DIFF=./x.sh git diff", B, Unknown),
+            (
+                "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.fsmonitor GIT_CONFIG_VALUE_0=./x.sh git status",
+                B,
+                Unknown,
+            ),
+            ("LD_PRELOAD=./x.so ls", B, Unknown),
+            ("PATH=.:/usr/bin ls", B, Unknown),
+            ("RUST_LOG=debug cargo test", B, ReadOnly),
+            // 6. globs and pathspec magic.
+            ("echo x > docs/CLAUD?.md", B, Unknown),
+            ("rm web/package.jso?", B, Unknown),
+            ("git checkout -- 'web/*.json'", B, Unknown),
+            ("git checkout -- ':(top)CLAUDE.md'", B, Unknown),
+            ("git rm --pathspec-from-file=list x", B, Unknown),
+            ("ls *.rs", B, ReadOnly),
+            ("rm 'a*b'", B, w(&["a*b"])),
+            ("Remove-Item * -Recurse -Force", P, Unknown),
+            ("Remove-Item -Path 'src/*.ts'", P, Unknown),
+            (
+                "Remove-Item -LiteralPath 'src/[x].ts'",
+                P,
+                w(&["src/[x].ts"]),
+            ),
+            // 8. links.
+            ("cp -l CLAUDE.md src/c.md", B, Unknown),
+            ("cp --link CLAUDE.md src/c.md", B, Unknown),
+            ("cp -s CLAUDE.md src/c.md", B, Unknown),
+            ("ln CLAUDE.md src/c.md", B, Unknown),
+            (
+                "New-Item -ItemType HardLink -Path src/c.md -Value CLAUDE.md",
+                P,
+                Unknown,
+            ),
+            (
+                "New-Item -ItemType SymbolicLink -Path src/l -Value ..",
+                P,
+                Unknown,
+            ),
+            (
+                "New-Item -ItemType Junction -Path src/j -Value ..",
+                P,
+                Unknown,
+            ),
+            (
+                "New-Item -ItemType File -Path src/n.ts",
+                P,
+                w(&["src/n.ts"]),
+            ),
+            // 10. PowerShell pipeline input.
+            (
+                "Get-Item CLAUDE.md | Move-Item -Destination src/x.md",
+                P,
+                Unknown,
+            ),
+            ("Get-ChildItem src | Remove-Item", P, Unknown),
+            ("Move-Item -Destination src/x.md", P, Unknown),
+            ("Get-Content a | Set-Content src/b.ts", P, w(&["src/b.ts"])),
         ];
         assert!(rows.len() >= 60, "{} rows", rows.len());
         for (cmd, d, want) in &rows {

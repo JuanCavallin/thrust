@@ -18,6 +18,8 @@ after 10 warm-up runs, from process spawn to exit:
 | 2026-12-14 | Task 12 | Windows 11, gnu toolchain, release | gate (renew only) | 14.0 ms | 14.7 ms | 16.3 ms |
 | 2026-12-14 | Task 13 | Windows 11, gnu toolchain, release | noop | 11.3 ms | 11.8 ms | 13.3 ms |
 | 2026-12-14 | Task 13 | Windows 11, gnu toolchain, release | gate (full decision) | 14.8 ms | 15.9 ms | 16.9 ms |
+| 2026-12-14 | gate review fixes, A/B (busy machine) | Windows 11, gnu toolchain, release | gate, fixes | 15.5 ms | 21.2 ms | 30.1 ms |
+| 2026-12-14 | gate review fixes, A/B (busy machine) | Windows 11, gnu toolchain, release | gate, before fixes (e56177a) | 16.2 ms | 19.3 ms | 35.0 ms |
 
 Profile notes:
 
@@ -30,4 +32,9 @@ Profile notes:
   `GIT_DIR`/`GIT_WORK_TREE`/`GIT_COMMON_DIR` is set.
 - The bench checks that the gate case reaches an explicit allow when headless, so it times the
   whole decision (DB read, lease renew, containment with realpath, scope match).
+- The review-fix round was measured while other agents were compiling, so the A/B runs
+  alternated the fixed build with a build of the commit before it. Paired runs were equal
+  within noise, and every run swung by 5 to 10 ms. Existing write targets now cost one more
+  file open (the hard-link count), and shell targets that are directories are walked (at
+  most 5000 entries). The bench's target does not exist, so neither cost shows up in it.
 - `tide --version` alone (process start, no DB) is about 10 ms of the totals above.

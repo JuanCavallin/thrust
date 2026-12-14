@@ -557,3 +557,244 @@ fn subagent_calls_judged_against_bound_task() {
     let (_, out) = env.pre("lead", "Edit", edit("src/a.ts"), &[]);
     assert!(out.contains("ambiguous task"), "{out}");
 }
+
+/// Review round 1 (u10-findings-r1.md): each bypass, end to end, headless.
+#[test]
+fn review_shell_bypasses_denied_headless() {
+    let env = Env::new(&[("a", &["src/**", "docs/**"])], "planner");
+    env.claim("w1", "a");
+    std::fs::create_dir_all(env.repo.join("docs")).unwrap();
+    std::fs::write(env.repo.join("docs/CLAUDE.md"), "x").unwrap();
+    let bash = [
+        "echo pwned >& ../../outside.txt",
+        "cat x >&CLAUDE.md",
+        "git diff --output=../../x",
+        "git log --output=CLAUDE.md",
+        "git config core.hooksPath ../h",
+        "sed -i -es/x/y/ CLAUDE.md src/a.ts",
+        "sed -i --expression=s/x/y/ ../../etc/f src/a.ts",
+        "sort -o ../x a",
+        "sed 's/a/b/w ../../x' src/a.ts",
+        "GIT_WORK_TREE=../other git checkout -- src/a.ts",
+        "LD_PRELOAD=./x.so ls",
+        "echo x > docs/CLAUD?.md",
+        "git checkout -- 'docs/*.md'",
+        "cp -l CLAUDE.md src/c.md",
+        "rm -rf docs",
+    ];
+    for cmd in bash {
+        let (code, out) = env.pre("w1", "Bash", json!({ "command": cmd }), HEADLESS);
+        assert_eq!(
+            (code, decision(&out).as_deref()),
+            (2, Some("deny")),
+            "{cmd}: {out}"
+        );
+    }
+    let ps = [
+        "Get-Item CLAUDE.md | Move-Item -Destination src/x.md",
+        "Remove-Item * -Recurse -Force",
+        "New-Item -ItemType HardLink -Path src/c.md -Value CLAUDE.md",
+    ];
+    for cmd in ps {
+        let (code, out) = env.pre("w1", "PowerShell", json!({ "command": cmd }), HEADLESS);
+        assert_eq!(
+            (code, decision(&out).as_deref()),
+            (2, Some("deny")),
+            "{cmd}: {out}"
+        );
+    }
+    // A directory inside the scope with nothing protected in it is fine.
+    std::fs::create_dir_all(env.repo.join("src/old")).unwrap();
+    std::fs::write(env.repo.join("src/old/x.ts"), "x").unwrap();
+    let (_, out) = env.pre("w1", "Bash", json!({"command": "rm -rf src/old"}), HEADLESS);
+    assert_eq!(decision(&out).as_deref(), Some("allow"), "{out}");
+    // Read-only commands say so.
+    let (_, out) = env.pre("w1", "Bash", json!({"command": "git status"}), HEADLESS);
+    assert!(out.contains("writes no file"), "{out}");
+}
+
+#[cfg(windows)]
+#[test]
+fn review_windows_name_tricks_denied() {
+    let env = Env::new(&[("a", &["**"])], "planner");
+    env.claim("w1", "a");
+    for p in [
+        "AGENTS.md.",
+        "CLAUDE.md ",
+        r".claude.\settings.json",
+        "docs/CLAUDE.md::$DATA",
+        "src/a.ts:hidden",
+    ] {
+        let (_, out) = env.pre("w1", "Write", json!({"file_path": p, "content": ""}), &[]);
+        assert_eq!(decision(&out).as_deref(), Some("deny"), "{p:?}: {out}");
+    }
+    let (_, out) = env.pre(
+        "w1",
+        "PowerShell",
+        json!({"command": "Set-Content AGENTS.md. x"}),
+        &[],
+    );
+    assert_eq!(decision(&out).as_deref(), Some("deny"), "{out}");
+    let (_, out) = env.pre(
+        "w1",
+        "PowerShell",
+        json!({"command": r"New-Item -Force -Path .claude.\settings.json"}),
+        &[],
+    );
+    assert_eq!(decision(&out).as_deref(), Some("deny"), "{out}");
+}
+
+#[test]
+fn review_hard_link_denied() {
+    let env = Env::new(&[("a", &["src/**"])], "planner");
+    env.claim("w1", "a");
+    std::fs::write(env.repo.join("CLAUDE.md"), "rules").unwrap();
+    std::fs::hard_link(env.repo.join("CLAUDE.md"), env.repo.join("src/c.md")).unwrap();
+    let (_, out) = env.pre("w1", "Edit", edit("src/c.md"), &[]);
+    assert_eq!(decision(&out).as_deref(), Some("deny"), "{out}");
+    assert!(out.contains("hard-linked"), "{out}");
+}
+
+#[cfg(unix)]
+#[test]
+fn review_dotdot_after_symlink_denied() {
+    let env = Env::new(&[("a", &["**"])], "planner");
+    env.claim("w1", "a");
+    let deep = env.root.join("outside/deep");
+    std::fs::create_dir_all(&deep).unwrap();
+    std::os::unix::fs::symlink(&deep, env.repo.join("link")).unwrap();
+    // The kernel resolves `link/..` to `outside`, not to the repo.
+    let (_, out) = env.pre(
+        "w1",
+        "Write",
+        json!({"file_path": "link/../escape", "content": ""}),
+        &[],
+    );
+    assert_eq!(decision(&out).as_deref(), Some("deny"), "{out}");
+    let (_, out) = env.pre(
+        "w1",
+        "Write",
+        json!({"file_path": "nope/../x.ts", "content": ""}),
+        &[],
+    );
+    assert_eq!(decision(&out).as_deref(), Some("deny"), "{out}");
+}
+
+#[test]
+fn review_headless_tools_off_the_safe_list_denied() {
+    let env = Env::new(&[("a", &["src/**"])], "planner");
+    env.claim("w1", "a");
+    for tool in ["Monitor", "mcp__fs__write_file", "mcp__tide__shell", ""] {
+        let (code, out) = env.pre("w1", tool, json!({"command": "x"}), HEADLESS);
+        assert_eq!(
+            (code, decision(&out).as_deref()),
+            (2, Some("deny")),
+            "{tool}: {out}"
+        );
+        // Interactive: Claude Code's own permissions decide.
+        assert_eq!(
+            env.pre("w1", tool, json!({}), &[]),
+            (0, String::new()),
+            "{tool}"
+        );
+    }
+    for tool in [
+        "Read",
+        "Grep",
+        "TodoWrite",
+        "mcp__plugin_tide-board_tide__task_done",
+    ] {
+        assert_eq!(
+            env.pre("w1", tool, json!({}), HEADLESS),
+            (0, String::new()),
+            "{tool}"
+        );
+    }
+    // Not a worker: no opinion, even headless.
+    assert_eq!(
+        env.pre("planner", "Monitor", json!({}), HEADLESS),
+        (0, String::new())
+    );
+}
+
+#[test]
+fn review_headless_agent_dispatch_fails_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let payload = json!({
+        "session_id": "w1", "cwd": tmp.path().display().to_string(),
+        "tool_name": "Agent", "tool_input": {"prompt": "x", "description": "d"},
+    })
+    .to_string();
+    // No DB.
+    let db = tmp.path().join("none.sqlite");
+    let (code, out) = hook_raw(&db, tmp.path(), "PreToolUse", &payload, HEADLESS);
+    assert_eq!(
+        (code, decision(&out).as_deref()),
+        (2, Some("deny")),
+        "{out}"
+    );
+    // Interactive: silent.
+    assert_eq!(
+        hook_raw(&db, tmp.path(), "PreToolUse", &payload, &[]),
+        (0, String::new())
+    );
+    // A DB, but the cwd is in no repository.
+    let env = Env::new(&[("a", &["src/**"])], "planner");
+    let (code, out) = hook_raw(&env.db, tmp.path(), "PreToolUse", &payload, HEADLESS);
+    assert_eq!(
+        (code, decision(&out).as_deref()),
+        (2, Some("deny")),
+        "{out}"
+    );
+}
+
+#[test]
+fn review_interactive_unresolvable_worktree_silent() {
+    let env = Env::new(&[("a", &["src/**"])], "planner");
+    env.claim("w1", "a");
+    let outside = tempfile::tempdir().unwrap();
+    let (code, out) = env.pre_at(outside.path(), "w1", "Edit", edit("x.ts"), &[]);
+    assert_eq!((code, out.as_str()), (0, ""));
+    let log = std::fs::read_to_string(env.root.join("board-hook.log")).unwrap();
+    assert!(log.contains("outside any repository"), "{log}");
+    let (code, out) = env.pre_at(outside.path(), "w1", "Edit", edit("x.ts"), HEADLESS);
+    assert_eq!(
+        (code, decision(&out).as_deref()),
+        (2, Some("deny")),
+        "{out}"
+    );
+}
+
+/// Finding 15: an untagged Agent call waiting alongside a tagged one makes the next
+/// SubagentStart ambiguous, so it binds to nothing.
+#[test]
+fn review_untagged_dispatch_does_not_take_a_tag() {
+    let env = Env::new(&[("a", &["src/a.ts"]), ("b", &["src/b/**"])], "lead");
+    env.claim("lead", "a");
+    env.claim("lead", "b");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/hook-payloads");
+    let load = |name: &str| -> Value {
+        serde_json::from_str(&std::fs::read_to_string(fixtures.join(name)).unwrap()).unwrap()
+    };
+    let repo_s = env.repo.display().to_string();
+    let dispatch = |prompt: String| {
+        let mut agent = load("pretooluse-agent-worktree.json");
+        agent["session_id"] = json!("lead");
+        agent["cwd"] = json!(repo_s);
+        agent["tool_input"]["prompt"] = json!(prompt);
+        let (code, _) = hook_raw(&env.db, &env.repo, "PreToolUse", &agent.to_string(), &[]);
+        assert_eq!(code, 0);
+    };
+    dispatch(format!("Do b. [tide-task:{}]", env.id("b")));
+    dispatch("Look around, untagged.".into());
+    let mut start = load("subagentstart-worktree.json");
+    start["session_id"] = json!("lead");
+    start["cwd"] = json!(repo_s);
+    hook_raw(&env.db, &env.repo, "SubagentStart", &start.to_string(), &[]);
+    let mut write = load("pretooluse-write-in-subagent.json");
+    write["session_id"] = json!("lead");
+    write["cwd"] = json!(repo_s);
+    write["tool_input"]["file_path"] = json!(env.repo.join("src/b/new.ts").display().to_string());
+    let (_, out) = hook_raw(&env.db, &env.repo, "PreToolUse", &write.to_string(), &[]);
+    assert!(out.contains("ambiguous task"), "{out}");
+}
