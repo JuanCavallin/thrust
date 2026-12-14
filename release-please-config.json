@@ -8,6 +8,11 @@
           "type": "toml",
           "path": "Cargo.toml",
           "jsonpath": "$.workspace.package.version"
+        },
+        {
+          "type": "json",
+          "path": "plugins/tide-board/.claude-plugin/plugin.json",
+          "jsonpath": "$.version"
         }
       ]
     }

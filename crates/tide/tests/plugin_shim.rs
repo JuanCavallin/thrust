@@ -1,0 +1,258 @@
+//! The core plugin's hook shim, `plugins/tide-board/hooks/run.sh`, run through `sh` with a fake
+//! `tide` on a fake PATH, so none of this needs the real binary. On Windows `sh` is Git Bash's
+//! (what Claude Code runs hooks with); without one the shim tests skip and say so.
+
+use std::ffi::OsString;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+#[path = "../../../xtask/src/sync_skills.rs"]
+#[allow(dead_code)]
+mod sync_skills;
+
+const EVENTS: &[&str] = &[
+    "SessionStart",
+    "UserPromptSubmit",
+    "Stop",
+    "SessionEnd",
+    "SubagentStart",
+    "SubagentStop",
+    "TaskCreated",
+    "TaskCompleted",
+    "PreToolUse",
+    "PostToolUse",
+    "PostToolUseFailure",
+];
+
+fn repo() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap()
+}
+
+/// A path as sh takes it on every OS: forward slashes, no `\\?\` prefix.
+fn sh_path(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('\\', "/");
+    s.strip_prefix("//?/").map(str::to_owned).unwrap_or(s)
+}
+
+fn works(sh: &OsString) -> bool {
+    Command::new(sh)
+        .args(["-c", "exit 0"])
+        .stdin(Stdio::null())
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// `TIDE_TEST_SH`, then `sh` on PATH, then Git for Windows' copies.
+fn find_sh() -> Option<OsString> {
+    let mut c: Vec<OsString> = std::env::var_os("TIDE_TEST_SH").into_iter().collect();
+    c.push("sh".into());
+    if cfg!(windows) {
+        for base in ["C:/Program Files/Git", "C:/Program Files (x86)/Git"] {
+            c.push(format!("{base}/usr/bin/sh.exe").into());
+            c.push(format!("{base}/bin/sh.exe").into());
+        }
+    }
+    c.into_iter().find(works)
+}
+
+struct Shim {
+    sh: OsString,
+    /// The directory of the shell's own tools (mkdir, mv, tr), kept on the fake PATH.
+    tools: OsString,
+    tmp: tempfile::TempDir,
+}
+
+impl Shim {
+    fn new() -> Option<Shim> {
+        let Some(sh) = find_sh() else {
+            eprintln!("SKIP: no working `sh` (set TIDE_TEST_SH, or install Git for Windows)");
+            return None;
+        };
+        let tools = if cfg!(windows) {
+            let o = Command::new(&sh)
+                .args(["-c", "cygpath -w /usr/bin"])
+                .output()
+                .unwrap();
+            String::from_utf8(o.stdout).unwrap().trim().into()
+        } else {
+            "/usr/bin:/bin".into()
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("bin")).unwrap();
+        Some(Shim { sh, tools, tmp })
+    }
+
+    fn bin(&self) -> PathBuf {
+        self.tmp.path().join("bin")
+    }
+
+    /// A fake `tide` in `bin/` that reports `version`, counts `--version` calls in
+    /// `bin/version-calls`, and otherwise prints its args and its stdin.
+    fn fake_tide(&self, version: &str) {
+        let script = "#!/bin/sh\n\
+            d=${0%/*}\n\
+            if [ \"$1\" = --version ]; then echo x >> \"$d/version-calls\"; echo \"tide $(cat \"$d/version\")\"; exit 0; fi\n\
+            printf 'fake-tide %s\\n' \"$*\"\n\
+            cat\n";
+        let path = self.bin().join("tide");
+        std::fs::write(&path, script).unwrap();
+        std::fs::write(self.bin().join("version"), version).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    fn version_calls(&self) -> usize {
+        std::fs::read_to_string(self.bin().join("version-calls"))
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    }
+
+    fn run(&self, event: &str, with_bin_on_path: bool, env: &[(&str, &str)]) -> Output {
+        let mut path = OsString::new();
+        if with_bin_on_path {
+            path.push(self.bin());
+            path.push(if cfg!(windows) { ";" } else { ":" });
+        }
+        path.push(&self.tools);
+        let run_sh = sh_path(&repo().join("plugins/tide-board/hooks/run.sh"));
+        let mut cmd = Command::new(&self.sh);
+        cmd.arg(run_sh)
+            .arg(event)
+            .env("PATH", path)
+            .env("TIDE_HOME", sh_path(&self.tmp.path().join("home")))
+            .env_remove("TIDE_BIN")
+            .env_remove("CLAUDE_PLUGIN_OPTION_BINARYPATH")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"{\"hook\":\"input\"}")
+            .unwrap();
+        child.wait_with_output().unwrap()
+    }
+}
+
+fn stdout(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+#[test]
+fn shim_missing_binary_is_silent() {
+    let Some(s) = Shim::new() else { return };
+    for ev in EVENTS {
+        let o = s.run(ev, false, &[]);
+        assert!(o.status.success(), "{ev}: {o:?}");
+        assert!(o.stderr.is_empty(), "{ev}: {o:?}");
+        let out = stdout(&o);
+        if *ev == "SessionStart" {
+            // serde_json is not a dev-dependency of this package; the shape is fixed text.
+            let ctx = out
+                .trim()
+                .strip_prefix(
+                    r#"{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":""#,
+                )
+                .and_then(|r| r.strip_suffix(r#""}}"#))
+                .unwrap_or_else(|| panic!("not the SessionStart JSON: {out}"));
+            assert!(!ctx.contains('"') && !ctx.contains('\\'), "{ctx}");
+            for want in ["install.sh", "install.ps1", "cargo install tide-board"] {
+                assert!(ctx.contains(want), "{ctx}");
+            }
+            assert_eq!(out.lines().count(), 1, "{out}");
+        } else {
+            assert_eq!(out, "", "{ev}");
+        }
+    }
+    // A TIDE_BIN or binaryPath that does not exist falls through to PATH, still missing.
+    let o = s.run(
+        "SessionStart",
+        false,
+        &[
+            ("TIDE_BIN", "/nowhere/tide"),
+            ("CLAUDE_PLUGIN_OPTION_BINARYPATH", "/nowhere/either"),
+        ],
+    );
+    assert!(o.status.success());
+    assert!(stdout(&o).contains("was not found"), "{o:?}");
+}
+
+#[test]
+fn shim_version_mismatch_hint_once() {
+    let Some(s) = Shim::new() else { return };
+    s.fake_tide("0.9.0");
+    let first = s.run("SessionStart", true, &[]);
+    assert!(first.status.success(), "{first:?}");
+    let out = stdout(&first);
+    assert_eq!(out.lines().count(), 1, "{out}");
+    assert!(out.contains("tide 0.9.0 is outside the range"), "{out}");
+    assert!(out.contains("cargo install tide-board"), "{out}");
+    assert_eq!(s.version_calls(), 1);
+    // Later events read the cache: no second --version, no hint, no exec of the wrong binary.
+    for ev in ["UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"] {
+        let o = s.run(ev, true, &[]);
+        assert!(o.status.success(), "{ev}: {o:?}");
+        assert_eq!(stdout(&o), "", "{ev}");
+    }
+    assert_eq!(s.version_calls(), 1, "checked once per session");
+    let cache = std::fs::read_to_string(s.tmp.path().join("home/version-check")).unwrap();
+    assert!(cache.trim_end().ends_with("|bad|0.9.0"), "{cache}");
+}
+
+#[test]
+fn shim_execs_binary() {
+    let Some(s) = Shim::new() else { return };
+    s.fake_tide("0.1.0");
+    let o = s.run("SessionStart", true, &[]);
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(
+        stdout(&o),
+        "fake-tide hook SessionStart\n{\"hook\":\"input\"}"
+    );
+    let o = s.run("PreToolUse", true, &[]);
+    assert_eq!(
+        stdout(&o),
+        "fake-tide hook PreToolUse\n{\"hook\":\"input\"}"
+    );
+    assert_eq!(
+        s.version_calls(),
+        1,
+        "PreToolUse reused the SessionStart check"
+    );
+}
+
+#[test]
+fn shim_prefers_tide_bin_then_binary_path_option() {
+    let Some(s) = Shim::new() else { return };
+    s.fake_tide("0.1.0");
+    let fake = sh_path(&s.bin().join("tide"));
+    // Not on PATH: found through each variable alone.
+    for var in ["TIDE_BIN", "CLAUDE_PLUGIN_OPTION_BINARYPATH"] {
+        let o = s.run("Stop", false, &[(var, &fake)]);
+        assert!(
+            stdout(&o).starts_with("fake-tide hook Stop"),
+            "{var}: {o:?}"
+        );
+    }
+}
+
+#[test]
+fn skills_in_sync() {
+    let drifted = sync_skills::sync(&repo(), true).expect("plan-format sources readable");
+    assert!(
+        drifted.is_empty(),
+        "run `cargo xtask sync-skills`: {drifted:?}"
+    );
+}

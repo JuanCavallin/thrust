@@ -1,13 +1,13 @@
 # Plan format
 
-The task format both board plugins teach. `node scripts/sync-skills.mjs` copies the block below into
-`plugins/tide/skills/plan-and-run/SKILL.md` and `plugins/tide-board/skills/board/SKILL.md`
-(installed plugins only carry their own directory, so it cannot be a link); `pnpm checks` (plugin-bundle) fails
-when a skill's copy differs. Edit it here. The rules come from `plannedTaskSchema`
-(`packages/shared/src/operator.ts`) and `checkPlan` (`packages/board-core/src/planCheck.ts`).
+The task format the board plugin teaches. `cargo xtask sync-skills` copies the block below into
+`plugins/tide-board/skills/board/SKILL.md` (installed plugins only carry their own directory, so
+it cannot be a link); `cargo xtask sync-skills --check` and `cargo test --workspace` fail when the
+skill's copy differs. Edit it here. The rules come from `tide-core`'s plan check
+(`crates/tide-core/src/plan.rs`).
 
 <!-- plan-format:begin -->
-<!-- Generated from docs/plan-format.md by `node scripts/sync-skills.mjs`: edit that file, not this block. -->
+<!-- Generated from docs/plan-format.md by `cargo xtask sync-skills`: edit that file, not this block. -->
 
 Each task is a `PlannedTaskInput`:
 

@@ -1,0 +1,25 @@
+{
+  "name": "tide-board",
+  "displayName": "Tide Board",
+  "version": "0.0.1",
+  "description": "Local task board for Claude Code sessions: claim tasks, track evidence from hooks, gate edits to a task's scope, verify before done. Runs the `tide` binary; no server needed.",
+  "author": {
+    "name": "Juan Cavallin",
+    "url": "https://github.com/JuanCavallin"
+  },
+  "homepage": "https://github.com/JuanCavallin/thrust/blob/main/plugins/tide-board/README.md",
+  "repository": "https://github.com/JuanCavallin/thrust",
+  "license": "MIT",
+  "keywords": ["task-board", "multi-session", "hooks", "verification", "sqlite", "local-first"],
+  "documentationUrl": "https://github.com/JuanCavallin/thrust/blob/main/plugins/tide-board/README.md",
+  "supportUrl": "https://github.com/JuanCavallin/thrust/issues",
+  "privacyPolicyUrl": "https://github.com/JuanCavallin/thrust/blob/main/docs/PRIVACY.md",
+  "userConfig": {
+    "binaryPath": {
+      "type": "string",
+      "title": "tide binary",
+      "description": "Absolute path to the tide binary. Leave empty to use tide from PATH.",
+      "sensitive": false
+    }
+  }
+}

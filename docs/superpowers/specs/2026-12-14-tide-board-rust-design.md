@@ -256,6 +256,16 @@ deny in interactive sessions). It checks `tide --version` against the range in
 `board-worker` and commands `/board`, `/claim`, `/inbox` keep today's text with the CLI prefix
 changed to `tide`.
 
+Spike (Task 15), answered from the Claude Code docs and the 2.1.346 CLI, not a live session:
+a shell-form hook command runs through `sh -c` on macOS and Linux and through Git Bash on
+Windows (PowerShell only when Git Bash is missing, where these hooks do not run), so no
+`run.cmd` is needed; `sh` is Git Bash's `/usr/bin/sh`. Claude Code exports each `userConfig`
+value to hook processes as `CLAUDE_PLUGIN_OPTION_<KEY>` with the key uppercased, so
+`binaryPath` arrives as `CLAUDE_PLUGIN_OPTION_BINARYPATH` (`${user_config.KEY}` is refused in
+shell-form commands). The version cache is `${TIDE_HOME:-~/.tide}/version-check`: SessionStart
+always re-checks, other events reuse it unless the binary is newer than the cache. UNVERIFIED —
+owner check: a real Windows session runs the hooks through Git Bash and sees the option variable.
+
 Distribution: cargo-dist builds `x86_64/aarch64` for Linux (musl), macOS, Windows (msvc);
 `install.sh` and `install.ps1` pin a tag and verify SHA-256; `cargo install tide-board`; the repo
 is its own marketplace (`.claude-plugin/marketplace.json`) listing both plugins; `server.json` for
