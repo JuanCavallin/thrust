@@ -22,6 +22,9 @@ pub enum Dialect {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
     Path(String),
+    /// A runner's file or directory operand: read, not written, but it must resolve inside
+    /// the worktree, so the runner cannot be pointed at another project.
+    Within(String),
     /// `cp`/`mv` into `dest`: when `dest` is a directory (or ends with a separator), each
     /// `dest/<name>`; else `dest` itself.
     Into {
@@ -483,10 +486,15 @@ struct Opts {
     short: &'static str,
     /// Short options taking a value, attached (`-C3`) or next (`-C 3`); they end a cluster.
     short_val: &'static str,
+    /// Short options whose value is optional: attached only (`-U3`), never the next word.
+    short_eq: &'static str,
     /// Long flags, exact (no abbreviations), no `=value`.
     long: &'static [&'static str],
     /// Long options taking a value: `--name=v` or `--name v`.
     long_val: &'static [&'static str],
+    /// Long options whose value is optional: `--name` or `--name=v`, never the next word
+    /// (`--pretty --output=x` must not hide `--output`).
+    long_eq: &'static [&'static str],
     /// `-5` (a count) is allowed.
     digits: bool,
     /// Go-style flags: one or two dashes, `-name=value` or `-name value`, names in
@@ -494,16 +502,29 @@ struct Opts {
     go: bool,
 }
 
-/// True when every option in `args` is on `o`. Operands (and everything after `--`) pass.
-fn opts_ok(args: &[&str], o: &Opts) -> bool {
+/// The operands of `args` (everything after `--` included) when every option in it is on `o`;
+/// `None` when one is not. An argument starting with `@` is a response file (tsc, mypy,
+/// pytest, dotnet, rustc read more arguments from it): always `None`.
+fn parse_opts<'a>(args: &[&'a str], o: &Opts) -> Option<Vec<&'a str>> {
+    let mut ops = Vec::new();
     let mut i = 0;
     while i < args.len() {
         let a = args[i];
         i += 1;
+        if a.starts_with('@') {
+            return None;
+        }
         if a == "--" {
-            return true;
+            for rest in &args[i..] {
+                if rest.starts_with('@') {
+                    return None;
+                }
+                ops.push(*rest);
+            }
+            return Some(ops);
         }
         if !a.starts_with('-') || a == "-" {
+            ops.push(a);
             continue;
         }
         let long_body = if o.go {
@@ -519,13 +540,19 @@ fn opts_ok(args: &[&str], o: &Opts) -> bool {
             if o.long.contains(&name) && val.is_none() {
                 continue;
             }
+            if o.long_eq.contains(&name) {
+                continue;
+            }
             if o.long_val.contains(&name) {
                 if val.is_none() {
-                    i += 1;
+                    match args.get(i) {
+                        Some(v) if !v.starts_with('@') => i += 1,
+                        _ => return None,
+                    }
                 }
                 continue;
             }
-            return false;
+            return None;
         }
         let cl = &a[1..];
         if o.digits && cl.chars().all(|c| c.is_ascii_digit()) {
@@ -535,16 +562,27 @@ fn opts_ok(args: &[&str], o: &Opts) -> bool {
             if o.short.contains(c) {
                 continue;
             }
+            if o.short_eq.contains(c) {
+                break;
+            }
             if o.short_val.contains(c) {
                 if k + c.len_utf8() == cl.len() {
-                    i += 1;
+                    match args.get(i) {
+                        Some(v) if !v.starts_with('@') => i += 1,
+                        _ => return None,
+                    }
                 }
                 break;
             }
-            return false;
+            return None;
         }
     }
-    true
+    Some(ops)
+}
+
+/// True when every option in `args` is on `o` (see [`parse_opts`]).
+fn opts_ok(args: &[&str], o: &Opts) -> bool {
+    parse_opts(args, o).is_some()
 }
 
 /// Commands that never write a file whatever their arguments.
@@ -809,7 +847,8 @@ fn read_only_opts(w0: &str) -> Option<Opts> {
             short_val: "AtjN",
             ..Opts::default()
         },
-        "hexdump" | "xxd" => Opts {
+        // Not `xxd` (`xxd in out` writes `out`).
+        "hexdump" => Opts {
             short: "Cbcdxp",
             short_val: "ns",
             ..Opts::default()
@@ -958,6 +997,7 @@ fn posix_read_only(w0: &str, args: &[&str]) -> Option<One> {
 const LIBTEST: Opts = Opts {
     short: "q",
     short_val: "",
+    short_eq: "",
     long: &[
         "nocapture",
         "ignored",
@@ -967,13 +1007,17 @@ const LIBTEST: Opts = Opts {
         "quiet",
     ],
     long_val: &["test-threads", "skip"],
+    long_eq: &[],
     digits: false,
     go: false,
 };
 
+/// Not `-o` (ini override, e.g. cache_dir), `-p` (plugins), `--basetemp`, `--junitxml`,
+/// `-c`/`--rootdir`.
 const PYTEST: Opts = Opts {
     short: "qvxsl",
-    short_val: "kmr",
+    short_val: "km",
+    short_eq: "r",
     long: &[
         "lf",
         "ff",
@@ -985,6 +1029,7 @@ const PYTEST: Opts = Opts {
         "strict-markers",
     ],
     long_val: &["maxfail", "tb", "durations"],
+    long_eq: &[],
     digits: false,
     go: false,
 };
@@ -992,6 +1037,7 @@ const PYTEST: Opts = Opts {
 const JEST: Opts = Opts {
     short: "",
     short_val: "t",
+    short_eq: "",
     long: &[
         "ci",
         "silent",
@@ -1001,41 +1047,54 @@ const JEST: Opts = Opts {
         "verbose",
     ],
     long_val: &["testNamePattern"],
+    long_eq: &[],
     digits: false,
     go: false,
 };
 
-fn vitest(args: &[&str]) -> bool {
-    let args = match args.first() {
-        Some(&"run") => &args[1..],
-        _ => args,
-    };
-    opts_ok(
-        args,
-        &Opts {
-            short_val: "t",
-            long: &["run", "silent", "passWithNoTests", "bail"],
-            long_val: &["testNamePattern"],
-            ..Opts::default()
-        },
-    )
+/// A test-name filter (`cargo test parser::round_trip`): letters, digits, `_` and `:`.
+fn is_filter(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
 }
 
-/// Splits `args` at the first `--`: (before, after).
-fn at_dashdash<'a>(args: &'a [&'a str]) -> (&'a [&'a str], &'a [&'a str]) {
-    match args.iter().position(|a| *a == "--") {
-        Some(i) => (&args[..i], &args[i + 1..]),
-        None => (args, &[]),
+/// A Python module name (`tests.test_parser`).
+fn is_module(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+}
+
+/// Runner operands that name files or directories: they must resolve inside the worktree
+/// (checked by the gate), so a runner cannot be pointed at another project.
+fn within(ops: &[&str]) -> One {
+    if ops.is_empty() {
+        One::ReadOnly
+    } else {
+        One::Writes(
+            ops.iter()
+                .map(|s| Target::Within((*s).to_owned()))
+                .collect(),
+        )
     }
 }
 
+/// `Some(verdict)` when `opts` allow `args`, with their operands mapped by `f`; else `None`.
+fn runner_args(args: &[&str], o: &Opts, f: impl Fn(&[&str]) -> Option<One>) -> Option<One> {
+    f(&parse_opts(args, o)?)
+}
+
 /// Build and test runners, with only options known not to redirect output, switch project,
-/// load config or rewrite sources. Read-only for the gate: their output goes to ignored
-/// dirs. The gate is not a sandbox: a runner runs project code a worker may have written
-/// (spec §6).
-fn runner_read_only(words: &[&str]) -> bool {
+/// load config or rewrite sources, and only operands of a known shape: test filters, or
+/// paths the gate keeps inside the worktree. Read-only for the gate: their output goes to
+/// ignored dirs. The gate is not a sandbox: a runner runs project code a worker may have
+/// written (spec §6). `None`: not an allowed runner call.
+fn runner(words: &[&str]) -> Option<One> {
     let sub = words.get(1).copied().unwrap_or("");
     let rest = words.get(2..).unwrap_or(&[]);
+    let no_operands = |ops: &[&str]| ops.is_empty().then_some(One::ReadOnly);
+    let paths = |ops: &[&str]| Some(within(ops));
     match words[0] {
         "cargo" => {
             if !matches!(
@@ -1051,7 +1110,7 @@ fn runner_read_only(words: &[&str]) -> bool {
                     | "--version"
                     | "-V"
             ) {
-                return false;
+                return None;
             }
             let (before, after) = at_dashdash(rest);
             // Not `--config`, `--target-dir`, `--manifest-path`, `--artifact-dir`, `-Z`.
@@ -1104,92 +1163,136 @@ fn runner_read_only(words: &[&str]) -> bool {
                 ],
                 ..Opts::default()
             };
-            if !opts_ok(before, &cargo) {
-                return false;
+            let ops = parse_opts(before, &cargo)?;
+            // A test filter for test/bench; nothing else takes an operand.
+            let filters_ok = match sub {
+                "test" | "bench" => ops.len() <= 1 && ops.iter().all(|o| is_filter(o)),
+                _ => ops.is_empty(),
+            };
+            if !filters_ok {
+                return None;
             }
-            match sub {
-                "clippy" => opts_ok(
+            let after_ok = match sub {
+                "clippy" => parse_opts(
                     after,
                     &Opts {
                         short_val: "DWA",
                         long_val: &["deny", "warn", "allow"],
                         ..Opts::default()
                     },
-                ),
-                "test" | "bench" => opts_ok(after, &LIBTEST),
+                )
+                .is_some_and(|ops| ops.is_empty()),
+                "test" | "bench" => {
+                    parse_opts(after, &LIBTEST).is_some_and(|ops| ops.iter().all(|o| is_filter(o)))
+                }
                 _ => after.is_empty(),
-            }
+            };
+            after_ok.then_some(One::ReadOnly)
         }
         // Arguments after the script name go to the script: none allowed.
-        "npm" | "pnpm" | "yarn" | "bun" => {
-            (matches!(sub, "test" | "t") && rest.is_empty())
-                || (sub == "run"
-                    && rest.len() == 1
-                    && matches!(rest[0], "test" | "lint" | "build" | "typecheck"))
-        }
+        "npm" | "pnpm" | "yarn" | "bun" => ((matches!(sub, "test" | "t") && rest.is_empty())
+            || (sub == "run"
+                && rest.len() == 1
+                && matches!(rest[0], "test" | "lint" | "build" | "typecheck")))
+        .then_some(One::ReadOnly),
         // Not `-o`, `-c`, `-coverprofile`, `-cpuprofile`, `-memprofile`, `-trace`,
-        // `-outputdir`, `-vettool`, `-exec`, `-toolexec`.
-        "go" => match sub {
-            "test" => opts_ok(
-                rest,
-                &Opts {
-                    go: true,
-                    long: &[
-                        "v", "race", "short", "cover", "failfast", "json", "benchmem",
-                    ],
-                    long_val: &[
-                        "count",
-                        "run",
-                        "timeout",
-                        "p",
-                        "tags",
-                        "bench",
-                        "skip",
-                        "parallel",
-                        "cpu",
-                        "benchtime",
-                        "covermode",
-                    ],
-                    ..Opts::default()
-                },
-            ),
-            "vet" => opts_ok(
-                rest,
-                &Opts {
-                    go: true,
-                    ..Opts::default()
-                },
-            ),
-            "version" => rest.is_empty(),
-            "list" => opts_ok(
-                rest,
-                &Opts {
-                    go: true,
-                    long: &["m", "json", "e"],
-                    long_val: &["f"],
-                    ..Opts::default()
-                },
-            ),
-            _ => false,
-        },
-        // Not `-o` (ini override, e.g. cache_dir), `-p` (plugins), `--basetemp`, `--junitxml`.
-        "pytest" => opts_ok(&words[1..], &PYTEST),
-        "python" | "python3" | "py" => {
-            sub == "-m"
-                && match words.get(2) {
-                    Some(&"pytest") => opts_ok(&words[3..], &PYTEST),
-                    Some(&"unittest") => opts_ok(
-                        &words[3..],
-                        &Opts {
-                            short: "vqfb",
-                            short_val: "k",
-                            ..Opts::default()
-                        },
-                    ),
-                    _ => false,
-                }
+        // `-outputdir`, `-vettool`, `-exec`, `-toolexec`. Packages are `./dir/...` paths.
+        "go" => {
+            let pkgs = |ops: &[&str]| {
+                let dirs: Vec<&str> = ops
+                    .iter()
+                    .map(|o| {
+                        o.strip_suffix("/...")
+                            .or(o.strip_suffix("..."))
+                            .unwrap_or(o)
+                    })
+                    .map(|o| if o.is_empty() { "." } else { o })
+                    .collect();
+                // Import paths (`github.com/x/y`) name code outside the worktree.
+                ops.iter()
+                    .all(|o| o.starts_with("./") || o.starts_with("../") || *o == ".")
+                    .then(|| within(&dirs))
+            };
+            match sub {
+                "test" => runner_args(
+                    rest,
+                    &Opts {
+                        go: true,
+                        long: &[
+                            "v", "race", "short", "cover", "failfast", "json", "benchmem",
+                        ],
+                        long_val: &[
+                            "count",
+                            "run",
+                            "timeout",
+                            "p",
+                            "tags",
+                            "bench",
+                            "skip",
+                            "parallel",
+                            "cpu",
+                            "benchtime",
+                            "covermode",
+                        ],
+                        ..Opts::default()
+                    },
+                    pkgs,
+                ),
+                "vet" => runner_args(
+                    rest,
+                    &Opts {
+                        go: true,
+                        ..Opts::default()
+                    },
+                    pkgs,
+                ),
+                "version" => rest.is_empty().then_some(One::ReadOnly),
+                "list" => runner_args(
+                    rest,
+                    &Opts {
+                        go: true,
+                        long: &["m", "json", "e"],
+                        long_val: &["f"],
+                        ..Opts::default()
+                    },
+                    pkgs,
+                ),
+                _ => None,
+            }
         }
-        "mypy" => opts_ok(
+        // Test paths, maybe with a node id (`tests/test_x.py::test_y`).
+        "pytest" => runner_args(&words[1..], &PYTEST, |ops| {
+            let p: Vec<&str> = ops
+                .iter()
+                .map(|o| o.split("::").next().unwrap_or(o))
+                .collect();
+            Some(within(&p))
+        }),
+        "python" | "python3" | "py" => {
+            if sub != "-m" {
+                return None;
+            }
+            match words.get(2) {
+                Some(&"pytest") => runner_args(&words[3..], &PYTEST, |ops| {
+                    let p: Vec<&str> = ops
+                        .iter()
+                        .map(|o| o.split("::").next().unwrap_or(o))
+                        .collect();
+                    Some(within(&p))
+                }),
+                Some(&"unittest") => runner_args(
+                    &words[3..],
+                    &Opts {
+                        short: "vqfb",
+                        short_val: "k",
+                        ..Opts::default()
+                    },
+                    |ops| ops.iter().all(|o| is_module(o)).then_some(One::ReadOnly),
+                ),
+                _ => None,
+            }
+        }
+        "mypy" => runner_args(
             &words[1..],
             &Opts {
                 long: &[
@@ -1202,78 +1305,97 @@ fn runner_read_only(words: &[&str]) -> bool {
                 ],
                 ..Opts::default()
             },
+            paths,
         ),
         "vitest" => vitest(&words[1..]),
-        "jest" => opts_ok(&words[1..], &JEST),
-        // tsc emits next to the sources unless `--noEmit`; not `--generateTrace`,
-        // `--tsBuildInfoFile`, `--outDir`.
+        "jest" => runner_args(&words[1..], &JEST, paths),
+        // tsc emits next to the sources unless `--noEmit`, and `--noEmit false` (an operand
+        // after it) turns that off: no operands at all. Not `--generateTrace`,
+        // `--tsBuildInfoFile`, `--outDir`. `-p`'s project must be inside the worktree.
         "tsc" => {
-            words[1..]
+            let args = &words[1..];
+            let ops = parse_opts(
+                args,
+                &Opts {
+                    short: "v",
+                    short_val: "p",
+                    long: &["noEmit", "pretty", "strict", "skipLibCheck", "version"],
+                    long_val: &["project"],
+                    ..Opts::default()
+                },
+            )?;
+            if !ops.is_empty()
+                || !args
+                    .iter()
+                    .any(|a| matches!(*a, "--noEmit" | "--version" | "-v"))
+            {
+                return None;
+            }
+            let projects: Vec<&str> = args
                 .iter()
-                .any(|a| matches!(*a, "--noEmit" | "--version" | "-v"))
-                && opts_ok(
-                    &words[1..],
-                    &Opts {
-                        short: "v",
-                        short_val: "p",
-                        long: &["noEmit", "pretty", "strict", "skipLibCheck", "version"],
-                        long_val: &["project"],
-                        ..Opts::default()
-                    },
-                )
+                .enumerate()
+                .filter(|(_, a)| matches!(**a, "-p" | "--project"))
+                .filter_map(|(i, _)| args.get(i + 1).copied())
+                .chain(args.iter().filter_map(|a| a.strip_prefix("--project=")))
+                .collect();
+            Some(within(&projects))
         }
         "ruff" => {
-            (sub == "--version" && rest.is_empty())
-                || (sub == "check"
-                    && opts_ok(
-                        rest,
-                        &Opts {
-                            short: "q",
-                            long: &["quiet", "statistics", "no-cache"],
-                            long_val: &["select", "ignore", "extend-select", "output-format"],
-                            ..Opts::default()
-                        },
-                    ))
+            if sub == "--version" {
+                return rest.is_empty().then_some(One::ReadOnly);
+            }
+            if sub != "check" {
+                return None;
+            }
+            runner_args(
+                rest,
+                &Opts {
+                    short: "q",
+                    long: &["quiet", "statistics", "no-cache"],
+                    long_val: &["select", "ignore", "extend-select", "output-format"],
+                    ..Opts::default()
+                },
+                paths,
+            )
         }
         "npx" | "pnpx" => match sub {
             "vitest" => vitest(rest),
-            "jest" => opts_ok(rest, &JEST),
-            "eslint" => opts_ok(
-                rest,
-                &Opts {
-                    long: &["quiet", "no-color"],
-                    long_val: &["max-warnings", "ext", "format"],
-                    ..Opts::default()
-                },
-            ),
-            _ => false,
+            "jest" => runner_args(rest, &JEST, paths),
+            "eslint" => eslint(rest),
+            _ => None,
         },
         "dotnet" => {
-            sub == "test"
-                && opts_ok(
-                    rest,
-                    &Opts {
-                        short_val: "cv",
-                        long: &["no-build", "no-restore", "nologo"],
-                        long_val: &["configuration", "filter", "verbosity", "framework"],
-                        ..Opts::default()
-                    },
-                )
+            if sub != "test" {
+                return None;
+            }
+            runner_args(
+                rest,
+                &Opts {
+                    short_val: "cv",
+                    long: &["no-build", "no-restore", "nologo"],
+                    long_val: &["configuration", "filter", "verbosity", "framework"],
+                    ..Opts::default()
+                },
+                paths,
+            )
         }
-        "mvn" => {
-            sub == "test"
-                && opts_ok(
+        // Only `test`: another word is another lifecycle phase (`deploy`, `publish`).
+        "mvn" => (sub == "test")
+            .then(|| {
+                runner_args(
                     rest,
                     &Opts {
                         short: "qBo",
                         long: &["batch-mode", "offline", "quiet"],
                         ..Opts::default()
                     },
+                    no_operands,
                 )
-        }
-        "gradle" | "./gradlew" | "gradlew" => {
-            sub == "test"
-                && opts_ok(
+            })
+            .flatten(),
+        "gradle" | "./gradlew" | "gradlew" => (sub == "test")
+            .then(|| {
+                runner_args(
                     rest,
                     &Opts {
                         short: "q",
@@ -1281,10 +1403,77 @@ fn runner_read_only(words: &[&str]) -> bool {
                         long_val: &["tests"],
                         ..Opts::default()
                     },
+                    no_operands,
                 )
+            })
+            .flatten(),
+        "node" | "deno" => {
+            (matches!(sub, "--version" | "-v") && rest.is_empty()).then_some(One::ReadOnly)
         }
-        "node" | "deno" => matches!(sub, "--version" | "-v") && rest.is_empty(),
-        _ => false,
+        _ => None,
+    }
+}
+
+fn vitest(args: &[&str]) -> Option<One> {
+    let args = match args.first() {
+        Some(&"run") => &args[1..],
+        _ => args,
+    };
+    runner_args(
+        args,
+        &Opts {
+            short_val: "t",
+            long: &["run", "silent", "passWithNoTests", "bail"],
+            long_val: &["testNamePattern"],
+            ..Opts::default()
+        },
+        |ops| Some(within(ops)),
+    )
+}
+
+/// eslint: only built-in formatters (`--format ./x.js` loads code).
+fn eslint(args: &[&str]) -> Option<One> {
+    const FORMATTERS: &[&str] = &[
+        "stylish",
+        "json",
+        "json-with-metadata",
+        "compact",
+        "unix",
+        "visualstudio",
+        "checkstyle",
+        "junit",
+        "tap",
+        "html",
+    ];
+    let formats_ok = args.iter().enumerate().all(|(i, a)| {
+        let v = if *a == "--format" {
+            args.get(i + 1).copied()
+        } else if let Some(v) = a.strip_prefix("--format=") {
+            Some(v)
+        } else {
+            return true;
+        };
+        v.is_some_and(|v| FORMATTERS.contains(&v))
+    });
+    if !formats_ok {
+        return None;
+    }
+    runner_args(
+        args,
+        &Opts {
+            long: &["quiet", "no-color"],
+            long_val: &["max-warnings", "ext", "format"],
+            ..Opts::default()
+        },
+        |ops| Some(within(ops)),
+    )
+}
+
+/// Splits `args` at the first `--`: (before, after).
+fn at_dashdash<'a>(args: &'a [&'a str]) -> (&'a [&'a str], &'a [&'a str]) {
+    match args.iter().position(|a| *a == "--") {
+        Some(i) => (&args[..i], &args[i + 1..]),
+        None => (args, &[]),
     }
 }
 
@@ -1333,7 +1522,7 @@ fn git_read_opts(sub: &str) -> Option<Opts> {
     let o = match sub {
         "status" => Opts {
             short: "sbz",
-            short_val: "u",
+            short_eq: "u",
             long: &[
                 "short",
                 "branch",
@@ -1348,8 +1537,8 @@ fn git_read_opts(sub: &str) -> Option<Opts> {
             ..Opts::default()
         },
         "diff" | "show" => Opts {
-            short: "pswRMB",
-            short_val: "U",
+            short: "pswR",
+            short_eq: "UMB",
             long: GIT_DIFF_LONG,
             long_val: &[
                 "unified",
@@ -1410,7 +1599,8 @@ fn git_read_opts(sub: &str) -> Option<Opts> {
             ..Opts::default()
         },
         "blame" => Opts {
-            short: "wMCesltf",
+            short: "wesltf",
+            short_eq: "MC",
             short_val: "L",
             long: &["porcelain", "line-porcelain", "show-email", "root"],
             ..Opts::default()
@@ -1569,7 +1759,12 @@ fn git(words: &[&str]) -> One {
         return One::ReadOnly;
     };
     let rest = &words[2..];
-    if let Some(o) = git_read_opts(sub) {
+    if let Some(mut o) = git_read_opts(sub) {
+        // git's optional-value options (`--pretty`, `--relative`, `--abbrev`) never take
+        // the next word; for the rest the gate asks for `=` too, so that no next word is
+        // ever skipped unread.
+        o.long_eq = o.long_val;
+        o.long_val = &[];
         return if opts_ok(rest, &o) {
             One::ReadOnly
         } else {
@@ -1874,8 +2069,8 @@ fn posix_one(words: &[&str]) -> One {
     if let Some(one) = posix_read_only(w0, args) {
         return one;
     }
-    if runner_read_only(words) {
-        return One::ReadOnly;
+    if let Some(one) = runner(words) {
+        return one;
     }
     // Writers name their targets, but an option the gate does not know may change where they
     // write (`--suffix`, `-t`, `--reference`, `-r`): only known options pass.
@@ -2051,9 +2246,21 @@ fn ps_params(
     }
 }
 
-fn ps_one(words: &[&str], piped: bool) -> One {
+fn ps_one(words: &[&str], piped: bool, windows: bool) -> One {
     let w0 = words[0];
     let lw = w0.to_ascii_lowercase();
+    // Off Windows, PowerShell drops these aliases and the native programs run, with POSIX
+    // arguments (`sort -o out`).
+    if !windows {
+        match w0 {
+            "cat" | "cp" | "diff" | "ls" | "mv" | "rm" | "rmdir" | "sleep" | "sort" | "tee" => {
+                return posix_one(words);
+            }
+            "ac" | "clear" | "compare" | "cpp" | "kill" | "man" | "mount" | "ps" | "start"
+            | "write" => return One::Unknown,
+            _ => {}
+        }
+    }
     // Another PowerShell or a shell with a command string: encoded or not, out of reach.
     if matches!(
         lw.as_str(),
@@ -2078,8 +2285,8 @@ fn ps_one(words: &[&str], piped: bool) -> One {
     if lw == "git" {
         return git(words);
     }
-    if runner_read_only(words) {
-        return One::ReadOnly;
+    if let Some(one) = runner(words) {
+        return one;
     }
     let cmd = ps_canonical(w0);
     match cmd {
@@ -2247,6 +2454,11 @@ const SAFE_ENV: &[&str] = &[
 
 /// Classifies `cmd`. See the module docs.
 pub fn write_targets(cmd: &str, dialect: Dialect) -> ShellVerdict {
+    write_targets_on(cmd, dialect, cfg!(windows))
+}
+
+/// [`write_targets`] as PowerShell on Windows (`windows`) or elsewhere would run it.
+fn write_targets_on(cmd: &str, dialect: Dialect, windows: bool) -> ShellVerdict {
     let toks = match dialect {
         Dialect::Bash => posix_tokens(cmd),
         Dialect::PowerShell => powershell_tokens(cmd),
@@ -2287,7 +2499,8 @@ pub fn write_targets(cmd: &str, dialect: Dialect) -> ShellVerdict {
         if words.is_empty() {
             continue;
         }
-        if words.iter().any(|w| w.expands) {
+        // `@file`: a response file of more arguments, out of reach.
+        if words.iter().any(|w| w.expands || w.text.starts_with('@')) {
             return ShellVerdict::Unknown;
         }
         let texts: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
@@ -2301,7 +2514,7 @@ pub fn write_targets(cmd: &str, dialect: Dialect) -> ShellVerdict {
         }
         let one = match dialect {
             Dialect::Bash => posix_one(&texts),
-            Dialect::PowerShell => ps_one(&texts, c.piped),
+            Dialect::PowerShell => ps_one(&texts, c.piped, windows),
         };
         match one {
             One::ReadOnly => {}
@@ -2327,6 +2540,32 @@ pub fn write_targets(cmd: &str, dialect: Dialect) -> ShellVerdict {
 mod tests {
     use super::*;
     use ShellVerdict::{ReadOnly, Unknown};
+
+    /// A runner's operands, which the gate keeps inside the worktree.
+    fn inside(paths: &[&str]) -> ShellVerdict {
+        ShellVerdict::Writes(
+            paths
+                .iter()
+                .map(|s| Target::Within(s.to_string()))
+                .collect(),
+        )
+    }
+
+    /// Finding N8: off Windows, PowerShell runs native `sort`, `ls`, `cp`, ... with POSIX
+    /// arguments.
+    #[test]
+    fn powershell_off_windows_runs_native_tools() {
+        use Dialect::PowerShell as P;
+        let off = |c: &str| write_targets_on(c, P, false);
+        assert_eq!(off("sort -o ../../x a"), Unknown);
+        assert_eq!(off("ls -la"), ReadOnly);
+        assert_eq!(off("cp -r ../x src/"), Unknown);
+        assert_eq!(off("rm -rf src/old"), w(&["src/old"]));
+        assert_eq!(off("kill 1"), Unknown);
+        assert_eq!(off("Get-ChildItem -Recurse"), ReadOnly);
+        // On Windows the same words are PowerShell's aliases.
+        assert_eq!(write_targets_on("sort a", P, true), ReadOnly);
+    }
 
     fn w(paths: &[&str]) -> ShellVerdict {
         ShellVerdict::Writes(paths.iter().map(|s| Target::Path(s.to_string())).collect())
@@ -2365,8 +2604,8 @@ mod tests {
             ("npm test", B, ReadOnly),
             ("pnpm test", B, ReadOnly),
             ("pnpm run test -- --watch=false", B, Unknown),
-            ("pytest -q tests", B, ReadOnly),
-            ("go test ./...", B, ReadOnly),
+            ("pytest -q tests", B, inside(&["tests"])),
+            ("go test ./...", B, inside(&["."])),
             ("python -m pytest", B, ReadOnly),
             ("echo hi 2>&1", B, ReadOnly),
             ("cargo test 2>/dev/null", B, ReadOnly),
@@ -2542,7 +2781,7 @@ mod tests {
             ("sed -n '/x/p;s/a/b/g' f", B, ReadOnly),
             ("ruff format", B, Unknown),
             ("ruff check --fix-only", B, Unknown),
-            ("ruff check src", B, ReadOnly),
+            ("ruff check src", B, inside(&["src"])),
             ("vitest -u", B, Unknown),
             ("jest -u", B, Unknown),
             ("npx eslint -o ../x", B, Unknown),
@@ -2672,7 +2911,7 @@ mod tests {
             ("go test -outputdir=../x ./...", B, Unknown),
             ("go test -o ../x ./...", B, Unknown),
             ("go test -vettool=./x ./...", B, Unknown),
-            ("go test -run TestX -count=1 ./...", B, ReadOnly),
+            ("go test -run TestX -count=1 ./...", B, inside(&["."])),
             (
                 "cargo test --config 'build.target-dir=\"../x\"'",
                 B,
@@ -2688,10 +2927,14 @@ mod tests {
             ),
             ("pytest -ocache_dir=../x", B, Unknown),
             ("pytest -p evil", B, Unknown),
-            ("pytest -q -k parser tests", B, ReadOnly),
+            ("pytest -q -k parser tests", B, inside(&["tests"])),
             ("tsc --noEmit --generateTrace ../x", B, Unknown),
             ("tsc --noEmit --tsBuildInfoFile ../x", B, Unknown),
-            ("tsc --noEmit -p tsconfig.json", B, ReadOnly),
+            (
+                "tsc --noEmit -p tsconfig.json",
+                B,
+                inside(&["tsconfig.json"]),
+            ),
             ("npm test -- -u", B, Unknown),
             ("npx vitest run --outputFile=../x", B, Unknown),
             // The allowlist itself: an unknown option on a read-only command.
@@ -2705,6 +2948,64 @@ mod tests {
             ("find . -newer x -fprint ../y", B, Unknown),
             ("touch -r CLAUDE.md src/a.ts", B, Unknown),
             ("rm -rf src/old", B, w(&["src/old"])),
+            // Review round 3 (u10-findings-r3.md): each bypass, as reported.
+            // N1. Optional-value options never take the next word.
+            (
+                "git log -1 --pretty --output=CLAUDE.md --format='%H'",
+                B,
+                Unknown,
+            ),
+            ("git diff --relative --output=../../x", B, Unknown),
+            ("git diff --abbrev --output=../../x", B, Unknown),
+            ("git status -u --output=x", B, Unknown),
+            ("git rev-parse --short --output=x", B, Unknown),
+            ("git describe --abbrev --output=x", B, Unknown),
+            ("git diff -U --output=x", B, Unknown),
+            ("git log --pretty=oneline -3", B, ReadOnly),
+            ("git diff --relative", B, ReadOnly),
+            ("git diff -U5 HEAD", B, ReadOnly),
+            ("git log --format '%H'", B, ReadOnly),
+            // N2. Output operands.
+            ("xxd src/a.ts ../../CLAUDE.md", B, Unknown),
+            // N3. tsc operands.
+            ("tsc --noEmit false", B, Unknown),
+            ("tsc --noEmit src/a.ts", B, Unknown),
+            // N5. Response files.
+            ("tsc @args.txt", B, Unknown),
+            ("mypy @flags", B, Unknown),
+            ("pytest @args", B, Unknown),
+            ("dotnet test @x.rsp", B, Unknown),
+            ("cargo clippy -- @args", B, Unknown),
+            ("cargo test -p @x", B, Unknown),
+            ("echo @x", B, Unknown),
+            // N6. Runner operands: fixed words, or paths the gate keeps inside.
+            ("gradle test wrapper", B, Unknown),
+            ("gradle test publish", B, Unknown),
+            ("mvn test deploy", B, Unknown),
+            ("mvn test install", B, Unknown),
+            (
+                "dotnet test ../../other/x.csproj",
+                B,
+                inside(&["../../other/x.csproj"]),
+            ),
+            ("pytest ../../other", B, inside(&["../../other"])),
+            (
+                "pytest tests/test_a.py::test_b",
+                B,
+                inside(&["tests/test_a.py"]),
+            ),
+            ("tsc --noEmit -p ../../other", B, inside(&["../../other"])),
+            ("mypy ../../other", B, inside(&["../../other"])),
+            ("go test github.com/x/y", B, Unknown),
+            ("cargo test parser::round_trip", B, ReadOnly),
+            ("cargo test ../x", B, Unknown),
+            ("cargo test a b", B, Unknown),
+            ("python -m unittest tests.test_a", B, ReadOnly),
+            ("python -m unittest ../x.py", B, Unknown),
+            // N7. eslint formatters.
+            ("npx eslint --format ./evil.js src", B, Unknown),
+            ("npx eslint --format=../x.js src", B, Unknown),
+            ("npx eslint --format json src", B, inside(&["src"])),
         ];
         assert!(rows.len() >= 60, "{} rows", rows.len());
         let bad: Vec<String> = rows

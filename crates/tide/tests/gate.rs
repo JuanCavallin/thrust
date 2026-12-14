@@ -901,3 +901,53 @@ fn review2_missing_recorded_worktree_denied_headless() {
         (0, String::new())
     );
 }
+
+/// Review round 3 (u10-findings-r3.md), end to end, headless.
+#[test]
+fn review3_bypasses_denied_headless() {
+    let env = Env::new(&[("a", &["src/**"])], "planner");
+    env.claim("w1", "a");
+    let other = env.root.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("CLAUDE.md"), "x").unwrap();
+    let bash = [
+        // N1.
+        "git log -1 --pretty --output=CLAUDE.md --format='%H'",
+        "git diff --relative --output=../../x",
+        // N2.
+        "xxd src/a.ts ../../CLAUDE.md",
+        // N3.
+        "tsc --noEmit false",
+        // N4: the destination is made a directory first.
+        "mkdir src/x && cp ../other/CLAUDE.md src/x",
+        // N5.
+        "tsc @args.txt",
+        "cargo clippy -- @args",
+        // N6.
+        "gradle test publish",
+        "mvn test deploy",
+        "dotnet test ../other/x.csproj",
+        "pytest ../other",
+        "tsc --noEmit -p ../other",
+        // N7.
+        "npx eslint --format ./evil.js src",
+    ];
+    for cmd in bash {
+        let (code, out) = env.pre("w1", "Bash", json!({ "command": cmd }), HEADLESS);
+        assert_eq!(
+            (code, decision(&out).as_deref()),
+            (2, Some("deny")),
+            "{cmd}: {out}"
+        );
+    }
+    // Runners pointed inside the worktree, the root included, are fine.
+    for cmd in [
+        "pytest -q src",
+        "go test ./...",
+        "cargo test parser::x",
+        "tsc --noEmit -p .",
+    ] {
+        let (_, out) = env.pre("w1", "Bash", json!({ "command": cmd }), HEADLESS);
+        assert_eq!(decision(&out).as_deref(), Some("allow"), "{cmd}: {out}");
+    }
+}

@@ -82,8 +82,16 @@ pub const GATED_TOOLS: [&str; 6] = [
     "PowerShell",
 ];
 
-/// The targets a call writes: `Ok(None)` for a read-only command, `Err(())` when unknown.
-fn targets(input: &PreToolUse<'_>) -> Result<Option<Vec<String>>, String> {
+/// What a call touches: the paths it writes, and the paths a runner reads that must stay
+/// inside the worktree.
+#[derive(Default)]
+struct Touched {
+    writes: Vec<String>,
+    within: Vec<String>,
+}
+
+/// What a call touches; `Err` when the gate cannot tell.
+fn targets(input: &PreToolUse<'_>) -> Result<Touched, String> {
     let field = |k: &str| {
         input
             .tool_input
@@ -94,7 +102,10 @@ fn targets(input: &PreToolUse<'_>) -> Result<Option<Vec<String>>, String> {
     };
     let one = |k: &str| {
         field(k)
-            .map(|p| Some(vec![p]))
+            .map(|p| Touched {
+                writes: vec![p],
+                within: Vec::new(),
+            })
             .ok_or_else(|| format!("{} input has no {k}", input.tool_name))
     };
     match input.tool_name {
@@ -108,18 +119,19 @@ fn targets(input: &PreToolUse<'_>) -> Result<Option<Vec<String>>, String> {
                 Dialect::PowerShell
             };
             match write_targets(&cmd, d) {
-                ShellVerdict::ReadOnly => Ok(None),
+                ShellVerdict::ReadOnly => Ok(Touched::default()),
                 ShellVerdict::Writes(w) => {
-                    let mut out = Vec::new();
+                    let mut out = Touched::default();
                     for t in w {
                         match t {
-                            Target::Path(p) => out.push(p),
+                            Target::Path(p) => out.writes.push(p),
+                            Target::Within(p) => out.within.push(p),
                             Target::Into { dest, names } => {
-                                out.extend(into_targets(input.cwd, &dest, &names)?)
+                                out.writes.extend(into_targets(input.cwd, &dest, &names)?)
                             }
                         }
                     }
-                    Ok(Some(out))
+                    Ok(out)
                 }
                 ShellVerdict::Unknown => Err(format!(
                     "cannot tell which files this command writes: {}",
@@ -144,13 +156,18 @@ fn into_targets(cwd: &Path, dest: &str, names: &[String]) -> Result<Vec<String>,
         let base = dest.trim_end_matches(['/', '\\']);
         return Ok(names.iter().map(|n| format!("{base}/{n}")).collect());
     }
-    if names.len() == 1 {
-        Ok(vec![dest.to_owned()])
-    } else {
-        Err(format!(
+    if names.len() != 1 {
+        return Err(format!(
             "{dest}: several sources into what is not a directory"
-        ))
+        ));
     }
+    // A missing `dest` may be made a directory before the copy runs (`mkdir d && cp x d`):
+    // judge both what it names and what it would hold.
+    let mut out = vec![dest.to_owned()];
+    if !cwd.join(&native).exists() {
+        out.push(format!("{dest}/{}", names[0]));
+    }
+    Ok(out)
 }
 
 /// The decision for one call. See the module docs.
@@ -181,11 +198,14 @@ pub fn decide(input: &PreToolUse<'_>, ctx: &GateCtx) -> Decision {
             ))
         };
     }
-    let targets = match targets(input) {
-        Ok(None) => return pass("a command that writes no file"),
-        Ok(Some(t)) => t,
+    let touched = match targets(input) {
+        Ok(t) if t.writes.is_empty() && t.within.is_empty() => {
+            return pass("a command that writes no file");
+        }
+        Ok(t) => t,
         Err(why) => return Decision::Unsure(why),
     };
+    let targets = touched.writes;
     let Some(wt) = &ctx.worktree else {
         return Decision::Unsure(
             "you hold a task, and this call runs outside any repository".into(),
@@ -249,6 +269,28 @@ pub fn decide(input: &PreToolUse<'_>, ctx: &GateCtx) -> Decision {
 
     // Containment: a path outside the worktree is denied whatever the scope.
     let mut paths = Vec::new();
+    // A runner's operands only need to stay inside: checked as a child of themselves, so the
+    // worktree root (`.`) and existing files pass the "strictly inside" test.
+    for raw in &touched.within {
+        let probe = format!(
+            "{}/{}",
+            raw.trim_end_matches(['/', '\\']),
+            "tide-gate-probe"
+        );
+        match contain::check(&root, input.cwd, &probe, ctx.fold_case) {
+            Ok(_) => {}
+            Err(contain::Refusal::Deny(_)) => {
+                return Decision::Deny(format!(
+                    "tide gate: {raw} is outside the worktree {}: a runner may only be pointed inside it",
+                    root.display()
+                ));
+            }
+            Err(contain::Refusal::Error(why)) => return Decision::Unsure(why),
+        }
+    }
+    if targets.is_empty() {
+        return pass("a command that writes no file");
+    }
     for raw in &targets {
         match contain::check(&root, input.cwd, raw, ctx.fold_case) {
             Ok(p) => paths.push((raw.as_str(), p)),
