@@ -280,6 +280,9 @@ pub(crate) fn set_paused(tx: &tide_store::Tx, board_id: &str, t0: Option<&str>) 
 
 /// The reason an approved item carries until it lands.
 pub(crate) const APPROVED: &str = "approved";
+/// The reason of an item a person sent back to the queue (held or stale): a retry, which is
+/// not an approval, so a manual-approval board still parks it once it is green.
+pub(crate) const RETRY: &str = "retry requested";
 
 /// `tide merge approve <taskId>`: re-queues the task's item that waits for a person
 /// (awaiting approval, held, or stale while its task is still in review). It restarts at
@@ -307,7 +310,12 @@ pub fn approve(svc: &Service<'_>, task_id: &str) -> Result<MergeItem> {
             );
         }
         set_paused(tx, &it.board_id, None)?;
-        queue::requeue(tx, &it.id, Some(APPROVED), false)
+        let why = if it.state == ItemState::AwaitingApproval {
+            APPROVED
+        } else {
+            RETRY
+        };
+        queue::requeue(tx, &it.id, Some(why), false)
     })
 }
 

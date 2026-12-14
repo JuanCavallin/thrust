@@ -173,6 +173,13 @@ pub(crate) fn enqueue(
         )
         .optional()?;
     let fix_of = parent.map(|(task, root)| root.unwrap_or(task));
+    // A new review replaces whatever of this task still waits: only the newest work may land.
+    tx.execute(
+        "UPDATE merge_items SET state = 'stale', runner_pid = NULL, updated_at = ?2,
+           reason = 'superseded by a newer review of the task'
+         WHERE task_id = ?1 AND state IN ('queued', 'awaiting_approval', 'held')",
+        rusqlite::params![t.id, tx.now()],
+    )?;
     let id = format!("m_{}", uuid::Uuid::new_v4());
     tx.execute(
         "INSERT INTO merge_items (id, board_id, task_id, claim_token, branch, head_sha, state,

@@ -189,22 +189,31 @@ fn branch_moved_after_gate_regates_then_stale() {
     let mut o = opts(red_file_verify(&calls));
     let n = Rc::new(RefCell::new(0));
     let n2 = n.clone();
-    // After every gate the worker rewrites the branch: the gated SHA is no longer its work.
+    let root = repo.root.clone();
+    // The first gate loses its CAS to another merge, so the item is re-gated; after the
+    // re-gate the worker rewrites the branch: the gated SHA is no longer its work.
     o.after_gate = Some(Box::new(move |_, _| {
         *n2.borrow_mut() += 1;
-        git(&wt, &["reset", "-q", "--hard", "HEAD~1"]);
-        add_commit(
-            &wt,
-            "src/a/new.txt",
-            &format!("rewritten {}\n", n2.borrow()),
-        );
+        if *n2.borrow() == 1 {
+            bump_main(&root);
+        } else {
+            git(&wt, &["reset", "-q", "--hard", "HEAD~1"]);
+            add_commit(&wt, "src/a/new.txt", "rewritten\n");
+        }
     }));
     run(&svc, &f, o);
     let it = item(&svc, &a);
     assert_eq!(it.state, ItemState::Stale);
-    assert_eq!(calls.borrow().len(), 3, "the first gate plus two re-gates");
-    assert_eq!(repo.sha("refs/heads/main"), before);
+    assert_eq!(calls.borrow().len(), 2, "the first gate plus one re-gate");
+    assert_ne!(
+        repo.sha("refs/heads/main"),
+        before,
+        "only the foreign commit moved it"
+    );
+    assert!(!has_file(&repo, "main", "src/a/new.txt"));
     assert_eq!(status(&svc, &a).0, TaskStatus::Review);
+    let why = it.reason.unwrap();
+    assert!(why.contains(&format!("tide merge approve {a}")), "{why}");
     assert!(planner_inbox(&svc, &b).iter().any(|m| m.contains("stale")));
 }
 
@@ -587,10 +596,9 @@ fn target_worktree_dirty_requeues_and_stops() {
     assert!(r.stopped.is_some(), "{r:?}");
     assert_eq!(item(&svc, &a).state, ItemState::Queued);
     assert_eq!(item(&svc, &bt).state, ItemState::Queued);
-    assert_eq!(
-        calls.borrow().len(),
-        1,
-        "the queue stopped after the first item"
+    assert!(
+        calls.borrow().is_empty(),
+        "a dirty target is found before any rebase or verify"
     );
     assert_eq!(read(&repo.root, "README.md"), "my unsaved work\n");
     assert_eq!(repo.sha("HEAD"), before);
@@ -909,4 +917,416 @@ fn stop_hook_spawns_detached_runner_that_lands() {
         assert!(std::time::Instant::now() < deadline);
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
+}
+
+// ---- review round 1 -----------------------------------------------------------------------------
+
+#[test]
+fn cancel_during_gate_does_not_land() {
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let b = wboard(&svc, &repo, &[("a", "src/a/**")]);
+    let (a, _) = done(&svc, &repo, &b, "a", "s1", |wt| {
+        add_commit(wt, "src/a/new.txt", "new\n");
+    });
+    let before = repo.sha("refs/heads/main");
+    let other = f.open_again();
+    let a2 = a.clone();
+    // A person cancels the task while its verify runs.
+    let o = opts(Box::new(move |_, _| {
+        tide_board::service::Service::new(&other, false)
+            .cancel_task(&a2)
+            .unwrap();
+        ran(0, "ok")
+    }));
+    run(&svc, &f, o);
+    let it = item(&svc, &a);
+    assert_eq!(it.state, ItemState::Stale, "{:?}", it.reason);
+    assert_eq!(repo.sha("refs/heads/main"), before);
+    assert_eq!(status(&svc, &a).0, TaskStatus::Cancelled);
+}
+
+#[test]
+fn branch_moved_during_gate_goes_stale() {
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let b = wboard(&svc, &repo, &[("a", "src/a/**")]);
+    let (a, wt) = done(&svc, &repo, &b, "a", "s1", |wt| {
+        add_commit(wt, "src/a/new.txt", "new\n");
+    });
+    let before = repo.sha("refs/heads/main");
+    let calls: Calls = Default::default();
+    let c2 = calls.clone();
+    let wt2 = wt.clone();
+    // The worker rewrites the branch while the gate runs: what was tested is not its work.
+    let o = opts(Box::new(move |_, cwd| {
+        c2.borrow_mut().push(cwd.to_path_buf());
+        git(&wt2, &["reset", "-q", "--hard", "HEAD~1"]);
+        add_commit(&wt2, "src/a/other.txt", "other\n");
+        ran(0, "ok")
+    }));
+    run(&svc, &f, o);
+    let it = item(&svc, &a);
+    assert_eq!(it.state, ItemState::Stale, "{:?}", it.reason);
+    assert_eq!(calls.borrow().len(), 1, "no re-gate of rewritten work");
+    assert_eq!(repo.sha("refs/heads/main"), before);
+}
+
+#[test]
+fn recovery_never_resets_a_dirty_worktree() {
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let b = wboard(&svc, &repo, &[("a", "src/a/**")]);
+    let (a, wt) = done(&svc, &repo, &b, "a", "s1", |wt| {
+        add_commit(wt, "src/a/new.txt", "new\n");
+    });
+    // The worker rewrote the branch and has edits in flight when a runner died.
+    git(&wt, &["reset", "-q", "--hard", "HEAD~1"]);
+    let rewritten = add_commit(&wt, "src/a/mine.txt", "mine\n");
+    write(&wt, "src/a/mine.txt", "unsaved\n");
+    force_running(&f, &item(&svc, &a).id, None);
+    let calls: Calls = Default::default();
+    let rep = run(&svc, &f, opts(red_file_verify(&calls)));
+    assert!(!rep.recovered[0].restored_head);
+    assert_eq!(git(&wt, &["rev-parse", "HEAD"]), rewritten);
+    assert_eq!(read(&wt, "src/a/mine.txt"), "unsaved\n");
+    assert_eq!(item(&svc, &a).state, ItemState::Stale);
+}
+
+#[test]
+fn recovery_restores_cut_short_conflict_staging() {
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let b = wboard(&svc, &repo, &[("a", "src/a/**")]);
+    let mut head = String::new();
+    let (a, wt) = done(&svc, &repo, &b, "a", "s1", |wt| {
+        head = add_commit(wt, "src/a/new.txt", "new\n");
+    });
+    // Killed after staging committed but before the fix task was recorded.
+    git(&wt, &["reset", "-q", "--hard", "main"]);
+    git(
+        &wt,
+        &[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "tide: stage merge conflict of a for a fix",
+        ],
+    );
+    force_running(&f, &item(&svc, &a).id, None);
+    let calls: Calls = Default::default();
+    let rep = run(&svc, &f, opts(red_file_verify(&calls)));
+    assert!(rep.recovered[0].restored_head);
+    assert_eq!(item(&svc, &a).state, ItemState::Landed);
+    assert!(has_file(&repo, "main", "src/a/new.txt"));
+    let _ = head;
+}
+
+#[test]
+fn recovery_holds_after_three_interruptions() {
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let b = wboard(&svc, &repo, &[("a", "src/a/**")]);
+    let (a, _) = done(&svc, &repo, &b, "a", "s1", |wt| {
+        add_commit(wt, "src/a/new.txt", "new\n");
+    });
+    let id = item(&svc, &a).id;
+    f.store
+        .write(|tx| {
+            tx.execute("UPDATE merge_items SET attempt = 3 WHERE id = ?1", [&id])?;
+            Ok(())
+        })
+        .unwrap();
+    force_running(&f, &id, None);
+    let calls: Calls = Default::default();
+    run(&svc, &f, opts(red_file_verify(&calls)));
+    let it = item(&svc, &a);
+    assert_eq!(it.state, ItemState::Held);
+    assert!(it.reason.unwrap().contains("interrupted"));
+    assert!(calls.borrow().is_empty());
+}
+
+#[test]
+fn landing_keeps_a_dirty_task_worktree() {
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let b = wboard(&svc, &repo, &[("a", "src/a/**")]);
+    let (a, wt) = done(&svc, &repo, &b, "a", "s1", |wt| {
+        add_commit(wt, "src/a/new.txt", "new\n");
+    });
+    let calls: Calls = Default::default();
+    let mut o = opts(red_file_verify(&calls));
+    let wt2 = wt.clone();
+    o.after_gate = Some(Box::new(move |_, _| write(&wt2, "notes.txt", "keep me\n")));
+    run(&svc, &f, o);
+    let it = item(&svc, &a);
+    assert_eq!(it.state, ItemState::Landed);
+    assert_eq!(read(&wt, "notes.txt"), "keep me\n");
+    assert!(it.reason.unwrap().contains("kept"));
+}
+
+#[test]
+fn flaky_green_is_in_the_landed_note() {
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let b = wboard(&svc, &repo, &[("a", "src/a/**")]);
+    let (a, _) = done(&svc, &repo, &b, "a", "s1", |wt| {
+        add_commit(wt, "src/a/new.txt", "new\n");
+    });
+    let n = Rc::new(RefCell::new(0));
+    let o = opts(Box::new(move |_, _| {
+        *n.borrow_mut() += 1;
+        if *n.borrow() == 1 {
+            ran(1, "flake")
+        } else {
+            ran(0, "ok")
+        }
+    }));
+    run(&svc, &f, o);
+    let it = item(&svc, &a);
+    assert_eq!(it.state, ItemState::Landed);
+    assert!(it.reason.unwrap().contains("flaky"));
+}
+
+#[test]
+fn approving_a_held_item_still_parks_for_manual_approval() {
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let b = wboard(&svc, &repo, &[("a", "src/a/**")]);
+    svc.set_merge_approval(&b, "manual").unwrap();
+    let (a, _) = done(&svc, &repo, &b, "a", "s1", |wt| {
+        add_commit(wt, "src/a/new.txt", "new\n");
+    });
+    let n = Rc::new(RefCell::new(0));
+    let n2 = n.clone();
+    // The first gate cannot run (exit 127): held. A person retries it.
+    let verify = move || -> VerifyFn<'static> {
+        let n = n2.clone();
+        Box::new(move |_, _| {
+            *n.borrow_mut() += 1;
+            if *n.borrow() == 1 {
+                ran(127, "missing")
+            } else {
+                ran(0, "ok")
+            }
+        })
+    };
+    run(&svc, &f, opts(verify()));
+    assert_eq!(item(&svc, &a).state, ItemState::Held);
+    merge::approve(&svc, &a).unwrap();
+    run(&svc, &f, opts(verify()));
+    assert_eq!(item(&svc, &a).state, ItemState::AwaitingApproval);
+    merge::approve(&svc, &a).unwrap();
+    run(&svc, &f, opts(verify()));
+    assert_eq!(item(&svc, &a).state, ItemState::Landed);
+}
+
+#[test]
+fn enqueue_supersedes_earlier_items_of_the_task() {
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let b = wboard(&svc, &repo, &[("a", "src/a/**")]);
+    let (a, wt) = done(&svc, &repo, &b, "a", "s1", |wt| {
+        add_commit(wt, "src/a/new.txt", "new\n");
+    });
+    let first = item(&svc, &a).id;
+    force_status(&f.store, &a, "running");
+    add_commit(&wt, "src/a/more.txt", "more\n");
+    svc.mark_review(&a, "s1", Some(&info(&wt))).unwrap();
+    let items = merge::queue::list(&svc, Some(&b)).unwrap();
+    assert_eq!(items.len(), 2);
+    let old = items.iter().find(|i| i.id == first).unwrap();
+    assert_eq!(old.state, ItemState::Stale);
+    assert!(old.reason.as_deref().unwrap().contains("superseded"));
+}
+
+/// A started worktree board where `b` depends on `a` (different scopes).
+fn chained_board(svc: &Service<'_>, repo: &Repo) -> String {
+    let mut bt = task_planned("b", "src/b/**");
+    bt.depends_on_keys = vec!["a".into()];
+    let plan = tide_core::plan::PlanFile {
+        request: None,
+        verify: Some(vec!["check".into()]),
+        workspace: None,
+        tasks: vec![task_planned("a", "src/a/**"), bt],
+    };
+    let id = svc
+        .create_board(
+            &repo.id(),
+            &plan,
+            Some("B"),
+            "plan.json",
+            BoardMode::Worktree,
+            Some("main"),
+            Some("planner"),
+        )
+        .unwrap()
+        .board
+        .id;
+    svc.start(&id).unwrap();
+    id
+}
+
+/// Conflicts `a`, then resolves and lands its fix; returns (a, fix id).
+fn land_through_fix(svc: &Service<'_>, f: &Fixture, repo: &Repo, b: &str) -> (String, String) {
+    let (a, wt) = done(svc, repo, b, "a", "s1", |wt| {
+        add_commit(wt, "src/a/a.txt", "a1\ntask line\na3\n");
+    });
+    conflicting_main(repo, "main line");
+    let calls: Calls = Default::default();
+    run(svc, f, opts(red_file_verify(&calls)));
+    let fix = task_by_key(svc, b, "a-fix-1");
+    svc.start_task(&fix.id, "s2", None, &repo.root).unwrap();
+    add_commit(&wt, "src/a/a.txt", "a1\nresolved\na3\n");
+    svc.mark_review(&fix.id, "s2", Some(&info(&wt))).unwrap();
+    run(svc, f, opts(red_file_verify(&calls)));
+    assert_eq!(item(svc, &fix.id).state, ItemState::Landed);
+    (a, fix.id)
+}
+
+#[test]
+fn board_settles_after_fix_lands() {
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let b = wboard(&svc, &repo, &[("a", "src/a/**")]);
+    let (a, fix) = land_through_fix(&svc, &f, &repo, &b);
+    assert_eq!(
+        status(&svc, &a),
+        (TaskStatus::Done, Some("landed via a-fix-1".into()))
+    );
+    assert_eq!(status(&svc, &fix).0, TaskStatus::Done);
+    assert_eq!(
+        svc.show(&b).unwrap().board.status,
+        tide_core::state::BoardStatus::Done
+    );
+}
+
+#[test]
+fn dependents_of_original_unblock_after_fix_lands() {
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let b = chained_board(&svc, &repo);
+    assert_eq!(task_by_key(&svc, &b, "b").status, TaskStatus::Pending);
+    land_through_fix(&svc, &f, &repo, &b);
+    assert_eq!(task_by_key(&svc, &b, "b").status, TaskStatus::Ready);
+}
+
+#[test]
+fn retry_of_blocked_fix_task_becomes_ready() {
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let b = wboard(&svc, &repo, &[("a", "src/a/**")]);
+    done(&svc, &repo, &b, "a", "s1", |wt| {
+        add_commit(wt, "src/a/a.txt", "a1\ntask line\na3\n");
+    });
+    conflicting_main(&repo, "main line");
+    let calls: Calls = Default::default();
+    run(&svc, &f, opts(red_file_verify(&calls)));
+    let fix = task_by_key(&svc, &b, "a-fix-1");
+    assert!(
+        fix.depends_on.is_empty(),
+        "a fix inherits the original's deps, not the original"
+    );
+    svc.block(&fix.id, "needs a person").unwrap();
+    assert_eq!(svc.retry(&fix.id).unwrap().status, TaskStatus::Ready);
+}
+
+#[test]
+fn hook_returns_before_the_detached_runner_finishes() {
+    let repo = Repo::new();
+    git(&repo.root, &["checkout", "-q", "--detach"]);
+    let f = setup();
+    let svc = f.svc();
+    // A verify that takes 5 s.
+    let b = board(
+        &svc,
+        &repo,
+        BoardMode::Worktree,
+        Some("main"),
+        &[("a", "src/a/**")],
+        Some(&["git", "-c", "alias.nap=!sleep 5", "nap"]),
+    );
+    let (a, _) = done(&svc, &repo, &b, "a", "s1", |wt| {
+        add_commit(wt, "src/a/new.txt", "new\n");
+    });
+    let payload = serde_json::json!({ "session_id": "s1", "cwd": repo.root }).to_string();
+    let start = std::time::Instant::now();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_tide"))
+        .args(["hook", "Stop"])
+        .current_dir(&repo.root)
+        .env("TIDE_BOARD_DB", f.path())
+        .env_remove("TIDE_HEADLESS")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+    }
+    // Claude Code reads the hook's pipes to EOF: a runner holding them would hang it.
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(3),
+        "{:?}",
+        start.elapsed()
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while item(&svc, &a).state != ItemState::Landed {
+        assert!(std::time::Instant::now() < deadline, "{:?}", item(&svc, &a));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !matches!(MergeLock::acquire(&f.path()).unwrap(), Acquire::Got(_)) {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn board_can_still_be_edited_with_a_fix_task() {
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let b = wboard(&svc, &repo, &[("a", "src/a/**")]);
+    done(&svc, &repo, &b, "a", "s1", |wt| {
+        add_commit(wt, "src/a/a.txt", "a1\ntask line\na3\n");
+    });
+    conflicting_main(&repo, "main line");
+    let calls: Calls = Default::default();
+    run(&svc, &f, opts(red_file_verify(&calls)));
+    task_by_key(&svc, &b, "a-fix-1");
+    let added = svc.add_task(
+        &b,
+        &tide_board::service::NewTask {
+            key: "c".into(),
+            title: "Unrelated docs".into(),
+            acceptance: "docs".into(),
+            write_scope: vec!["docs/**".into()],
+            depends_on_keys: vec![],
+        },
+        None,
+        None,
+    );
+    assert!(added.is_ok(), "{added:?}");
 }

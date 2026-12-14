@@ -7,6 +7,7 @@ use std::path::Path;
 use serde::Serialize;
 use tide_git::{Git, worktree};
 
+use super::runner::STAGE_SUBJECT;
 use super::{MergeItem, branch_sha, current_branch, mid_rebase, queue};
 use crate::service::{Result, Service, must_board, must_task};
 
@@ -22,6 +23,9 @@ pub struct Recovered {
     /// The gated SHA had already reached the target: recorded as landed.
     pub landed: bool,
 }
+
+/// Interruptions of one item before it is held.
+pub const MAX_ATTEMPTS: i64 = 3;
 
 pub fn recover_running(svc: &Service<'_>, it: &MergeItem) -> Result<Recovered> {
     let (task, board) = svc.read(|c| {
@@ -45,13 +49,17 @@ pub fn recover_running(svc: &Service<'_>, it: &MergeItem) -> Result<Recovered> {
         let git = Git::new(wt);
         if mid_rebase(wt) {
             if git.run(&["rebase", "--abort"]).is_err() {
-                // A rebase whose state git cannot abort: drop it and put the head back below.
+                // A rebase whose state git cannot abort: drop it; step 2 judges the branch.
                 let _ = git.run(&["rebase", "--quit"]);
             }
             out.aborted_rebase = true;
         }
-        // Only touch the branch the item is about, checked out where the task left it.
-        if current_branch(wt).as_deref() == Some(it.branch.as_str()) {
+        // Only tide's own cut-short conflict staging is undone: a clean tree whose HEAD is
+        // the staging commit and no longer holds the item's head. A worker's rewrite or edits
+        // are never reset; step 2 then marks the item stale.
+        if current_branch(wt).as_deref() == Some(it.branch.as_str())
+            && !worktree::is_dirty(wt).unwrap_or(true)
+        {
             let tip = branch_sha(&git, &it.branch)?;
             let holds_head = match &tip {
                 Some(t) => {
@@ -60,7 +68,11 @@ pub fn recover_running(svc: &Service<'_>, it: &MergeItem) -> Result<Recovered> {
                 }
                 None => false,
             };
-            if !holds_head && git.run(&["reset", "-q", "--hard", &it.head_sha]).is_ok() {
+            let staged = git
+                .run(&["log", "-1", "--format=%s", "HEAD"])
+                .map(|o| o.text().trim().starts_with(STAGE_SUBJECT))
+                .unwrap_or(false);
+            if !holds_head && staged && git.run(&["reset", "-q", "--hard", &it.head_sha]).is_ok() {
                 out.restored_head = true;
             }
         }
@@ -76,6 +88,16 @@ pub fn recover_running(svc: &Service<'_>, it: &MergeItem) -> Result<Recovered> {
     if landed {
         super::runner::record_landed(svc, it, None)?;
         out.landed = true;
+    } else if it.attempt >= MAX_ATTEMPTS {
+        // Something kills the runner on this item every time: a person looks.
+        let why = format!(
+            "interrupted {} times; tide merge approve {} to try again",
+            it.attempt, it.task_id
+        );
+        svc.tx(|tx| {
+            queue::set_state_in(tx, &it.id, super::ItemState::Held, Some(&why))?;
+            Ok(())
+        })?;
     } else {
         svc.tx(|tx| {
             queue::requeue(tx, &it.id, Some("recovered: its runner died"), true)?;

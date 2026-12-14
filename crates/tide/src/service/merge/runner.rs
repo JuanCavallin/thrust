@@ -36,6 +36,8 @@ pub const CAS_RETRIES: u32 = 2;
 pub const FIX_GENERATIONS: u32 = 2;
 /// A fix task's note, at most.
 pub const FIX_NOTE_CAP: usize = 2000;
+/// The subject of tide's conflict-staging commit; recovery recognizes it.
+pub const STAGE_SUBJECT: &str = "tide: stage merge conflict";
 
 pub type VerifyFn<'a> = Box<dyn FnMut(&[String], &Path) -> RunResult + 'a>;
 /// Called after a green gate with the item and the gated SHA.
@@ -227,7 +229,7 @@ enum Step {
 
 /// Where one item ends.
 enum End {
-    Landed(Option<String>),
+    Landed(Vec<String>),
     Stale(String),
     Held(String),
     Fix { kind: &'static str, note: String },
@@ -261,16 +263,59 @@ impl Run<'_, '_, '_> {
         self.finish(it, &task, end)
     }
 
-    /// Steps 2-7. The CAS loop re-runs from step 4.
-    fn steps(&mut self, it: &MergeItem, task: &Task) -> Result<End> {
-        // 2. Validate.
-        if task.status != TaskStatus::Review {
-            return Ok(End::Stale(format!("task is {}, not review", task.status)));
+    /// Step 2's claim check, re-read from the DB: run before the first rebase, before every
+    /// re-run and immediately before the target moves (spec §10.2: stale work never lands).
+    fn claim_check(&self, it: &MergeItem) -> Result<Option<String>> {
+        let t = self.svc.read(|c| must_task(c, &it.task_id))?;
+        if t.status != TaskStatus::Review {
+            return Ok(Some(format!("task is {}, not review", t.status)));
         }
-        if task.claim_token != Some(it.claim_token) {
-            return Ok(End::Stale(
+        if t.claim_token != Some(it.claim_token) {
+            return Ok(Some(
                 "claim token changed: the task was re-claimed or retried".into(),
             ));
+        }
+        Ok(None)
+    }
+
+    /// Whether the branch tip still holds `sha` (equal, or more commits on top).
+    fn holds(wg: &Git, branch: &str, sha: &str) -> Result<bool> {
+        let Some(tip) = branch_sha(wg, branch)? else {
+            return Ok(false);
+        };
+        Ok(tip == sha || worktree::is_ancestor(wg, sha, &tip).unwrap_or(false))
+    }
+
+    /// A person's checkout of the target that is dirty: found before any rebase or verify, so
+    /// a waiting item costs nothing per trigger. Step 7 checks again.
+    fn target_blocked(&self, target: &str) -> Result<Option<String>> {
+        let short = target.strip_prefix("refs/heads/").unwrap_or(target);
+        match worktree::checked_out_at(&self.repo, short).map_err(git_err)? {
+            Some(w) if worktree::is_dirty(&w).map_err(git_err)? => {
+                Ok(Some(AdvanceError::TargetDirty(w).to_string()))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Steps 2-7. The CAS loop re-runs from step 4.
+    fn steps(&mut self, it: &MergeItem, task: &Task) -> Result<End> {
+        let approved = it.reason.as_deref() == Some(APPROVED)
+            || it
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with(&format!("{APPROVED};")));
+        let waiting = |why: String| {
+            let why = format!("waiting: {why}; tide never touches a person's checkout");
+            End::Requeued(if approved {
+                format!("{APPROVED}; {why}")
+            } else {
+                why
+            })
+        };
+        // 2. Validate.
+        if let Some(why) = self.claim_check(it)? {
+            return Ok(End::Stale(why));
         }
         let Some(wt) = task
             .review_worktree
@@ -287,10 +332,7 @@ impl Run<'_, '_, '_> {
             )));
         }
         let wg = Git::new(&wt);
-        let Some(tip) = branch_sha(&wg, &it.branch)? else {
-            return Ok(End::Stale(format!("branch {} is gone", it.branch)));
-        };
-        if tip != it.head_sha && !worktree::is_ancestor(&wg, &it.head_sha, &tip).map_err(git_err)? {
+        if !Self::holds(&wg, &it.branch, &it.head_sha)? {
             return Ok(End::Stale(
                 "the branch was rewritten since task done".into(),
             ));
@@ -301,19 +343,28 @@ impl Run<'_, '_, '_> {
         let Some(argv) = self.board.verify_argv() else {
             return Ok(End::Held("the board has no verify command".into()));
         };
+        if let Some(why) = self.target_blocked(&target)? {
+            return Ok(waiting(why));
+        }
 
         // 3. Commit leftovers, build output excluded first.
         self.leftovers(&wg, &wt, &task.key)?;
 
-        let approved = it
-            .reason
-            .as_deref()
-            .is_some_and(|r| r.starts_with(APPROVED));
+        // The branch head the next rebase works on: what was validated, or what was gated.
+        let mut expect = commit_of(&wg, "HEAD")?;
         let mut retries = 0;
         loop {
             let Some(t0) = branch_sha(&self.repo, &target)? else {
                 return Ok(End::Held(format!("the target branch {target} is gone")));
             };
+            if let Some(why) = self.claim_check(it)? {
+                return Ok(End::Stale(why));
+            }
+            if !Self::holds(&wg, &it.branch, &expect)? {
+                return Ok(End::Stale(
+                    "the branch was rewritten during the merge".into(),
+                ));
+            }
             // 4. Rebase onto T0.
             let old_head = commit_of(&wg, "HEAD")?;
             if let Err(e) = run_ident(&wg, &["rebase", "-q", &t0]) {
@@ -325,7 +376,7 @@ impl Run<'_, '_, '_> {
                 if paths.is_empty() {
                     return Ok(End::Held(format!("rebase failed: {e}")));
                 }
-                let msg = format!("tide: stage merge conflict of {} for a fix", task.key);
+                let msg = format!("{STAGE_SUBJECT} of {} for a fix", task.key);
                 let staged =
                     match conflict::stage(&wt, &t0, &old_head, &msg, self.o.fail_at.as_deref()) {
                         Ok(p) => p,
@@ -360,8 +411,8 @@ impl Run<'_, '_, '_> {
                 };
                 super::gate::run(&mut cx, it)?
             };
-            let gate = match outcome {
-                GateOutcome::Green { sha, .. } => sha,
+            let (gate, flaky) = match outcome {
+                GateOutcome::Green { sha, flaky } => (sha, flaky),
                 GateOutcome::OwnedRed { tail } => {
                     return Ok(End::Fix {
                         kind: "gate_red",
@@ -387,40 +438,39 @@ impl Run<'_, '_, '_> {
                 return Ok(End::Awaiting);
             }
 
-            // 7. Advance, pinned to the gated SHA. A branch that no longer holds it is re-gated.
+            // 7. Advance, pinned to the gated SHA, only if the claim and the branch still hold.
+            if let Some(why) = self.claim_check(it)? {
+                return Ok(End::Stale(why));
+            }
             let tip = branch_sha(&wg, &it.branch)?.unwrap_or_default();
-            let holds_gate =
-                tip == gate || worktree::is_ancestor(&wg, &gate, &tip).unwrap_or(false);
-            let moved = if !holds_gate {
-                Some("the branch moved after the gate")
-            } else {
-                match advance(&self.repo, &target, &t0, &gate) {
-                    Ok(adv) => return Ok(End::Landed(landed_note(&adv, &tip, &gate, &it.branch))),
-                    Err(AdvanceError::Moved) => Some("the target moved"),
-                    Err(
-                        e @ (AdvanceError::TargetDirty(_) | AdvanceError::TargetMovedInWorktree),
-                    ) => {
-                        let why = format!("waiting: {e}; tide never touches a person's checkout");
-                        return Ok(End::Requeued(if approved {
-                            format!("{APPROVED}; {why}")
-                        } else {
-                            why
-                        }));
+            if !Self::holds(&wg, &it.branch, &gate)? {
+                return Ok(End::Stale(
+                    "the branch was rewritten after the gate: what was tested is not its work"
+                        .into(),
+                ));
+            }
+            let moved = match advance(&self.repo, &target, &t0, &gate) {
+                Ok(adv) => {
+                    let mut note = landed_note(&adv, &tip, &gate, &it.branch);
+                    if flaky {
+                        note.push("flaky: verify was green only on the rerun".into());
                     }
-                    Err(AdvanceError::Git(e)) => {
-                        return Ok(End::Held(format!("advancing {target} failed: {e}")));
-                    }
+                    return Ok(End::Landed(note));
+                }
+                Err(AdvanceError::Moved) => "the target moved",
+                Err(e @ (AdvanceError::TargetDirty(_) | AdvanceError::TargetMovedInWorktree)) => {
+                    return Ok(waiting(e.to_string()));
+                }
+                Err(AdvanceError::Git(e)) => {
+                    return Ok(End::Held(format!("advancing {target} failed: {e}")));
                 }
             };
             retries += 1;
             if retries > CAS_RETRIES {
-                return Ok(End::Stale(format!(
-                    "{} {} times; tide merge approve {} to try again",
-                    moved.unwrap_or("moved"),
-                    CAS_RETRIES + 1,
-                    task.id
-                )));
+                return Ok(End::Stale(format!("{moved} {} times", CAS_RETRIES + 1)));
             }
+            // Re-run from step 4 on what was gated (plus anything the worker added on top).
+            expect = gate;
         }
     }
 
@@ -463,12 +513,18 @@ impl Run<'_, '_, '_> {
         let key = &task.key;
         let mut fix_task = None;
         let (step, after) = match end {
-            End::Landed(note) => {
+            End::Landed(mut note) => {
+                // The worktree goes first, so its outcome is part of the landed record.
+                note.extend(self.cleanup(it, task));
+                let note = (!note.is_empty()).then(|| note.join("; "));
                 let after = record_landed(self.svc, it, note)?;
-                self.cleanup(it, task);
                 (Step::Next, after)
             }
             End::Stale(why) => {
+                let why = format!(
+                    "{why}; tide merge approve {id} to try again, or tide merge reject {id} <reason>",
+                    id = task.id
+                );
                 let it2 = self.svc.tx(|tx| {
                     let i = queue::set_state_in(tx, &it.id, ItemState::Stale, Some(&why))?;
                     message(
@@ -602,8 +658,9 @@ impl Run<'_, '_, '_> {
                 title: format!("Fix {} of {}", kind.replace('_', " "), task.key),
                 acceptance: task.acceptance.clone(),
                 write_scope: task.write_scope.clone(),
-                // Ordered after the task it fixes: the two share a scope.
-                depends_on_keys: vec![task.key.clone()],
+                // The fix stands in for the failed task: same dependencies, never the failed
+                // task itself (that would never be done until the fix lands).
+                depends_on_keys: task.depends_on.clone(),
                 workflow_id: "default".into(),
                 criteria: None,
                 extra: Default::default(),
@@ -665,29 +722,32 @@ impl Run<'_, '_, '_> {
     }
 
     /// Step 8's branch rule: tide deletes only what it made (a `tide/` branch in
-    /// `.tide/worktrees/`), and only when everything on it landed.
-    fn cleanup(&self, it: &MergeItem, task: &Task) {
-        let (Some(gate), Some(wt)) = (
-            self.svc
-                .read(|c| queue::must(c, &it.id))
-                .ok()
-                .and_then(|i| i.gate_sha),
-            task.review_worktree.as_deref(),
-        ) else {
-            return;
-        };
+    /// `.tide/worktrees/`), only when everything on it landed, and never a worktree with
+    /// changes (untracked files included). Returns a note when it kept one.
+    fn cleanup(&self, it: &MergeItem, task: &Task) -> Option<String> {
+        let gate = self
+            .svc
+            .read(|c| queue::must(c, &it.id))
+            .ok()
+            .and_then(|i| i.gate_sha)?;
+        let wt = PathBuf::from(task.review_worktree.as_deref()?);
         if !is_tide_branch(&it.branch) {
-            return;
+            return None;
         }
-        let wt = PathBuf::from(wt);
-        let Ok(main) = main_worktree(&self.repo) else {
-            return;
-        };
+        let main = main_worktree(&self.repo).ok()?;
         let ours = canon(&wt).starts_with(canon(&main.join(WORKTREES_DIR)));
         let tip = branch_sha(&self.repo, &it.branch).ok().flatten();
-        if ours && tip.as_deref() == Some(gate.as_str()) {
-            let _ = worktree::remove(&self.repo, &wt, false);
+        if !ours || tip.as_deref() != Some(gate.as_str()) {
+            return None;
         }
+        if worktree::is_dirty(&wt).unwrap_or(true) {
+            return Some(format!(
+                "kept worktree {}: it has uncommitted changes",
+                wt.display()
+            ));
+        }
+        let _ = worktree::remove(&self.repo, &wt, false);
+        None
     }
 }
 
@@ -753,13 +813,57 @@ pub(crate) fn record_landed(
                     ..Default::default()
                 },
             )?;
+            if let Some(root) = &i.fix_of {
+                close_chain(tx, &i.board_id, root, &t.key)?;
+            }
             Service::settle(tx, &t.board_id)?;
         }
         Ok(i)
     })
 }
 
-fn landed_note(adv: &Advanced, tip: &str, gate: &str, branch: &str) -> Option<String> {
+/// A fix landed: every failed task of its chain (the first task and earlier fixes) is done,
+/// with reason `landed via <fix key>`, so their dependents unblock and the board can settle.
+fn close_chain(tx: &Tx, board: &str, root: &str, fix_key: &str) -> Result<()> {
+    let mut st = tx.prepare(
+        "SELECT DISTINCT task_id FROM merge_items WHERE board_id = ?1
+           AND (task_id = ?2 OR fix_of = ?2) AND state IN ('conflict', 'red')",
+    )?;
+    let ids: Vec<String> = st
+        .query_map(tide_store::rusqlite::params![board, root], |r| r.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    let why = format!("landed via {fix_key}");
+    for id in ids {
+        let t = must_task(tx, &id)?;
+        if t.status != TaskStatus::Failed {
+            continue;
+        }
+        // failed -> review -> done: the transition table has no shorter way.
+        let review = Service::set_status(
+            tx,
+            &t,
+            TaskStatus::Review,
+            StatusOpts {
+                session: Some(RUNNER_SESSION),
+                ..Default::default()
+            },
+        )?;
+        Service::set_status(
+            tx,
+            &review,
+            TaskStatus::Done,
+            StatusOpts {
+                reason: Some(&why),
+                clear_claim: true,
+                session: Some(RUNNER_SESSION),
+                ..Default::default()
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn landed_note(adv: &Advanced, tip: &str, gate: &str, branch: &str) -> Vec<String> {
     let mut parts = Vec::new();
     if let Advanced::FastForwarded(w) = adv {
         parts.push(format!("fast-forwarded in {}", w.display()));
@@ -770,7 +874,7 @@ fn landed_note(adv: &Advanced, tip: &str, gate: &str, branch: &str) -> Option<St
             short(gate)
         ));
     }
-    (!parts.is_empty()).then(|| parts.join("; "))
+    parts
 }
 
 /// Caps `s` at `FIX_NOTE_CAP` characters, keeping its end.

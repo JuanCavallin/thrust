@@ -153,6 +153,9 @@ holds it and exits 0) and processes queued items one at a time, FIFO by enqueue 
    Create fix task `<key>-fix-<n>` (same scope and acceptance, note listing the paths, recorded on
    the same worktree/branch, status ready, `fix_of` linked); the item goes `conflict`, the task
    `failed` with reason `merge_conflict → <fix key>`. After 2 fix generations: `held` for a person.
+   A fix task inherits the failed task's dependencies (it never depends on the failed task).
+   When a fix lands, every failed task of its chain (the first task and earlier fixes) goes to
+   `done` with reason `landed via <fix key>`, so their dependents unblock and the board settles.
 5. **Verify** with the board's verify argv in the worktree (same executor as `task verify`).
    - Green → `gate_sha = HEAD`.
    - Red → rerun once. Green on rerun → flaky signal recorded, continue.
