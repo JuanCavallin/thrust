@@ -1,0 +1,406 @@
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Barrier};
+use std::time::{Duration, Instant};
+
+use rusqlite::types::Value as SqlValue;
+use serde_json::json;
+use tide_store::{EventType, OpenMode, SCHEMA_VERSION, Store, StoreError};
+
+fn fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/node-v3.sqlite")
+}
+
+fn meta(store: &Store, key: &str) -> Option<String> {
+    store
+        .read(|c| {
+            Ok(
+                c.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+                    .ok(),
+            )
+        })
+        .unwrap()
+}
+
+fn insert_board(store: &Store, id: &str) {
+    store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO boards (id, repo_root, title, status, created_at, updated_at)
+                 VALUES (?1, '/r/.git', 't', 'running', 'x', 'x')",
+                [id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// Every row of `table`, as (column name, value) pairs in rowid order.
+fn rows(conn: &rusqlite::Connection, table: &str, cols: &[String]) -> Vec<Vec<SqlValue>> {
+    let sql = format!("SELECT {} FROM {table} ORDER BY rowid", cols.join(", "));
+    let mut st = conn.prepare(&sql).unwrap();
+    st.query_map([], |r| {
+        (0..cols.len()).map(|i| r.get::<_, SqlValue>(i)).collect()
+    })
+    .unwrap()
+    .collect::<Result<_, _>>()
+    .unwrap()
+}
+
+fn columns(conn: &rusqlite::Connection, table: &str) -> Vec<String> {
+    let mut st = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .unwrap();
+    st.query_map([], |r| r.get::<_, String>(1))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+const V3_TABLES: &[&str] = &[
+    "boards", "tasks", "events", "sessions", "evidence", "messages",
+];
+
+#[test]
+fn fresh_db_reaches_v4() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nested/dir/board.sqlite");
+    let store = Store::open(&path, OpenMode::ReadWrite).unwrap();
+    assert_eq!(SCHEMA_VERSION, 4);
+    assert_eq!(store.schema_version().unwrap(), 4);
+    assert_eq!(meta(&store, "claim_seq").as_deref(), Some("0"));
+    let (jm, fk, bt, sync): (String, i64, i64, i64) = store
+        .read(|c| {
+            Ok((
+                c.query_row("PRAGMA journal_mode", [], |r| r.get(0))?,
+                c.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?,
+                c.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?,
+                c.query_row("PRAGMA synchronous", [], |r| r.get(0))?,
+            ))
+        })
+        .unwrap();
+    assert_eq!((jm.as_str(), fk, bt, sync), ("wal", 1, 5000, 1));
+    let has: i64 = store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'merge_items'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(has, 1);
+    drop(store);
+    // Reopening an up-to-date file is a no-op.
+    let store = Store::open(&path, OpenMode::NoCreate).unwrap();
+    assert_eq!(store.schema_version().unwrap(), 4);
+}
+
+#[test]
+fn opens_node_v3_db_fixture() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("board.sqlite");
+    std::fs::copy(fixture(), &path).unwrap();
+
+    let before: Vec<(Vec<String>, Vec<Vec<SqlValue>>)> = {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        let v: String = c
+            .query_row("SELECT value FROM meta WHERE key = 'version'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(v, "3", "the fixture is a Node v3 file");
+        V3_TABLES
+            .iter()
+            .map(|t| {
+                let cols = columns(&c, t);
+                let r = rows(&c, t, &cols);
+                (cols, r)
+            })
+            .collect()
+    };
+    let counts: Vec<usize> = before.iter().map(|(_, r)| r.len()).collect();
+    // boards, tasks, events, sessions, evidence, messages as made by make-node-v3.mjs.
+    assert_eq!(counts, vec![2, 5, 30, 0, 2, 3]);
+
+    let store = Store::open(&path, OpenMode::ReadWrite).unwrap();
+    assert_eq!(store.schema_version().unwrap(), 4);
+    store
+        .read(|c| {
+            for (t, (cols, want)) in V3_TABLES.iter().zip(&before) {
+                assert_eq!(&rows(c, t, cols), want, "rows of {t} preserved");
+            }
+            let tokens: Vec<Option<i64>> = c
+                .prepare("SELECT claim_token FROM tasks")?
+                .query_map([], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            assert_eq!(tokens.len(), 5);
+            assert!(
+                tokens.iter().all(Option::is_none),
+                "existing claim_token NULL"
+            );
+            let modes: Vec<(String, String)> = c
+                .prepare("SELECT mode, merge_approval FROM boards")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+            assert!(modes.iter().all(|(m, a)| m == "shared" && a == "auto"));
+            Ok(())
+        })
+        .unwrap();
+
+    // The DDL is byte-for-byte Node's: a fresh Rust file has the same sqlite_master.
+    let fresh = dir.path().join("fresh.sqlite");
+    let fresh = Store::open(&fresh, OpenMode::ReadWrite).unwrap();
+    let master = |s: &Store| -> Vec<(String, String, Option<String>)> {
+        s.read(|c| {
+            Ok(
+                c.prepare("SELECT type, name, sql FROM sqlite_master ORDER BY type, name")?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<Result<_, _>>()?,
+            )
+        })
+        .unwrap()
+    };
+    assert_eq!(master(&store), master(&fresh));
+
+    // Appending continues each board's seq after the Node events.
+    let board: String = store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT board_id FROM events GROUP BY board_id ORDER BY MAX(seq) DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    let seq = store
+        .write(|tx| tx.append_event(&board, EventType::TaskNote, None, None, json!({})))
+        .unwrap();
+    assert_eq!(seq, 19);
+}
+
+#[test]
+fn newer_db_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("board.sqlite");
+    drop(Store::open(&path, OpenMode::ReadWrite).unwrap());
+    {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.execute("UPDATE meta SET value = '99' WHERE key = 'version'", [])
+            .unwrap();
+    }
+    for mode in [OpenMode::ReadWrite, OpenMode::NoCreate, OpenMode::ReadOnly] {
+        let err = Store::open(&path, mode).err().expect("refused");
+        assert!(
+            matches!(
+                err,
+                StoreError::Newer {
+                    file: 99,
+                    binary: 4
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(
+            err.to_string()
+                .contains("board database is newer than this binary"),
+            "{err}"
+        );
+    }
+    // Nothing was touched.
+    let c = rusqlite::Connection::open(&path).unwrap();
+    let v: String = c
+        .query_row("SELECT value FROM meta WHERE key = 'version'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(v, "99");
+}
+
+#[test]
+fn no_create_mode_leaves_no_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("home/.tide");
+    let path = sub.join("board.sqlite");
+    for mode in [OpenMode::NoCreate, OpenMode::ReadOnly] {
+        let err = Store::open(&path, mode).err().expect("missing file");
+        assert!(matches!(err, StoreError::NotFound(_)), "{err:?}");
+    }
+    assert!(!path.exists());
+    assert!(!sub.exists(), "no parent directory created");
+    assert!(!sub.join("board.sqlite-wal").exists());
+    assert!(!sub.join("board.sqlite-shm").exists());
+}
+
+#[test]
+fn seq_contiguous_under_contention() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("board.sqlite");
+    let store = Store::open(&path, OpenMode::ReadWrite).unwrap();
+    insert_board(&store, "b1");
+    let barrier = Arc::new(Barrier::new(8));
+    let handles: Vec<_> = (0..8)
+        .map(|t| {
+            let path = path.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                let s = Store::open(&path, OpenMode::NoCreate).unwrap();
+                barrier.wait();
+                (0..50)
+                    .map(|i| {
+                        s.write(|tx| {
+                            tx.append_event(
+                                "b1",
+                                EventType::TaskNote,
+                                None,
+                                Some(&format!("s{t}")),
+                                json!({ "i": i }),
+                            )
+                        })
+                        .unwrap()
+                    })
+                    .collect::<Vec<i64>>()
+            })
+        })
+        .collect();
+    let mut seqs: Vec<i64> = handles
+        .into_iter()
+        .flat_map(|h| h.join().unwrap())
+        .collect();
+    seqs.sort_unstable();
+    assert_eq!(seqs, (1..=400).collect::<Vec<i64>>());
+    let stored: Vec<i64> = store
+        .read(|c| {
+            Ok(
+                c.prepare("SELECT seq FROM events WHERE board_id = 'b1' ORDER BY seq")?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?,
+            )
+        })
+        .unwrap();
+    assert_eq!(stored, (1..=400).collect::<Vec<i64>>());
+}
+
+#[test]
+fn nested_write_joins_outer() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("board.sqlite");
+    let store = Store::open(&path, OpenMode::ReadWrite).unwrap();
+    insert_board(&store, "b1");
+
+    // A nested write sees and commits with the outer one.
+    let (a, b, t1, t2) = store
+        .write(|tx| {
+            let a = tx.append_event("b1", EventType::BoardCreated, None, None, json!({}))?;
+            let (b, t1) = store.write(|inner| {
+                let b = inner.append_event("b1", EventType::BoardStatus, None, None, json!({}))?;
+                Ok((b, inner.next_claim_token()?))
+            })?;
+            Ok((a, b, t1, tx.next_claim_token()?))
+        })
+        .unwrap();
+    assert_eq!((a, b, t1, t2), (1, 2, 1, 2));
+    assert_eq!(meta(&store, "claim_seq").as_deref(), Some("2"));
+
+    // An error in a nested write rolls back the whole outer transaction.
+    let r: Result<(), StoreError> = store.write(|tx| {
+        tx.append_event("b1", EventType::TaskNote, None, None, json!({}))?;
+        tx.next_claim_token()?;
+        store.write(|_| Err(StoreError::Invalid("boom".into())))
+    });
+    assert!(matches!(r, Err(StoreError::Invalid(_))));
+    let n: i64 = store
+        .read(|c| Ok(c.query_row("SELECT count(*) FROM events", [], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(n, 2);
+    assert_eq!(meta(&store, "claim_seq").as_deref(), Some("2"));
+
+    // After a failure the store is usable again, outside any transaction.
+    let seq = store
+        .write(|tx| tx.append_event("b1", EventType::TaskNote, None, None, json!({})))
+        .unwrap();
+    assert_eq!(seq, 3);
+}
+
+#[test]
+fn busy_maps_to_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("board.sqlite");
+    let store = Store::open(&path, OpenMode::ReadWrite).unwrap();
+    store.set_busy_timeout(Duration::from_millis(200)).unwrap();
+
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    let start = Instant::now();
+    let r = store.write(|tx| tx.next_claim_token());
+    let took = start.elapsed();
+    assert!(matches!(r, Err(StoreError::Busy)), "{r:?}");
+    assert!(
+        took >= Duration::from_millis(150),
+        "waited for the timeout: {took:?}"
+    );
+    assert!(
+        took < Duration::from_secs(3),
+        "gave up after the timeout: {took:?}"
+    );
+
+    other.execute_batch("COMMIT").unwrap();
+    assert_eq!(store.write(|tx| tx.next_claim_token()).unwrap(), 1);
+}
+
+#[test]
+fn read_only_cannot_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("board.sqlite");
+    drop(Store::open(&path, OpenMode::ReadWrite).unwrap());
+    let ro = Store::open(&path, OpenMode::ReadOnly).unwrap();
+    assert_eq!(ro.schema_version().unwrap(), 4);
+    let r = ro.write(|tx| tx.next_claim_token());
+    assert!(matches!(r, Err(StoreError::ReadOnly)), "{r:?}");
+}
+
+#[test]
+fn event_row_shape() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("board.sqlite");
+    let store = Store::open(&path, OpenMode::ReadWrite).unwrap();
+    insert_board(&store, "b1");
+    store
+        .write(|tx| {
+            tx.append_event(
+                "b1",
+                EventType::TaskClaimed,
+                Some("t1"),
+                Some("s1"),
+                json!({ "a": 1 }),
+            )
+        })
+        .unwrap();
+    let (at, ty, task, sess, data): (String, String, Option<String>, Option<String>, String) =
+        store
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT at, type, task_id, session_id, data_json FROM events",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )?)
+            })
+            .unwrap();
+    assert_eq!(ty, "task.claimed");
+    assert_eq!((task.as_deref(), sess.as_deref()), (Some("t1"), Some("s1")));
+    assert_eq!(data, r#"{"a":1}"#);
+    // Same shape as JS `Date.prototype.toISOString()`.
+    assert_eq!(at.len(), 24, "{at}");
+    assert!(at.ends_with('Z') && at.as_bytes()[19] == b'.', "{at}");
+}
+
+#[test]
+fn event_type_names_match_node() {
+    let names: Vec<&str> = EventType::ALL.iter().map(|e| e.as_str()).collect();
+    assert_eq!(names.len(), 21);
+    assert_eq!(names[0], "board.created");
+    assert_eq!(names[20], "related.shown");
+    for e in EventType::ALL {
+        assert_eq!(e.as_str().parse::<EventType>().unwrap(), *e);
+    }
+}
