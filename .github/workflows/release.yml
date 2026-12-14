@@ -1,6 +1,7 @@
 name: release
-# Runs when release-please pushes a v* tag. Note: tags pushed with the default GITHUB_TOKEN do
-# not trigger workflows, so release-please must use a PAT, or run this workflow by hand.
+# Hand-maintained (cargo-dist's generated workflow is not used). Runs when release-please pushes
+# a v* tag. Tags pushed with the default GITHUB_TOKEN do not trigger workflows, so
+# release-please must use a PAT, or run this workflow by hand.
 on:
   push:
     tags: ["v*"]
@@ -10,7 +11,7 @@ on:
         description: Existing tag to build and upload (for example v0.1.0)
         required: true
 permissions:
-  contents: write
+  contents: read
 env:
   TAG: ${{ github.event.inputs.tag || github.ref_name }}
   MAX_BYTES: 6291456
@@ -22,13 +23,18 @@ jobs:
         include:
           - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, zig: true }
           - { target: aarch64-unknown-linux-musl, os: ubuntu-latest, zig: true }
-          - { target: x86_64-apple-darwin, os: macos-13 }
+          # Both macOS targets build on Apple-silicon runners; x86_64 is a cross build.
+          - { target: x86_64-apple-darwin, os: macos-latest }
           - { target: aarch64-apple-darwin, os: macos-latest }
           - { target: x86_64-pc-windows-msvc, os: windows-latest }
           - { target: aarch64-pc-windows-msvc, os: windows-latest }
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Validate tag
+        shell: bash
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "invalid tag: $TAG"; exit 1; }
+      - uses: actions/checkout@v4.2.2
         with:
           ref: ${{ env.TAG }}
       - uses: dtolnay/rust-toolchain@stable
@@ -36,7 +42,7 @@ jobs:
           targets: ${{ matrix.target }}
       - name: Install zig and cargo-zigbuild
         if: matrix.zig
-        run: pip install ziglang cargo-zigbuild
+        run: pip install ziglang==0.13.0 cargo-zigbuild==0.19.8
       - name: Build (zig, musl)
         if: matrix.zig
         run: cargo zigbuild --release --locked -p tide-board --target ${{ matrix.target }}
@@ -52,27 +58,33 @@ jobs:
           size=$(wc -c < "$bin" | tr -d ' ')
           echo "tide$ext is $size bytes (limit $MAX_BYTES)"
           [ "$size" -lt "$MAX_BYTES" ] || { echo "binary over the 6 MB limit"; exit 1; }
+          [ -f LICENSE ] || { echo "LICENSE missing"; exit 1; }
           name="tide-board-${{ matrix.target }}"
           mkdir -p "dist/$name"
-          cp "$bin" LICENSE "dist/$name/" 2>/dev/null || cp "$bin" "dist/$name/"
+          cp "$bin" LICENSE "dist/$name/"
           cd dist
           case "${{ matrix.target }}" in
             *windows*) 7z a "$name.zip" "$name" >/dev/null ;;
             *) tar -czf "$name.tar.gz" "$name" ;;
           esac
           rm -rf "$name"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4.6.2
         with:
           name: archive-${{ matrix.target }}
           path: dist/*
   publish:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
+      - name: Validate tag
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "invalid tag: $TAG"; exit 1; }
+      - uses: actions/checkout@v4.2.2
         with:
           ref: ${{ env.TAG }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4.3.0
         with:
           pattern: archive-*
           merge-multiple: true
@@ -80,21 +92,82 @@ jobs:
       - name: Pin the installers to this tag
         run: |
           set -eu
-          sed "s/^TAG=.*/TAG=\"${TAG}\"/" install.sh > dist/install.sh
-          sed "s/^\$Tag = .*/\$Tag = '${TAG}'/" install.ps1 > dist/install.ps1
+          sed "s/^TAG=\"v.*/TAG=\"${TAG}\"/" install.sh > dist/install.sh
+          sed "s/^\$Tag = 'v.*/\$Tag = '${TAG}'/" install.ps1 > dist/install.ps1
           grep -q "^TAG=\"${TAG}\"" dist/install.sh
           grep -q "^\$Tag = '${TAG}'" dist/install.ps1
+          grep -q 'TIDE_TAG' dist/install.sh
+      - name: Build MCPB bundles
+        run: |
+          python3 - <<'PY'
+          import glob, json, os, tarfile, zipfile
+          tag = os.environ["TAG"]
+          for arc in sorted(glob.glob("dist/tide-board-*")):
+              base = os.path.basename(arc)
+              if not (base.endswith(".tar.gz") or base.endswith(".zip")):
+                  continue
+              target = base[len("tide-board-"):].removesuffix(".tar.gz").removesuffix(".zip")
+              exe = "tide.exe" if "windows" in target else "tide"
+              if arc.endswith(".zip"):
+                  data = zipfile.ZipFile(arc).read(f"tide-board-{target}/{exe}")
+              else:
+                  data = tarfile.open(arc).extractfile(f"tide-board-{target}/{exe}").read()
+              manifest = {
+                  "manifest_version": "0.2",
+                  "name": "tide-board",
+                  "version": tag[1:],
+                  "description": "Task board, scope gate and merge queue for Claude Code sessions.",
+                  "author": {"name": "Juan Cavallin"},
+                  "server": {
+                      "type": "binary",
+                      "entry_point": exe,
+                      "mcp_config": {"command": "${__dirname}/" + exe, "args": ["mcp"]},
+                  },
+              }
+              with zipfile.ZipFile(f"dist/tide-board-{target}.mcpb", "w", zipfile.ZIP_DEFLATED) as z:
+                  z.writestr("manifest.json", json.dumps(manifest, indent=2))
+                  info = zipfile.ZipInfo(exe)
+                  info.external_attr = 0o755 << 16
+                  info.compress_type = zipfile.ZIP_DEFLATED
+                  z.writestr(info, data)
+          PY
       - name: SHA256SUMS
         working-directory: dist
         run: |
           set -eu
           sha256sum tide-board-* install.sh install.ps1 > SHA256SUMS
           cat SHA256SUMS
-      - name: Create or update the release
+      - name: Fill server.json from SHA256SUMS
+        run: |
+          python3 - <<'PY'
+          import json, os
+          tag = os.environ["TAG"]
+          sums = {}
+          for line in open("dist/SHA256SUMS"):
+              h, n = line.split(None, 1)
+              sums[n.strip().lstrip("*")] = h
+          d = json.load(open("server.json"))
+          d["version"] = tag[1:]
+          for p in d["packages"]:
+              name = p["identifier"].rsplit("/", 1)[1]
+              p["identifier"] = f"https://github.com/JuanCavallin/thrust/releases/download/{tag}/{name}"
+              p["version"] = tag[1:]
+              p["file_sha256"] = sums[name]
+          text = json.dumps(d, indent=2) + "\n"
+          if "0" * 64 in text:
+              raise SystemExit("server.json still has placeholder hashes")
+          open("dist/server.json", "w").write(text)
+          PY
+      - name: Publish the release (draft until every asset is uploaded)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
           case "$TAG" in *-*) pre="--prerelease" ;; *) pre="" ;; esac
-          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" $pre --title "$TAG" --generate-notes
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --draft=true
+          else
+            gh release create "$TAG" --draft $pre --title "$TAG" --generate-notes
+          fi
           gh release upload "$TAG" dist/* --clobber
+          gh release edit "$TAG" --draft=false

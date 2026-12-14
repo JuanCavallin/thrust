@@ -18,14 +18,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-13, windows-latest, windows-11-arm]
+        # macos-15-intel is the Intel macOS runner label: owner to confirm it exists.
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-latest, windows-11-arm]
     runs-on: ${{ matrix.os }}
     steps:
+      - name: Validate tag
+        shell: bash
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "invalid tag: $TAG"; exit 1; }
       - name: Install (unix)
         if: runner.os != 'Windows'
         run: |
           set -eu
-          curl -fsSL -o install.sh "https://github.com/JuanCavallin/thrust/releases/download/${TAG}/install.sh"
+          curl --proto '=https' --tlsv1.2 -fsSL -o install.sh "https://github.com/JuanCavallin/thrust/releases/download/${TAG}/install.sh"
           sh install.sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Install (windows)
@@ -40,7 +45,8 @@ jobs:
         run: |
           set -eu
           tide --version
-          tide doctor --json
+          tide doctor --json > doctor.json
+          python3 -c "import json,sys; d=json.load(open('doctor.json')); sys.exit(0 if d.get('version') else 'doctor.json has no version')"
           bin="$(command -v tide)"
           size=$(wc -c < "$bin" | tr -d ' ')
           echo "$bin is $size bytes (limit $MAX_BYTES)"

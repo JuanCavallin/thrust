@@ -10,9 +10,11 @@ REPO="JuanCavallin/thrust"
 
 TAG="${TIDE_TAG:-$TAG}"
 DEST="${TIDE_INSTALL_DIR:-$HOME/.local/bin}"
-BASE="https://github.com/$REPO/releases/download/$TAG"
 
 fail() { echo "install.sh: $*" >&2; exit 1; }
+
+printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' || fail "invalid release tag: $TAG"
+BASE="https://github.com/$REPO/releases/download/$TAG"
 
 case "$(uname -s)" in
   Linux) os="unknown-linux-musl" ;;
@@ -28,9 +30,9 @@ target="$arch-$os"
 asset="tide-board-$target.tar.gz"
 
 if command -v curl >/dev/null 2>&1; then
-  fetch() { curl -fsSL -o "$2" "$1"; }
+  fetch() { curl --proto '=https' --tlsv1.2 -fsSL -o "$2" "$1"; }
 elif command -v wget >/dev/null 2>&1; then
-  fetch() { wget -q -O "$2" "$1"; }
+  fetch() { wget -q --https-only -O "$2" "$1"; }
 else
   fail "need curl or wget"
 fi

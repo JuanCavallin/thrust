@@ -8,6 +8,8 @@ $Tag = 'v0.0.1'
 $Repo = 'JuanCavallin/thrust'
 
 if ($env:TIDE_TAG) { $Tag = $env:TIDE_TAG }
+if ($Tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$') { throw "invalid release tag: $Tag" }
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $Dest = if ($env:TIDE_INSTALL_DIR) { $env:TIDE_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'tide\bin' }
 $Base = "https://github.com/$Repo/releases/download/$Tag"
 
