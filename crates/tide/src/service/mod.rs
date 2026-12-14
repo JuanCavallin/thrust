@@ -6,6 +6,9 @@
 //! [`crate::clock`].
 
 mod board;
+mod messages;
+mod roles;
+mod task;
 
 use std::fmt;
 
@@ -23,6 +26,12 @@ use tide_store::{Conn, EventType, Store, StoreError, Tx, rusqlite};
 use crate::clock;
 
 pub use board::{BoardMode, BoardView, Counts, Replan};
+pub use messages::{Message, Session};
+pub use roles::{
+    BoardAction, ModeBoard, ModeState, Role, RouteMode, SessionRole, allowed_modes, authorize,
+    mode_state,
+};
+pub use task::{Evidence, NOTE_CAP, NewTask, WorktreeInfo, guard_message};
 
 /// The default claim lease.
 pub const DEFAULT_LEASE: SignedDuration = SignedDuration::from_mins(30);
@@ -364,7 +373,6 @@ pub(crate) fn list_boards(c: &Conn, repo: Option<&str>, open_only: bool) -> Resu
 }
 
 /// Running tasks `session` holds on open boards (of `repo`, when given).
-#[allow(dead_code)] // TEMP-T9
 pub(crate) fn held_by(c: &Conn, session: &str, repo: Option<&str>) -> Result<Vec<Task>> {
     let cols: Vec<String> = TASK_COLS.split(", ").map(|c| format!("t.{c}")).collect();
     let sql = format!(
@@ -517,7 +525,6 @@ impl<'s> Service<'s> {
         out.map_err(|e| failed.take().unwrap_or_else(|| e.into()))
     }
 
-    #[allow(dead_code)] // TEMP-T9
     pub(crate) fn now(tx: &Tx) -> Result<Timestamp> {
         let s = tx.now();
         clock::parse_iso(&s)
@@ -525,7 +532,6 @@ impl<'s> Service<'s> {
     }
 
     /// The lease end for a claim or renewal made now.
-    #[allow(dead_code)] // TEMP-T9
     pub(crate) fn lease_from(&self, now: Timestamp) -> Result<String> {
         now.checked_add(self.lease)
             .map(clock::iso)
@@ -637,7 +643,6 @@ impl<'s> Service<'s> {
 
     /// Whether two stored scopes overlap. A scope that does not parse counts as overlapping:
     /// overlap checks may give false positives, never false negatives (spec §10.7).
-    #[allow(dead_code)] // TEMP-T9
     pub(crate) fn scopes_overlap(&self, a: &[String], b: &[String]) -> bool {
         match (
             Scope::parse(a, self.fold_case),
