@@ -20,6 +20,10 @@ after 10 warm-up runs, from process spawn to exit:
 | 2026-12-14 | Task 13 | Windows 11, gnu toolchain, release | gate (full decision) | 14.8 ms | 15.9 ms | 16.9 ms |
 | 2026-12-14 | gate review fixes, A/B (busy machine) | Windows 11, gnu toolchain, release | gate, fixes | 15.5 ms | 21.2 ms | 30.1 ms |
 | 2026-12-14 | gate review fixes, A/B (busy machine) | Windows 11, gnu toolchain, release | gate, before fixes (e56177a) | 16.2 ms | 19.3 ms | 35.0 ms |
+| 2026-12-14 | gate review round 2, quiet (no builds, CPU 3-13%), run 1 of 3 | Windows 11, gnu toolchain, release | noop | 11.4 ms | 14.2 ms | 15.5 ms |
+| 2026-12-14 | gate review round 2, quiet, run 1 of 3 | Windows 11, gnu toolchain, release | gate (full decision) | 15.1 ms | 18.4 ms | 20.6 ms |
+| 2026-12-14 | gate review round 2, quiet, run 2 of 3 | Windows 11, gnu toolchain, release | gate (full decision) | 15.0 ms | 17.8 ms | 20.7 ms |
+| 2026-12-14 | gate review round 2, quiet, run 3 of 3 | Windows 11, gnu toolchain, release | gate (full decision) | 15.1 ms | 18.9 ms | 20.5 ms |
 
 Profile notes:
 
@@ -36,5 +40,7 @@ Profile notes:
   alternated the fixed build with a build of the commit before it. Paired runs were equal
   within noise, and every run swung by 5 to 10 ms. Existing write targets now cost one more
   file open (the hard-link count), and shell targets that are directories are walked (at
-  most 5000 entries). The bench's target does not exist, so neither cost shows up in it.
+  most 2000 entries since round 2; past that the command is unknown). The bench's target does not exist, so neither cost shows up in it.
+- Round 2's quiet runs ran the bench binary only after 15 s with no rustc, cargo or linker
+  process. Each run then checked that none had started during it.
 - `tide --version` alone (process start, no DB) is about 10 ms of the totals above.

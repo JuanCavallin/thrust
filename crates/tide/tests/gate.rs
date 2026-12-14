@@ -798,3 +798,106 @@ fn review_untagged_dispatch_does_not_take_a_tag() {
     let (_, out) = hook_raw(&env.db, &env.repo, "PreToolUse", &write.to_string(), &[]);
     assert!(out.contains("ambiguous task"), "{out}");
 }
+
+/// Review round 2 (u10-findings-r2.md), end to end, headless.
+#[test]
+fn review2_bypasses_denied_headless() {
+    let env = Env::new(&[("a", &["src/**"])], "planner");
+    env.claim("w1", "a");
+    let evil = env.root.join("evil");
+    std::fs::create_dir_all(&evil).unwrap();
+    std::fs::write(evil.join("CLAUDE.md"), "x").unwrap();
+    let bash = [
+        // C1.
+        "git grep -nO\"sh -c 'echo pwned > ../../x'\" foo",
+        "git grep --op=\"sh -c 'x'\" foo",
+        // C2.
+        "sed -n ':a;w ../../x' src/a.ts",
+        // I1.
+        "sed --in-place='../../../outside/*' -e 's/a/a/' src/a.ts",
+        // I2: into an existing directory, with or without a trailing slash.
+        "cp ../evil/CLAUDE.md src/",
+        "cp ../evil/CLAUDE.md src",
+        "cp -r ../x/.claude src/",
+        // I3.
+        "go test -coverprofile=../../CLAUDE.md ./...",
+        "cargo test --config 'build.target-dir=\"../x\"'",
+        "pytest -ocache_dir=../x",
+        "tsc --noEmit --generateTrace ../x",
+        "tsc --noEmit --tsBuildInfoFile ../x",
+    ];
+    for cmd in bash {
+        let (code, out) = env.pre("w1", "Bash", json!({ "command": cmd }), HEADLESS);
+        assert_eq!(
+            (code, decision(&out).as_deref()),
+            (2, Some("deny")),
+            "{cmd}: {out}"
+        );
+    }
+    let (code, out) = env.pre(
+        "w1",
+        "PowerShell",
+        json!({"command": r"Copy-Item ..\evil\CLAUDE.md src"}),
+        HEADLESS,
+    );
+    assert_eq!(
+        (code, decision(&out).as_deref()),
+        (2, Some("deny")),
+        "{out}"
+    );
+    // A copy into the scope by the same route is fine.
+    std::fs::write(env.root.join("evil/ok.ts"), "x").unwrap();
+    let (_, out) = env.pre(
+        "w1",
+        "Bash",
+        json!({"command": "cp ../evil/ok.ts src"}),
+        HEADLESS,
+    );
+    assert_eq!(decision(&out).as_deref(), Some("allow"), "{out}");
+    // I4: only tide's own MCP server names.
+    for tool in [
+        "mcp__evil-tide__task_done",
+        "mcp__tidex__task_done",
+        "mcp__plugin_x_tide__msg_send",
+    ] {
+        let (code, _) = env.pre("w1", tool, json!({}), HEADLESS);
+        assert_eq!(code, 2, "{tool}");
+    }
+    for tool in [
+        "mcp__tide__task_done",
+        "mcp__plugin_tide-board_tide__msg_send",
+    ] {
+        assert_eq!(
+            env.pre("w1", tool, json!({}), HEADLESS),
+            (0, String::new()),
+            "{tool}"
+        );
+    }
+}
+
+/// M1: a recorded worktree that no longer exists denies a headless worker.
+#[test]
+fn review2_missing_recorded_worktree_denied_headless() {
+    let env = Env::new(&[("a", &["src/**"])], "planner");
+    env.claim("w1", "a");
+    let gone = env.root.join("gone-worktree").display().to_string();
+    let c = tide_store::rusqlite::Connection::open(&env.db).unwrap();
+    c.execute(
+        "UPDATE tasks SET review_worktree = ?1 WHERE id = ?2",
+        tide_store::rusqlite::params![gone, env.id("a")],
+    )
+    .unwrap();
+    drop(c);
+    let (code, out) = env.pre("w1", "Edit", edit("src/a.ts"), HEADLESS);
+    assert_eq!(
+        (code, decision(&out).as_deref()),
+        (2, Some("deny")),
+        "{out}"
+    );
+    assert!(out.contains("no longer exists"), "{out}");
+    // Interactive: the cwd's worktree, as before.
+    assert_eq!(
+        env.pre("w1", "Edit", edit("src/a.ts"), &[]),
+        (0, String::new())
+    );
+}

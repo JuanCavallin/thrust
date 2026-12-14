@@ -18,12 +18,24 @@ pub enum Dialect {
     PowerShell,
 }
 
+/// One thing a command writes, as written in the command (relative to its cwd).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    Path(String),
+    /// `cp`/`mv` into `dest`: when `dest` is a directory (or ends with a separator), each
+    /// `dest/<name>`; else `dest` itself.
+    Into {
+        dest: String,
+        names: Vec<String>,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShellVerdict {
     /// Writes no file in the worktree.
     ReadOnly,
-    /// Writes exactly these paths, as written in the command (relative to its cwd).
-    Writes(Vec<String>),
+    /// Writes exactly these.
+    Writes(Vec<Target>),
     /// Cannot tell.
     Unknown,
 }
@@ -454,176 +466,824 @@ fn split(toks: Vec<Tok>) -> Result<Vec<Cmd>, Unresolvable> {
 
 enum One {
     ReadOnly,
-    Writes(Vec<String>),
+    Writes(Vec<Target>),
     Unknown,
 }
 
-/// Commands that never write a file, given the option checks in [`posix_read_only`].
-const POSIX_READ_ONLY: &[&str] = &[
-    "ls",
-    "cat",
-    "head",
-    "tail",
-    "grep",
-    "egrep",
-    "fgrep",
-    "rg",
-    "ag",
-    "wc",
-    "echo",
-    "printf",
-    "pwd",
-    "which",
-    "type",
-    "file",
-    "stat",
-    "diff",
-    "cmp",
-    "sort",
-    "uniq",
-    "cut",
-    "tr",
-    "true",
-    "false",
-    "test",
-    "[",
-    "date",
-    "whoami",
-    "basename",
-    "dirname",
-    "realpath",
-    "readlink",
-    "jq",
-    "du",
-    "df",
-    "tree",
-    "nl",
-    "od",
-    "hexdump",
-    "sha256sum",
-    "md5sum",
-    "column",
-    "fd",
-    "exit",
-    "sleep",
-    "uname",
-    "id",
-    "hostname",
+fn paths(p: &[&str]) -> Vec<Target> {
+    p.iter().map(|s| Target::Path((*s).to_owned())).collect()
+}
+
+/// The options a read-only command (or a writer whose targets the gate names) may take;
+/// anything else makes it unknown. An allowlist, because denylists of writing options kept
+/// missing abbreviations, clusters and attached values.
+#[derive(Default)]
+struct Opts {
+    /// Short flags (`-n`), combinable in clusters (`-rn`).
+    short: &'static str,
+    /// Short options taking a value, attached (`-C3`) or next (`-C 3`); they end a cluster.
+    short_val: &'static str,
+    /// Long flags, exact (no abbreviations), no `=value`.
+    long: &'static [&'static str],
+    /// Long options taking a value: `--name=v` or `--name v`.
+    long_val: &'static [&'static str],
+    /// `-5` (a count) is allowed.
+    digits: bool,
+    /// Go-style flags: one or two dashes, `-name=value` or `-name value`, names in
+    /// `long`/`long_val`.
+    go: bool,
+}
+
+/// True when every option in `args` is on `o`. Operands (and everything after `--`) pass.
+fn opts_ok(args: &[&str], o: &Opts) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i];
+        i += 1;
+        if a == "--" {
+            return true;
+        }
+        if !a.starts_with('-') || a == "-" {
+            continue;
+        }
+        let long_body = if o.go {
+            Some(a.trim_start_matches('-'))
+        } else {
+            a.strip_prefix("--")
+        };
+        if let Some(long) = long_body {
+            let (name, val) = match long.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (long, None),
+            };
+            if o.long.contains(&name) && val.is_none() {
+                continue;
+            }
+            if o.long_val.contains(&name) {
+                if val.is_none() {
+                    i += 1;
+                }
+                continue;
+            }
+            return false;
+        }
+        let cl = &a[1..];
+        if o.digits && cl.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        for (k, c) in cl.char_indices() {
+            if o.short.contains(c) {
+                continue;
+            }
+            if o.short_val.contains(c) {
+                if k + c.len_utf8() == cl.len() {
+                    i += 1;
+                }
+                break;
+            }
+            return false;
+        }
+    }
+    true
+}
+
+/// Commands that never write a file whatever their arguments.
+const HARMLESS: &[&str] = &[
+    "echo", "printf", "pwd", "true", "false", "test", "[", "exit", "sleep", "which", "type",
+    "basename", "dirname", "whoami", "id",
 ];
 
-/// A short-option cluster (`-ro`) holding one of `letters`.
-fn short_has(a: &str, letters: &[char]) -> bool {
-    a.starts_with('-') && !a.starts_with("--") && a[1..].chars().any(|c| letters.contains(&c))
-}
-
-/// `Some` for a command on [`POSIX_READ_ONLY`]: read-only, unless an option makes it write a
-/// file or run a program.
-fn posix_read_only(w0: &str, args: &[&str]) -> Option<One> {
-    if !POSIX_READ_ONLY.contains(&w0) {
-        return None;
-    }
-    let any = |f: &dyn Fn(&str) -> bool| args.iter().any(|a| f(a));
-    let writes = match w0 {
-        // `sort -o out`.
-        "sort" => any(&|a| a.starts_with("--output") || short_has(a, &['o'])),
-        // `uniq in out`.
-        "uniq" => operands(args).len() > 1,
-        // `tree -o out`, `tree -R` (writes 00Tree.html files).
-        "tree" => any(&|a| a.starts_with("--output") || short_has(a, &['o', 'R'])),
-        // `fd -x cmd`.
-        "fd" => any(&|a| a.starts_with("--exec") || short_has(a, &['x', 'X'])),
-        // `rg --pre cmd`, `ag --pager cmd`.
-        "rg" => any(&|a| a == "--pre" || a.starts_with("--pre=")),
-        "ag" => any(&|a| a.starts_with("--pager")),
-        // `file -C` compiles a magic file.
-        "file" => any(&|a| a == "--compile" || short_has(a, &['C'])),
-        _ => false,
+/// Commands that never write a file, with the only options they may take.
+fn read_only_opts(w0: &str) -> Option<Opts> {
+    let o = match w0 {
+        "ls" => Opts {
+            short: "laAhRtrSd1FGinp",
+            long: &[
+                "all",
+                "almost-all",
+                "human-readable",
+                "recursive",
+                "reverse",
+                "directory",
+            ],
+            ..Opts::default()
+        },
+        "cat" => Opts {
+            short: "nAbEsTvet",
+            long: &["number", "show-all", "squeeze-blank"],
+            ..Opts::default()
+        },
+        "head" | "tail" => Opts {
+            short: "qvzF",
+            short_val: "nc",
+            long: &["quiet", "verbose"],
+            long_val: &["lines", "bytes"],
+            digits: true,
+            ..Opts::default()
+        },
+        "grep" | "egrep" | "fgrep" => Opts {
+            short: "rRnilvcwxhHoqsEFPzLZIaT",
+            short_val: "eABCfm",
+            long: &[
+                "recursive",
+                "line-number",
+                "ignore-case",
+                "files-with-matches",
+                "files-without-match",
+                "count",
+                "word-regexp",
+                "line-regexp",
+                "invert-match",
+                "fixed-strings",
+                "extended-regexp",
+                "perl-regexp",
+                "basic-regexp",
+                "quiet",
+                "silent",
+                "no-filename",
+                "with-filename",
+                "only-matching",
+                "no-messages",
+                "text",
+                "null",
+            ],
+            long_val: &[
+                "include",
+                "exclude",
+                "exclude-dir",
+                "regexp",
+                "file",
+                "context",
+                "after-context",
+                "before-context",
+                "max-count",
+            ],
+            ..Opts::default()
+        },
+        // Not `--pre` (runs a program per file).
+        "rg" => Opts {
+            short: "inlwvcuSFULoNHpqx.",
+            short_val: "gtTABCemMd",
+            long: &[
+                "hidden",
+                "no-ignore",
+                "fixed-strings",
+                "ignore-case",
+                "smart-case",
+                "case-sensitive",
+                "line-number",
+                "no-line-number",
+                "files-with-matches",
+                "files-without-match",
+                "count",
+                "count-matches",
+                "word-regexp",
+                "line-regexp",
+                "invert-match",
+                "multiline",
+                "follow",
+                "files",
+                "no-heading",
+                "heading",
+                "json",
+                "only-matching",
+                "vimgrep",
+                "no-messages",
+                "unrestricted",
+                "with-filename",
+                "no-filename",
+                "trim",
+                "quiet",
+            ],
+            long_val: &[
+                "glob",
+                "iglob",
+                "type",
+                "type-not",
+                "max-count",
+                "context",
+                "after-context",
+                "before-context",
+                "regexp",
+                "max-depth",
+                "sort",
+                "sortr",
+                "max-columns",
+                "max-filesize",
+            ],
+            ..Opts::default()
+        },
+        "wc" => Opts {
+            short: "lwcmL",
+            long: &["lines", "words", "bytes", "chars"],
+            ..Opts::default()
+        },
+        // Not `-C` (compiles a magic file).
+        "file" => Opts {
+            short: "bLizhkN",
+            long: &["brief", "mime", "mime-type", "dereference"],
+            ..Opts::default()
+        },
+        "stat" => Opts {
+            short: "Lt",
+            short_val: "c",
+            long: &["dereference", "terse"],
+            long_val: &["format", "printf"],
+            ..Opts::default()
+        },
+        "diff" => Opts {
+            short: "uNrqwbBiaEsty",
+            short_val: "UCxX",
+            long: &[
+                "unified",
+                "recursive",
+                "brief",
+                "ignore-all-space",
+                "ignore-space-change",
+                "ignore-blank-lines",
+                "ignore-case",
+                "text",
+                "new-file",
+                "report-identical-files",
+                "side-by-side",
+                "strip-trailing-cr",
+            ],
+            long_val: &["exclude"],
+            ..Opts::default()
+        },
+        "cmp" => Opts {
+            short: "sl",
+            long: &["silent", "quiet", "verbose"],
+            ..Opts::default()
+        },
+        // Not `-o` (output file) or `-T` (temp dir).
+        "sort" => Opts {
+            short: "rnufbdghiMRVsc",
+            short_val: "kt",
+            long: &[
+                "reverse",
+                "numeric-sort",
+                "unique",
+                "ignore-case",
+                "human-numeric-sort",
+                "version-sort",
+                "stable",
+                "check",
+            ],
+            long_val: &["key", "field-separator"],
+            ..Opts::default()
+        },
+        "cut" => Opts {
+            short: "sz",
+            short_val: "dfcb",
+            long: &["complement", "only-delimited"],
+            long_val: &["delimiter", "fields", "characters", "bytes"],
+            ..Opts::default()
+        },
+        "tr" => Opts {
+            short: "dscCt",
+            ..Opts::default()
+        },
+        "date" => Opts {
+            short: "uRI",
+            short_val: "d",
+            long: &["utc", "iso-8601"],
+            long_val: &["date"],
+            ..Opts::default()
+        },
+        "uname" => Opts {
+            short: "asnrvmpio",
+            ..Opts::default()
+        },
+        "hostname" => Opts {
+            short: "sf",
+            ..Opts::default()
+        },
+        "realpath" | "readlink" => Opts {
+            short: "efmnqsz",
+            long: &[
+                "canonicalize",
+                "canonicalize-existing",
+                "canonicalize-missing",
+                "no-newline",
+                "quiet",
+            ],
+            ..Opts::default()
+        },
+        "jq" => Opts {
+            short: "rcnsSjeaCM",
+            long: &[
+                "raw-output",
+                "compact-output",
+                "null-input",
+                "slurp",
+                "sort-keys",
+                "exit-status",
+                "tab",
+                "join-output",
+                "monochrome-output",
+            ],
+            ..Opts::default()
+        },
+        "du" => Opts {
+            short: "shcaxk",
+            short_val: "d",
+            long: &["summarize", "human-readable", "total"],
+            long_val: &["max-depth"],
+            ..Opts::default()
+        },
+        "df" => Opts {
+            short: "hTk",
+            ..Opts::default()
+        },
+        // Not `-o` (output file) or `-R` (00Tree.html files).
+        "tree" => Opts {
+            short: "adfilJCsDhpugQNF",
+            short_val: "LIP",
+            long: &["dirsfirst", "noreport", "gitignore"],
+            ..Opts::default()
+        },
+        "nl" => Opts::default(),
+        "od" => Opts {
+            short: "cxbdovs",
+            short_val: "AtjN",
+            ..Opts::default()
+        },
+        "hexdump" | "xxd" => Opts {
+            short: "Cbcdxp",
+            short_val: "ns",
+            ..Opts::default()
+        },
+        "sha256sum" | "sha1sum" | "md5sum" => Opts {
+            short: "cbtz",
+            long: &["check", "binary", "text", "quiet", "status"],
+            ..Opts::default()
+        },
+        "column" => Opts {
+            short: "tnx",
+            short_val: "s",
+            ..Opts::default()
+        },
+        // Not `-x`/`-X` (run a program) or `-l` (runs ls).
+        "fd" => Opts {
+            short: "HIiLsagpF0u",
+            short_val: "etdE",
+            long: &[
+                "hidden",
+                "no-ignore",
+                "ignore-case",
+                "case-sensitive",
+                "follow",
+                "absolute-path",
+                "glob",
+                "full-path",
+                "fixed-strings",
+            ],
+            long_val: &[
+                "extension",
+                "type",
+                "max-depth",
+                "min-depth",
+                "exclude",
+                "max-results",
+            ],
+            ..Opts::default()
+        },
+        _ => return None,
     };
-    Some(if writes { One::Unknown } else { One::ReadOnly })
+    Some(o)
 }
 
-/// Options that make a build or test runner write somewhere of the caller's choosing, update
-/// files in place, or build another project.
-fn runner_writes(args: &[&str]) -> bool {
-    const PREFIXES: &[&str] = &[
-        "--out",
-        "--junit",
-        "--report",
-        "--basetemp",
-        "--target-dir",
-        "--artifact-dir",
-        "--manifest-path",
-        "--fix",
-        "--update",
-        "--cache",
-        "--result-log",
-        "--resultlog",
-        "--log-file",
-        "--coverage",
-        "--cov",
-        "--html",
-        "--xml",
-        "--write",
+/// `find`: only tests and printing to stdout pass, no actions (`-exec`, `-delete`, `-fprint`).
+fn find_ok(args: &[&str]) -> bool {
+    const FLAGS: &[&str] = &[
+        "-print",
+        "-print0",
+        "-prune",
+        "-empty",
+        "-not",
+        "!",
+        "-o",
+        "-a",
+        "-and",
+        "-or",
+        "-follow",
+        "-readable",
+        "-writable",
+        "-executable",
+        "-true",
+        "-false",
+        "-depth",
+        "-xdev",
+        "-mount",
+        "(",
+        ")",
+        "-ls",
     ];
-    args.iter().any(|a| {
-        let name = a.split('=').next().unwrap_or(a);
-        PREFIXES.iter().any(|p| name.starts_with(p))
-            || (name.starts_with("--") && name.contains("report"))
-            || matches!(name, "-o" | "-u")
-    })
-}
-
-/// Build and test runners: read-only for the gate (their output goes to ignored dirs).
-fn runner_read_only(words: &[&str]) -> bool {
-    let sub = words.get(1).copied().unwrap_or("");
-    if runner_writes(&words[1..]) {
+    const VALUED: &[&str] = &[
+        "-name",
+        "-iname",
+        "-path",
+        "-ipath",
+        "-wholename",
+        "-iwholename",
+        "-type",
+        "-xtype",
+        "-maxdepth",
+        "-mindepth",
+        "-newer",
+        "-mtime",
+        "-mmin",
+        "-atime",
+        "-amin",
+        "-ctime",
+        "-cmin",
+        "-size",
+        "-regex",
+        "-iregex",
+        "-perm",
+        "-user",
+        "-group",
+        "-samefile",
+        "-links",
+        "-inum",
+        "-regextype",
+    ];
+    let mut i = 0;
+    // `-L`/`-P`/`-H`, then the starting points.
+    while i < args.len() && matches!(args[i], "-L" | "-P" | "-H") {
+        i += 1;
+    }
+    while i < args.len() && !args[i].starts_with('-') && !matches!(args[i], "(" | "!") {
+        i += 1;
+    }
+    while i < args.len() {
+        let a = args[i];
+        i += 1;
+        if FLAGS.contains(&a) {
+            continue;
+        }
+        if VALUED.contains(&a) {
+            i += 1;
+            continue;
+        }
         return false;
     }
+    true
+}
+
+/// `Some` for a command on the read-only lists: read-only when its options are allowed.
+fn posix_read_only(w0: &str, args: &[&str]) -> Option<One> {
+    let ok = match w0 {
+        _ if HARMLESS.contains(&w0) => true,
+        "find" => find_ok(args),
+        // `uniq in out` writes `out`.
+        "uniq" => {
+            opts_ok(
+                args,
+                &Opts {
+                    short: "cdiuDz",
+                    short_val: "fsw",
+                    long: &["count", "repeated", "ignore-case", "unique"],
+                    ..Opts::default()
+                },
+            ) && operands(args).len() <= 1
+        }
+        _ => opts_ok(args, &read_only_opts(w0)?),
+    };
+    Some(if ok { One::ReadOnly } else { One::Unknown })
+}
+
+/// After `--`, what a Rust test binary (libtest) may take. Not `--logfile`.
+const LIBTEST: Opts = Opts {
+    short: "q",
+    short_val: "",
+    long: &[
+        "nocapture",
+        "ignored",
+        "include-ignored",
+        "exact",
+        "show-output",
+        "quiet",
+    ],
+    long_val: &["test-threads", "skip"],
+    digits: false,
+    go: false,
+};
+
+const PYTEST: Opts = Opts {
+    short: "qvxsl",
+    short_val: "kmr",
+    long: &[
+        "lf",
+        "ff",
+        "no-header",
+        "verbose",
+        "quiet",
+        "exitfirst",
+        "showlocals",
+        "strict-markers",
+    ],
+    long_val: &["maxfail", "tb", "durations"],
+    digits: false,
+    go: false,
+};
+
+const JEST: Opts = Opts {
+    short: "",
+    short_val: "t",
+    long: &[
+        "ci",
+        "silent",
+        "passWithNoTests",
+        "bail",
+        "runInBand",
+        "verbose",
+    ],
+    long_val: &["testNamePattern"],
+    digits: false,
+    go: false,
+};
+
+fn vitest(args: &[&str]) -> bool {
+    let args = match args.first() {
+        Some(&"run") => &args[1..],
+        _ => args,
+    };
+    opts_ok(
+        args,
+        &Opts {
+            short_val: "t",
+            long: &["run", "silent", "passWithNoTests", "bail"],
+            long_val: &["testNamePattern"],
+            ..Opts::default()
+        },
+    )
+}
+
+/// Splits `args` at the first `--`: (before, after).
+fn at_dashdash<'a>(args: &'a [&'a str]) -> (&'a [&'a str], &'a [&'a str]) {
+    match args.iter().position(|a| *a == "--") {
+        Some(i) => (&args[..i], &args[i + 1..]),
+        None => (args, &[]),
+    }
+}
+
+/// Build and test runners, with only options known not to redirect output, switch project,
+/// load config or rewrite sources. Read-only for the gate: their output goes to ignored
+/// dirs. The gate is not a sandbox: a runner runs project code a worker may have written
+/// (spec §6).
+fn runner_read_only(words: &[&str]) -> bool {
+    let sub = words.get(1).copied().unwrap_or("");
+    let rest = words.get(2..).unwrap_or(&[]);
     match words[0] {
-        "cargo" => matches!(
-            sub,
-            "test"
-                | "build"
-                | "check"
-                | "clippy"
-                | "nextest"
-                | "bench"
-                | "doc"
-                | "tree"
-                | "metadata"
-                | "--version"
-        ),
+        "cargo" => {
+            if !matches!(
+                sub,
+                "test"
+                    | "build"
+                    | "check"
+                    | "clippy"
+                    | "bench"
+                    | "doc"
+                    | "tree"
+                    | "metadata"
+                    | "--version"
+                    | "-V"
+            ) {
+                return false;
+            }
+            let (before, after) = at_dashdash(rest);
+            // Not `--config`, `--target-dir`, `--manifest-path`, `--artifact-dir`, `-Z`.
+            let cargo = Opts {
+                short: "qv",
+                short_val: "pjFe",
+                long: &[
+                    "workspace",
+                    "all",
+                    "all-targets",
+                    "lib",
+                    "bins",
+                    "tests",
+                    "benches",
+                    "examples",
+                    "release",
+                    "locked",
+                    "frozen",
+                    "offline",
+                    "all-features",
+                    "no-default-features",
+                    "no-run",
+                    "no-fail-fast",
+                    "quiet",
+                    "verbose",
+                    "doc",
+                    "no-deps",
+                    "keep-going",
+                    "no-dedupe",
+                    "duplicates",
+                ],
+                long_val: &[
+                    "package",
+                    "features",
+                    "bin",
+                    "test",
+                    "bench",
+                    "example",
+                    "exclude",
+                    "jobs",
+                    "profile",
+                    "target",
+                    "message-format",
+                    "depth",
+                    "edges",
+                    "format-version",
+                    "invert",
+                    "prefix",
+                    "color",
+                ],
+                ..Opts::default()
+            };
+            if !opts_ok(before, &cargo) {
+                return false;
+            }
+            match sub {
+                "clippy" => opts_ok(
+                    after,
+                    &Opts {
+                        short_val: "DWA",
+                        long_val: &["deny", "warn", "allow"],
+                        ..Opts::default()
+                    },
+                ),
+                "test" | "bench" => opts_ok(after, &LIBTEST),
+                _ => after.is_empty(),
+            }
+        }
+        // Arguments after the script name go to the script: none allowed.
         "npm" | "pnpm" | "yarn" | "bun" => {
-            matches!(sub, "test" | "t")
+            (matches!(sub, "test" | "t") && rest.is_empty())
                 || (sub == "run"
-                    && matches!(
-                        words.get(2),
-                        Some(&("test" | "lint" | "build" | "typecheck"))
+                    && rest.len() == 1
+                    && matches!(rest[0], "test" | "lint" | "build" | "typecheck"))
+        }
+        // Not `-o`, `-c`, `-coverprofile`, `-cpuprofile`, `-memprofile`, `-trace`,
+        // `-outputdir`, `-vettool`, `-exec`, `-toolexec`.
+        "go" => match sub {
+            "test" => opts_ok(
+                rest,
+                &Opts {
+                    go: true,
+                    long: &[
+                        "v", "race", "short", "cover", "failfast", "json", "benchmem",
+                    ],
+                    long_val: &[
+                        "count",
+                        "run",
+                        "timeout",
+                        "p",
+                        "tags",
+                        "bench",
+                        "skip",
+                        "parallel",
+                        "cpu",
+                        "benchtime",
+                        "covermode",
+                    ],
+                    ..Opts::default()
+                },
+            ),
+            "vet" => opts_ok(
+                rest,
+                &Opts {
+                    go: true,
+                    ..Opts::default()
+                },
+            ),
+            "version" => rest.is_empty(),
+            "list" => opts_ok(
+                rest,
+                &Opts {
+                    go: true,
+                    long: &["m", "json", "e"],
+                    long_val: &["f"],
+                    ..Opts::default()
+                },
+            ),
+            _ => false,
+        },
+        // Not `-o` (ini override, e.g. cache_dir), `-p` (plugins), `--basetemp`, `--junitxml`.
+        "pytest" => opts_ok(&words[1..], &PYTEST),
+        "python" | "python3" | "py" => {
+            sub == "-m"
+                && match words.get(2) {
+                    Some(&"pytest") => opts_ok(&words[3..], &PYTEST),
+                    Some(&"unittest") => opts_ok(
+                        &words[3..],
+                        &Opts {
+                            short: "vqfb",
+                            short_val: "k",
+                            ..Opts::default()
+                        },
+                    ),
+                    _ => false,
+                }
+        }
+        "mypy" => opts_ok(
+            &words[1..],
+            &Opts {
+                long: &[
+                    "strict",
+                    "ignore-missing-imports",
+                    "no-error-summary",
+                    "pretty",
+                    "show-error-codes",
+                    "no-incremental",
+                ],
+                ..Opts::default()
+            },
+        ),
+        "vitest" => vitest(&words[1..]),
+        "jest" => opts_ok(&words[1..], &JEST),
+        // tsc emits next to the sources unless `--noEmit`; not `--generateTrace`,
+        // `--tsBuildInfoFile`, `--outDir`.
+        "tsc" => {
+            words[1..]
+                .iter()
+                .any(|a| matches!(*a, "--noEmit" | "--version" | "-v"))
+                && opts_ok(
+                    &words[1..],
+                    &Opts {
+                        short: "v",
+                        short_val: "p",
+                        long: &["noEmit", "pretty", "strict", "skipLibCheck", "version"],
+                        long_val: &["project"],
+                        ..Opts::default()
+                    },
+                )
+        }
+        "ruff" => {
+            (sub == "--version" && rest.is_empty())
+                || (sub == "check"
+                    && opts_ok(
+                        rest,
+                        &Opts {
+                            short: "q",
+                            long: &["quiet", "statistics", "no-cache"],
+                            long_val: &["select", "ignore", "extend-select", "output-format"],
+                            ..Opts::default()
+                        },
                     ))
         }
-        // `go build` drops a binary in the cwd; `go test -c` too.
-        "go" => matches!(sub, "test" | "vet" | "version" | "list") && !words.contains(&"-c"),
-        "pytest" | "vitest" | "jest" | "mypy" => true,
-        // tsc emits next to the sources unless told not to.
-        "tsc" => words[1..]
-            .iter()
-            .any(|a| matches!(*a, "--noEmit" | "--version" | "-v")),
-        // `ruff format` and `ruff check --fix` rewrite sources.
-        "ruff" => matches!(sub, "check" | "--version"),
-        "npx" | "pnpx" => matches!(sub, "vitest" | "jest" | "eslint"),
-        "python" | "python3" | "py" => {
-            sub == "-m" && matches!(words.get(2), Some(&("pytest" | "unittest" | "mypy")))
-        }
-        // `-f other/pom.xml`, `-p other`: another project's build dir.
-        "dotnet" | "mvn" | "gradle" | "./gradlew" | "gradlew" => {
+        "npx" | "pnpx" => match sub {
+            "vitest" => vitest(rest),
+            "jest" => opts_ok(rest, &JEST),
+            "eslint" => opts_ok(
+                rest,
+                &Opts {
+                    long: &["quiet", "no-color"],
+                    long_val: &["max-warnings", "ext", "format"],
+                    ..Opts::default()
+                },
+            ),
+            _ => false,
+        },
+        "dotnet" => {
             sub == "test"
-                && !words[1..].iter().any(|a| {
-                    matches!(*a, "-f" | "--file" | "-p" | "--project-dir")
-                        || a.starts_with("--file=")
-                        || a.starts_with("--project-dir=")
-                })
+                && opts_ok(
+                    rest,
+                    &Opts {
+                        short_val: "cv",
+                        long: &["no-build", "no-restore", "nologo"],
+                        long_val: &["configuration", "filter", "verbosity", "framework"],
+                        ..Opts::default()
+                    },
+                )
         }
-        "node" | "deno" => matches!(sub, "--version" | "-v"),
+        "mvn" => {
+            sub == "test"
+                && opts_ok(
+                    rest,
+                    &Opts {
+                        short: "qBo",
+                        long: &["batch-mode", "offline", "quiet"],
+                        ..Opts::default()
+                    },
+                )
+        }
+        "gradle" | "./gradlew" | "gradlew" => {
+            sub == "test"
+                && opts_ok(
+                    rest,
+                    &Opts {
+                        short: "q",
+                        long: &["offline", "quiet", "info", "no-daemon"],
+                        long_val: &["tests"],
+                        ..Opts::default()
+                    },
+                )
+        }
+        "node" | "deno" => matches!(sub, "--version" | "-v") && rest.is_empty(),
         _ => false,
     }
 }
@@ -631,6 +1291,267 @@ fn runner_read_only(words: &[&str]) -> bool {
 /// A git pathspec the gate cannot read as a literal path: globs, `:(magic)`, `:/`.
 fn pathspec_magic(p: &str) -> bool {
     p.starts_with(':') || p.contains(['*', '?', '['])
+}
+
+const GIT_DIFF_LONG: &[&str] = &[
+    "stat",
+    "name-only",
+    "name-status",
+    "cached",
+    "staged",
+    "no-color",
+    "word-diff",
+    "numstat",
+    "shortstat",
+    "patch",
+    "check",
+    "no-patch",
+    "summary",
+    "minimal",
+    "find-renames",
+    "quiet",
+    "exit-code",
+    "no-ext-diff",
+    "no-textconv",
+    "oneline",
+    "merge-base",
+    "ignore-all-space",
+    "ignore-space-change",
+    "no-index",
+    "raw",
+    "full-index",
+    "abbrev-commit",
+    "no-renames",
+    "histogram",
+    "patience",
+    "color-words",
+];
+
+/// The options each read-only git subcommand may take. Not `--output`, `-O`/`--open-files-in-
+/// pager`, `--ext-diff`, `--textconv`, `--pathspec-from-file`, or any abbreviation of them.
+fn git_read_opts(sub: &str) -> Option<Opts> {
+    let o = match sub {
+        "status" => Opts {
+            short: "sbz",
+            short_val: "u",
+            long: &[
+                "short",
+                "branch",
+                "porcelain",
+                "ignored",
+                "long",
+                "show-stash",
+                "ahead-behind",
+                "no-ahead-behind",
+            ],
+            long_val: &["untracked-files"],
+            ..Opts::default()
+        },
+        "diff" | "show" => Opts {
+            short: "pswRMB",
+            short_val: "U",
+            long: GIT_DIFF_LONG,
+            long_val: &[
+                "unified",
+                "format",
+                "pretty",
+                "diff-filter",
+                "relative",
+                "abbrev",
+                "stat-width",
+            ],
+            ..Opts::default()
+        },
+        "log" => Opts {
+            short: "pPsw",
+            short_val: "nSGL",
+            long: &[
+                "oneline",
+                "graph",
+                "decorate",
+                "all",
+                "stat",
+                "patch",
+                "name-only",
+                "name-status",
+                "follow",
+                "reverse",
+                "no-merges",
+                "merges",
+                "first-parent",
+                "abbrev-commit",
+                "shortstat",
+                "numstat",
+                "no-patch",
+                "simplify-by-decoration",
+                "date-order",
+                "topo-order",
+                "left-right",
+                "cherry-pick",
+                "boundary",
+                "full-history",
+            ],
+            long_val: &[
+                "format",
+                "pretty",
+                "since",
+                "until",
+                "after",
+                "before",
+                "author",
+                "committer",
+                "grep",
+                "max-count",
+                "date",
+                "skip",
+                "diff-filter",
+            ],
+            digits: true,
+            ..Opts::default()
+        },
+        "blame" => Opts {
+            short: "wMCesltf",
+            short_val: "L",
+            long: &["porcelain", "line-porcelain", "show-email", "root"],
+            ..Opts::default()
+        },
+        "grep" => Opts {
+            short: "nilvwcqhHEFPIzoW",
+            short_val: "eABCf",
+            long: &[
+                "line-number",
+                "ignore-case",
+                "count",
+                "word-regexp",
+                "files-with-matches",
+                "files-without-match",
+                "name-only",
+                "cached",
+                "untracked",
+                "no-index",
+                "extended-regexp",
+                "fixed-strings",
+                "perl-regexp",
+                "basic-regexp",
+                "heading",
+                "break",
+                "all-match",
+                "invert-match",
+                "quiet",
+                "full-name",
+                "only-matching",
+                "show-function",
+                "function-context",
+            ],
+            long_val: &[
+                "max-depth",
+                "context",
+                "after-context",
+                "before-context",
+                "threads",
+            ],
+            ..Opts::default()
+        },
+        "ls-files" => Opts {
+            short: "omdcsziktv",
+            short_val: "xX",
+            long: &[
+                "others",
+                "modified",
+                "deleted",
+                "cached",
+                "stage",
+                "exclude-standard",
+                "ignored",
+                "full-name",
+                "error-unmatch",
+                "directory",
+                "unmerged",
+                "killed",
+            ],
+            long_val: &["exclude"],
+            ..Opts::default()
+        },
+        "rev-parse" => Opts {
+            short: "q",
+            long: &[
+                "show-toplevel",
+                "abbrev-ref",
+                "short",
+                "verify",
+                "git-dir",
+                "git-common-dir",
+                "is-inside-work-tree",
+                "is-inside-git-dir",
+                "is-bare-repository",
+                "show-prefix",
+                "show-cdup",
+                "symbolic-full-name",
+                "quiet",
+                "absolute-git-dir",
+                "symbolic",
+            ],
+            long_val: &["short"],
+            ..Opts::default()
+        },
+        "cat-file" => Opts {
+            short: "tspe",
+            ..Opts::default()
+        },
+        "ls-tree" => Opts {
+            short: "rtdlz",
+            long: &["name-only", "name-status", "full-tree", "full-name", "long"],
+            ..Opts::default()
+        },
+        "merge-base" => Opts {
+            short: "a",
+            long: &["is-ancestor", "all", "independent"],
+            ..Opts::default()
+        },
+        "describe" => Opts {
+            long: &[
+                "tags",
+                "always",
+                "long",
+                "all",
+                "exact-match",
+                "first-parent",
+            ],
+            long_val: &["abbrev", "match", "exclude"],
+            ..Opts::default()
+        },
+        "shortlog" => Opts {
+            short: "sne",
+            long: &["summary", "numbered", "email"],
+            digits: true,
+            ..Opts::default()
+        },
+        "--version" | "version" => Opts::default(),
+        // Index and history, never worktree files.
+        "add" => Opts {
+            short: "AuNvn",
+            long: &["all", "update", "intent-to-add", "verbose", "dry-run"],
+            ..Opts::default()
+        },
+        "commit" => Opts {
+            short: "aqsvn",
+            short_val: "mF",
+            long: &[
+                "all",
+                "amend",
+                "no-edit",
+                "quiet",
+                "allow-empty",
+                "signoff",
+                "no-verify",
+                "verbose",
+            ],
+            long_val: &["message", "file", "author", "date"],
+            ..Opts::default()
+        },
+        _ => return None,
+    };
+    Some(o)
 }
 
 /// `git <sub>`: read-only, the paths it writes, or unknown.
@@ -648,60 +1569,66 @@ fn git(words: &[&str]) -> One {
         return One::ReadOnly;
     };
     let rest = &words[2..];
-    // Options that write a file or run a program: `--output=f`, `-O<pager>`, `--ext-diff`.
-    if rest.iter().any(|a| {
-        a.starts_with("--output")
-            || a.starts_with("-O")
-            || a.starts_with("--open-files-in-pager")
-            || a.starts_with("--ext-diff")
-            || a.starts_with("--pathspec-from-file")
-            || a.starts_with("--exec")
-    }) {
-        return One::Unknown;
+    if let Some(o) = git_read_opts(sub) {
+        return if opts_ok(rest, &o) {
+            One::ReadOnly
+        } else {
+            One::Unknown
+        };
     }
+    let path_cmd = |allowed: Opts, paths: &[&str]| {
+        if !opts_ok(rest, &allowed) || paths.iter().any(|p| pathspec_magic(p)) {
+            One::Unknown
+        } else {
+            paths_or_readonly(paths)
+        }
+    };
     match sub {
-        "status" | "log" | "diff" | "show" | "blame" | "grep" | "ls-files" | "rev-parse"
-        | "cat-file" | "ls-tree" | "merge-base" | "describe" | "shortlog" | "--version"
-        | "version" | "add" | "commit" => One::ReadOnly,
-        // Only the path forms: `git checkout -- <paths>`, `git restore <paths>`.
+        // Only the path form: `git checkout [opts] -- <paths>`.
         "checkout" => match rest.iter().position(|w| *w == "--") {
-            Some(i) if i == 0 || rest[..i].iter().all(|w| w.starts_with('-')) => {
-                git_paths(&rest[i + 1..])
-            }
+            Some(i) if rest[..i].iter().all(|w| w.starts_with('-')) => path_cmd(
+                Opts {
+                    short: "qf",
+                    long: &["quiet", "force", "ours", "theirs"],
+                    ..Opts::default()
+                },
+                &rest[i + 1..],
+            ),
             _ => One::Unknown,
         },
-        "restore" | "rm" | "mv" => {
-            if sub == "restore"
-                && rest
-                    .iter()
-                    .any(|w| w.starts_with("--source") || w.starts_with("-s"))
-            {
-                return One::Unknown;
-            }
-            let paths: Vec<&str> = operands(rest);
-            git_paths(&paths)
-        }
+        "restore" => path_cmd(
+            Opts {
+                short: "SWq",
+                long: &["staged", "worktree", "quiet", "ours", "theirs"],
+                ..Opts::default()
+            },
+            &operands(rest),
+        ),
+        "rm" => path_cmd(
+            Opts {
+                short: "rfqn",
+                long: &["cached", "quiet", "dry-run", "force"],
+                ..Opts::default()
+            },
+            &operands(rest),
+        ),
+        "mv" => path_cmd(
+            Opts {
+                short: "fknv",
+                ..Opts::default()
+            },
+            &operands(rest),
+        ),
         _ => One::Unknown,
     }
 }
 
-fn git_paths(paths: &[&str]) -> One {
-    if paths.iter().any(|p| pathspec_magic(p)) {
-        return One::Unknown;
-    }
-    paths_or_readonly(paths)
-}
-
-fn paths_or_readonly(paths: &[&str]) -> One {
-    let p: Vec<String> = paths
-        .iter()
-        .filter(|w| **w != "--")
-        .map(|w| w.to_string())
-        .collect();
+fn paths_or_readonly(p: &[&str]) -> One {
+    let p: Vec<&str> = p.iter().copied().filter(|w| *w != "--").collect();
     if p.is_empty() {
         One::Unknown
     } else {
-        One::Writes(p)
+        One::Writes(paths(&p))
     }
 }
 
@@ -719,8 +1646,36 @@ fn operands<'a>(args: &[&'a str]) -> Vec<&'a str> {
     out
 }
 
-/// `sed`: parses its options, then its script, which must not hold a command that writes a
-/// file or runs one (`w`, `W`, `e`, `s///w`, `s///e`). Returns the files `-i` rewrites.
+/// The last path segment of `p`, either separator.
+fn base_name(p: &str) -> Option<&str> {
+    let t = p.trim_end_matches(['/', '\\']);
+    let b = t.rsplit(['/', '\\']).next()?;
+    (!b.is_empty() && b != "." && b != "..").then_some(b)
+}
+
+/// `cp`/`mv`/`Copy-Item`/`Move-Item` of `sources` to `dest`. Whether `dest` is a directory
+/// (then each `dest/<name>` is written) is decided when the gate resolves it.
+fn copy_to(sources: &[&str], dest: &str, moves: bool) -> One {
+    let mut names = Vec::new();
+    for s in sources {
+        match base_name(s) {
+            Some(n) => names.push(n.to_owned()),
+            None => return One::Unknown,
+        }
+    }
+    if names.is_empty() {
+        return One::Unknown;
+    }
+    let mut out = if moves { paths(sources) } else { Vec::new() };
+    out.push(Target::Into {
+        dest: dest.to_owned(),
+        names,
+    });
+    One::Writes(out)
+}
+
+/// `sed`: parses its options, then its script, which must not hold a command that writes,
+/// reads or runs a file. Returns the files `-i` rewrites.
 fn sed(args: &[&str]) -> One {
     let mut scripts: Vec<&str> = Vec::new();
     let mut files: Vec<&str> = Vec::new();
@@ -743,40 +1698,35 @@ fn sed(args: &[&str]) -> One {
                 Some((n, v)) => (n, Some(v)),
                 None => (long, None),
             };
-            match name {
-                "in-place" => in_place = true,
-                "expression" => match value.or_else(|| args.get(i).copied()) {
+            match (name, value) {
+                // A backup suffix is a file of its own, maybe elsewhere (`--in-place=../x/*`).
+                ("in-place", None) => in_place = true,
+                ("expression", Some(v)) => scripts.push(v),
+                ("expression", None) => match args.get(i) {
                     Some(v) => {
-                        if value.is_none() {
-                            i += 1;
-                        }
                         scripts.push(v);
+                        i += 1;
                     }
                     None => return One::Unknown,
                 },
-                "quiet" | "silent" | "regexp-extended" | "posix" | "separate" | "unbuffered"
-                | "null-data" | "zero-terminated" | "debug" | "sandbox" => {}
+                (
+                    "quiet" | "silent" | "regexp-extended" | "posix" | "separate" | "unbuffered"
+                    | "null-data" | "zero-terminated" | "debug" | "sandbox",
+                    None,
+                ) => {}
                 // `--file` hides the script; anything else is unknown.
                 _ => return One::Unknown,
             }
             continue;
         }
-        // A short cluster: flags, then `i[SUFFIX]`, or `e`/`f` taking the rest or the next word.
-        let cl: Vec<char> = a[1..].chars().collect();
-        let mut k = 0;
-        while k < cl.len() {
-            match cl[k] {
-                'n' | 's' | 'u' | 'z' | 'E' | 'r' => k += 1,
-                'i' => {
-                    in_place = true;
-                    // The rest is a backup suffix: a file name of its own.
-                    if k + 1 < cl.len() {
-                        return One::Unknown;
-                    }
-                    k += 1;
-                }
+        // A short cluster: flags, then `i` (no suffix), or `e` taking the rest or the next word.
+        let cl = &a[1..];
+        for (k, c) in cl.char_indices() {
+            match c {
+                'n' | 's' | 'u' | 'z' | 'E' | 'r' => {}
+                'i' if k + 1 == cl.len() => in_place = true,
                 'e' => {
-                    let attached: String = cl[k + 1..].iter().collect();
+                    let attached = &cl[k + 1..];
                     if attached.is_empty() {
                         match args.get(i) {
                             Some(v) => {
@@ -786,11 +1736,11 @@ fn sed(args: &[&str]) -> One {
                             None => return One::Unknown,
                         }
                     } else {
-                        // Borrowed from `a`: the attached script is a suffix of it.
-                        scripts.push(&a[a.len() - attached.len()..]);
+                        scripts.push(attached);
                     }
-                    k = cl.len();
+                    break;
                 }
+                // `-i.bak`, `-f file` and anything unknown.
                 _ => return One::Unknown,
             }
         }
@@ -813,7 +1763,7 @@ fn sed(args: &[&str]) -> One {
     paths_or_readonly(&files)
 }
 
-/// True when a sed script has no command that writes a file or runs one. Unsure is false.
+/// True when a sed script has no command that writes, reads or runs a file. Unsure is false.
 fn sed_script_safe(script: &str) -> bool {
     let c: Vec<char> = script.chars().collect();
     let mut i = 0;
@@ -833,7 +1783,6 @@ fn sed_script_safe(script: &str) -> bool {
         None
     };
     while i < c.len() {
-        // Separators and blanks.
         if matches!(c[i], ' ' | '\t' | '\n' | ';' | '}') {
             i += 1;
             continue;
@@ -847,7 +1796,6 @@ fn sed_script_safe(script: &str) -> bool {
                 Some('/') => match skip_part(i + 1, '/') {
                     Some(j) => {
                         i = j;
-                        // `I`/`M` address flags.
                         while matches!(c.get(i), Some('I' | 'M')) {
                             i += 1;
                         }
@@ -855,7 +1803,9 @@ fn sed_script_safe(script: &str) -> bool {
                     None => return false,
                 },
                 Some('\\') => {
-                    let Some(&d) = c.get(i + 1) else { return false };
+                    let Some(&d) = c.get(i + 1) else {
+                        return false;
+                    };
                     match skip_part(i + 2, d) {
                         Some(j) => i = j,
                         None => return false,
@@ -870,20 +1820,27 @@ fn sed_script_safe(script: &str) -> bool {
         i += 1;
         match cmd {
             '{' => {}
-            // No argument.
             '=' | 'd' | 'D' | 'g' | 'G' | 'h' | 'H' | 'l' | 'n' | 'N' | 'p' | 'P' | 'x' | 'z'
             | 'F' => {}
-            // To the end of the line: text, labels, quit codes, files read.
-            'a' | 'i' | 'c' | 'b' | 't' | 'T' | ':' | 'q' | 'Q' | 'r' | 'R' | 'L' => {
-                while i < c.len()
-                    && c[i] != '\n'
-                    && !(matches!(cmd, 'b' | 't' | 'T' | 'q' | 'Q') && c[i] == ';')
-                {
+            // Labels and exit codes end at `;` or a blank (GNU).
+            ':' | 'b' | 't' | 'T' | 'q' | 'Q' => {
+                while i < c.len() && c[i] == ' ' {
+                    i += 1;
+                }
+                while i < c.len() && !matches!(c[i], ';' | ' ' | '\t' | '\n' | '}') {
+                    i += 1;
+                }
+            }
+            // Text to the end of the line.
+            'a' | 'i' | 'c' => {
+                while i < c.len() && c[i] != '\n' {
                     i += 1;
                 }
             }
             's' | 'y' => {
-                let Some(&d) = c.get(i) else { return false };
+                let Some(&d) = c.get(i) else {
+                    return false;
+                };
                 if d == '\\' || d == '\n' {
                     return false;
                 }
@@ -894,17 +1851,17 @@ fn sed_script_safe(script: &str) -> bool {
                     return false;
                 };
                 i = j;
-                // Flags: `w file` and `e` write or run.
                 while let Some(&f) = c.get(i) {
                     match f {
                         'g' | 'p' | 'i' | 'I' | 'm' | 'M' => i += 1,
                         x if x.is_ascii_digit() => i += 1,
                         ';' | '\n' | '}' | ' ' | '\t' => break,
+                        // `w file`, `e` and anything unknown.
                         _ => return false,
                     }
                 }
             }
-            // `w`, `W`, `e` and anything unknown.
+            // `w`, `W`, `e`, `r`, `R`, `v`, `L` and anything unknown.
             _ => return false,
         }
     }
@@ -920,68 +1877,77 @@ fn posix_one(words: &[&str]) -> One {
     if runner_read_only(words) {
         return One::ReadOnly;
     }
+    // Writers name their targets, but an option the gate does not know may change where they
+    // write (`--suffix`, `-t`, `--reference`, `-r`): only known options pass.
+    let writer = |o: Opts| -> Option<Vec<&str>> { opts_ok(args, &o).then(|| operands(args)) };
+    let named = |o: Opts| match writer(o) {
+        Some(ops) => paths_or_readonly(&ops),
+        None => One::Unknown,
+    };
     match w0 {
         "git" => git(words),
-        "rm" | "rmdir" | "touch" | "mkdir" | "unlink" => paths_or_readonly(&operands(args)),
-        "tee" => {
-            let ops = operands(args);
-            if ops.is_empty() {
-                One::ReadOnly
-            } else {
-                One::Writes(ops.iter().map(|s| s.to_string()).collect())
-            }
-        }
-        "mv" | "cp" => {
-            // `-t dir`; `-l`/`-s` make links, which later writes would go through.
-            if args.iter().any(|a| {
-                *a == "-t"
-                    || a.starts_with("--target-directory")
-                    || a.starts_with("--link")
-                    || a.starts_with("--symbolic-link")
-                    || (w0 == "cp" && short_has(a, &['l', 's', 't']))
-                    || (w0 == "mv" && short_has(a, &['t']))
+        "rm" => named(Opts {
+            short: "rRfivd",
+            long: &["force", "recursive", "verbose", "dir"],
+            ..Opts::default()
+        }),
+        "rmdir" => named(Opts {
+            short: "pv",
+            long: &["parents", "ignore-fail-on-non-empty", "verbose"],
+            ..Opts::default()
+        }),
+        "mkdir" => named(Opts {
+            short: "pv",
+            long: &["parents", "verbose"],
+            ..Opts::default()
+        }),
+        "touch" => named(Opts {
+            short: "ac",
+            long: &["no-create"],
+            ..Opts::default()
+        }),
+        "unlink" => named(Opts::default()),
+        "tee" => match writer(Opts {
+            short: "ai",
+            long: &["append", "ignore-interrupts"],
+            ..Opts::default()
+        }) {
+            Some(ops) if ops.is_empty() => One::ReadOnly,
+            Some(ops) => One::Writes(paths(&ops)),
+            None => One::Unknown,
+        },
+        // No `-r` (a tree is not mapped file by file), `-t`, `-l`, `-s`, `-b`/`-S` (backup
+        // suffixes) or `--parents`.
+        "cp" | "mv" => {
+            let short = if w0 == "cp" { "pfivn" } else { "fivn" };
+            match writer(Opts {
+                short,
+                long: &["force", "interactive", "verbose", "no-clobber"],
+                ..Opts::default()
             }) {
-                return One::Unknown;
-            }
-            let ops = operands(args);
-            if ops.len() < 2 {
-                return One::Unknown;
-            }
-            if w0 == "mv" {
-                paths_or_readonly(&ops)
-            } else {
-                One::Writes(vec![ops[ops.len() - 1].to_string()])
+                Some(ops) if ops.len() >= 2 => {
+                    let (dest, sources) = ops.split_last().expect("two operands");
+                    copy_to(sources, dest, w0 == "mv")
+                }
+                _ => One::Unknown,
             }
         }
         "chmod" => {
-            let ops = operands(args);
-            if ops.len() >= 2 {
-                paths_or_readonly(&ops[1..])
-            } else {
-                One::Unknown
+            // The mode comes first and may look like an option (`-x`): take it as it is.
+            let mut ops = args
+                .iter()
+                .copied()
+                .skip_while(|a| matches!(*a, "-R" | "-v" | "-f"));
+            if ops.next().is_none() {
+                return One::Unknown;
             }
+            let rest: Vec<&str> = ops.collect();
+            if rest.iter().any(|a| a.starts_with('-')) {
+                return One::Unknown;
+            }
+            paths_or_readonly(&rest)
         }
         "sed" => sed(args),
-        "find" => {
-            if args.iter().any(|a| {
-                matches!(
-                    *a,
-                    "-exec"
-                        | "-execdir"
-                        | "-ok"
-                        | "-okdir"
-                        | "-delete"
-                        | "-fprint"
-                        | "-fprint0"
-                        | "-fprintf"
-                        | "-fls"
-                )
-            }) {
-                One::Unknown
-            } else {
-                One::ReadOnly
-            }
-        }
         _ => One::Unknown,
     }
 }
@@ -1058,8 +2024,8 @@ fn ps_params(
         ),
         // Copy writes only its destination; Move also removes its source.
         "copy-item" => (
-            &["destination"],
-            &["path", "literalpath", "include", "exclude", "filter"],
+            &["path", "literalpath", "destination"],
+            &["include", "exclude", "filter"],
             &[
                 "recurse",
                 "force",
@@ -1131,6 +2097,9 @@ fn ps_one(words: &[&str], piped: bool) -> One {
             // `-Path` and positional paths are wildcard patterns; only `-LiteralPath` is not.
             let mut patterns: Vec<String> = Vec::new();
             let mut source = false;
+            let mut sources: Vec<String> = Vec::new();
+            let mut destination: Option<String> = None;
+            let mut recurse = false;
             let mut i = 1;
             while i < words.len() {
                 let w = words[i];
@@ -1160,6 +2129,10 @@ fn ps_one(words: &[&str], piped: bool) -> One {
                         }
                         if matches!(name.as_str(), "path" | "literalpath") {
                             source = true;
+                            sources.push(v.to_owned());
+                        }
+                        if name == "destination" {
+                            destination = Some(v.to_owned());
                         }
                         // `New-Item -ItemType HardLink|SymbolicLink|Junction`: later writes go
                         // through the link.
@@ -1170,6 +2143,8 @@ fn ps_one(words: &[&str], piped: bool) -> One {
                         }
                     } else if !is(switches) {
                         return One::Unknown;
+                    } else if matches!(name.as_str(), "recurse" | "r") {
+                        recurse = true;
                     }
                 } else {
                     positional.push(w.to_owned());
@@ -1180,15 +2155,43 @@ fn ps_one(words: &[&str], piped: bool) -> One {
             if patterns.iter().any(|p| p.contains(['*', '?', '['])) {
                 return One::Unknown;
             }
+            // Copy/Move: sources (`-Path`, `-LiteralPath` or the first positional) into the
+            // destination (`-Destination` or the second positional). `-Recurse` copies a tree
+            // the gate does not map file by file.
+            if matches!(cmd, "copy-item" | "move-item") {
+                if recurse {
+                    return One::Unknown;
+                }
+                let mut pos = positional.iter();
+                let mut sources: Vec<String> = sources;
+                if sources.is_empty() {
+                    sources.extend(pos.next().cloned());
+                }
+                let dest = match destination {
+                    Some(d) => Some(d),
+                    None => pos.next().cloned(),
+                };
+                if pos.next().is_some() {
+                    return One::Unknown;
+                }
+                let sources: Vec<String> = sources
+                    .iter()
+                    .flat_map(|s| s.split(','))
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                let (Some(dest), false) = (dest, sources.is_empty()) else {
+                    return One::Unknown;
+                };
+                let refs: Vec<&str> = sources.iter().map(String::as_str).collect();
+                return copy_to(&refs, &dest, cmd == "move-item");
+            }
             // Move-Item with no source of its own moves whatever the pipeline names.
             if cmd == "move-item" && !source && positional.is_empty() {
                 return One::Unknown;
             }
-            // Positional binding: Path first; Copy/Move also take Destination second;
-            // Set-Content's second positional is its Value.
+            // Positional binding: Path first; Set-Content's second positional is its Value.
             let pos_targets: Vec<String> = match cmd {
-                "copy-item" => positional.into_iter().skip(1).take(1).collect(),
-                "move-item" => positional.into_iter().take(2).collect(),
                 "set-content" | "out-file" | "new-item" => positional.into_iter().take(1).collect(),
                 _ => positional,
             };
@@ -1201,7 +2204,7 @@ fn ps_one(words: &[&str], piped: bool) -> One {
             if all.is_empty() {
                 One::Unknown
             } else {
-                One::Writes(all)
+                One::Writes(all.into_iter().map(Target::Path).collect())
             }
         }
     }
@@ -1251,7 +2254,7 @@ pub fn write_targets(cmd: &str, dialect: Dialect) -> ShellVerdict {
     let Ok(cmds) = toks.and_then(split) else {
         return ShellVerdict::Unknown;
     };
-    let mut writes: Vec<String> = Vec::new();
+    let mut writes: Vec<Target> = Vec::new();
     // A target is relative to the cwd the command runs in; after a `cd` that is not ours.
     let mut moved = false;
     for c in cmds {
@@ -1260,7 +2263,7 @@ pub fn write_targets(cmd: &str, dialect: Dialect) -> ShellVerdict {
                 return ShellVerdict::Unknown;
             }
             if !is_sink(&r.text, dialect) {
-                writes.push(r.text.clone());
+                writes.push(Target::Path(r.text.clone()));
             }
         }
         // `VAR=value cmd`: only variables that cannot redirect a program (`GIT_DIR`,
@@ -1304,7 +2307,10 @@ pub fn write_targets(cmd: &str, dialect: Dialect) -> ShellVerdict {
             One::ReadOnly => {}
             // A glob names files the gate cannot list.
             One::Writes(_) if words.iter().any(|w| w.glob) => return ShellVerdict::Unknown,
-            One::Writes(w) => writes.extend(w.into_iter().filter(|t| !is_sink(t, dialect))),
+            One::Writes(w) => writes.extend(
+                w.into_iter()
+                    .filter(|t| !matches!(t, Target::Path(p) if is_sink(p, dialect))),
+            ),
             One::Unknown => return ShellVerdict::Unknown,
         }
     }
@@ -1323,7 +2329,20 @@ mod tests {
     use ShellVerdict::{ReadOnly, Unknown};
 
     fn w(paths: &[&str]) -> ShellVerdict {
-        ShellVerdict::Writes(paths.iter().map(|s| s.to_string()).collect())
+        ShellVerdict::Writes(paths.iter().map(|s| Target::Path(s.to_string())).collect())
+    }
+
+    /// `cp`/`mv` sources (moved: also removed) into `dest`.
+    fn into(removed: &[&str], dest: &str, names: &[&str]) -> ShellVerdict {
+        let mut t: Vec<Target> = removed
+            .iter()
+            .map(|s| Target::Path(s.to_string()))
+            .collect();
+        t.push(Target::Into {
+            dest: dest.to_owned(),
+            names: names.iter().map(|s| s.to_string()).collect(),
+        });
+        ShellVerdict::Writes(t)
     }
 
     #[test]
@@ -1345,7 +2364,7 @@ mod tests {
             ("cargo build --release", B, ReadOnly),
             ("npm test", B, ReadOnly),
             ("pnpm test", B, ReadOnly),
-            ("pnpm run test -- --watch=false", B, ReadOnly),
+            ("pnpm run test -- --watch=false", B, Unknown),
             ("pytest -q tests", B, ReadOnly),
             ("go test ./...", B, ReadOnly),
             ("python -m pytest", B, ReadOnly),
@@ -1368,8 +2387,12 @@ mod tests {
             ("cat a | tee b c", B, w(&["b", "c"])),
             ("rm -rf src/old", B, w(&["src/old"])),
             ("rm -- -weird", B, w(&["-weird"])),
-            ("mv src/a.ts src/b.ts", B, w(&["src/a.ts", "src/b.ts"])),
-            ("cp src/a.ts lib/a.ts", B, w(&["lib/a.ts"])),
+            (
+                "mv src/a.ts src/b.ts",
+                B,
+                into(&["src/a.ts"], "src/b.ts", &["a.ts"]),
+            ),
+            ("cp src/a.ts lib/a.ts", B, into(&[], "lib/a.ts", &["a.ts"])),
             ("touch src/new.ts", B, w(&["src/new.ts"])),
             ("mkdir -p src/x/y", B, w(&["src/x/y"])),
             ("sed -i 's/a/b/' src/a.ts", B, w(&["src/a.ts"])),
@@ -1438,10 +2461,14 @@ mod tests {
             (
                 "Copy-Item src/a.ts -Destination lib/a.ts",
                 P,
-                w(&["lib/a.ts"]),
+                into(&[], "lib/a.ts", &["a.ts"]),
             ),
-            ("Copy-Item src/a.ts lib/a.ts", P, w(&["lib/a.ts"])),
-            ("Move-Item a.ts b.ts", P, w(&["a.ts", "b.ts"])),
+            (
+                "Copy-Item src/a.ts lib/a.ts",
+                P,
+                into(&[], "lib/a.ts", &["a.ts"]),
+            ),
+            ("Move-Item a.ts b.ts", P, into(&["a.ts"], "b.ts", &["a.ts"])),
             ("echo x > out.txt", P, w(&["out.txt"])),
             ("Remove-Item -Path:src/a.ts", P, w(&["src/a.ts"])),
             ("powershell -EncodedCommand ZQBjAGgAbwA=", P, Unknown),
@@ -1589,10 +2616,109 @@ mod tests {
             ("Get-ChildItem src | Remove-Item", P, Unknown),
             ("Move-Item -Destination src/x.md", P, Unknown),
             ("Get-Content a | Set-Content src/b.ts", P, w(&["src/b.ts"])),
+            // Review round 2 (u10-findings-r2.md): each bypass, as reported.
+            // C1. git grep: clusters and abbreviations of -O / --open-files-in-pager.
+            (
+                "git grep -nO\"sh -c 'echo pwned > ../../x'\" foo",
+                B,
+                Unknown,
+            ),
+            ("git grep --op=\"sh -c 'x'\" foo", B, Unknown),
+            ("git grep --open=vi foo", B, Unknown),
+            ("git diff --out=../../x", B, Unknown),
+            ("git log --outp=CLAUDE.md", B, Unknown),
+            ("git grep -n foo", B, ReadOnly),
+            ("git log --oneline -5", B, ReadOnly),
+            // C2. sed: a label ends at `;`, and w/W/e/r/R anywhere are unknown.
+            ("sed -n ':a;w ../../x' src/a.ts", B, Unknown),
+            ("sed -n ':a w ../../x' src/a.ts", B, Unknown),
+            ("sed -n 'ba;w x' src/a.ts", B, Unknown),
+            ("sed -n '1r /etc/passwd' src/a.ts", B, Unknown),
+            ("sed -n ':a;N;ba' src/a.ts", B, ReadOnly),
+            // I1. sed backup suffixes.
+            (
+                "sed --in-place='../../../outside/*' -e 's/a/a/' src/a.ts",
+                B,
+                Unknown,
+            ),
+            ("sed --in-place=.bak -e 's/a/a/' src/a.ts", B, Unknown),
+            ("sed --in-place -e 's/a/b/' src/a.ts", B, w(&["src/a.ts"])),
+            // I2. copies into a directory: each source's name under it, decided by the gate.
+            (
+                "cp ../../evil/CLAUDE.md src/",
+                B,
+                into(&[], "src/", &["CLAUDE.md"]),
+            ),
+            (
+                "Copy-Item ..\\x\\CLAUDE.md src",
+                P,
+                into(&[], "src", &["CLAUDE.md"]),
+            ),
+            ("cp -r ../x/.claude src/", B, Unknown),
+            ("cp -R ../x src/", B, Unknown),
+            ("Copy-Item -Recurse ..\\x src", P, Unknown),
+            (
+                "mv a.ts b.ts src/",
+                B,
+                into(&["a.ts", "b.ts"], "src/", &["a.ts", "b.ts"]),
+            ),
+            ("cp -b -S /../x a b", B, Unknown),
+            ("cp --parents a/b c", B, Unknown),
+            // I3. runner options: allowlisted.
+            ("go test -coverprofile=../../CLAUDE.md ./...", B, Unknown),
+            ("go test -cpuprofile ../x ./...", B, Unknown),
+            ("go test -memprofile=x ./...", B, Unknown),
+            ("go test -trace=x ./...", B, Unknown),
+            ("go test -outputdir=../x ./...", B, Unknown),
+            ("go test -o ../x ./...", B, Unknown),
+            ("go test -vettool=./x ./...", B, Unknown),
+            ("go test -run TestX -count=1 ./...", B, ReadOnly),
+            (
+                "cargo test --config 'build.target-dir=\"../x\"'",
+                B,
+                Unknown,
+            ),
+            ("cargo test -Zunstable-options", B, Unknown),
+            ("cargo test -- --logfile ../x", B, Unknown),
+            ("cargo test -p tide-board -- --nocapture", B, ReadOnly),
+            (
+                "cargo clippy --workspace --all-targets -- -D warnings",
+                B,
+                ReadOnly,
+            ),
+            ("pytest -ocache_dir=../x", B, Unknown),
+            ("pytest -p evil", B, Unknown),
+            ("pytest -q -k parser tests", B, ReadOnly),
+            ("tsc --noEmit --generateTrace ../x", B, Unknown),
+            ("tsc --noEmit --tsBuildInfoFile ../x", B, Unknown),
+            ("tsc --noEmit -p tsconfig.json", B, ReadOnly),
+            ("npm test -- -u", B, Unknown),
+            ("npx vitest run --outputFile=../x", B, Unknown),
+            // The allowlist itself: an unknown option on a read-only command.
+            ("ls --hyperlink", B, Unknown),
+            ("grep -r --exclude-dir=node_modules foo .", B, ReadOnly),
+            ("grep --devices=read foo f", B, Unknown),
+            ("cat -X f", B, Unknown),
+            ("head -n 5 f", B, ReadOnly),
+            ("rg --pre-glob '*.gz' x", B, Unknown),
+            ("find . -name '*.rs' -type f", B, ReadOnly),
+            ("find . -newer x -fprint ../y", B, Unknown),
+            ("touch -r CLAUDE.md src/a.ts", B, Unknown),
+            ("rm -rf src/old", B, w(&["src/old"])),
         ];
         assert!(rows.len() >= 60, "{} rows", rows.len());
-        for (cmd, d, want) in &rows {
-            assert_eq!(write_targets(cmd, *d), *want, "{d:?}: {cmd}");
-        }
+        let bad: Vec<String> = rows
+            .iter()
+            .filter_map(|(cmd, d, want)| {
+                let got = write_targets(cmd, *d);
+                (got != *want).then(|| format!("{d:?}: {cmd}\n  got {got:?}\n  want {want:?}"))
+            })
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "{} rows differ:\n{}",
+            bad.len(),
+            bad.join("\n")
+        );
     }
 }

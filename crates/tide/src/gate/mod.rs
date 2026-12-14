@@ -21,7 +21,7 @@ use serde_json::Value;
 use tide_core::scope::{RepoPath, Scope, to_repo_path};
 
 use crate::service::Task;
-use shell::{Dialect, ShellVerdict, write_targets};
+use shell::{Dialect, ShellVerdict, Target, write_targets};
 
 /// A PreToolUse call as the gate reads it.
 #[derive(Debug, Clone)]
@@ -109,7 +109,18 @@ fn targets(input: &PreToolUse<'_>) -> Result<Option<Vec<String>>, String> {
             };
             match write_targets(&cmd, d) {
                 ShellVerdict::ReadOnly => Ok(None),
-                ShellVerdict::Writes(w) => Ok(Some(w)),
+                ShellVerdict::Writes(w) => {
+                    let mut out = Vec::new();
+                    for t in w {
+                        match t {
+                            Target::Path(p) => out.push(p),
+                            Target::Into { dest, names } => {
+                                out.extend(into_targets(input.cwd, &dest, &names)?)
+                            }
+                        }
+                    }
+                    Ok(Some(out))
+                }
                 ShellVerdict::Unknown => Err(format!(
                     "cannot tell which files this command writes: {}",
                     crate::cli::output::slice_utf16(&cmd, 200)
@@ -117,6 +128,28 @@ fn targets(input: &PreToolUse<'_>) -> Result<Option<Vec<String>>, String> {
             }
         }
         _ => Err(format!("{} is not a gated tool", input.tool_name)),
+    }
+}
+
+/// What `cp`/`mv` of `names` into `dest` writes: each `dest/<name>` when `dest` is a
+/// directory or ends with a separator, else `dest` itself (one source only).
+fn into_targets(cwd: &Path, dest: &str, names: &[String]) -> Result<Vec<String>, String> {
+    let native = if cfg!(windows) {
+        dest.replace('/', "\\")
+    } else {
+        dest.to_owned()
+    };
+    let is_dir = dest.ends_with(['/', '\\']) || cwd.join(&native).is_dir();
+    if is_dir {
+        let base = dest.trim_end_matches(['/', '\\']);
+        return Ok(names.iter().map(|n| format!("{base}/{n}")).collect());
+    }
+    if names.len() == 1 {
+        Ok(vec![dest.to_owned()])
+    } else {
+        Err(format!(
+            "{dest}: several sources into what is not a directory"
+        ))
     }
 }
 
@@ -197,13 +230,22 @@ pub fn decide(input: &PreToolUse<'_>, ctx: &GateCtx) -> Decision {
     }
     // The containment root: the task's recorded worktree when it has one, else the toplevel
     // of the call's cwd.
-    let root = task
-        .task
-        .review_worktree
-        .as_deref()
-        .map(PathBuf::from)
-        .filter(|p| p.is_dir())
-        .unwrap_or_else(|| wt.toplevel.clone());
+    let root = match task.task.review_worktree.as_deref().map(PathBuf::from) {
+        Some(p) if p.is_dir() => p,
+        // A recorded worktree that is gone: headless, the gate cannot say where the task
+        // may write.
+        Some(p) => {
+            if ctx.headless {
+                return Decision::Unsure(format!(
+                    "task {}'s recorded worktree {} no longer exists",
+                    task.task.id,
+                    p.display()
+                ));
+            }
+            wt.toplevel.clone()
+        }
+        None => wt.toplevel.clone(),
+    };
 
     // Containment: a path outside the worktree is denied whatever the scope.
     let mut paths = Vec::new();
@@ -266,7 +308,7 @@ pub fn decide(input: &PreToolUse<'_>, ctx: &GateCtx) -> Decision {
 }
 
 /// Most files a directory target may hold before the gate stops listing them.
-const DIR_WALK_MAX: usize = 5000;
+const DIR_WALK_MAX: usize = 2000;
 
 /// Every file and directory under `dir` (repo path `base`), without following links.
 fn dir_files(dir: &Path, base: &RepoPath) -> Result<Vec<RepoPath>, String> {
@@ -333,14 +375,20 @@ const BOARD_MCP_TOOLS: &[&str] = &[
     "msg_inbox",
 ];
 
+/// The exact MCP server names tide's board server runs under.
+const BOARD_MCP_SERVERS: &[&str] = &["tide", "plugin_tide-board_tide"];
+
 fn headless_safe(tool: &str) -> bool {
     if HEADLESS_SAFE.contains(&tool) {
         return true;
     }
-    // `mcp__<server>__<tool>`, where the server is tide's.
+    // `mcp__<server>__<tool>`, where the server is tide's: `tide` as `claude mcp add tide`
+    // registers it, or the tide-board plugin's `tide` server.
     tool.strip_prefix("mcp__")
         .and_then(|rest| rest.rsplit_once("__"))
-        .is_some_and(|(server, name)| server.contains("tide") && BOARD_MCP_TOOLS.contains(&name))
+        .is_some_and(|(server, name)| {
+            BOARD_MCP_SERVERS.contains(&server) && BOARD_MCP_TOOLS.contains(&name)
+        })
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {

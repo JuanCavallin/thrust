@@ -220,6 +220,19 @@ start. Two tagged agents dispatched together are not told apart; their calls fal
 other rules. The containment root is the toplevel of the call's `cwd`, so a subagent is held to
 its own worktree.
 
+**The gate is not a sandbox (residual risk).** It judges the files a tool call names. It does
+not confine what a program does once it runs. The shell classifier counts build and test
+runners as read-only (`cargo test`, `npm test`, `pytest`, `go test`, `tsc --noEmit`, ...), but
+they execute project code: tests, build scripts, `package.json` scripts, and config files
+(`.cargo/config.toml`, `tsconfig.json`, `conftest.py`). A worker may have written any of that
+inside its scope, so such code can write anywhere the OS user can, `CLAUDE.md` and `.git`
+included. The same holds for snapshot updates and caches that runners write by default. For
+every command it counts as read-only, the classifier allows only listed options (no
+abbreviations, unknown clusters or attached values). That stops a runner from being pointed
+elsewhere through its arguments, but not through the code it runs. Isolation from that needs
+an OS sandbox around the worker (a container, a separate user, or a job object with a
+restricted token). The gate does not provide one.
+
 **Containment** (port of `pathContainment.ts` with the fixes in §9): reject empty, NUL, `~`,
 `\\?\`, `//./`, UNC and drive-relative paths; resolve relative to the session cwd; realpath the
 nearest existing ancestor of both root and target (catches symlinks and junctions); the result
