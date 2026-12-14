@@ -3,5 +3,6 @@
 pub mod cli;
 pub mod clock;
 pub mod hooks;
+pub mod mcp;
 pub mod proc;
 pub mod service;

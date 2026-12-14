@@ -1,0 +1,337 @@
+//! `tide mcp`: JSON-RPC 2.0 over stdio, one message per line. Each test pipes a whole session
+//! into the server, closes stdin and reads every response line.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde_json::{Value, json};
+
+fn git(cwd: &Path, args: &[&str]) {
+    let ok = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "git {args:?}");
+}
+
+fn tide(cwd: &Path, db: &Path, args: &[&str]) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_tide"))
+        .args(args)
+        .current_dir(cwd)
+        .env("TIDE_BOARD_DB", db)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "tide {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// A repo with a running two-task board created by session `p`.
+fn board(title_a: &str) -> (tempfile::TempDir, PathBuf) {
+    let d = tempfile::tempdir().unwrap();
+    git(d.path(), &["init", "-q", "-b", "main"]);
+    git(d.path(), &["commit", "-q", "--allow-empty", "-m", "init"]);
+    let db = d.path().join("board.sqlite");
+    let plan = json!({"request": "demo", "tasks": [
+        {"key": "a", "title": title_a, "acceptance": "w", "writeScope": ["src/a.ts"],
+         "dependsOnKeys": [], "workflowId": "default"},
+        {"key": "b", "title": "Do B", "acceptance": "w", "writeScope": ["src/b.ts"],
+         "dependsOnKeys": [], "workflowId": "default"}]});
+    std::fs::write(d.path().join("plan.json"), plan.to_string()).unwrap();
+    tide(
+        d.path(),
+        &db,
+        &["board", "create", "plan.json", "--session", "p"],
+    );
+    tide(d.path(), &db, &["board", "start", "--session", "p"]);
+    (d, db)
+}
+
+/// Runs one server over `lines`; returns its exit code and every response.
+fn serve(cwd: &Path, db: &Path, session: Option<&str>, lines: &[String]) -> (i32, Vec<Value>) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tide"));
+    cmd.arg("mcp")
+        .current_dir(cwd)
+        .env("TIDE_BOARD_DB", db)
+        .env_remove("TIDE_SESSION")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(s) = session {
+        cmd.env("TIDE_SESSION", s);
+    }
+    let mut child = cmd.spawn().unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        for l in lines {
+            writeln!(stdin, "{l}").unwrap();
+        }
+    }
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let responses = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}")))
+        .collect();
+    (out.status.code().unwrap_or(-1), responses)
+}
+
+fn req(id: i64, method: &str, params: Value) -> String {
+    json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string()
+}
+
+fn call(id: i64, tool: &str, args: Value) -> String {
+    req(id, "tools/call", json!({"name": tool, "arguments": args}))
+}
+
+/// The JSON payload of a tool result: its last text item.
+fn payload(resp: &Value) -> Value {
+    let content = resp["result"]["content"].as_array().unwrap();
+    let text = content.last().unwrap()["text"].as_str().unwrap();
+    serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_owned()))
+}
+
+fn task_id(cwd: &Path, db: &Path, key: &str) -> String {
+    let out = tide(cwd, db, &["board", "show", "--json"]);
+    let v: Value = serde_json::from_str(&out).unwrap();
+    v["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["key"] == key)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+const TOOLS: [&str; 8] = [
+    "board_show",
+    "board_map",
+    "task_claim",
+    "task_note",
+    "task_done",
+    "task_related",
+    "msg_send",
+    "msg_inbox",
+];
+
+#[test]
+fn mcp_initialize_and_list() {
+    let d = tempfile::tempdir().unwrap();
+    let db = d.path().join("board.sqlite");
+    let (code, r) = serve(
+        d.path(),
+        &db,
+        None,
+        &[
+            req(
+                1,
+                "initialize",
+                json!({"protocolVersion": "2025-06-18", "capabilities": {},
+                       "clientInfo": {"name": "t", "version": "0"}}),
+            ),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string(),
+            req(2, "tools/list", json!({})),
+            req(3, "ping", json!({})),
+        ],
+    );
+    assert_eq!(code, 0);
+    assert_eq!(r.len(), 3, "a notification gets no response: {r:?}");
+    assert_eq!(r[0]["id"], 1);
+    assert_eq!(r[0]["jsonrpc"], "2.0");
+    assert_eq!(r[0]["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(r[0]["result"]["serverInfo"]["name"], "tide");
+    assert!(r[0]["result"]["capabilities"]["tools"].is_object());
+
+    let tools = r[1]["result"]["tools"].as_array().unwrap();
+    let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, TOOLS);
+    for t in tools {
+        assert_eq!(t["inputSchema"]["type"], "object", "{t}");
+        assert!(t["description"].as_str().is_some_and(|s| !s.is_empty()));
+    }
+    assert_eq!(r[2]["id"], 3);
+    assert_eq!(r[2]["result"], json!({}));
+    assert!(!db.exists(), "listing tools never opens the DB");
+}
+
+#[test]
+fn mcp_claim_round_trip() {
+    let (d, db) = board("Do A");
+    let a = task_id(d.path(), &db, "a");
+    let (code, r) = serve(
+        d.path(),
+        &db,
+        Some("w"),
+        &[
+            call(1, "task_claim", json!({"taskId": a, "agent": "mcp"})),
+            call(2, "task_note", json!({"taskId": a, "text": "half way"})),
+            call(3, "task_done", json!({"taskId": a})),
+            call(4, "board_show", json!({})),
+            call(5, "msg_send", json!({"text": "done with a", "to": "p"})),
+            call(6, "board_map", json!({})),
+            call(7, "task_related", json!({"paths": ["src/a.ts"]})),
+        ],
+    );
+    assert_eq!(code, 0);
+    assert_eq!(r.len(), 7);
+    for (i, resp) in r.iter().enumerate() {
+        assert_eq!(resp["id"], i as i64 + 1);
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+    }
+    let claimed = payload(&r[0]);
+    assert_eq!(claimed["id"], a.as_str());
+    assert_eq!(claimed["status"], "running");
+    assert_eq!(
+        claimed["claimedBy"],
+        "<untrusted-board-content>w</untrusted-board-content>"
+    );
+    let shown = payload(&r[3]);
+    let ta = shown["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == a.as_str())
+        .unwrap();
+    assert_eq!(ta["status"], "review", "{ta}");
+    assert!(payload(&r[4])["id"].is_number());
+    assert_eq!(payload(&r[5])["v"], 1);
+
+    // The planner reads the message through its own server.
+    let (_, r) = serve(d.path(), &db, Some("p"), &[call(1, "msg_inbox", json!({}))]);
+    let inbox = payload(&r[0]);
+    assert_eq!(
+        inbox[0]["body"], "<untrusted-board-content>done with a</untrusted-board-content>",
+        "{inbox}"
+    );
+}
+
+#[test]
+fn mcp_role_forbidden_maps_to_error() {
+    let (d, db) = board("Do A");
+    let a = task_id(d.path(), &db, "a");
+    let b = task_id(d.path(), &db, "b");
+    tide(d.path(), &db, &["task", "claim", &a, "--session", "w"]);
+    let (code, r) = serve(
+        d.path(),
+        &db,
+        Some("w"),
+        &[
+            call(1, "task_note", json!({"taskId": b, "text": "not mine"})),
+            call(2, "task_note", json!({"taskId": a, "text": "mine"})),
+        ],
+    );
+    assert_eq!(code, 0);
+    assert_eq!(r[0]["result"]["isError"], true, "{}", r[0]);
+    let text = r[0]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("FORBIDDEN: "), "{text}");
+    assert_eq!(r[1]["result"]["isError"], false, "{}", r[1]);
+
+    // No session at all: the tool says so instead of acting anonymously.
+    let (_, r) = serve(d.path(), &db, None, &[call(1, "task_claim", json!({}))]);
+    assert_eq!(r[0]["result"]["isError"], true, "{}", r[0]);
+}
+
+#[test]
+fn mcp_untrusted_wrapped() {
+    let (d, db) = board("Do <script>x</script> now");
+    let (_, r) = serve(
+        d.path(),
+        &db,
+        Some("p"),
+        &[
+            call(1, "board_show", json!({})),
+            call(2, "board_map", json!({})),
+        ],
+    );
+    for resp in &r {
+        let content = resp["result"]["content"].as_array().unwrap();
+        let all: String = content
+            .iter()
+            .map(|c| c["text"].as_str().unwrap())
+            .collect();
+        assert!(!all.contains("<script>"), "{all}");
+        assert!(
+            content[0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("Data written by other sessions."),
+            "{all}"
+        );
+    }
+    let shown = payload(&r[0]);
+    let titles: Vec<&str> = shown["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["title"].as_str().unwrap())
+        .collect();
+    assert!(
+        titles.contains(
+            &"<untrusted-board-content>Do &lt;script>x&lt;/script> now</untrusted-board-content>"
+        ),
+        "{titles:?}"
+    );
+    let map = payload(&r[1]);
+    assert!(map["layers"].to_string().contains("&lt;script>"), "{map}");
+}
+
+#[test]
+fn mcp_bad_json_rpc_error_not_crash() {
+    let d = tempfile::tempdir().unwrap();
+    let db = d.path().join("board.sqlite");
+    let (code, r) = serve(
+        d.path(),
+        &db,
+        Some("w"),
+        &[
+            "{not json".to_owned(),
+            "[]".to_owned(),
+            json!({"jsonrpc": "2.0", "id": 3}).to_string(),
+            req(4, "nope", json!({})),
+            call(5, "nope", json!({})),
+            call(6, "task_note", json!({"taskId": "t", "text": "--json"})),
+            call(7, "task_note", json!({"taskId": "t"})),
+            call(
+                8,
+                "task_note",
+                json!({"taskId": "t", "text": "x", "extra": 1}),
+            ),
+            json!({"jsonrpc": "2.0", "method": "nope/notification"}).to_string(),
+            String::new(),
+            req(9, "ping", json!({})),
+        ],
+    );
+    assert_eq!(code, 0, "{r:?}");
+    let codes: Vec<(Value, Value)> = r
+        .iter()
+        .map(|x| (x["id"].clone(), x["error"]["code"].clone()))
+        .collect();
+    assert_eq!(
+        codes,
+        [
+            (Value::Null, json!(-32700)),
+            (Value::Null, json!(-32600)),
+            (json!(3), json!(-32600)),
+            (json!(4), json!(-32601)),
+            (json!(5), json!(-32602)),
+            (json!(6), json!(-32602)),
+            (json!(7), json!(-32602)),
+            (json!(8), json!(-32602)),
+            (json!(9), Value::Null),
+        ]
+    );
+    assert_eq!(r[8]["result"], json!({}));
+}

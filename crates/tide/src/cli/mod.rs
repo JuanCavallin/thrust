@@ -50,6 +50,7 @@ pub const USAGE: &str = "usage: tide <command> [--json] [--session <id>] [--boar
   msg send [--to <sessionId>] <text> | inbox
   db check [--json]                 (exit 1 on errors)
   doctor [--json]
+  mcp                               (MCP over stdio; session from TIDE_SESSION)
 Given --session, a session that holds a task on a board another session created is a worker and
 may only act on its own task; editing and replanning are the planner's.";
 
@@ -111,6 +112,7 @@ pub fn run(argv: &[String]) -> i32 {
     match argv.first().map(String::as_str) {
         // Hooks must exit 0 whatever they are given: a non-zero exit can erase a user prompt.
         Some("hook") => return crate::hooks::run(&argv[1..]),
+        Some("mcp") => return crate::mcp::run(&argv[1..]),
         Some("--version" | "-V") if argv.len() == 1 => {
             print_out(&format!("tide {}", env!("CARGO_PKG_VERSION")));
             return 0;
@@ -152,6 +154,12 @@ pub fn run(argv: &[String]) -> i32 {
             1
         }
     }
+}
+
+/// Runs one command line without printing: its output and exit code, or why it stopped. The
+/// MCP server runs its tools this way.
+pub fn exec(cwd: &Path, argv: &[String]) -> Result<(String, i32), CliError> {
+    Cx::new(cwd.to_path_buf()).dispatch(argv)
 }
 
 fn problem_code(p: &tide_core::plan::Problem) -> String {
