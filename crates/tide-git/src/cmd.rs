@@ -2,7 +2,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -13,6 +13,8 @@ use crate::GitError;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Backoff for another git process holding `index.lock` or a config lock.
 const LOCK_RETRIES_MS: [u64; 3] = [100, 300, 900];
+/// How long to keep reading output after git exits, for pipes a background child still holds.
+const READER_GRACE: Duration = Duration::from_secs(2);
 
 /// A git invocation context: a working directory and a timeout per call.
 #[derive(Debug, Clone)]
@@ -85,7 +87,9 @@ impl Git {
         let common = self
             .run(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?
             .text();
-        let lock = lock_file(&Path::new(&common).join("tide-worktree.lock"))?;
+        // Git < 2.31 echoes `--path-format=absolute` instead of a path.
+        let common = crate::repo::absolute_or_too_old(common.trim())?;
+        let lock = lock_file(&common.join("tide-worktree.lock"))?;
         let out = self.run(args);
         drop(lock);
         out
@@ -122,6 +126,8 @@ impl Git {
                 break status;
             }
             if start.elapsed() >= self.timeout {
+                // TODO: this kills only git, not the children it started (sh, ssh, helpers);
+                // the process-tree kill (Job Object / process group) lives in `tide::proc`.
                 let _ = child.kill();
                 let _ = child.wait();
                 // The readers are not joined: a grandchild (ssh, a credential helper) may
@@ -135,8 +141,12 @@ impl Git {
             poll = (poll * 2).min(Duration::from_millis(20));
         };
 
-        let stdout = out_reader.join().unwrap_or_default();
-        let stderr = String::from_utf8_lossy(&err_reader.join().unwrap_or_default()).into_owned();
+        // git has exited, but a background child it started (fsmonitor, a credential helper,
+        // `gc --auto`) may inherit the pipes and keep them open: wait a bounded time for EOF,
+        // then return what was read.
+        let deadline = Instant::now() + READER_GRACE;
+        let stdout = out_reader.finish(deadline);
+        let stderr = String::from_utf8_lossy(&err_reader.finish(deadline)).into_owned();
         if status.success() {
             Ok(Output {
                 code: status.code(),
@@ -157,14 +167,44 @@ fn is_lock_contention(stderr: &str) -> bool {
     stderr.contains("index.lock") || stderr.contains("could not lock config file")
 }
 
-fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> thread::JoinHandle<Vec<u8>> {
-    thread::spawn(move || {
+/// A pipe being read to EOF on its own thread. Bytes arrive in chunks so that a reader
+/// stuck behind a pipe held open by a grandchild still hands back what it has read.
+struct Drain {
+    rx: mpsc::Receiver<Vec<u8>>,
+}
+
+impl Drain {
+    /// Everything read until EOF or `deadline`, whichever comes first. A reader still blocked
+    /// at the deadline is left detached; it ends when the last holder closes the pipe.
+    fn finish(self, deadline: Instant) -> Vec<u8> {
         let mut buf = Vec::new();
-        if let Some(mut p) = pipe {
-            let _ = p.read_to_end(&mut buf);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.rx.recv_timeout(left) {
+                Ok(chunk) => buf.extend_from_slice(&chunk),
+                Err(_) => return buf,
+            }
         }
-        buf
-    })
+    }
+}
+
+fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> Drain {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let Some(mut p) = pipe else { return };
+        let mut chunk = [0u8; 8192];
+        loop {
+            match p.read(&mut chunk) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => {
+                    if tx.send(chunk[..n].to_vec()).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    Drain { rx }
 }
 
 fn lock_file(path: &Path) -> Result<File, GitError> {

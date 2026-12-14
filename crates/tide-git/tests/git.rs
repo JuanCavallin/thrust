@@ -179,3 +179,29 @@ fn rejects_option_like_rev() {
     assert!(validate_rev("origin/feat-x~2").is_ok());
     assert!(validate_rev("HEAD@{1}").is_ok());
 }
+
+#[test]
+fn background_child_holding_pipes_does_not_hang() {
+    let dir = init_repo();
+    // The alias exits at once but leaves `sleep` running with git's stdout and stderr open.
+    let start = std::time::Instant::now();
+    let out = Git::new(dir.path())
+        .run(&["-c", "alias.bg=!echo hi; sleep 8 &", "bg"])
+        .unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(6),
+        "took {:?}",
+        start.elapsed()
+    );
+    assert_eq!(out.text(), "hi");
+}
+
+#[test]
+fn repo_key_reports_real_errors() {
+    let dir = init_repo();
+    fs::write(dir.path().join(".git/config"), "[core\nbroken").unwrap();
+    match repo_key(dir.path()) {
+        Err(GitError::Failed { stderr, .. }) => assert!(stderr.contains("config"), "{stderr}"),
+        other => panic!("expected Failed, got {other:?}"),
+    }
+}

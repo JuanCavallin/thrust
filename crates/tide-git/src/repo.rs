@@ -64,6 +64,24 @@ fn split_root(s: &str, windows: bool) -> (String, &str) {
     }
 }
 
+/// A path git printed for `--path-format=absolute`, or [`GitError::TooOld`] when git echoed
+/// the option back instead (git < 2.31).
+pub(crate) fn absolute_or_too_old(line: &str) -> Result<PathBuf, GitError> {
+    let p = Path::new(line);
+    if p.is_absolute() {
+        Ok(p.to_path_buf())
+    } else {
+        Err(GitError::TooOld)
+    }
+}
+
+/// Failures that mean "no work tree here": outside any repo, or in a bare repo (which
+/// board-lite also treats as no repo). Anything else, such as git refusing a repo with
+/// dubious ownership or a broken config, is a real error the caller must see.
+fn is_not_a_repo(stderr: &str) -> bool {
+    stderr.contains("not a git repository") || stderr.contains("must be run in a work tree")
+}
+
 /// The board key for `cwd`, or `None` outside a repository (or in a bare one).
 pub fn repo_key(cwd: &Path) -> Result<Option<RepoId>, GitError> {
     let git = Git::new(cwd).with_timeout(REPO_KEY_TIMEOUT);
@@ -75,7 +93,7 @@ pub fn repo_key(cwd: &Path) -> Result<Option<RepoId>, GitError> {
         "--show-toplevel",
     ]) {
         Ok(out) => out,
-        Err(GitError::Failed { .. }) => return Ok(None),
+        Err(GitError::Failed { stderr, .. }) if is_not_a_repo(&stderr) => return Ok(None),
         Err(e) => return Err(e),
     };
     let text = String::from_utf8_lossy(&out.stdout);
@@ -84,9 +102,8 @@ pub fn repo_key(cwd: &Path) -> Result<Option<RepoId>, GitError> {
         return Ok(None);
     };
     // Git < 2.31 does not know `--path-format` and echoes it back as the first line.
-    if !Path::new(common).is_absolute() || !Path::new(top).is_absolute() {
-        return Err(GitError::TooOld);
-    }
+    let common = absolute_or_too_old(common)?;
+    absolute_or_too_old(top)?;
     let fold_case = match git.run(&["config", "--type=bool", "--get", "core.ignorecase"]) {
         Ok(o) => o.text() == "true",
         // Exit 1: unset, which means case-sensitive.
