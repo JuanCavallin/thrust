@@ -564,6 +564,9 @@ dependencies = [
  "anyhow",
  "assert_cmd",
  "clap",
+ "libc",
+ "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

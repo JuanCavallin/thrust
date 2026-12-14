@@ -15,5 +15,12 @@ path = "src/main.rs"
 anyhow.workspace = true
 clap.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 assert_cmd.workspace = true
+tempfile.workspace = true
