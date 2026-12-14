@@ -404,3 +404,81 @@ fn event_type_names_match_node() {
         assert_eq!(e.as_str().parse::<EventType>().unwrap(), *e);
     }
 }
+
+#[test]
+fn no_create_refuses_a_file_without_board_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    // A 0-byte file.
+    let empty = dir.path().join("empty.sqlite");
+    std::fs::write(&empty, b"").unwrap();
+    let err = Store::open(&empty, OpenMode::NoCreate)
+        .err()
+        .expect("refused");
+    assert!(matches!(err, StoreError::NotFound(_)), "{err:?}");
+    assert_eq!(std::fs::metadata(&empty).unwrap().len(), 0, "left empty");
+    assert!(!dir.path().join("empty.sqlite-wal").exists());
+
+    // A SQLite file of something else (no meta table).
+    let other = dir.path().join("other.sqlite");
+    {
+        let c = rusqlite::Connection::open(&other).unwrap();
+        c.execute_batch("CREATE TABLE t (x INTEGER)").unwrap();
+    }
+    let err = Store::open(&other, OpenMode::NoCreate)
+        .err()
+        .expect("refused");
+    assert!(matches!(err, StoreError::NotFound(_)), "{err:?}");
+    let c = rusqlite::Connection::open(&other).unwrap();
+    let n: i64 = c
+        .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 1, "no board schema added");
+}
+
+#[test]
+fn negative_version_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("board.sqlite");
+    drop(Store::open(&path, OpenMode::ReadWrite).unwrap());
+    {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.execute("UPDATE meta SET value = '-1' WHERE key = 'version'", [])
+            .unwrap();
+    }
+    for mode in [OpenMode::ReadWrite, OpenMode::NoCreate, OpenMode::ReadOnly] {
+        let err = Store::open(&path, mode).err().expect("refused");
+        assert!(matches!(err, StoreError::Invalid(_)), "{err:?}");
+    }
+}
+
+#[test]
+fn migrates_v1_to_v4_and_rewrites_repo_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("board.sqlite");
+    {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.execute_batch(tide_store::MIGRATIONS[0]).unwrap();
+        c.execute("INSERT INTO meta (key, value) VALUES ('version', '1')", [])
+            .unwrap();
+        c.execute(
+            "INSERT INTO boards (id, repo_root, title, status, created_at, updated_at)
+             VALUES ('b1', '/r/', 't', 'running', 'x', 'x')",
+            [],
+        )
+        .unwrap();
+    }
+    let store = Store::open(&path, OpenMode::ReadWrite).unwrap();
+    assert_eq!(store.schema_version().unwrap(), 4);
+    let (root, created_by, mode): (String, Option<String>, String) = store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT repo_root, created_by_session, mode FROM boards WHERE id = 'b1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(root, "/r/.git");
+    assert_eq!(created_by, None);
+    assert_eq!(mode, "shared");
+}

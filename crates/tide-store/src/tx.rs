@@ -49,8 +49,9 @@ impl Drop for Outer<'_> {
 
 impl Store {
     /// Runs `f` in `BEGIN IMMEDIATE` and commits if it returns `Ok`; rolls back otherwise.
-    /// A nested call joins the outer transaction. A writer that holds the lock past
-    /// `busy_timeout` gives [`StoreError::Busy`].
+    /// A nested call joins the outer transaction: no savepoint, so an inner error that the
+    /// outer closure swallows does not undo the inner writes (same as the Node store).
+    /// A writer that holds the lock past `busy_timeout` gives [`StoreError::Busy`].
     pub fn write<T>(&self, f: impl FnOnce(&Tx) -> Result<T>) -> Result<T> {
         if self.read_only {
             return Err(StoreError::ReadOnly);

@@ -62,8 +62,9 @@ impl From<rusqlite::Error> for StoreError {
 pub enum OpenMode {
     /// Creates the file (and its directory) if missing; migrates.
     ReadWrite,
-    /// Like `ReadWrite` but a missing file is [`StoreError::NotFound`]. Hooks use this: they
-    /// never create the DB.
+    /// Like `ReadWrite` but a missing file, or one with no board schema (empty, or no
+    /// `meta('version')`), is [`StoreError::NotFound`]. Hooks use this:
+    /// they never create the DB.
     NoCreate,
     /// Never writes; a file behind this binary's schema is [`StoreError::Outdated`].
     ReadOnly,
@@ -111,6 +112,11 @@ impl Store {
         let conn = Conn::open_with_flags(path, flags)?;
         // busy_timeout first so the other pragmas and the migration wait on a competing writer.
         conn.execute_batch(&format!("PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}"))?;
+        // An empty or foreign SQLite file is not a board DB, and NoCreate must not make it one.
+        // Checked before journal_mode, which would write to the file.
+        if mode == OpenMode::NoCreate && read_version(&conn)? == 0 {
+            return Err(StoreError::NotFound(path.to_path_buf()));
+        }
         if mode != OpenMode::ReadOnly {
             // A read-only connection cannot change the journal mode; the writer that made the
             // file already set WAL, which is persistent.
@@ -205,8 +211,11 @@ fn read_version(conn: &Conn) -> Result<i64> {
         .optional()?;
     match v {
         None => Ok(0),
-        Some(v) => v
-            .parse()
-            .map_err(|_| StoreError::Invalid(format!("meta version is not an integer: {v}"))),
+        Some(v) => match v.parse::<i64>() {
+            Ok(n) if n >= 0 => Ok(n),
+            _ => Err(StoreError::Invalid(format!(
+                "meta version is not a non-negative integer: {v}"
+            ))),
+        },
     }
 }
