@@ -57,6 +57,8 @@ pub fn detect_at(text: &str, now: Timestamp, tz: &TimeZone) -> Option<PlanLimit>
     if text.is_empty() {
         return None;
     }
+    let bounded = window(text);
+    let text = bounded.as_ref();
     let p = &*PATTERNS;
     let line = text
         .split('\n')
@@ -94,6 +96,26 @@ pub fn detect_at(text: &str, now: Timestamp, tz: &TimeZone) -> Option<PlanLimit>
         source,
         message: words.trim().chars().take(300).collect(),
     })
+}
+
+/// Bytes of text [`detect_at`] reads: the first and last half of this. Limit messages sit at
+/// the start or end of what the CLI printed; this bounds the matcher on huge outputs.
+pub const DETECT_WINDOW: usize = 64 * 1024;
+
+fn window(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.len() <= DETECT_WINDOW {
+        return text.into();
+    }
+    let half = DETECT_WINDOW / 2;
+    let mut head = half;
+    while !text.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = text.len() - half;
+    while !text.is_char_boundary(tail) {
+        tail += 1;
+    }
+    format!("{}\n{}", &text[..head], &text[tail..]).into()
 }
 
 /// A structured rate-limit event from the JSON stream
@@ -554,5 +576,27 @@ mod tests {
             ms.reset_at,
             Some(Timestamp::from_millisecond(1_793_000_000_123).unwrap())
         );
+    }
+    #[test]
+    fn detection_reads_a_bounded_prefix_and_suffix() {
+        let now = ts("2026-11-05T12:00:00Z");
+        let filler = "ok line\n".repeat(50_000);
+        let tail_limit = format!("{filler}Claude AI usage limit reached|1793000000");
+        let got = detect_at(&tail_limit, now, &TimeZone::UTC).expect("a limit at the end is seen");
+        assert_eq!(
+            got.reset_at,
+            Some(Timestamp::from_second(1_793_000_000).unwrap())
+        );
+        let head_limit = format!("usage limit reached\n{filler}");
+        assert!(detect_at(&head_limit, now, &TimeZone::UTC).is_some());
+        let middle = format!("{filler}usage limit reached\n{filler}");
+        assert_eq!(
+            detect_at(&middle, now, &TimeZone::UTC),
+            None,
+            "the middle is not read"
+        );
+        // Multi-byte text cut at the window edges stays valid.
+        let wide = format!("{}usage limit reached", "é".repeat(DETECT_WINDOW));
+        assert!(detect_at(&wide, now, &TimeZone::UTC).is_some());
     }
 }

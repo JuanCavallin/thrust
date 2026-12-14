@@ -8,6 +8,7 @@
 //! plan-limit text the CLI prints outside the stream.
 
 use std::collections::VecDeque;
+use std::io::{self, BufRead};
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -23,6 +24,11 @@ pub const LINE_CAP: usize = 2000;
 pub const DETAIL_CAP: usize = 500;
 /// Chars kept of a failed tool's output.
 pub const TOOL_ERROR_TEXT_MAX: usize = 2000;
+/// Chars kept of assistant text, a result's text, and a serialized tool input; a session's
+/// stream can carry whole files, and the runner holds these per worker.
+pub const TEXT_CAP: usize = 64 * 1024;
+/// Bytes read of one stdout line; the rest of a longer line is drained, never buffered.
+pub const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamEvent {
@@ -133,12 +139,26 @@ pub fn parse_line_at(line: &str, now: Timestamp, tz: &TimeZone) -> Option<Stream
 
 /// The line as a JSON object, or `None` for the CLI's own (non-JSON) output.
 fn json_line(line: &str) -> Option<Value> {
+    let line = line.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
     if !line.starts_with('{') {
         return None;
     }
     serde_json::from_str::<Value>(line)
         .ok()
         .filter(Value::is_object)
+}
+
+/// A tool input as JSON, or its serialization cut to [`TEXT_CAP`] chars when longer.
+fn capped_input(input: Option<&Value>) -> Value {
+    let Some(v) = input else {
+        return Value::Null;
+    };
+    let text = v.to_string();
+    if text.chars().nth(TEXT_CAP).is_some() {
+        Value::String(cap(&text, TEXT_CAP))
+    } else {
+        v.clone()
+    }
 }
 
 fn str_of(v: &Value, key: &str) -> Option<String> {
@@ -155,16 +175,21 @@ fn event(ev: &Value, now: Timestamp, tz: &TimeZone) -> Option<StreamEvent> {
         ("system", Some("init")) => Some(StreamEvent::Init {
             session_id: str_of(ev, "session_id"),
             model: str_of(ev, "model"),
-            api_key_source: str_of(ev, "apiKeySource"),
+            // Present but not a string (null, a number, an object) is kept as its JSON text so
+            // `abort` fails closed on it; only a missing field reads as `None`.
+            api_key_source: ev.get("apiKeySource").map(|v| match v {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            }),
         }),
         ("assistant", _) => Some(StreamEvent::Assistant(
             content(ev)
                 .filter_map(|b| match b.get("type").and_then(Value::as_str) {
-                    Some("text") => str_of(b, "text").map(Block::Text),
+                    Some("text") => str_of(b, "text").map(|t| Block::Text(cap(&t, TEXT_CAP))),
                     Some("tool_use") => Some(Block::ToolUse {
                         id: str_of(b, "id"),
                         name: str_of(b, "name")?,
-                        input: b.get("input").cloned().unwrap_or(Value::Null),
+                        input: capped_input(b.get("input")),
                     }),
                     _ => None,
                 })
@@ -225,7 +250,7 @@ fn tool_result(b: &Value) -> ToolResult {
 }
 
 fn result(ev: &Value, subtype: Option<&str>, now: Timestamp, tz: &TimeZone) -> StreamEvent {
-    let text = str_of(ev, "result").unwrap_or_default();
+    let text = cap(&str_of(ev, "result").unwrap_or_default(), TEXT_CAP);
     let is_error = ev.get("is_error").and_then(Value::as_bool) == Some(true)
         || subtype.is_some_and(|s| s != "success");
     let outcome = if !is_error {
@@ -267,6 +292,58 @@ fn cap(s: &str, max: usize) -> String {
         Some((i, _)) => format!("{}…", &s[..i]),
         None => s.to_owned(),
     }
+}
+
+/// One stdout line from [`read_line_capped`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadLine {
+    /// The line without its `\n` / `\r\n`, lossily decoded, at most the cap in bytes.
+    pub text: String,
+    /// The line was longer than the cap; the rest was read and dropped.
+    pub truncated: bool,
+}
+
+/// Reads one line, keeping at most `max` bytes of it and draining the rest, so a session that
+/// prints a huge line cannot grow the runner's memory. `None` at end of input.
+pub fn read_line_capped<R: BufRead>(r: &mut R, max: usize) -> io::Result<Option<ReadLine>> {
+    let mut kept = Vec::new();
+    let mut truncated = false;
+    let mut any = false;
+    loop {
+        let buf = match r.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if buf.is_empty() {
+            break;
+        }
+        any = true;
+        let (chunk, done) = match buf.iter().position(|&b| b == b'\n') {
+            Some(i) => (&buf[..i], Some(i + 1)),
+            None => (buf, None),
+        };
+        let room = max.saturating_sub(kept.len());
+        if chunk.len() > room {
+            truncated = true;
+        }
+        kept.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        let used = done.unwrap_or(buf.len());
+        r.consume(used);
+        if done.is_some() {
+            break;
+        }
+    }
+    if !any {
+        return Ok(None);
+    }
+    if !truncated && kept.last() == Some(&b'\r') {
+        kept.pop();
+    }
+    Ok(Some(ReadLine {
+        text: String::from_utf8_lossy(&kept).into_owned(),
+        truncated,
+    }))
 }
 
 /// The last [`TAIL_LINES`] lines, each capped at [`LINE_CAP`] chars.
@@ -320,6 +397,21 @@ impl Stream {
                 None
             }
         }
+    }
+
+    /// A line from [`read_line_capped`]: a truncated line is never parsed (its JSON is cut), it
+    /// goes to the tail as the CLI's own output.
+    pub fn stdout_read_line(
+        &mut self,
+        line: &ReadLine,
+        now: Timestamp,
+        tz: &TimeZone,
+    ) -> Option<StreamEvent> {
+        if line.truncated {
+            self.tail.push(&line.text);
+            return None;
+        }
+        self.stdout_line_at(&line.text, now, tz)
     }
 
     pub fn stderr_line(&mut self, line: &str) {
@@ -583,5 +675,109 @@ mod tests {
             LINE_CAP,
             "a line at the cap is kept whole"
         );
+    }
+    #[test]
+    fn malformed_api_key_source_fails_closed() {
+        for v in [
+            json!(null),
+            json!(5),
+            json!({}),
+            json!([]),
+            json!(""),
+            json!("ANTHROPIC_API_KEY"),
+        ] {
+            let ev =
+                parse(json!({"type": "system", "subtype": "init", "apiKeySource": v})).unwrap();
+            let a = ev.abort().unwrap_or_else(|| panic!("{v} must abort"));
+            assert_eq!(a.code, API_KEY_BILLING);
+        }
+        // Only the exact string "none" passes; a missing field passes as in TS (older CLIs).
+        let ok = parse(json!({"type": "system", "subtype": "init", "apiKeySource": "none"}));
+        assert_eq!(ok.unwrap().abort(), None);
+        let missing = parse(json!({"type": "system", "subtype": "init"})).unwrap();
+        assert_eq!(missing.abort(), None);
+    }
+
+    #[test]
+    fn json_lines_may_start_with_whitespace_or_a_bom() {
+        let line = format!(
+            "\u{feff}  {}",
+            json!({"type": "system", "subtype": "init", "apiKeySource": "none"})
+        );
+        assert!(matches!(
+            parse_line_at(&line, now(), &TimeZone::UTC),
+            Some(StreamEvent::Init { .. })
+        ));
+    }
+
+    #[test]
+    fn retained_text_and_input_are_capped() {
+        let big = "x".repeat(TEXT_CAP * 2);
+        match parse(json!({"type": "assistant", "message": {"content": [
+            {"type": "text", "text": big},
+            {"type": "tool_use", "id": "t", "name": "Write", "input": {"content": big}},
+        ]}})) {
+            Some(StreamEvent::Assistant(blocks)) => {
+                match &blocks[0] {
+                    Block::Text(t) => assert_eq!(t.chars().count(), TEXT_CAP + 1),
+                    b => panic!("{b:?}"),
+                }
+                match &blocks[1] {
+                    Block::ToolUse {
+                        input: Value::String(s),
+                        ..
+                    } => {
+                        assert_eq!(s.chars().count(), TEXT_CAP + 1)
+                    }
+                    b => panic!("{b:?}"),
+                }
+            }
+            o => panic!("{o:?}"),
+        }
+        match parse(json!({"type": "result", "subtype": "success", "result": big})) {
+            Some(StreamEvent::Result { text, .. }) => {
+                assert_eq!(text.chars().count(), TEXT_CAP + 1)
+            }
+            o => panic!("{o:?}"),
+        }
+        // A small input is kept as JSON.
+        match parse(json!({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "name": "Edit", "input": {"a": 1}}]}}))
+        {
+            Some(StreamEvent::Assistant(b)) => {
+                assert!(matches!(&b[0], Block::ToolUse { input, .. } if *input == json!({"a": 1})))
+            }
+            o => panic!("{o:?}"),
+        }
+    }
+
+    #[test]
+    fn read_line_capped_bounds_memory_and_drains_oversized_lines() {
+        use std::io::BufReader;
+        let long = "y".repeat(100);
+        let data = format!("short\r\n{long}\nlast-no-newline");
+        // A tiny internal buffer exercises lines spanning several fills.
+        let mut r = BufReader::with_capacity(7, data.as_bytes());
+        let a = read_line_capped(&mut r, 10).unwrap().unwrap();
+        assert_eq!((a.text.as_str(), a.truncated), ("short", false));
+        let b = read_line_capped(&mut r, 10).unwrap().unwrap();
+        assert_eq!((b.text.as_str(), b.truncated), ("yyyyyyyyyy", true));
+        let c = read_line_capped(&mut r, 10).unwrap().unwrap();
+        assert_eq!((c.text.as_str(), c.truncated), ("last-no-ne", true));
+        assert!(read_line_capped(&mut r, 10).unwrap().is_none());
+
+        // An oversized JSON line is not parsed: it goes to the tail as the CLI's own output.
+        let mut s = Stream::default();
+        let line = ReadLine {
+            text: "{\"type\":\"result\"".into(),
+            truncated: true,
+        };
+        assert_eq!(s.stdout_read_line(&line, now(), &TimeZone::UTC), None);
+        assert_eq!(s.tail.lines().count(), 1);
+        let ok = ReadLine {
+            text: json!({"type": "result", "subtype": "success"}).to_string(),
+            truncated: false,
+        };
+        assert!(s.stdout_read_line(&ok, now(), &TimeZone::UTC).is_some());
     }
 }

@@ -71,8 +71,9 @@ impl Pattern {
     /// The leftmost match starting at or after byte `from`.
     pub(crate) fn captures_from(&self, hay: &str, from: usize) -> Option<Captures> {
         let h = hay.as_bytes();
+        let mut caps: Captures = vec![None; self.groups + 1];
         for start in from..=h.len() {
-            let mut caps: Captures = vec![None; self.groups + 1];
+            caps.fill(None);
             let mut end = None;
             if m(&self.root, h, start, &mut caps, &mut |j, _| {
                 end = Some(j);
