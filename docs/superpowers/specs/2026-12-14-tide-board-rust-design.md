@@ -345,7 +345,8 @@ Ported from the TS kernel inventory. Each one has a test in the plan.
 3. Headless fails closed everywhere: only an explicit allow allows.
 4. Zero-spend: billing env stripped case-insensitively; `apiKeySource ≠ none` kills the session.
 5. Crash anywhere is recoverable: mid-rebase abort; landed iff ancestor; running runner tasks
-   stash-reset and re-queued without counting an attempt, blocked after 3 interruptions.
+   stash-reset and re-queued without counting an attempt, blocked when interrupted more than 3
+   times.
 6. Path containment: devices, UNC, drive-relative, `..`, symlink/junction escapes, protected dirs.
 7. Scope overlap is conservative (false positives allowed, false negatives never).
 8. Out-of-scope writes are denied for workers, never escalated.

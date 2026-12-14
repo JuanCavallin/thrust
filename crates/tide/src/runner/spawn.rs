@@ -5,6 +5,10 @@
 //! The settings route every hook to `tide hook <Event>`; the child env carries `TIDE_HEADLESS=1`
 //! (the gate fails closed) and `TIDE_SESSION`. stdout is read with [`read_line_capped`], so a
 //! session cannot grow the runner's memory with one huge line.
+//!
+//! The settings file decides which commands run as hooks, so it lives in a directory only the
+//! user can write: `<db dir>/run/<boardId>/<sessionId>/`, created `0700` on unix, refused when
+//! another user owns it (a shared temp dir would let them swap it).
 
 use std::ffi::OsString;
 use std::io::{BufReader, Read, Write};
@@ -17,12 +21,12 @@ use jiff::tz::TimeZone;
 use serde_json::{Value, json};
 
 use super::claude::{
-    API_KEY_BILLING, Abort, MAX_LINE_BYTES, Outcome, ReadLine, Stream, StreamEvent,
+    API_KEY_BILLING, Abort, MAX_LINE_BYTES, Outcome, ReadLine, Stream, StreamEvent, line_abort,
     read_line_capped,
 };
 use super::limits::PlanLimit;
 use crate::clock::Clock;
-use crate::proc::{EnvPolicy, TreeChild, spawn_tree};
+use crate::proc::{EnvPolicy, TreeChild, TreeKiller, spawn_tree};
 use crate::service::Task;
 
 /// Bytes kept of one stderr line.
@@ -56,6 +60,9 @@ pub struct SessionConfig {
     pub db: PathBuf,
     pub turn_cap: Option<u32>,
     pub timeout: Duration,
+    /// Extra variables for every session (after billing ones are stripped); tests use it to
+    /// script the fake `claude`.
+    pub env: Vec<(OsString, OsString)>,
 }
 
 /// How a session ended.
@@ -97,6 +104,84 @@ pub struct Session {
     settings_dir: PathBuf,
 }
 
+/// Where a board's session settings live: `<db dir>/run/<boardId>`.
+pub fn settings_root(db: &Path, board_id: &str) -> PathBuf {
+    db.parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("run")
+        .join(board_id)
+}
+
+/// Creates `dir` (and `run/` above it) private to this user: `0700` on unix, refusing a
+/// symlink or a directory another user owns. Windows: the DB dir's ACL already applies.
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    if let Some(parent) = dir.parent()
+        && parent.file_name().is_some_and(|n| n == "run")
+    {
+        private_one(parent)?;
+    }
+    private_one(dir)
+}
+
+fn private_one(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    let b = {
+        let mut b = std::fs::DirBuilder::new();
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        b
+    };
+    #[cfg(not(unix))]
+    let b = std::fs::DirBuilder::new();
+    match b.create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let meta = std::fs::symlink_metadata(dir)?;
+    if !meta.is_dir() {
+        return Err(std::io::Error::other(format!(
+            "{} is not a directory",
+            dir.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // SAFETY: geteuid has no preconditions.
+        let me = unsafe { libc::geteuid() };
+        if meta.uid() != me {
+            return Err(std::io::Error::other(format!(
+                "{} belongs to another user; refusing to keep session settings there",
+                dir.display()
+            )));
+        }
+        if meta.mode() & 0o077 != 0 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
+}
+
+/// Removes the settings of `board_id`'s earlier sessions (the caller holds the runner lock, so
+/// none of them is in use).
+pub fn sweep_settings(db: &Path, board_id: &str) -> std::io::Result<()> {
+    let root = settings_root(db, board_id);
+    let entries = match std::fs::read_dir(&root) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for e in entries {
+        let p = e?.path();
+        if std::fs::symlink_metadata(&p)?.is_dir() {
+            std::fs::remove_dir_all(&p)?;
+        } else {
+            std::fs::remove_file(&p)?;
+        }
+    }
+    Ok(())
+}
+
 /// Starts `claude` on `task` in `worktree` as session `session_id`.
 pub fn claude_session(
     cfg: &SessionConfig,
@@ -104,8 +189,10 @@ pub fn claude_session(
     worktree: &Path,
     session_id: &str,
 ) -> std::io::Result<Session> {
-    let settings_dir = std::env::temp_dir().join("tide-run").join(session_id);
-    std::fs::create_dir_all(&settings_dir)?;
+    let root = settings_root(&cfg.db, &task.board_id);
+    private_dir(&root)?;
+    let settings_dir = root.join(session_id);
+    private_one(&settings_dir)?;
     let settings = settings_dir.join("settings.json");
     std::fs::write(&settings, settings_json(&cfg.tide).to_string())?;
 
@@ -124,11 +211,12 @@ pub fn claude_session(
     if let Some(n) = cfg.turn_cap {
         argv.extend(["--max-turns".into(), n.to_string().into()]);
     }
-    let extra: Vec<(OsString, OsString)> = vec![
+    let mut extra: Vec<(OsString, OsString)> = cfg.env.clone();
+    extra.extend([
         ("TIDE_HEADLESS".into(), "1".into()),
         ("TIDE_SESSION".into(), session_id.into()),
         ("TIDE_BOARD_DB".into(), cfg.db.clone().into_os_string()),
-    ];
+    ]);
     let mut child = match spawn_tree(&argv, worktree, &EnvPolicy::StripBilling, &extra) {
         Ok(c) => c,
         Err(e) => {
@@ -148,11 +236,17 @@ pub fn claude_session(
     let (tx, rx) = mpsc::channel();
     let mut open_pipes = 0;
     if let Some(out) = child.child.stdout.take() {
-        pump(out, MAX_LINE_BYTES, tx.clone(), Msg::Stdout);
+        pump(
+            out,
+            MAX_LINE_BYTES,
+            tx.clone(),
+            Msg::Stdout,
+            Some(child.killer()),
+        );
         open_pipes += 1;
     }
     if let Some(err) = child.child.stderr.take() {
-        pump(err, STDERR_LINE_BYTES, tx, Msg::Stderr);
+        pump(err, STDERR_LINE_BYTES, tx, Msg::Stderr, None);
         open_pipes += 1;
     }
     Ok(Session {
@@ -176,10 +270,23 @@ pub fn claude_session(
     })
 }
 
-fn pump(pipe: impl Read + Send + 'static, cap: usize, tx: Sender<Msg>, wrap: fn(ReadLine) -> Msg) {
+/// Forwards `pipe` line by line. With `abort_kill` (stdout), an init that reports API-key
+/// billing kills the tree right here, so the kill never waits for the runner's loop.
+fn pump(
+    pipe: impl Read + Send + 'static,
+    cap: usize,
+    tx: Sender<Msg>,
+    wrap: fn(ReadLine) -> Msg,
+    abort_kill: Option<TreeKiller>,
+) {
     std::thread::spawn(move || {
         let mut r = BufReader::new(pipe);
         while let Ok(Some(line)) = read_line_capped(&mut r, cap) {
+            if let Some(k) = &abort_kill
+                && line_abort(&line.text).is_some()
+            {
+                k.kill();
+            }
             if tx.send(wrap(line)).is_err() {
                 return;
             }
@@ -259,13 +366,12 @@ impl Session {
             self.exited = Some((st, now));
         }
         let (status, at) = self.exited?;
-        if self.open_pipes > 0 {
-            if now.duration_since(at) < PIPE_GRACE {
-                return None;
-            }
-            // A grandchild holds the pipes: end it with the rest of the tree.
-            self.child.kill_tree();
+        if self.open_pipes > 0 && now.duration_since(at) < PIPE_GRACE {
+            return None;
         }
+        // Whatever the session started (a grandchild holding the pipes, a detached server)
+        // ends with it, as `run_bounded` does.
+        self.child.kill_tree();
         Some(self.end(status))
     }
 
@@ -332,9 +438,19 @@ impl Session {
         }
     }
 
-    /// Kills the session's tree now (the runner is stopping).
-    pub fn kill(&self) {
+    /// Whether the session's root process has exited (its output may still be unread).
+    pub fn has_exited(&mut self) -> bool {
+        matches!(self.child.child.try_wait(), Ok(Some(_)))
+    }
+
+    /// Kills the session's tree and waits up to `wait` for its root to exit (the runner is
+    /// stopping; the worktree is reset next, so nothing may still write to it).
+    pub fn kill(&mut self, wait: Duration) {
         self.child.kill_tree();
+        let deadline = Instant::now() + wait;
+        while !self.has_exited() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// Whether the session was aborted for API-key billing.

@@ -7,14 +7,18 @@ mod gitrepo;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gitrepo::*;
 use tide_board::clock;
 use tide_board::runner::recover::{self, RecoverAction};
+use tide_board::runner::spawn::{self, SessionConfig};
+use tide_board::runner::{RunOptions, run};
 use tide_board::service::{BoardMode, Service, Task};
 use tide_core::state::TaskStatus;
-use tide_store::rusqlite::params;
+use tide_store::rusqlite::{OptionalExtension, params};
 use tide_store::{OpenMode, Store};
 
 struct Env {
@@ -103,6 +107,104 @@ impl Env {
     }
 }
 
+impl Env {
+    fn session_times(&self, sid: &str) -> (jiff::Timestamp, jiff::Timestamp) {
+        let (a, b): (String, String) = self
+            .store
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT started_at, ended_at FROM run_sessions WHERE id = ?1",
+                    [sid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .unwrap();
+        (a.parse().unwrap(), b.parse().unwrap())
+    }
+
+    /// Sessions of an in-process run: the fake with `script`, the built `tide` for hooks.
+    fn session_config(&self, script: &Path) -> SessionConfig {
+        SessionConfig {
+            claude: fake_claude::fake_claude().into(),
+            tide: PathBuf::from(env!("CARGO_BIN_EXE_tide")),
+            db: self.db.clone(),
+            turn_cap: None,
+            timeout: Duration::from_secs(60),
+            env: vec![("FAKE_CLAUDE_SCRIPT".into(), script.into())],
+        }
+    }
+
+    fn run_dir(&self) -> PathBuf {
+        self.db.parent().unwrap().join("run")
+    }
+
+    fn pause_meta(&self) -> Option<String> {
+        self.store
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT value FROM meta WHERE key = ?1",
+                    [format!("runner.pausedUntil:{}", self.board)],
+                    |r| r.get(0),
+                )
+                .optional()?)
+            })
+            .unwrap()
+    }
+
+    fn open_runs(&self) -> i64 {
+        self.store
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM runs WHERE ended_at IS NULL",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap()
+    }
+
+    /// Waits for the first session row, panicking after `secs`.
+    fn wait_session(&self, secs: u64) {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        while self.sessions().is_empty() {
+            assert!(Instant::now() < deadline, "no session started");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// Waits up to `secs` for `child` to exit; kills it and panics when it does not.
+fn wait_exit(child: &mut std::process::Child, secs: u64) -> std::process::ExitStatus {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            return st;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("tide run did not end within {secs}s");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Waits up to 10 s for the process in `pidfile` to be gone.
+fn assert_dies(pidfile: &Path) {
+    let pid: u32 = std::fs::read_to_string(pidfile)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while tide_board::proc::pid_alive(pid) {
+        assert!(
+            Instant::now() < deadline,
+            "process {pid} outlived its session"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn slash(p: &Path) -> String {
     p.display().to_string().replace('\\', "/")
 }
@@ -163,6 +265,43 @@ fn api_key_source_kills_session() {
     let s = env.sessions();
     assert_eq!(s.len(), 1);
     assert_eq!(s[0].2.as_deref(), Some("API_KEY_BILLING"));
+    // Spawn to kill: the row is written right after the spawn and closed once the session is
+    // reaped.
+    let (started, ended) = env.session_times(&s[0].0);
+    let took = ended.duration_since(started);
+    assert!(
+        took <= jiff::SignedDuration::from_secs(2),
+        "killed {took:?} after spawn"
+    );
+}
+
+#[test]
+fn api_key_abort_kills_within_2s_without_polling() {
+    let env = Env::new(&[("a", "src/a/**")]);
+    let script = env.path("script.txt");
+    std::fs::write(&script, "init ANTHROPIC_API_KEY\nhang\n").unwrap();
+    let cfg = env.session_config(&script);
+    let wt = tempfile::tempdir().unwrap();
+    let mut s = spawn::claude_session(&cfg, &env.task("a"), wt.path(), "direct").unwrap();
+    // No `poll`: the runner's loop may be busy elsewhere (a worktree add, a merge).
+    let started = Instant::now();
+    while !s.has_exited() {
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "an API-key session must die within 2 s of its init, polled or not"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let end = loop {
+        if let Some(end) = s.poll() {
+            break end;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        matches!(&end, spawn::End::Failed { code, .. } if code == "API_KEY_BILLING"),
+        "{end:?}"
+    );
 }
 
 #[test]
@@ -356,8 +495,32 @@ fn timeout_kills_tree() {
 
 /// Inserts a run of a dead runner with an open session of `sid` on `task`.
 fn dead_run(env: &Env, sid: &str, task: &Task, worktree: &Path, ended: bool, interruptions: i64) {
-    let run_id = uuid::Uuid::new_v4().to_string();
     let pid = dead_pid();
+    insert_run(
+        env,
+        sid,
+        task,
+        worktree,
+        pid,
+        "2026-01-01T00:00:00.000Z",
+        ended,
+        interruptions,
+    );
+}
+
+/// Inserts a run of an earlier runner with a session of `sid` on `task` run by `pid`.
+#[allow(clippy::too_many_arguments)]
+fn insert_run(
+    env: &Env,
+    sid: &str,
+    task: &Task,
+    worktree: &Path,
+    pid: u32,
+    started: &str,
+    ended: bool,
+    interruptions: i64,
+) {
+    let run_id = uuid::Uuid::new_v4().to_string();
     env.store
         .write(|tx| {
             tx.execute(
@@ -368,16 +531,17 @@ fn dead_run(env: &Env, sid: &str, task: &Task, worktree: &Path, ended: bool, int
             tx.execute(
                 "INSERT INTO run_sessions (id, run_id, task_id, pid, worktree, started_at,
                    ended_at, outcome, interruptions)
-                 VALUES (?1, ?2, ?3, ?4, ?5, '2026-01-01T00:00:00.000Z', ?6, ?7, ?8)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?9, ?6, ?7, ?8)",
                 params![
                     sid,
                     run_id,
                     task.id,
                     pid,
                     worktree.display().to_string(),
-                    ended.then_some("2026-01-01T00:00:01.000Z"),
+                    ended.then_some(started),
                     ended.then_some("interrupted"),
-                    interruptions
+                    interruptions,
+                    started
                 ],
             )?;
             Ok(())
@@ -489,4 +653,257 @@ fn workers_cap_respected() {
     for k in ["a", "b", "c"] {
         assert_eq!(env.task(k).status, TaskStatus::Done, "{k}\n{}", text(&out));
     }
+}
+
+#[test]
+fn settings_live_in_a_private_dir_next_to_the_db() {
+    let env = Env::new(&[("a", "src/a/**")]);
+    // A settings dir an earlier runner left behind is swept on start.
+    let stale = env.run_dir().join(&env.board).join("stale-session");
+    std::fs::create_dir_all(&stale).unwrap();
+    std::fs::write(stale.join("settings.json"), "{}").unwrap();
+    let argsp = env.p("args.json");
+    let out = env.run(&format!("init\nargs {argsp}\nresult\n"), &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let args: Vec<String> =
+        serde_json::from_str(&std::fs::read_to_string(env.path("args.json")).unwrap()).unwrap();
+    let i = args.iter().position(|a| a == "--settings").unwrap();
+    let settings = PathBuf::from(&args[i + 1]);
+    assert!(
+        settings.starts_with(env.run_dir().join(&env.board)),
+        "{} is not under {}",
+        settings.display(),
+        env.run_dir().display()
+    );
+    assert!(!settings.exists(), "removed when the session ended");
+    assert!(!stale.exists(), "stale settings swept");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for d in [env.run_dir(), env.run_dir().join(&env.board)] {
+            let mode = std::fs::metadata(&d).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{}", d.display());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn loose_settings_dir_is_tightened() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new(&[("a", "src/a/**")]);
+    // Writable by others: another user could swap the settings (and so the hooks).
+    std::fs::create_dir_all(env.run_dir()).unwrap();
+    std::fs::set_permissions(env.run_dir(), std::fs::Permissions::from_mode(0o777)).unwrap();
+    let out = env.run("init\nresult\n", &[]);
+    // Our own dir with loose bits is tightened, not refused.
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let mode = std::fs::metadata(env.run_dir())
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o700);
+}
+
+#[test]
+fn normal_end_kills_leftover_tree() {
+    let env = Env::new(&[("a", "src/a/**")]);
+    let pidfile = env.p("grandchild.pid");
+    let out = env.run(&format!("init\nchild {pidfile}\nresult\n"), &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert_dies(&env.path("grandchild.pid"));
+}
+
+#[test]
+fn stop_request_releases_sessions_and_ends_run() {
+    let env = Env::new(&[("a", "src/a/**")]);
+    let pidfile = env.p("grandchild.pid");
+    let script = env.path("script.txt");
+    std::fs::write(&script, format!("init\nchild {pidfile}\nhang\n")).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let opts = RunOptions {
+        board: env.board.clone(),
+        workers: 1,
+        session: env.session_config(&script),
+        cwd: env.repo.root.clone(),
+        stop: stop.clone(),
+    };
+    let flag = env.path("grandchild.pid");
+    let stopper = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !flag.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        stop.store(true, Ordering::SeqCst);
+    });
+    let started = Instant::now();
+    let rep = run(&env.store, env.repo.id().fold_case, opts, &mut |_| {}).unwrap();
+    stopper.join().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(40));
+    assert!(rep.aborted.is_some(), "{rep:?}");
+    assert_dies(&env.path("grandchild.pid"));
+    let t = env.task("a");
+    assert_eq!(t.status, TaskStatus::Ready, "released, not blocked: {t:?}");
+    let s = env.sessions();
+    assert_eq!((s[0].2.as_deref(), s[0].3, s[0].4), (Some("stopped"), 0, 0));
+    assert_eq!(env.open_runs(), 0, "the run is closed");
+}
+
+#[cfg(unix)]
+#[test]
+fn sigterm_stops_the_runner() {
+    let env = Env::new(&[("a", "src/a/**")]);
+    let pidfile = env.p("grandchild.pid");
+    let mut child = env
+        .command(
+            &format!("init\nchild {pidfile}\nhang\n"),
+            &["--timeout", "60s"],
+        )
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !env.path("grandchild.pid").exists() {
+        assert!(Instant::now() < deadline, "no session started");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    let st = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(st.success());
+    wait_exit(&mut child, 15);
+    assert_dies(&env.path("grandchild.pid"));
+    assert_eq!(env.task("a").status, TaskStatus::Ready);
+    assert_eq!(env.open_runs(), 0, "the run is closed");
+}
+
+#[cfg(unix)]
+#[test]
+fn recovery_kills_a_live_session_group() {
+    use std::os::unix::process::CommandExt;
+    let env = Env::new(&[("a", "src/a/**")]);
+    let svc = env.svc();
+    let a = env.task("a");
+    let (_, wt) = svc
+        .start_task(&a.id, "orphan", None, &env.repo.root)
+        .unwrap();
+    // A session the dead runner left behind: it leads its own process group.
+    let mut orphan = Command::new("sleep")
+        .arg("60")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    insert_run(
+        &env,
+        "orphan",
+        &a,
+        &wt.path,
+        orphan.id(),
+        "2026-01-01T00:00:00.000Z",
+        false,
+        0,
+    );
+    let rec = recover::on_start(&svc, &env.board).unwrap();
+    assert_eq!(rec[0].action, RecoverAction::Requeued { interruptions: 1 });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while orphan.try_wait().unwrap().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "the orphan session was not killed"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn plan_limit_after_losing_the_task_does_not_pause() {
+    let env = Env::new(&[("a", "src/a/**")]);
+    let reset = jiff::Timestamp::now().as_second() + 3600;
+    let mut child = env
+        .command(
+            &format!("init\nsleep 3000\nlimit Claude AI usage limit reached|{reset}\n"),
+            &[],
+        )
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    env.wait_session(30);
+    // A person takes the task away mid-session.
+    env.svc().block(&env.task("a").id, "by hand").unwrap();
+    wait_exit(&mut child, 30);
+    let s = env.sessions();
+    assert_eq!(s[0].2.as_deref(), Some("PLAN_LIMIT"));
+    assert_eq!(s[0].4, 0, "not the task's requeue");
+    assert_eq!(env.pause_meta(), None, "board not paused");
+    let t = env.task("a");
+    assert_eq!(
+        (t.status, t.reason.as_deref()),
+        (TaskStatus::Blocked, Some("by hand"))
+    );
+    let stashes = git(&env.repo.root, &["stash", "list"]);
+    assert!(!stashes.contains("tide-plan-limit-a"), "{stashes}");
+}
+
+#[test]
+fn counters_restart_after_retry() {
+    let env = Env::new(&[("a", "src/a/**")]);
+    let svc = env.svc();
+    let a = env.task("a");
+    for i in 0..3 {
+        dead_run(&env, &format!("old-{i}"), &a, &env.repo.root, true, 1);
+    }
+    svc.block(&a.id, "stuck").unwrap();
+    svc.retry(&a.id).unwrap();
+    let (_, wt) = svc
+        .start_task(&a.id, "fresh", None, &env.repo.root)
+        .unwrap();
+    let now = clock::iso(clock::Clock::now());
+    insert_run(&env, "fresh", &a, &wt.path, dead_pid(), &now, false, 0);
+    let rec = recover::on_start(&svc, &env.board).unwrap();
+    assert_eq!(
+        rec[0].action,
+        RecoverAction::Requeued { interruptions: 1 },
+        "interruptions before the retry do not count"
+    );
+}
+
+#[test]
+fn stash_failure_is_reported() {
+    let env = Env::new(&[("a", "src/a/**")]);
+    let svc = env.svc();
+    let a = env.task("a");
+    svc.start_task(&a.id, "gone", None, &env.repo.root).unwrap();
+    let not_git = tempfile::tempdir().unwrap();
+    dead_run(&env, "gone", &a, not_git.path(), false, 0);
+    let rec = recover::on_start(&svc, &env.board).unwrap();
+    assert_eq!(rec[0].action, RecoverAction::Requeued { interruptions: 1 });
+    assert!(
+        rec[0].warning.as_deref().unwrap_or("").contains("stash"),
+        "{rec:?}"
+    );
+}
+
+#[test]
+fn cwd_outside_the_board_repo_is_refused() {
+    let env = Env::new(&[("a", "src/a/**")]);
+    let other = Repo::new();
+    let out = env
+        .command("init\nresult\n", &[])
+        .current_dir(&other.root)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("repository"),
+        "{}",
+        text(&out)
+    );
+    assert!(env.sessions().is_empty());
+    assert_eq!(env.task("a").status, TaskStatus::Ready);
 }

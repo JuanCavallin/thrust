@@ -25,6 +25,22 @@ impl Tree {
     }
 }
 
+pub(super) fn kill_orphan_group(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if pid <= 1 {
+        return false;
+    }
+    // SAFETY: getpgid and killpg have no memory-safety preconditions.
+    unsafe {
+        if libc::getpgid(pid) != pid {
+            return false;
+        }
+        libc::killpg(pid, libc::SIGKILL) == 0
+    }
+}
+
 pub(super) fn spawn(cmd: &mut Command) -> io::Result<(Child, Tree)> {
     cmd.process_group(0);
     let child = cmd.spawn()?;

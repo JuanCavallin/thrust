@@ -137,6 +137,21 @@ pub fn parse_line_at(line: &str, now: Timestamp, tz: &TimeZone) -> Option<Stream
     event(&json_line(line)?, now, tz)
 }
 
+/// The abort for a `system/init` line that reports API-key billing, checked where the line is
+/// read so the kill does not wait for the runner's loop. Other lines cost a substring scan.
+pub fn line_abort(line: &str) -> Option<Abort> {
+    if !line.contains("init") {
+        return None;
+    }
+    let v = json_line(line)?;
+    let init = v.get("type").and_then(Value::as_str) == Some("system")
+        && v.get("subtype").and_then(Value::as_str) == Some("init");
+    if !init {
+        return None;
+    }
+    event(&v, Timestamp::UNIX_EPOCH, &TimeZone::UTC)?.abort()
+}
+
 /// The line as a JSON object, or `None` for the CLI's own (non-JSON) output.
 fn json_line(line: &str) -> Option<Value> {
     let line = line.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
@@ -696,6 +711,18 @@ mod tests {
         assert_eq!(ok.unwrap().abort(), None);
         let missing = parse(json!({"type": "system", "subtype": "init"})).unwrap();
         assert_eq!(missing.abort(), None);
+    }
+
+    #[test]
+    fn line_abort_only_for_billing_inits() {
+        let line = |v: Value| v.to_string();
+        let bill = line(json!({"type": "system", "subtype": "init", "apiKeySource": "x"}));
+        assert_eq!(line_abort(&bill).unwrap().code, API_KEY_BILLING);
+        let ok = line(json!({"type": "system", "subtype": "init", "apiKeySource": "none"}));
+        assert_eq!(line_abort(&ok), None);
+        let text = line(json!({"type": "assistant", "apiKeySource": "init"}));
+        assert_eq!(line_abort(&text), None);
+        assert_eq!(line_abort("init but not json"), None);
     }
 
     #[test]

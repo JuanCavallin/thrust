@@ -10,6 +10,10 @@
 //! merge queue. A session that ends well is marked for review (which enqueues the merge); one
 //! that fails is blocked with its code; a plan limit stash-resets the worktree, requeues the
 //! task without counting an attempt and pauses the board until the reset (at most 8 days).
+//!
+//! SIGINT, SIGTERM and SIGHUP (Ctrl-C, Ctrl-Break and console close on Windows) stop the run:
+//! every session's tree is killed, its worktree stash-reset, its task released without counting
+//! anything, and the run closed. Sessions never outlive the runner unsupervised.
 
 pub mod claude;
 pub mod limits;
@@ -21,6 +25,8 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -43,6 +49,13 @@ pub const MAX_PAUSE: SignedDuration = SignedDuration::from_hours(8 * 24);
 const RENEW_EVERY: Duration = Duration::from_secs(30);
 /// How often a merge drain is retried while items wait and none is running here.
 const MERGE_RETRY: Duration = Duration::from_secs(2);
+/// How long a stopping runner waits for a killed session to exit.
+const KILL_WAIT: Duration = Duration::from_secs(5);
+
+/// Set by the signal (console control) handler [`cli`] installs.
+static SIGNALLED: AtomicBool = AtomicBool::new(false);
+/// Set once a signalled run has cleaned up (Windows: a console close waits for it).
+static CLEANED_UP: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone)]
 pub struct RunOptions {
@@ -52,6 +65,8 @@ pub struct RunOptions {
     pub session: SessionConfig,
     /// A checkout of the board's repo (task worktrees are made from it).
     pub cwd: PathBuf,
+    /// Set to stop the run: sessions are killed and their tasks released.
+    pub stop: Arc<AtomicBool>,
 }
 
 /// What a run did.
@@ -234,6 +249,7 @@ struct Runner<'s> {
     opts: RunOptions,
     fold_case: bool,
     active: Vec<Session>,
+    merge: Option<JoinHandle<()>>,
     report: RunReport,
     /// Tasks that failed to start in this run; not retried until the next run.
     skip: HashSet<String>,
@@ -258,12 +274,31 @@ pub fn run(
             board.mode.as_str()
         )));
     }
+    let in_repo = tide_git::repo_key(&opts.cwd)
+        .ok()
+        .flatten()
+        .is_some_and(|r| {
+            r.key == board.repo_root || (fold_case && r.key.eq_ignore_ascii_case(&board.repo_root))
+        });
+    if !in_repo {
+        return Err(RunError::Invalid(format!(
+            "tide run must start inside the board's repository ({}); {} is not in it",
+            board.repo_root,
+            opts.cwd.display()
+        )));
+    }
     let _lock = RunnerLock::acquire(&opts.session.db, &board.id)?;
     for r in recover::on_start(&svc, &board.id).map_err(RunError::Failed)? {
         log(&format!(
             "recovered session {}: {:?}",
             r.session_id, r.action
         ));
+        if let Some(w) = &r.warning {
+            log(&format!("recovered session {}: {w}", r.session_id));
+        }
+    }
+    if let Err(e) = spawn::sweep_settings(&opts.session.db, &board.id) {
+        log(&format!("could not sweep old session settings: {e}"));
     }
     let run_id = uuid::Uuid::new_v4().to_string();
     store
@@ -290,6 +325,7 @@ pub fn run(
         opts,
         fold_case,
         active: Vec::new(),
+        merge: None,
         report: RunReport {
             run_id: run_id.clone(),
             board_id: board.id.clone(),
@@ -300,8 +336,11 @@ pub fn run(
     };
     let result = r.drive(log);
     // Whatever happened, no session outlives the runner.
-    for s in &r.active {
-        s.kill();
+    for s in std::mem::take(&mut r.active) {
+        r.stop_session(s, log);
+    }
+    if let Some(h) = r.merge.take() {
+        let _ = h.join();
     }
     let _ = store.write(|tx| {
         tx.execute(
@@ -310,15 +349,24 @@ pub fn run(
         )?;
         Ok(())
     });
+    CLEANED_UP.store(true, Ordering::SeqCst);
     result.map(|()| r.report)
 }
 
 impl Runner<'_> {
+    fn stopping(&self) -> bool {
+        self.opts.stop.load(Ordering::SeqCst) || SIGNALLED.load(Ordering::SeqCst)
+    }
+
     fn drive(&mut self, log: &mut dyn FnMut(&str)) -> Result<(), RunError> {
         let mut last_renew = Instant::now();
-        let mut merge: Option<JoinHandle<()>> = None;
         let mut last_merge: Option<Instant> = None;
         loop {
+            if self.stopping() {
+                log("stopping: sessions are killed and their tasks released");
+                self.report.aborted = Some("stopped".into());
+                return Ok(());
+            }
             let mut i = 0;
             while i < self.active.len() {
                 match self.active[i].poll() {
@@ -357,13 +405,13 @@ impl Runner<'_> {
                 }
             }
 
-            let merge_idle = merge.as_ref().is_none_or(JoinHandle::is_finished);
+            let merge_idle = self.merge.as_ref().is_none_or(JoinHandle::is_finished);
             let in_flight = merges_in_flight(self.store, &self.board_id)?;
             if in_flight && merge_idle && last_merge.is_none_or(|t| t.elapsed() >= MERGE_RETRY) {
-                if let Some(h) = merge.take() {
+                if let Some(h) = self.merge.take() {
                     let _ = h.join();
                 }
-                merge = Some(spawn_merge(
+                self.merge = Some(spawn_merge(
                     self.opts.session.db.clone(),
                     self.board_id.clone(),
                     self.fold_case,
@@ -378,9 +426,6 @@ impl Runner<'_> {
                     && !self.stop_claiming
                     && self.next_ready()?.is_some();
                 if !waiting_reset && !claimable {
-                    if let Some(h) = merge.take() {
-                        let _ = h.join();
-                    }
                     return Ok(());
                 }
             }
@@ -475,6 +520,37 @@ impl Runner<'_> {
             }))
     }
 
+    /// Ends `s` because the runner is stopping: kill, stash-reset, release (nothing counted),
+    /// close the row. Best effort; the next start recovers whatever this misses.
+    fn stop_session(&mut self, mut s: Session, log: &mut dyn FnMut(&str)) {
+        s.kill(KILL_WAIT);
+        if self.held(&s).unwrap_or(false) {
+            if let Err(e) =
+                recover::stash_reset(&s.worktree, &format!("tide-stopped-{}", s.task_key))
+            {
+                log(&format!("{}: {e}", s.task_key));
+            }
+            if let Err(e) = self.svc.release(&s.task_id, &s.id) {
+                log(&format!("{}: could not release: {e}", s.task_key));
+            }
+        }
+        let _ = self.store.write(|tx| {
+            tx.execute(
+                "UPDATE run_sessions SET ended_at = ?2, outcome = 'stopped' WHERE id = ?1",
+                params![s.id, iso(Clock::now())],
+            )?;
+            Ok(())
+        });
+        log(&format!("{}: stopped", s.task_key));
+        self.report.sessions.push(SessionReport {
+            session_id: s.id.clone(),
+            task_id: s.task_id.clone(),
+            task_key: s.task_key.clone(),
+            outcome: "stopped".into(),
+            detail: String::new(),
+        });
+    }
+
     fn finish(&mut self, s: Session, end: End, log: &mut dyn FnMut(&str)) -> Result<(), RunError> {
         let (outcome, detail, requeues) = match &end {
             End::Done => {
@@ -490,13 +566,19 @@ impl Runner<'_> {
                 }
                 ("done".to_owned(), detail, 0)
             }
+            // The task may have been taken away mid-session (blocked, cancelled by a person):
+            // then its worktree, its counter and the board are not this session's to touch.
+            End::PlanLimit(l) if !self.held(&s)? => ("PLAN_LIMIT".to_owned(), l.message.clone(), 0),
             End::PlanLimit(l) => {
-                recover::stash_reset(&s.worktree, &format!("tide-plan-limit-{}", s.task_key));
+                if let Err(e) =
+                    recover::stash_reset(&s.worktree, &format!("tide-plan-limit-{}", s.task_key))
+                {
+                    log(&format!("{}: {e}", s.task_key));
+                }
                 let total = recover::plan_limit_requeues(self.store, &s.task_id)
                     .map_err(RunError::Failed)?
                     + 1;
-                let held = self.held(&s)?;
-                if held && total > MAX_PLAN_LIMIT_REQUEUES {
+                if total > MAX_PLAN_LIMIT_REQUEUES {
                     self.svc
                         .block(
                             &s.task_id,
@@ -507,9 +589,7 @@ impl Runner<'_> {
                         )
                         .map_err(failed)?;
                 } else {
-                    if held {
-                        self.svc.release(&s.task_id, &s.id).map_err(failed)?;
-                    }
+                    self.svc.release(&s.task_id, &s.id).map_err(failed)?;
                     let until = pause_until(l, Clock::now());
                     let later =
                         read_pause(self.store, &self.board_id)?.map_or(until, |u| u.max(until));
@@ -575,6 +655,41 @@ pub fn parse_timeout(s: &str) -> Option<Duration> {
         "m" => Some(Duration::from_secs(n.checked_mul(60)?)),
         "h" => Some(Duration::from_secs(n.checked_mul(3600)?)),
         _ => None,
+    }
+}
+
+/// Routes SIGINT, SIGTERM and SIGHUP (Windows: console control events) to a clean stop.
+fn install_stop_handlers() {
+    #[cfg(unix)]
+    {
+        extern "C" fn on_signal(_: libc::c_int) {
+            SIGNALLED.store(true, Ordering::SeqCst);
+        }
+        let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            // SAFETY: the handler only stores to an atomic, which is async-signal-safe.
+            unsafe { libc::signal(sig, handler) };
+        }
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Console::{
+            CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler,
+        };
+        unsafe extern "system" fn on_ctrl(kind: u32) -> windows_sys::core::BOOL {
+            SIGNALLED.store(true, Ordering::SeqCst);
+            if kind != CTRL_C_EVENT && kind != CTRL_BREAK_EVENT {
+                // Close, logoff, shutdown: the process ends when this returns, so give the run
+                // a moment to release its tasks (the Job Objects kill the sessions regardless).
+                let deadline = Instant::now() + Duration::from_secs(4);
+                while !CLEANED_UP.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+            1
+        }
+        // SAFETY: registers a 'static handler; it runs on its own thread and touches atomics.
+        unsafe { SetConsoleCtrlHandler(Some(on_ctrl), 1) };
     }
 }
 
@@ -664,9 +779,12 @@ pub fn cli(argv: &[String]) -> i32 {
             db,
             turn_cap,
             timeout,
+            env: Vec::new(),
         },
         cwd,
+        stop: Arc::new(AtomicBool::new(false)),
     };
+    install_stop_handlers();
     let mut log = |line: &str| eprintln!("tide run: {line}");
     match run(&store, fold_case, opts, &mut log) {
         Ok(rep) => {

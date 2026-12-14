@@ -38,6 +38,15 @@ impl Tree {
     }
 }
 
+// SAFETY: a job handle may be used from any thread; TerminateJobObject and CloseHandle are
+// thread-safe, and the handle is closed only in drop.
+unsafe impl Send for Tree {}
+unsafe impl Sync for Tree {}
+
+pub(super) fn kill_orphan_group(_pid: u32) -> bool {
+    false
+}
+
 impl Drop for Tree {
     fn drop(&mut self) {
         // SAFETY: closed exactly once; KILL_ON_JOB_CLOSE ends any process still in the job.

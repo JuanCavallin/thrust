@@ -1,10 +1,13 @@
 //! Recovery when `tide run` starts (spec §10.5). Holding the runner lock proves the previous
 //! runner of the board is gone, so its open `run_sessions` rows are interrupted sessions.
 //!
-//! For each one whose pid is dead: the worktree's leftovers are stashed
+//! A session still alive is killed first when it leads its own process group (unix: what a
+//! runner session does, and the dead runner can no longer kill it); any other live pid is a
+//! reused one and is left alone. For each dead one: the worktree's leftovers are stashed
 //! (`git stash push -u -m tide-interrupted-<key>`), the task goes back to ready without
 //! counting an attempt, and the session's `interruptions` is set. A task interrupted more than
-//! [`MAX_INTERRUPTIONS`] times is blocked instead: something about it keeps killing runners.
+//! [`MAX_INTERRUPTIONS`] times (since it was last retried) is blocked instead: something about
+//! it keeps killing runners.
 
 use std::path::Path;
 
@@ -13,7 +16,7 @@ use tide_git::Git;
 use tide_store::rusqlite::{OptionalExtension, params};
 
 use crate::clock::{Clock, iso};
-use crate::proc::pid_alive;
+use crate::proc::{kill_orphan_group, pid_alive};
 use crate::service::Service;
 
 /// Interruptions a task may have; the next one blocks it.
@@ -25,6 +28,8 @@ pub struct Recovered {
     pub session_id: String,
     pub task_id: String,
     pub action: RecoverAction,
+    /// Something recovery could not do (the stash failed), for the log.
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,11 +66,14 @@ pub fn on_start(svc: &Service<'_>, board_id: &str) -> Result<Vec<Recovered>, Str
     let mut out = Vec::new();
     for (sid, task_id, pid, worktree) in open {
         let pid = pid.and_then(|p| u32::try_from(p).ok());
-        if let Some(p) = pid.filter(|&p| p != 0 && p != std::process::id() && pid_alive(p)) {
+        if let Some(p) = pid
+            .filter(|&p| p != 0 && p != std::process::id() && pid_alive(p) && !kill_orphan_group(p))
+        {
             out.push(Recovered {
                 session_id: sid,
                 task_id,
                 action: RecoverAction::StillAlive { pid: p },
+                warning: None,
             });
             continue;
         }
@@ -80,16 +88,19 @@ pub fn on_start(svc: &Service<'_>, board_id: &str) -> Result<Vec<Recovered>, Str
                 session_id: sid,
                 task_id,
                 action: RecoverAction::Closed,
+                warning: None,
             });
             continue;
         }
         let task = task.expect("held implies a task");
-        stash_reset(
+        let warning = stash_reset(
             Path::new(&worktree),
             &format!("tide-interrupted-{}", task.key),
-        );
-        close_session(store, &sid, &now, "interrupted", 1)?;
-        let total = interruptions(store, &task_id)?;
+        )
+        .err();
+        // The task first, then the row: a crash in between leaves an open row on a task that
+        // moved on, which the next start only closes; the other order would strand the task.
+        let total = interruptions(store, &task_id)? + 1;
         let action = if total > MAX_INTERRUPTIONS {
             svc.block(&task_id, &format!("interrupted {total} times"))
                 .map_err(|e| e.to_string())?;
@@ -102,10 +113,12 @@ pub fn on_start(svc: &Service<'_>, board_id: &str) -> Result<Vec<Recovered>, Str
                 interruptions: total,
             }
         };
+        close_session(store, &sid, &now, "interrupted", 1)?;
         out.push(Recovered {
             session_id: sid,
             task_id,
             action,
+            warning,
         });
     }
     let now = iso(Clock::now());
@@ -140,21 +153,30 @@ fn close_session(
         .map_err(|e| e.to_string())
 }
 
-/// Interruptions recorded for `task_id` over all its sessions.
+/// Interruptions recorded for `task_id` over its sessions since it was last retried.
 pub fn interruptions(store: &tide_store::Store, task_id: &str) -> Result<i64, String> {
     sum(store, "interruptions", task_id)
 }
 
-/// Plan-limit requeues recorded for `task_id` over all its sessions.
+/// Plan-limit requeues recorded for `task_id` over its sessions since it was last retried.
 pub fn plan_limit_requeues(store: &tide_store::Store, task_id: &str) -> Result<i64, String> {
     sum(store, "plan_limit_requeues", task_id)
 }
 
+/// A retry (`task retry`: blocked, failed or cancelled back to ready) is a person's fresh start,
+/// so only sessions started since the last one count.
 fn sum(store: &tide_store::Store, col: &str, task_id: &str) -> Result<i64, String> {
     store
         .read(|c| {
             Ok(c.query_row(
-                &format!("SELECT SUM({col}) FROM run_sessions WHERE task_id = ?1"),
+                &format!(
+                    "SELECT SUM({col}) FROM run_sessions WHERE task_id = ?1 AND started_at >=
+                       COALESCE((SELECT MAX(at) FROM events WHERE task_id = ?1
+                                   AND type = 'task.status'
+                                   AND json_extract(data_json, '$.to') = 'ready'
+                                   AND json_extract(data_json, '$.from')
+                                       IN ('blocked', 'failed', 'cancelled')), '')"
+                ),
                 [task_id],
                 |r| r.get::<_, Option<i64>>(0),
             )
@@ -166,11 +188,13 @@ fn sum(store: &tide_store::Store, col: &str, task_id: &str) -> Result<i64, Strin
 }
 
 /// Stashes everything in `worktree` (untracked files too) under `message`, leaving it clean at
-/// HEAD. Best effort: a missing worktree or nothing to stash is fine.
-pub fn stash_reset(worktree: &Path, message: &str) {
+/// HEAD. A missing worktree or nothing to stash is fine; a failing stash is the `Err` to log.
+pub fn stash_reset(worktree: &Path, message: &str) -> Result<(), String> {
     if !worktree.is_dir() {
-        return;
+        return Ok(());
     }
     let git = Git::new(worktree);
-    let _ = git.run(&["stash", "push", "-u", "-m", message]);
+    git.run(&["stash", "push", "-u", "-m", message])
+        .map(|_| ())
+        .map_err(|e| format!("could not stash {}: {e}", worktree.display()))
 }

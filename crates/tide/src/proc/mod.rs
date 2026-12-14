@@ -84,6 +84,10 @@ const BILLING_ENV_VARS: &[&str] = &[
     "ANTHROPIC_VERTEX_PROJECT_ID",
     "CLAUDE_CODE_USE_BEDROCK",
     "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "ANTHROPIC_FOUNDRY_API_KEY",
+    "ANTHROPIC_FOUNDRY_RESOURCE",
+    "ANTHROPIC_FOUNDRY_BASE_URL",
     "AWS_BEARER_TOKEN_BEDROCK",
     "OPENAI_API_KEY",
     "OPENAI_BASE_URL",
@@ -378,7 +382,7 @@ fn command_for(
 /// on Windows closes the job, which kills what is left of the tree.
 pub struct TreeChild {
     pub child: Child,
-    tree: sys::Tree,
+    tree: Arc<sys::Tree>,
 }
 
 impl TreeChild {
@@ -386,6 +390,32 @@ impl TreeChild {
     pub fn kill_tree(&self) {
         self.tree.kill();
     }
+
+    /// A handle another thread can kill the tree with. It does not keep the tree alive: once
+    /// the `TreeChild` is dropped it does nothing.
+    pub fn killer(&self) -> TreeKiller {
+        TreeKiller(Arc::downgrade(&self.tree))
+    }
+}
+
+/// See [`TreeChild::killer`].
+#[derive(Clone)]
+pub struct TreeKiller(std::sync::Weak<sys::Tree>);
+
+impl TreeKiller {
+    pub fn kill(&self) {
+        if let Some(t) = self.0.upgrade() {
+            t.kill();
+        }
+    }
+}
+
+/// Kills the process group `pid` leads, for a session an earlier runner left behind. Only a
+/// process that leads its own group is killed (a runner session always does), so a reused pid
+/// of an unrelated process is left alone; `true` when a signal was sent. Windows needs nothing:
+/// the dead runner's Job Object already ended its sessions, so this returns `false`.
+pub fn kill_orphan_group(pid: u32) -> bool {
+    sys::kill_orphan_group(pid)
 }
 
 /// Starts `argv` like [`run_bounded`] does (no shell, resolved program, `policy` env, plus
@@ -401,7 +431,10 @@ pub fn spawn_tree(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let (child, tree) = sys::spawn(&mut cmd)?;
-    Ok(TreeChild { child, tree })
+    Ok(TreeChild {
+        child,
+        tree: Arc::new(tree),
+    })
 }
 
 /// Run `spec.argv` without a shell, bounded by `spec.timeout` and `spec.output_cap`.
@@ -796,6 +829,18 @@ mod tests {
         env.iter()
             .map(|(k, _)| k.to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[test]
+    fn foundry_vars_are_billing() {
+        for k in [
+            "CLAUDE_CODE_USE_FOUNDRY",
+            "ANTHROPIC_FOUNDRY_API_KEY",
+            "ANTHROPIC_FOUNDRY_RESOURCE",
+            "ANTHROPIC_FOUNDRY_BASE_URL",
+        ] {
+            assert!(billing_env_vars().contains(&k), "{k}");
+        }
     }
 
     #[test]
