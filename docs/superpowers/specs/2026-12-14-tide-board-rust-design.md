@@ -241,8 +241,30 @@ the mod renders this, so terminal, mod and fallback all show the same map.
   prints the install line, and nothing throws.
 
 Fallback without mods: the core plugin's UserPromptSubmit hook recognizes a prompt that is exactly
-`/board` or `tide:board`, prints the map as the block reason (shown to the person, not sent), and
-blocks the prompt. The spike in Task 16 confirms which of the two Claude Code delivers to the hook.
+`/board` or `/tide-board:board`, prints the map as the block reason (shown to the person, not
+sent), and blocks the prompt.
+
+Spike (Task 16), answered from the Claude Code 2.1.346 mod types, `claude plugin validate`,
+`claude plugin test` and the hooks docs, not a live session:
+- A mod's `command.run` hook may name a command it does not register; validate lists it as a
+  gating hook (with `.catch`), and `e.command` is the name "aliases and folds resolved". Plugin
+  commands are namespaced, so the core plugin's command is `tide-board:board`; the mod matches
+  `['board', 'tide-board:board']`. Under `claude plugin test` a bare `tide-board:board` is
+  answered by the mod with `isTextDisplayOnly: true` and nothing beneath runs; with arguments
+  `next(e)` reaches the command beneath. The types say a display-only answer "is drawn and
+  kept, and goes in no request". So `/board` stays the display command; `/tide-board` (the
+  mod's own command) is the alias, and `/tide-board pane` opens the pane. UNVERIFIED — owner
+  check: in a live session, typing the short `/board` reaches the hook (as either name) and the
+  token counter does not move.
+- UserPromptSubmit gets the line as typed (`/board` or `/tide-board:board` plus arguments), not
+  the expanded command body. `decision: "block"` with `reason`: the reason is shown to the
+  person and not added to context, and the prompt does not run; the shown message ends with
+  `Original prompt: ...` unless `hookSpecificOutput.suppressOriginalPrompt` is true. The exact
+  trigger is the trimmed prompt equal to `/board` or `/tide-board:board`. UserPromptExpansion
+  (`command_name: "tide-board:board"`, empty `command_args`) is a narrower alternative.
+- With no open board the mod expects `tide board map --json` to exit 0 with `board: null`; a
+  non-zero exit is shown as a failure on `/board` and hides the band; a spawn failure shows
+  `tide: not installed (see /plugin)`.
 
 ## 8. Plugin packaging
 

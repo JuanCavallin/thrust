@@ -13,6 +13,11 @@
           "type": "json",
           "path": "plugins/tide-board/.claude-plugin/plugin.json",
           "jsonpath": "$.version"
+        },
+        {
+          "type": "json",
+          "path": "plugins/tide-board-ui/.claude-plugin/plugin.json",
+          "jsonpath": "$.version"
         }
       ]
     }

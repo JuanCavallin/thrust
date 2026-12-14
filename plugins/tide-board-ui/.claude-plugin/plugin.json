@@ -1,0 +1,23 @@
+{
+  "name": "tide-board-ui",
+  "displayName": "Tide Board UI",
+  "version": "0.0.1",
+  "description": "Draws /board, a board pane and a counts band from `tide board map --json`, with no tokens spent.",
+  "author": {
+    "name": "Juan Cavallin",
+    "url": "https://github.com/JuanCavallin"
+  },
+  "homepage": "https://github.com/JuanCavallin/thrust/blob/main/plugins/tide-board-ui/README.md",
+  "repository": "https://github.com/JuanCavallin/thrust",
+  "license": "MIT",
+  "keywords": ["task-board", "mod", "pane"],
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "binaryPath": {
+      "type": "string",
+      "title": "tide binary",
+      "description": "Absolute path to the tide binary. Leave empty to use tide from PATH.",
+      "sensitive": false
+    }
+  }
+}

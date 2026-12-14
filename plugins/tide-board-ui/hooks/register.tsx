@@ -1,0 +1,273 @@
+import { atom, read, update } from 'claude-code'
+import type { EngineInterface, Register } from 'claude-code'
+
+import type { MapJson, MapTaskRef, TaskStatus } from '../types'
+
+const PANE = 'tide-board'
+const NOT_INSTALLED = 'tide: not installed (see /plugin)'
+const INSTALL =
+  'Install tide: install.sh (macOS, Linux) or install.ps1 (Windows) from the tide-board releases, or `cargo install tide-board`. Then check `tide --version`.'
+const ALIAS = 'tide-board'
+const AFTER_TOOLS = /^(Edit|Write|Bash|Agent)$/
+
+const mapAtom = atom({ plugin: 'tide-board-ui', key: 'map' } as const, null)
+const errorAtom = atom({ plugin: 'tide-board-ui', key: 'error' } as const, null)
+const atAtom = atom({ plugin: 'tide-board-ui', key: 'at' } as const, 0)
+
+const GLYPH: Record<TaskStatus, string> = {
+  done: '✓',
+  running: '●',
+  review: '◐',
+  ready: '○',
+  queued: '○',
+  pending: '·',
+  failed: '✗',
+  blocked: '⊘',
+  cancelled: '⊘',
+}
+
+const COLOR: Record<TaskStatus, string> = {
+  done: 'success',
+  running: 'warning',
+  review: 'merged',
+  ready: 'suggestion',
+  queued: 'suggestion',
+  pending: 'inactive',
+  failed: 'error',
+  blocked: 'subtle',
+  cancelled: 'subtle',
+}
+
+type Read = { map: MapJson | null; error: string | null }
+
+/** Board text is untrusted: it is shown only inside the marker, with `<` escaped. */
+const untrusted = (s: string) =>
+  `<untrusted-board-content>${s.replace(/</g, '&lt;')}</untrusted-board-content>`
+
+const cut = (s: string, n: number) => (s.length > n ? s.slice(0, n - 1) + '…' : s)
+
+/** Turns one `$.process.run` result into a map or the reason there is none. */
+function parse(r: { exitCode: number; stdout: string; stderr: string }): Read {
+  if (r.exitCode !== 0) {
+    const why = r.stderr.trim().split('\n')[0] || `exit ${r.exitCode}`
+    return { map: null, error: `tide board map failed: ${why}` }
+  }
+  let json: unknown
+  try {
+    json = JSON.parse(r.stdout)
+  } catch {
+    return { map: null, error: 'tide board map printed no JSON. Upgrade tide.' }
+  }
+  const v = (json as { v?: unknown } | null)?.v
+  if (v !== 1) {
+    return {
+      map: null,
+      error: `tide board map --json is version ${String(v)}; this mod reads version 1. Upgrade tide and the tide-board-ui plugin to matching releases.`,
+    }
+  }
+  return { map: json as MapJson, error: null }
+}
+
+const hasBoard = (m: MapJson | null): m is MapJson => m !== null && !!m.board
+
+function countsLine(m: MapJson): string {
+  const c = m.counts
+  return [
+    `✓ ${c.done} done`,
+    `● ${c.running} running`,
+    `◐ ${c.review} review`,
+    `○ ${c.ready + c.queued} ready`,
+    `· ${c.pending} pending`,
+    `✗ ${c.failed} failed`,
+    `⊘ ${c.blocked + c.cancelled} blocked`,
+  ].join('  ')
+}
+
+/** The same picture `tide board map` draws: a column per layer, `▸` on the critical path. */
+export function renderText(m: MapJson, columns: number): string {
+  const critical = new Set(m.critical)
+  const cell = (t: MapTaskRef) => `${GLYPH[t.status]}${critical.has(t.key) ? '▸' : ' '}${t.key}`
+  const lines: string[] = [`board ${untrusted(m.board ?? '')}`]
+  const layers = m.layers
+  if (layers.length > 8 || columns < 40) {
+    const body = layers
+      .map((l, i) => `L${i}: ${l.map(t => cut(cell(t), 24)).join(', ')}`)
+      .join('\n')
+    lines.push(untrusted(body))
+  } else if (layers.length > 0) {
+    const room = Math.max(6, Math.floor((columns - 3 * (layers.length - 1)) / layers.length))
+    const cols = layers.map((l, i) => [`L${i}`, ...l.map(t => cut(cell(t), room))])
+    const widths = cols.map(c => Math.max(...c.map(s => s.length)))
+    const rows = Math.max(...cols.map(c => c.length))
+    const grid: string[] = []
+    for (let r = 0; r < rows; r++) {
+      grid.push(
+        cols
+          .map((c, i) => (c[r] ?? '').padEnd(widths[i] ?? 0))
+          .join(' | ')
+          .trimEnd(),
+      )
+    }
+    lines.push(untrusted(grid.join('\n')))
+  }
+  lines.push(countsLine(m))
+  if (m.critical.length > 0) {
+    lines.push(`▸ critical path (${m.critical.length}): ${untrusted(m.critical.join(' → '))}`)
+  }
+  return lines.join('\n')
+}
+
+/** `board 4/9 · 2 running · 1 queued · 1 blocked`, only the parts that are not zero. */
+export function bandText(m: MapJson): string {
+  const c = m.counts
+  const parts = [`board ${c.done}/${c.total}`]
+  for (const [n, label] of [
+    [c.running, 'running'],
+    [c.review, 'review'],
+    [c.queued, 'queued'],
+    [c.blocked, 'blocked'],
+    [c.failed, 'failed'],
+  ] as const) {
+    if (n > 0) parts.push(`${n} ${label}`)
+  }
+  return parts.join(' · ')
+}
+
+// Module state: set by `register` from the options, and reset by a reload like any variable.
+let bin = 'tide'
+let inFlight: Promise<Read> | null = null
+
+/** Reads the map once (concurrent callers share the run) and stores it. Never throws. */
+function refresh($: EngineInterface): Promise<Read> {
+  inFlight ??= (async () => {
+    let got: Read
+    try {
+      got = parse(await $.process.run([bin, 'board', 'map', '--json'], { timeoutMs: 5000 }))
+    } catch {
+      got = { map: null, error: NOT_INSTALLED }
+    }
+    try {
+      await update($, mapAtom, () => got.map)
+      await update($, errorAtom, () => got.error)
+      const now = await $.clock.now()
+      await update($, atAtom, () => now)
+    } catch {
+      // The caller still gets what was read; the drawings keep the last stored map.
+    }
+    return got
+  })().finally(() => {
+    inFlight = null
+  })
+  return inFlight
+}
+
+/** True while a surface draws the board pane: the timer refreshes only then. */
+async function isPlaced($: EngineInterface): Promise<boolean> {
+  return (await $.ui.panes()).some(p => p.id === PANE && p.isPlaced)
+}
+
+async function tick($: EngineInterface): Promise<void> {
+  try {
+    if (await isPlaced($)) await refresh($)
+  } catch {
+    // A failed tick waits for the next one.
+  }
+}
+
+/** What `/board` (no arguments) and `/tide-board` print: for the person, sent nowhere. */
+async function display($: EngineInterface, columns: number) {
+  const got = await refresh($)
+  let text: string
+  if (got.error === NOT_INSTALLED) text = `tide is not installed. ${INSTALL}`
+  else if (got.error !== null) text = got.error
+  else if (!hasBoard(got.map)) text = 'No open board in this repository. Make one with /tide-board:board new.'
+  else text = renderText(got.map, columns)
+  return { text, isTextDisplayOnly: true as const }
+}
+
+export const register: Register = (on, options) => {
+  bin =
+    typeof options.binaryPath === 'string' && options.binaryPath.trim() !== ''
+      ? options.binaryPath.trim()
+      : 'tide'
+
+  on('session.start', async ($, e, next) => {
+    await $.command.register({
+      name: ALIAS,
+      description: 'Show the board map (no tokens); `/tide-board pane` opens it in a pane',
+    })
+    $.clock.every(2000, () => void tick($))
+    void refresh($)
+    return next(e)
+  })
+
+  // With arguments the core plugin's prompt runs; bare, the map is drawn and sent nowhere. The
+  // core command is namespaced (`tide-board:board`); `board` covers a host that hands the short
+  // spelling through. Matchers are spelled literally so `claude plugin validate` reads them.
+  on('command.run', { command: ['board', 'tide-board:board'] }, async ($, e, next) => {
+    if ((e.args ?? '').trim() !== '') return next(e)
+    return display($, e.presentation?.columns ?? 80)
+  }).catch(($, e, next) => next(e))
+
+  on('command.run', { command: 'tide-board' }, async ($, e) => {
+    if ((e.args ?? '').trim() === 'pane') {
+      const opened = await $.ui.open({ id: PANE, title: 'Board' })
+      void refresh($)
+      return {
+        text: opened.isPlaced ? 'Board pane opened.' : 'The board pane opens once the terminal is wider.',
+        isTextDisplayOnly: true as const,
+      }
+    }
+    return display($, e.presentation?.columns ?? 80)
+  })
+
+  // Refresh after a tool that may change the board; the call itself is never held or refused.
+  on('tool.call', async ($, e, next) => {
+    const ran = await next(e)
+    if (AFTER_TOOLS.test(String(e.tool))) void refresh($)
+    return ran
+  }).catch(($, e, next) => next(e))
+
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    const { Box, Text } = $.ui.resolve(e)
+    const map = await read($, mapAtom)
+    const error = await read($, errorAtom)
+    if (error !== null) {
+      return (
+        <Box flexDirection="column">
+          <Text color="warning">{error === NOT_INSTALLED ? NOT_INSTALLED : error}</Text>
+          {error === NOT_INSTALLED && <Text dimColor>{INSTALL}</Text>}
+        </Box>
+      )
+    }
+    if (!hasBoard(map)) return <Text dimColor>No open board in this repository.</Text>
+    const critical = new Set(map.critical)
+    return (
+      <Box flexDirection="column">
+        <Text bold>{bandText(map)}</Text>
+        {map.layers.map((layer, i) => (
+          <Box flexDirection="row" flexWrap="wrap" gap={1}>
+            <Text dimColor>L{i}</Text>
+            {layer.map(t => (
+              <Text color={COLOR[t.status]} bold={critical.has(t.key)}>
+                {GLYPH[t.status]} {t.key}
+              </Text>
+            ))}
+          </Box>
+        ))}
+      </Box>
+    )
+  })
+
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    const map = await read($, mapAtom)
+    const error = await read($, errorAtom)
+    const { Text } = $.ui.resolve(e)
+    if (error === NOT_INSTALLED) return <Text color="warning">{NOT_INSTALLED}</Text>
+    if (error !== null && error.includes('Upgrade')) {
+      return <Text color="warning">tide: upgrade needed (run /tide-board)</Text>
+    }
+    if (!hasBoard(map)) return next(e)
+    return <Text dimColor>{bandText(map)}</Text>
+  })
+}
