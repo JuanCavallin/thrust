@@ -850,6 +850,7 @@ name = "tide-board"
 version = "0.0.1"
 dependencies = [
  "assert_cmd",
+ "fs4",
  "jiff",
  "libc",
  "rustls",

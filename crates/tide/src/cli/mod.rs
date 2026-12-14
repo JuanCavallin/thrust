@@ -34,6 +34,7 @@ use output::{Cap, JsNum, clean, json_line, summary, task_line, untrusted};
 pub const USAGE: &str = "usage: tide <command> [--json] [--session <id>] [--board <id>]
   plan check <file>
   board create <file> [--title <t>] [--mode shared|worktree] [--target <branch>]
+               [--approval auto|manual]
   board start | pause | resume | cancel | show | list [--all] | edit <ops.json>
   board map [--json] [--width <n>] [--ascii]
   board replan <planFile> [--dry-run]
@@ -49,6 +50,7 @@ pub const USAGE: &str = "usage: tide <command> [--json] [--session <id>] [--boar
   task start <id> [--agent <label>]  (worktree mode: claims it and prints its worktree)
   task verify <id> [--cwd <dir>] [--timeout <ms>] | retry <id> | cancel <id> | block <id> <reason>
   msg send [--to <sessionId>] <text> | inbox
+  merge run [--board <id>] [--once] | status [--json] | approve <taskId> | reject <taskId> <reason>
   db check [--json]                 (exit 1 on errors)
   doctor [--json]
   mcp                               (MCP over stdio; session from TIDE_SESSION)
@@ -397,6 +399,51 @@ fn describe_ops(ops: &[EditOp], key_of: &dyn Fn(&str) -> String) -> Vec<String> 
     out
 }
 
+/// `merge run`'s text: one line per item, reasons (git output, paths) in the untrusted block.
+fn merge_report_text(r: &crate::service::merge::runner::DrainReport) -> String {
+    let mut lines = Vec::new();
+    for x in &r.recovered {
+        lines.push(format!(
+            "recovered {}: {}{}",
+            x.task_id,
+            if x.landed { "landed" } else { "re-queued" },
+            if x.aborted_rebase {
+                " (rebase aborted)"
+            } else {
+                ""
+            }
+        ));
+    }
+    for i in &r.items {
+        let fix = i
+            .fix_task
+            .as_deref()
+            .map(|f| format!(" -> fix task {f}"))
+            .unwrap_or_default();
+        lines.push(format!("{}  {}{fix}", i.task_id, i.state));
+    }
+    for p in &r.paused {
+        lines.push(format!(
+            "board {} paused: base red at {}",
+            p.board_id, p.target_sha
+        ));
+    }
+    if r.items.is_empty() && r.recovered.is_empty() && r.paused.is_empty() {
+        lines.push("merge queue: nothing queued".to_owned());
+    }
+    let reasons: Vec<String> = r
+        .items
+        .iter()
+        .filter_map(|i| i.reason.as_ref().map(|why| format!("{}: {why}", i.task_id)))
+        .chain(r.stopped.iter().map(|s| format!("stopped: {s}")))
+        .collect();
+    let block = untrusted(&reasons, output::Cap::ALL);
+    if !block.is_empty() {
+        lines.push(block);
+    }
+    lines.join("\n")
+}
+
 /// One process's command context: the cwd, its repo (looked up once) and the store (opened on
 /// first use, as TS does, so `plan check` never touches the DB).
 struct Cx {
@@ -587,6 +634,24 @@ impl Cx {
                 let t = self.svc()?.block(&id, &reason)?;
                 e.ok(&t, || task_line(&t))
             }
+            A::MergeRun => self.merge_run(&e),
+            A::MergeStatus => self.merge_status(&e),
+            A::MergeApprove => {
+                let id = self.a.need(2, "task id")?.to_owned();
+                let it = crate::service::merge::approve(&self.svc()?, &id)?;
+                e.ok(&it, || {
+                    format!("{} re-queued for the merge gate", it.task_id)
+                })
+            }
+            A::MergeReject => {
+                let id = self.a.need(2, "task id")?.to_owned();
+                let reason = self.a.rest(3);
+                if reason.is_empty() {
+                    return Err(usage("missing reason"));
+                }
+                let it = crate::service::merge::reject(&self.svc()?, &id, &reason)?;
+                e.ok(&it, || format!("{} rejected; its task failed", it.task_id))
+            }
             A::MsgSend => self.msg_send(&e),
             A::MsgInbox => self.msg_inbox(&e),
         }
@@ -656,7 +721,14 @@ impl Cx {
             ),
             (_, t) => t.map(str::to_owned),
         };
-        let v = self.svc()?.create_board(
+        let approval = self.a.value("approval");
+        if let Some(a) = approval
+            && (mode != BoardMode::Worktree || !matches!(a, "auto" | "manual"))
+        {
+            return Err(usage("--approval auto|manual needs --mode worktree"));
+        }
+        let svc = self.svc()?;
+        let mut v = svc.create_board(
             &repo,
             &plan,
             self.a.value("title"),
@@ -665,6 +737,10 @@ impl Cx {
             target.as_deref(),
             self.a.nonempty("session"),
         )?;
+        if let Some(a) = approval.filter(|a| *a != "auto") {
+            svc.set_merge_approval(&v.board.id, a)?;
+            v = svc.show(&v.board.id)?;
+        }
         e.ok(&v, || summary(&v))
     }
 
@@ -1006,6 +1082,65 @@ impl Cx {
                 )
             },
         )
+    }
+
+    /// `merge run`: takes the merge lock (a held lock names its holder and exits 0) and drains
+    /// the queue: one board with `--board`, else every board in the DB.
+    fn merge_run(&self, e: &Emit) -> Out {
+        use crate::service::merge::lock::{Acquire, MergeLock};
+        let db = db_path();
+        let svc = self.svc()?;
+        let board = match self.a.nonempty("board") {
+            Some(id) => Some(svc.resolve_board("", Some(id))?.id),
+            None => None,
+        };
+        let io = |e: std::io::Error| board_err(Code::Unavailable, format!("merge lock: {e}"));
+        let lock = match MergeLock::acquire(&db).map_err(io)? {
+            Acquire::Got(l) => l,
+            Acquire::Held(h) => {
+                let who = h.as_ref().map_or_else(
+                    || "another process".to_owned(),
+                    |h| format!("pid {} since {}", h.pid, h.started_at),
+                );
+                return e.ok(&json!({ "running": false, "holder": h }), || {
+                    format!("merge run already running ({who}); nothing to do")
+                });
+            }
+        };
+        let mut o = crate::service::merge::runner::DrainOptions::new(self.a.has("once"));
+        o.board = board;
+        let r = crate::service::merge::runner::drain_with(&svc, &lock, o)?;
+        e.ok(&r, || merge_report_text(&r))
+    }
+
+    fn merge_status(&self, e: &Emit) -> Out {
+        let svc = self.svc()?;
+        let board = match self.a.nonempty("board") {
+            Some(id) => Some(svc.resolve_board("", Some(id))?.id),
+            None => match self.repo_key()? {
+                Some(k) => svc.resolve_board(&k, None).ok().map(|b| b.id),
+                None => None,
+            },
+        };
+        let items = crate::service::merge::runner::status(&svc, board.as_deref())?;
+        e.ok(&items, || {
+            if items.is_empty() {
+                return "merge queue: empty".to_owned();
+            }
+            let mut lines: Vec<String> = items
+                .iter()
+                .map(|i| format!("{}  {}  attempt {}", i.task_id, i.state, i.attempt))
+                .collect();
+            let reasons: Vec<String> = items
+                .iter()
+                .filter_map(|i| i.reason.as_ref().map(|r| format!("{}: {r}", i.task_id)))
+                .collect();
+            let block = untrusted(&reasons, output::Cap::ALL);
+            if !block.is_empty() {
+                lines.push(block);
+            }
+            lines.join("\n")
+        })
     }
 
     fn task_verify(&self, e: &Emit) -> Out {

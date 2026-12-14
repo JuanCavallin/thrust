@@ -72,6 +72,15 @@ pub struct Db {
     pub write_locked: Option<bool>,
     /// Merge items in `running`, with their runner's pid: the queue's lock holders.
     pub runners: Vec<Runner>,
+    /// `merge.lock` next to the DB: held while a `tide merge run` drains the queue.
+    pub merge_lock: MergeLockInfo,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MergeLockInfo {
+    pub path: String,
+    pub held: bool,
+    pub holder: Option<crate::service::merge::lock::Holder>,
 }
 
 #[derive(Debug, Serialize)]
@@ -233,6 +242,16 @@ impl Report {
         if self.db.write_locked == Some(true) {
             lines.push("db lock: another process holds the write lock".to_owned());
         }
+        if self.db.merge_lock.held {
+            lines.push(format!(
+                "merge run: in progress ({}), lock {}",
+                self.db.merge_lock.holder.as_ref().map_or_else(
+                    || "holder unknown".to_owned(),
+                    |h| format!("pid {} since {}", h.pid, h.started_at)
+                ),
+                self.db.merge_lock.path
+            ));
+        }
         for r in &self.db.runners {
             lines.push(format!(
                 "merge runner: item {} pid {} ({})",
@@ -354,6 +373,15 @@ fn probe_db(path: &Path, errors: &mut Vec<String>, warnings: &mut Vec<String>) -
         binary_version: SCHEMA_VERSION,
         write_locked: None,
         runners: Vec::new(),
+        merge_lock: {
+            use crate::service::merge::lock;
+            let held = lock::is_held(path).unwrap_or(false);
+            MergeLockInfo {
+                path: lock::lock_path(path).display().to_string(),
+                held,
+                holder: held.then(|| lock::read_holder(path)).flatten(),
+            }
+        },
     };
     if !db.exists {
         return db;

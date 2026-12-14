@@ -1041,7 +1041,7 @@ fn workers_may_amend_only_their_own_task() {
 
 #[test]
 fn board_actions_round_trip() {
-    assert_eq!(BoardAction::ALL.len(), 29);
+    assert_eq!(BoardAction::ALL.len(), 33);
     for a in BoardAction::ALL {
         assert_eq!(a.as_str().parse::<BoardAction>().unwrap(), *a);
     }

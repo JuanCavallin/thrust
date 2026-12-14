@@ -2,15 +2,23 @@
 //! its own branch, and `task done` enqueues the branch for a test-gated merge into the board's
 //! target branch.
 
+pub mod advance;
+pub mod conflict;
+pub mod gate;
+pub mod lock;
 pub mod queue;
+pub mod recover;
+pub mod runner;
+pub mod trigger;
 
 use std::path::{Path, PathBuf};
 
 use tide_git::{Git, GitError, worktree};
+use tide_store::rusqlite;
 
 pub use queue::{ItemState, MergeItem};
 
-use super::{BoardError, Code, Result, WorktreeInfo};
+use super::{BoardError, Code, Result, Service, WorktreeInfo};
 
 /// Where `task start` puts task worktrees, relative to the main worktree.
 pub const WORKTREES_DIR: &str = ".tide/worktrees";
@@ -185,4 +193,171 @@ pub(crate) fn make_task_worktree(
         branch: branch.to_owned(),
         created: true,
     })
+}
+
+// ---- git helpers for the merge path (hooks are off in every `Git` call) -------------------------
+
+/// `git rev-parse --verify <rev>^{commit}`.
+pub(crate) fn commit_of(git: &Git, rev: &str) -> Result<String> {
+    Ok(git
+        .run(&["rev-parse", "--verify", "-q", &format!("{rev}^{{commit}}")])
+        .map_err(git_err)?
+        .text()
+        .trim()
+        .to_owned())
+}
+
+/// `-c user.name=tide -c user.email=...` when the repo has no identity, so tide's own commits
+/// (leftovers, staged conflicts, rebases) never fail on a machine without one.
+pub(crate) fn ident(git: &Git) -> Vec<&'static str> {
+    match git.run(&["config", "--get", "user.email"]) {
+        Ok(_) => Vec::new(),
+        Err(_) => vec!["-c", "user.name=tide", "-c", "user.email=tide@localhost"],
+    }
+}
+
+/// Runs `args` with the identity fallback in front.
+pub(crate) fn run_ident(
+    git: &Git,
+    args: &[&str],
+) -> std::result::Result<tide_git::Output, GitError> {
+    let mut all = ident(git);
+    all.extend_from_slice(args);
+    git.run(&all)
+}
+
+/// Whether the worktree at `dir` is in the middle of a rebase.
+pub(crate) fn mid_rebase(dir: &Path) -> bool {
+    let git = Git::new(dir);
+    ["rebase-merge", "rebase-apply"].iter().any(|p| {
+        git.run(&["rev-parse", "--path-format=absolute", "--git-path", p])
+            .map(|o| PathBuf::from(o.text().trim()).exists())
+            .unwrap_or(false)
+    })
+}
+
+/// Paths with unmerged entries in the index.
+pub(crate) fn unmerged_paths(git: &Git) -> Vec<String> {
+    git.run(&["diff", "--name-only", "--diff-filter=U", "-z"])
+        .map(|o| {
+            o.stdout
+                .split(|b| *b == 0)
+                .filter(|s| !s.is_empty())
+                .map(|s| String::from_utf8_lossy(s).into_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+// ---- pause, approve, reject ---------------------------------------------------------------------
+
+fn pause_key(board_id: &str) -> String {
+    format!("merge_paused:{board_id}")
+}
+
+/// The target SHA at which a base-red gate paused the board's merges.
+pub(crate) fn paused_at(c: &tide_store::Conn, board_id: &str) -> Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+    Ok(c.query_row(
+        "SELECT value FROM meta WHERE key = ?1",
+        [pause_key(board_id)],
+        |r| r.get(0),
+    )
+    .optional()?)
+}
+
+pub(crate) fn set_paused(tx: &tide_store::Tx, board_id: &str, t0: Option<&str>) -> Result<()> {
+    match t0 {
+        Some(t) => tx.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![pause_key(board_id), t],
+        )?,
+        None => tx.execute("DELETE FROM meta WHERE key = ?1", [pause_key(board_id)])?,
+    };
+    Ok(())
+}
+
+/// The reason an approved item carries until it lands.
+pub(crate) const APPROVED: &str = "approved";
+
+/// `tide merge approve <taskId>`: re-queues the task's item that waits for a person
+/// (awaiting approval, held, or stale while its task is still in review). It restarts at
+/// validation, since the target may have moved. Approving lifts a base-red pause.
+pub fn approve(svc: &Service<'_>, task_id: &str) -> Result<MergeItem> {
+    svc.tx(|tx| {
+        let it = queue::latest_for_task(tx, task_id)?.ok_or_else(|| {
+            BoardError::new(Code::NotFound, format!("no merge item for {task_id}"))
+        })?;
+        let waiting = match it.state {
+            ItemState::AwaitingApproval | ItemState::Held => true,
+            ItemState::Stale => {
+                crate::service::must_task(tx, task_id)?.status
+                    == tide_core::state::TaskStatus::Review
+            }
+            _ => false,
+        };
+        if !waiting {
+            return crate::service::err(
+                Code::Conflict,
+                format!(
+                    "the merge item of {task_id} is {}; nothing to approve",
+                    it.state
+                ),
+            );
+        }
+        set_paused(tx, &it.board_id, None)?;
+        queue::requeue(tx, &it.id, Some(APPROVED), false)
+    })
+}
+
+/// `tide merge reject <taskId> <reason>`: a person refuses the merge. The item goes stale and the
+/// task fails with the reason, so it can be retried.
+pub fn reject(svc: &Service<'_>, task_id: &str, reason: &str) -> Result<MergeItem> {
+    if reason.trim().is_empty() {
+        return crate::service::err(Code::Invalid, "reject needs a reason");
+    }
+    svc.tx(|tx| {
+        let it = queue::latest_for_task(tx, task_id)?.ok_or_else(|| {
+            BoardError::new(Code::NotFound, format!("no merge item for {task_id}"))
+        })?;
+        if matches!(it.state, ItemState::Landed | ItemState::Running) {
+            return crate::service::err(
+                Code::Conflict,
+                format!("the merge item of {task_id} is {}", it.state),
+            );
+        }
+        let why = format!("rejected: {reason}");
+        let t = crate::service::must_task(tx, task_id)?;
+        if t.status == tide_core::state::TaskStatus::Review {
+            Service::set_status(
+                tx,
+                &t,
+                tide_core::state::TaskStatus::Failed,
+                crate::service::StatusOpts {
+                    reason: Some(&why),
+                    clear_claim: true,
+                    ..Default::default()
+                },
+            )?;
+        }
+        queue::set_state_in(tx, &it.id, ItemState::Stale, Some(&why))
+    })
+}
+
+impl Service<'_> {
+    /// `auto` lands green items; `manual` parks them for `tide merge approve`.
+    pub fn set_merge_approval(&self, board_id: &str, value: &str) -> Result<()> {
+        if !matches!(value, "auto" | "manual") {
+            return crate::service::err(Code::Invalid, "merge approval must be auto or manual");
+        }
+        self.tx(|tx| {
+            crate::service::must_board(tx, board_id)?;
+            tx.execute(
+                "UPDATE boards SET merge_approval = ?1, updated_at = ?2 WHERE id = ?3",
+                rusqlite::params![value, tx.now(), board_id],
+            )?;
+            Ok(())
+        })
+    }
 }

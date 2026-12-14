@@ -29,6 +29,7 @@ const VALUE_FLAGS: &[&str] = &[
     // tide
     "target",
     "width",
+    "approval",
 ];
 
 const BOOL_FLAGS: &[&str] = &[
@@ -40,6 +41,7 @@ const BOOL_FLAGS: &[&str] = &[
     "inferred",
     // tide
     "ascii",
+    "once",
 ];
 
 /// A usage error: printed with the usage text, exit 2.

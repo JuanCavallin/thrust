@@ -409,6 +409,11 @@ impl Hook<'_> {
             raw,
         };
 
+        // Worktree mode: a finished task or turn may have queued a merge (spec §5). Detached and
+        // best effort; the merge lock turns extra triggers into no-ops.
+        if matches!(event, "TaskCompleted" | "Stop") {
+            crate::service::merge::trigger::maybe_spawn(&store);
+        }
         match event {
             "SessionStart" | "UserPromptSubmit" => self.prompt(&cx),
             "PreToolUse" | "SubagentStart" | "SubagentStop" | "TaskCreated" | "TaskCompleted" => {

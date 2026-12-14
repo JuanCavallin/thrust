@@ -261,3 +261,43 @@ pub(crate) fn set_state_in(
     }
     must(tx, id)
 }
+/// The newest item of a task.
+pub(crate) fn latest_for_task(c: &Conn, task_id: &str) -> Result<Option<MergeItem>> {
+    Ok(c.query_row(
+        &format!("SELECT {COLS} FROM merge_items WHERE task_id = ?1 ORDER BY rowid DESC LIMIT 1"),
+        [task_id],
+        item_from,
+    )
+    .optional()?)
+}
+
+/// Writes one column of an item (`head_sha` or `gate_sha`).
+pub(crate) fn set_sha(tx: &Tx, id: &str, col: &str, sha: &str) -> Result<()> {
+    debug_assert!(matches!(col, "head_sha" | "gate_sha"));
+    tx.execute(
+        &format!("UPDATE merge_items SET {col} = ?1, updated_at = ?2 WHERE id = ?3"),
+        rusqlite::params![sha, tx.now(), id],
+    )?;
+    Ok(())
+}
+
+/// queued -> running for this runner; false when the item is no longer queued.
+pub(crate) fn mark_running(tx: &Tx, id: &str, pid: u32) -> Result<bool> {
+    let now = tx.now();
+    let n = tx.execute(
+        "UPDATE merge_items SET state = 'running', runner_pid = ?1, started_at = ?2,
+           updated_at = ?2 WHERE id = ?3 AND state = 'queued'",
+        rusqlite::params![pid as i64, now, id],
+    )?;
+    Ok(n == 1)
+}
+
+/// Back to queued (no runner), with `reason`; `bump` counts another attempt.
+pub(crate) fn requeue(tx: &Tx, id: &str, reason: Option<&str>, bump: bool) -> Result<MergeItem> {
+    tx.execute(
+        "UPDATE merge_items SET state = 'queued', runner_pid = NULL, reason = ?1,
+           attempt = attempt + ?2, updated_at = ?3 WHERE id = ?4",
+        rusqlite::params![reason, bump as i64, tx.now(), id],
+    )?;
+    must(tx, id)
+}

@@ -69,6 +69,10 @@ actions! {
     TaskAmend => "task.amend",
     MsgSend => "msg.send",
     MsgInbox => "msg.inbox",
+    MergeRun => "merge.run",
+    MergeStatus => "merge.status",
+    MergeApprove => "merge.approve",
+    MergeReject => "merge.reject",
 }
 
 impl std::fmt::Display for BoardAction {
@@ -94,7 +98,7 @@ pub struct SessionRole {
 }
 
 /// Worker commands that need no task.
-const WORKER_FREE: [BoardAction; 8] = [
+const WORKER_FREE: [BoardAction; 9] = [
     BoardAction::BoardShow,
     BoardAction::BoardList,
     BoardAction::BoardContext,
@@ -103,6 +107,7 @@ const WORKER_FREE: [BoardAction; 8] = [
     BoardAction::TaskRelated,
     BoardAction::MsgSend,
     BoardAction::MsgInbox,
+    BoardAction::MergeStatus,
 ];
 /// Worker commands that act on one of the worker's own tasks.
 const WORKER_OWN: [BoardAction; 6] = [
