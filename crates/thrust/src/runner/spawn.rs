@@ -33,6 +33,8 @@ use crate::service::Task;
 const STDERR_LINE_BYTES: usize = 64 * 1024;
 /// How long the pipes may stay open after the root exits (a grandchild holding them).
 const PIPE_GRACE: Duration = Duration::from_secs(2);
+/// How often a running session's tree memory is sampled for its peak.
+const MEM_SAMPLE_EVERY: Duration = Duration::from_secs(5);
 
 /// The hook events a headless session reports, each to `thrust hook <Event>`.
 const HOOK_EVENTS: &[&str] = &[
@@ -102,6 +104,9 @@ pub struct Session {
     limit: Option<PlanLimit>,
     exited: Option<(ExitStatus, Instant)>,
     settings_dir: PathBuf,
+    /// The largest tree memory seen so far, and when it was last sampled.
+    peak_mem: Option<u64>,
+    mem_sampled: Option<Instant>,
 }
 
 /// Where a board's session settings live: `<db dir>/run/<boardId>`.
@@ -268,6 +273,8 @@ pub fn claude_session(
         limit: None,
         exited: None,
         settings_dir,
+        peak_mem: None,
+        mem_sampled: None,
     })
 }
 
@@ -371,6 +378,11 @@ impl Session {
             }
         }
         let now = Instant::now();
+        let since = self.mem_sampled.map(|t| now.duration_since(t));
+        if self.exited.is_none() && since.is_none_or(|d| d >= MEM_SAMPLE_EVERY) {
+            self.peak_mem = self.peak_mem.max(self.tree_memory());
+            self.mem_sampled = Some(now);
+        }
         if self.abort.is_none() && !self.timed_out && now >= self.deadline {
             self.timed_out = true;
             self.child.kill_tree();
@@ -466,6 +478,18 @@ impl Session {
         while !self.has_exited() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// The session tree's peak memory: the largest of the samples taken while it ran (every
+    /// [`MEM_SAMPLE_EVERY`] in [`Session::poll`]) and a reading now (Windows keeps the job's
+    /// peak after its processes exit; Linux only sees live ones). `None` when the OS gives none.
+    pub fn memory_bytes(&self) -> Option<u64> {
+        self.peak_mem.max(self.tree_memory())
+    }
+
+    /// A reading of the tree now; zero (nothing left to measure) is no reading.
+    fn tree_memory(&self) -> Option<u64> {
+        self.child.memory_bytes().filter(|&b| b > 0)
     }
 
     /// Whether the session was aborted for API-key billing.

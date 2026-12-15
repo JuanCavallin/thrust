@@ -1,10 +1,19 @@
 //! The headless runner, `thrust run` (spec §10.4).
 //!
-//! `thrust run --board <id> [--workers N] [--turn-cap N] [--timeout 30m]` holds
-//! `runner-<boardId>.lock` next to the DB, recovers the sessions an earlier runner left open,
-//! then loops: reap finished sessions, claim up to N ready tasks (`task start` semantics: a
-//! worktree per task), spawn one `claude` session each, and drain the board's merge queue.
-//! It ends when nothing is running, nothing is claimable and no merge is in flight.
+//! `thrust run --board <id> [--workers N|auto|auto:N] [--reserve 2G] [--turn-cap N]
+//! [--timeout 30m]` holds `runner-<boardId>.lock` next to the DB, recovers the sessions an
+//! earlier runner left open, then loops: reap finished sessions, claim the ready tasks
+//! [`admit::decide`] allows (`task start` semantics: a worktree per task), spawn one `claude`
+//! session each, and drain the board's merge queue. It ends when nothing is running, nothing
+//! is claimable and no merge is in flight.
+//!
+//! Admission (runner resilience spec §3): each tick decides from live free memory (sampled at
+//! most once a second), the CPUs, the ready tasks and the sessions running. A `Wait` reason is
+//! logged once per change. A `StepDown` (memory critically low) stops the newest session like a
+//! signalled stop of that one session: kill, stash-reset, task back to ready without counting
+//! an attempt; claiming then waits [`STEP_DOWN_WAIT`]. Each ended session's tree memory feeds
+//! the [`SessionMem`] estimate kept in `meta`. Blocked tasks whose `--until` condition holds are
+//! released at start and every [`UNBLOCK_EVERY`].
 //!
 //! The board must be in worktree mode: a session's work reaches the target only through the
 //! merge queue. A session that ends well is marked for review (which enqueues the merge); one
@@ -15,7 +24,7 @@
 //! every session's tree is killed, its worktree stash-reset, its task released without counting
 //! anything, and the run closed. Sessions never outlive the runner unsupervised.
 
-mod admit;
+pub mod admit;
 pub mod claude;
 pub mod limits;
 mod pattern;
@@ -39,7 +48,9 @@ use thrust_store::rusqlite::{OptionalExtension, params};
 use thrust_store::{OpenMode, Store};
 
 use crate::clock::{self, Clock, iso};
+use crate::proc::MemInfo;
 use crate::service::{BoardMode, Service};
+use admit::{Decision, Inputs, SessionMem, Workers, human_size};
 use limits::{GENERIC_RATE_LIMIT_BACKOFF, PlanLimit};
 use spawn::{End, Session, SessionConfig};
 
@@ -55,22 +66,97 @@ const MERGE_RETRY: Duration = Duration::from_secs(2);
 const KILL_WAIT: Duration = Duration::from_secs(5);
 /// How long an ending runner waits for its merge drain.
 const MERGE_JOIN_WAIT: Duration = Duration::from_secs(10);
+/// How long claiming waits after a low-memory step-down.
+pub const STEP_DOWN_WAIT: Duration = Duration::from_secs(60);
+/// How often blocked tasks' `--until` conditions are re-checked.
+pub const UNBLOCK_EVERY: Duration = Duration::from_secs(60);
+/// The shortest gap between two system memory readings.
+const MEM_EVERY: Duration = Duration::from_secs(1);
+/// `--reserve` when the flag is absent.
+pub const RESERVE_ENV: &str = "THRUST_RUN_RESERVE";
+/// Overrides the CPU count in debug (test) builds, as `THRUST_TEST_MEM` does memory.
+pub const TEST_CPUS_ENV: &str = "THRUST_TEST_CPUS";
 
 /// Set by the signal (console control) handler [`cli`] installs.
 static SIGNALLED: AtomicBool = AtomicBool::new(false);
 /// Set once a signalled run has cleaned up (Windows: a console close waits for it).
 static CLEANED_UP: AtomicBool = AtomicBool::new(false);
 
+/// Reads the machine's memory; `None` when unknown.
+pub type MemProbe = Arc<dyn Fn() -> Option<MemInfo> + Send + Sync>;
+
+/// What the runner reads about the machine. Tests replace it to script memory pressure.
+#[derive(Clone)]
+pub struct Machine {
+    pub memory: MemProbe,
+    pub cpus: usize,
+}
+
+impl Machine {
+    /// [`crate::proc::system_memory`] and the available parallelism (`THRUST_TEST_CPUS`
+    /// overrides it in debug builds).
+    pub fn live() -> Machine {
+        Machine {
+            memory: Arc::new(crate::proc::system_memory),
+            cpus: live_cpus(),
+        }
+    }
+}
+
+impl std::fmt::Debug for Machine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Machine")
+            .field("cpus", &self.cpus)
+            .finish_non_exhaustive()
+    }
+}
+
+fn live_cpus() -> usize {
+    #[cfg(debug_assertions)]
+    if let Some(n) = std::env::var(TEST_CPUS_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+    {
+        return n;
+    }
+    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+}
+
 #[derive(Debug, Clone)]
 pub struct RunOptions {
     /// Board id or unique prefix.
     pub board: String,
-    pub workers: usize,
+    pub workers: Workers,
+    /// Memory kept free for the rest of the machine (the admission floor).
+    pub reserve: u64,
     pub session: SessionConfig,
     /// A checkout of the board's repo (task worktrees are made from it).
     pub cwd: PathBuf,
     /// Set to stop the run: sessions are killed and their tasks released.
     pub stop: Arc<AtomicBool>,
+    pub machine: Machine,
+    /// How long claiming waits after a step-down ([`STEP_DOWN_WAIT`]).
+    pub step_down_wait: Duration,
+    /// How often `--until` conditions are re-checked ([`UNBLOCK_EVERY`]).
+    pub unblock_every: Duration,
+}
+
+impl RunOptions {
+    /// Two fixed workers, the default reserve, the live machine and the spec's intervals.
+    pub fn new(board: String, session: SessionConfig, cwd: PathBuf) -> RunOptions {
+        RunOptions {
+            board,
+            workers: Workers::Fixed(2),
+            reserve: admit::DEFAULT_RESERVE,
+            session,
+            cwd,
+            stop: Arc::new(AtomicBool::new(false)),
+            machine: Machine::live(),
+            step_down_wait: STEP_DOWN_WAIT,
+            unblock_every: UNBLOCK_EVERY,
+        }
+    }
 }
 
 /// What a run did.
@@ -79,9 +165,24 @@ pub struct RunOptions {
 pub struct RunReport {
     pub run_id: String,
     pub board_id: String,
+    /// The most sessions the run's `--workers` allows at once.
+    pub workers_max: usize,
     pub sessions: Vec<SessionReport>,
+    /// Sessions stopped because memory ran critically low.
+    pub step_downs: Vec<StepDownReport>,
     /// Why the run stopped claiming early (an API-key session).
     pub aborted: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StepDownReport {
+    pub session_id: String,
+    pub task_id: String,
+    pub task_key: String,
+    /// Free memory when the session was stopped, in bytes.
+    pub available: Option<u64>,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -90,8 +191,8 @@ pub struct SessionReport {
     pub session_id: String,
     pub task_id: String,
     pub task_key: String,
-    /// `done`, `PLAN_LIMIT`, `API_KEY_BILLING`, `TIMEOUT`, `MAX_TURNS`, `CLI_ERROR`, or
-    /// `SPAWN_ERROR`.
+    /// `done`, `PLAN_LIMIT`, `API_KEY_BILLING`, `TIMEOUT`, `MAX_TURNS`, `CLI_ERROR`,
+    /// `SPAWN_ERROR`, `stopped` (the run stopped) or `stepped_down` (low memory).
     pub outcome: String,
     pub detail: String,
 }
@@ -213,6 +314,35 @@ fn write_pause(store: &Store, board_id: &str, until: Option<Timestamp>) -> Resul
         .map_err(failed)
 }
 
+/// The [`SessionMem`] estimate stored in `meta` (seeded when absent or unreadable).
+fn read_session_mem(store: &Store) -> SessionMem {
+    let stored = store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                [admit::SESSION_MEM_KEY],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?)
+        })
+        .ok()
+        .flatten();
+    SessionMem::from_meta(stored.as_deref())
+}
+
+fn write_session_mem(store: &Store, mem: SessionMem) -> Result<(), RunError> {
+    store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![admit::SESSION_MEM_KEY, mem.to_meta()],
+            )?;
+            Ok(())
+        })
+        .map_err(failed)
+}
+
 /// Whether the board has merge items still to drain.
 fn merges_in_flight(store: &Store, board_id: &str) -> Result<bool, RunError> {
     store
@@ -283,6 +413,15 @@ struct Runner<'s> {
     /// Tasks that failed to start in this run; not retried until the next run.
     skip: HashSet<String>,
     stop_claiming: bool,
+    /// Expected memory of one session, persisted in `meta`.
+    session_mem: SessionMem,
+    /// The last memory reading and when it was taken.
+    mem: Option<MemInfo>,
+    mem_at: Option<Instant>,
+    /// The `Wait` reason last logged, so a reason is logged once per change.
+    last_wait: Option<String>,
+    /// No claims before this (set by a step-down).
+    claim_after: Option<Instant>,
 }
 
 /// Runs the board until it has nothing left to do here. `log` gets one line per event.
@@ -340,28 +479,42 @@ pub fn run(
                     board.id,
                     std::process::id(),
                     iso(Clock::now()),
-                    opts.workers as i64
+                    opts.workers.max() as i64
                 ],
             )?;
             Ok(())
         })
         .map_err(failed)?;
+    let session_mem = read_session_mem(store);
+    log(&format!(
+        "workers {}, reserve {}, {} cpus, ~{} per session",
+        opts.workers,
+        human_size(opts.reserve),
+        opts.machine.cpus,
+        human_size(session_mem.bytes())
+    ));
     let mut r = Runner {
         svc,
         store,
         board_id: board.id.clone(),
         run_id: run_id.clone(),
-        opts,
         fold_case,
         active: Vec::new(),
         merge: None,
         report: RunReport {
             run_id: run_id.clone(),
             board_id: board.id.clone(),
+            workers_max: opts.workers.max(),
             ..Default::default()
         },
+        opts,
         skip: HashSet::new(),
         stop_claiming: false,
+        session_mem,
+        mem: None,
+        mem_at: None,
+        last_wait: None,
+        claim_after: None,
     };
     let result = r.drive(log);
     // The merge thread watches this flag: set it on every exit (an Err from drive included)
@@ -404,6 +557,7 @@ impl Runner<'_> {
     fn drive(&mut self, log: &mut dyn FnMut(&str)) -> Result<(), RunError> {
         let mut last_renew = Instant::now();
         let mut last_merge: Option<Instant> = None;
+        let mut last_unblock: Option<Instant> = None;
         loop {
             if self.stopping() {
                 // The merge thread watches this flag, not the signal.
@@ -428,6 +582,10 @@ impl Runner<'_> {
                 }
                 last_renew = Instant::now();
             }
+            if last_unblock.is_none_or(|t| t.elapsed() >= self.opts.unblock_every) {
+                self.release_satisfied(log);
+                last_unblock = Some(Instant::now());
+            }
 
             let paused_until = read_pause(self.store, &self.board_id)?;
             if let Some(until) = paused_until
@@ -441,14 +599,7 @@ impl Runner<'_> {
                 continue;
             }
 
-            if !self.stop_claiming && self.board()?.status == BoardStatus::Running {
-                while self.active.len() < self.opts.workers {
-                    let Some(task_id) = self.next_ready()? else {
-                        break;
-                    };
-                    self.start(&task_id, log)?;
-                }
-            }
+            self.admit(log)?;
 
             let merge_idle = self.merge.as_ref().is_none_or(JoinHandle::is_finished);
             let in_flight = merges_in_flight(self.store, &self.board_id)?;
@@ -490,14 +641,130 @@ impl Runner<'_> {
             .ok_or_else(|| RunError::Failed(format!("board {} is gone", self.board_id)))
     }
 
-    /// The first ready task in board order that has not failed to start in this run.
-    fn next_ready(&self) -> Result<Option<String>, RunError> {
+    /// The ready tasks in board order that have not failed to start in this run.
+    fn ready_tasks(&self) -> Result<Vec<String>, RunError> {
         let view = self.svc.show(&self.board_id).map_err(failed)?;
         Ok(view
             .tasks
             .into_iter()
-            .find(|t| t.status == TaskStatus::Ready && !self.skip.contains(&t.id))
-            .map(|t| t.id))
+            .filter(|t| t.status == TaskStatus::Ready && !self.skip.contains(&t.id))
+            .map(|t| t.id)
+            .collect())
+    }
+
+    fn next_ready(&self) -> Result<Option<String>, RunError> {
+        Ok(self.ready_tasks()?.into_iter().next())
+    }
+
+    /// Free memory, read at most once per [`MEM_EVERY`].
+    fn memory(&mut self) -> Option<MemInfo> {
+        if self.mem_at.is_none_or(|t| t.elapsed() >= MEM_EVERY) {
+            self.mem = (self.opts.machine.memory)();
+            self.mem_at = Some(Instant::now());
+        }
+        self.mem
+    }
+
+    /// Moves blocked tasks whose `--until` condition holds back to ready. A failure is logged,
+    /// never fatal: the tasks just stay blocked until the next check.
+    fn release_satisfied(&self, log: &mut dyn FnMut(&str)) {
+        match self.svc.release_satisfied(&self.board_id) {
+            Ok(ids) if !ids.is_empty() => log(&format!(
+                "unblocked {} task(s) whose --until condition holds: {}",
+                ids.len(),
+                ids.join(", ")
+            )),
+            Ok(_) => {}
+            Err(e) => log(&format!("could not re-check blocked tasks: {e}")),
+        }
+    }
+
+    /// One admission decision: start what [`admit::decide`] allows, log a new wait reason, or
+    /// step down. A step-down is checked even while claiming is off (paused, cooling down).
+    fn admit(&mut self, log: &mut dyn FnMut(&str)) -> Result<(), RunError> {
+        let claiming = !self.stop_claiming
+            && self.claim_after.is_none_or(|t| Instant::now() >= t)
+            && self.board()?.status == BoardStatus::Running;
+        if !claiming && self.active.len() < 2 {
+            return Ok(());
+        }
+        let ready = if claiming {
+            self.ready_tasks()?
+        } else {
+            Vec::new()
+        };
+        let inputs = Inputs {
+            mem: self.memory(),
+            reserve: self.opts.reserve,
+            per_session: self.session_mem.bytes(),
+            cpus: self.opts.machine.cpus,
+            ready: ready.len(),
+            active: self.active.len(),
+        };
+        match admit::decide(self.opts.workers, &inputs) {
+            Decision::StepDown(reason) => self.step_down(&reason, inputs.mem, log),
+            Decision::Wait(reason) if claiming => {
+                if self.last_wait.as_ref() != Some(&reason) {
+                    log(&reason);
+                    self.last_wait = Some(reason);
+                }
+            }
+            Decision::Claim(k) if claiming && k > 0 => {
+                for task_id in ready.iter().take(k) {
+                    if self.active.is_empty() && inputs.below_floor() {
+                        let free = inputs.mem.map_or(0, |m| m.available);
+                        log(&format!(
+                            "starting a session below the memory floor: {} free, reserve {}",
+                            human_size(free),
+                            human_size(self.opts.reserve)
+                        ));
+                    }
+                    self.start(task_id, log)?;
+                }
+                // A later wait is news again.
+                self.last_wait = None;
+            }
+            Decision::Wait(_) | Decision::Claim(_) => {}
+        }
+        Ok(())
+    }
+
+    /// Stops the newest session because memory is critically low: its task goes back to ready
+    /// without counting an attempt, and claiming waits [`RunOptions::step_down_wait`].
+    fn step_down(&mut self, reason: &str, mem: Option<MemInfo>, log: &mut dyn FnMut(&str)) {
+        let Some(s) = self.active.pop() else {
+            return;
+        };
+        let (sid, task_id, key) = (s.id.clone(), s.task_id.clone(), s.task_key.clone());
+        let available = mem.map(|m| m.available);
+        self.observe_memory(&s, log);
+        self.end_session(s, "stepped_down", "thrust-low-memory", log);
+        log(&format!(
+            "low memory: stopped {key} ({} free)",
+            available.map_or_else(|| "unknown".to_owned(), human_size)
+        ));
+        self.report.step_downs.push(StepDownReport {
+            session_id: sid,
+            task_id,
+            task_key: key,
+            available,
+            reason: reason.to_owned(),
+        });
+        self.claim_after = Some(Instant::now() + self.opts.step_down_wait);
+        // The reading predates the stop: decide nothing more on it.
+        self.mem = None;
+        self.mem_at = Some(Instant::now());
+    }
+
+    /// Folds an ending session's tree memory into [`SessionMem`] and persists it.
+    fn observe_memory(&mut self, s: &Session, log: &mut dyn FnMut(&str)) {
+        let Some(peak) = s.memory_bytes() else {
+            return;
+        };
+        self.session_mem.observe(Some(peak));
+        if let Err(e) = write_session_mem(self.store, self.session_mem) {
+            log(&format!("could not save the session memory estimate: {e}"));
+        }
     }
 
     fn start(&mut self, task_id: &str, log: &mut dyn FnMut(&str)) -> Result<(), RunError> {
@@ -576,14 +843,27 @@ impl Runner<'_> {
             }))
     }
 
-    /// Ends `s` because the runner is stopping: kill, stash-reset, release (nothing counted),
-    /// close the row. Best effort; the next start recovers whatever this misses.
-    fn stop_session(&mut self, mut s: Session, log: &mut dyn FnMut(&str)) {
+    /// Ends `s` because the runner is stopping.
+    fn stop_session(&mut self, s: Session, log: &mut dyn FnMut(&str)) {
+        let key = s.task_key.clone();
+        self.end_session(s, "stopped", "thrust-stopped", log);
+        log(&format!("{key}: stopped"));
+    }
+
+    /// Ends `s` on the runner's initiative: kill, stash-reset (stash `<stash>-<key>`), release
+    /// (no interruption, no requeue counted), close the row with `outcome`. Best effort; the
+    /// next start recovers whatever this misses.
+    fn end_session(
+        &mut self,
+        mut s: Session,
+        outcome: &str,
+        stash: &str,
+        log: &mut dyn FnMut(&str),
+    ) {
         s.kill(KILL_WAIT);
         if self.held(&s).unwrap_or(false) {
-            if let Err(e) =
-                recover::stash_reset(&s.worktree, &format!("thrust-stopped-{}", s.task_key))
-            {
+            let stash = format!("{stash}-{}", s.task_key);
+            if let Err(e) = recover::stash_reset(&s.worktree, &stash) {
                 log(&format!("{}: {e}", s.task_key));
             }
             if let Err(e) = self.svc.release(&s.task_id, &s.id) {
@@ -592,22 +872,22 @@ impl Runner<'_> {
         }
         let _ = self.store.write(|tx| {
             tx.execute(
-                "UPDATE run_sessions SET ended_at = ?2, outcome = 'stopped' WHERE id = ?1",
-                params![s.id, iso(Clock::now())],
+                "UPDATE run_sessions SET ended_at = ?2, outcome = ?3 WHERE id = ?1",
+                params![s.id, iso(Clock::now()), outcome],
             )?;
             Ok(())
         });
-        log(&format!("{}: stopped", s.task_key));
         self.report.sessions.push(SessionReport {
             session_id: s.id.clone(),
             task_id: s.task_id.clone(),
             task_key: s.task_key.clone(),
-            outcome: "stopped".into(),
+            outcome: outcome.into(),
             detail: String::new(),
         });
     }
 
     fn finish(&mut self, s: Session, end: End, log: &mut dyn FnMut(&str)) -> Result<(), RunError> {
+        self.observe_memory(&s, log);
         let (outcome, detail, requeues) = match &end {
             End::Done => {
                 let mut detail = String::new();
@@ -789,13 +1069,16 @@ fn install_stop_handlers() -> Vec<String> {
     failed
 }
 
-const USAGE: &str =
-    "usage: thrust run --board <id> [--workers N] [--turn-cap N] [--timeout 30m] [--json]";
+const USAGE: &str = concat!(
+    "usage: thrust run --board <id> [--workers N|auto|auto:N] [--reserve <size>]",
+    " [--turn-cap N] [--timeout 30m] [--json]",
+);
 
 /// `thrust run ...`: exit 0 when the run ends, 1 when it is refused or aborted, 2 on usage.
 pub fn cli(argv: &[String]) -> i32 {
     let mut board = None;
-    let mut workers = 2usize;
+    let mut workers = Workers::Fixed(2);
+    let mut reserve = None;
     let mut turn_cap = None;
     let mut timeout = Duration::from_secs(30 * 60);
     let mut json = false;
@@ -807,9 +1090,13 @@ pub fn cli(argv: &[String]) -> i32 {
     while let Some(a) = it.next() {
         match a.as_str() {
             "--board" => board = it.next().cloned(),
-            "--workers" => match it.next().and_then(|v| v.parse::<usize>().ok()) {
-                Some(n) if n > 0 => workers = n,
-                _ => return usage("--workers needs a positive number"),
+            "--workers" => match Workers::parse(it.next().map_or("", String::as_str)) {
+                Ok(w) => workers = w,
+                Err(e) => return usage(&e),
+            },
+            "--reserve" => match admit::parse_size(it.next().map_or("", String::as_str)) {
+                Ok(n) => reserve = Some(n),
+                Err(e) => return usage(&e),
             },
             "--turn-cap" => match it.next().and_then(|v| v.parse::<u32>().ok()) {
                 Some(n) if n > 0 => turn_cap = Some(n),
@@ -823,6 +1110,16 @@ pub fn cli(argv: &[String]) -> i32 {
             other => return usage(&format!("unknown argument {other}")),
         }
     }
+    let reserve = match reserve {
+        Some(n) => n,
+        None => match std::env::var(RESERVE_ENV) {
+            Ok(v) if !v.trim().is_empty() => match admit::parse_size(&v) {
+                Ok(n) => n,
+                Err(e) => return usage(&format!("{RESERVE_ENV}: {e}")),
+            },
+            _ => admit::DEFAULT_RESERVE,
+        },
+    };
     let cwd = match std::env::current_dir() {
         Ok(d) => d,
         Err(e) => {
@@ -866,10 +1163,9 @@ pub fn cli(argv: &[String]) -> i32 {
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| "claude".into());
     let thrust = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("thrust"));
-    let opts = RunOptions {
+    let mut opts = RunOptions::new(
         board,
-        workers,
-        session: SessionConfig {
+        SessionConfig {
             claude,
             thrust,
             db,
@@ -878,8 +1174,9 @@ pub fn cli(argv: &[String]) -> i32 {
             env: Vec::new(),
         },
         cwd,
-        stop: Arc::new(AtomicBool::new(false)),
-    };
+    );
+    opts.workers = workers;
+    opts.reserve = reserve;
     let mut log = |line: &str| say_err!("thrust run: {line}");
     for h in install_stop_handlers() {
         log(&format!(
@@ -892,9 +1189,14 @@ pub fn cli(argv: &[String]) -> i32 {
                 say_out!("{}", serde_json::to_string(&rep).unwrap_or_default());
             } else {
                 say_out!(
-                    "run {}: {} session(s){}",
+                    "run {}: {} session(s), up to {} at once{}{}",
                     rep.run_id,
                     rep.sessions.len(),
+                    rep.workers_max,
+                    match rep.step_downs.len() {
+                        0 => String::new(),
+                        n => format!(", {n} low-memory step-down(s)"),
+                    },
                     rep.aborted
                         .as_deref()
                         .map(|a| format!("; aborted: {a}"))

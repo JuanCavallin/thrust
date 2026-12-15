@@ -1,5 +1,6 @@
 //! `thrust run` end to end with the fake `claude` (never the real one): billing guards, the
-//! headless gate, plan limits, timeouts, recovery, the runner lock and the workers cap.
+//! headless gate, plan limits, timeouts, recovery, the runner lock, the workers cap, memory
+//! admission and step-downs, and `--until` releases.
 
 #[path = "common/fake_claude.rs"]
 mod fake_claude;
@@ -8,14 +9,16 @@ mod gitrepo;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use gitrepo::*;
 use thrust_board::clock;
+use thrust_board::proc::MemInfo;
+use thrust_board::runner::admit::Workers;
 use thrust_board::runner::recover::{self, RecoverAction};
 use thrust_board::runner::spawn::{self, SessionConfig};
-use thrust_board::runner::{RunOptions, run};
+use thrust_board::runner::{Machine, RunOptions, run};
 use thrust_board::service::{BoardMode, Service, Task};
 use thrust_core::state::TaskStatus;
 use thrust_store::rusqlite::{OptionalExtension, params};
@@ -134,6 +137,40 @@ impl Env {
         }
     }
 
+    /// Options for an in-process run of `script` on one worker with plenty of memory.
+    fn run_options(&self, script: &Path) -> RunOptions {
+        let mut o = RunOptions::new(
+            self.board.clone(),
+            self.session_config(script),
+            self.repo.root.clone(),
+        );
+        o.workers = Workers::Fixed(1);
+        o.machine = machine(Arc::new(AtomicU64::new(12 * GIB)));
+        o
+    }
+
+    fn session_mem_meta(&self) -> Option<String> {
+        self.store
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT value FROM meta WHERE key = 'runner.sessionMem'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?)
+            })
+            .unwrap()
+    }
+
+    /// The peak-concurrency readings `enter <name>` appended.
+    fn counts(&self, name: &str) -> Vec<usize> {
+        std::fs::read_to_string(self.path(&format!("{name}.count")))
+            .unwrap()
+            .lines()
+            .map(|l| l.parse().unwrap())
+            .collect()
+    }
+
     fn run_dir(&self) -> PathBuf {
         self.db.parent().unwrap().join("run")
     }
@@ -157,6 +194,19 @@ impl Env {
                 Ok(c.query_row(
                     "SELECT COUNT(*) FROM runs WHERE ended_at IS NULL",
                     [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap()
+    }
+
+    /// `runs.workers` of the board's only run.
+    fn run_workers(&self) -> i64 {
+        self.store
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT workers FROM runs WHERE board_id = ?1",
+                    [&self.board],
                     |r| r.get(0),
                 )?)
             })
@@ -202,6 +252,45 @@ fn assert_dies(pidfile: &Path) {
             "process {pid} outlived its session"
         );
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+const GIB: u64 = 1 << 30;
+
+/// A machine with 8 CPUs whose free memory is whatever `available` holds (16 GiB total).
+fn machine(available: Arc<AtomicU64>) -> Machine {
+    Machine {
+        memory: Arc::new(move || {
+            Some(MemInfo {
+                available: available.load(Ordering::SeqCst),
+                total: 16 * GIB,
+            })
+        }),
+        cpus: 8,
+    }
+}
+
+/// Waits up to `deadline` for `ok`, panicking after it.
+fn wait_until(deadline: Instant, what: &str, mut ok: impl FnMut() -> bool) {
+    while !ok() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn session_count(store: &Store) -> i64 {
+    let sql = "SELECT COUNT(*) FROM run_sessions";
+    store
+        .read(|c| Ok(c.query_row(sql, [], |r| r.get(0))?))
+        .unwrap()
+}
+
+/// Sets the flag when dropped, so a helper thread that panics still ends the run.
+struct StopOnDrop(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
     }
 }
 
@@ -729,14 +818,8 @@ fn stop_request_releases_sessions_and_ends_run() {
     let pidfile = env.p("grandchild.pid");
     let script = env.path("script.txt");
     std::fs::write(&script, format!("init\nchild {pidfile}\nhang\n")).unwrap();
-    let stop = Arc::new(AtomicBool::new(false));
-    let opts = RunOptions {
-        board: env.board.clone(),
-        workers: 1,
-        session: env.session_config(&script),
-        cwd: env.repo.root.clone(),
-        stop: stop.clone(),
-    };
+    let opts = env.run_options(&script);
+    let stop = opts.stop.clone();
     let flag = env.path("grandchild.pid");
     let stopper = std::thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -766,16 +849,190 @@ fn run_sets_stop_on_exit() {
     let env = Env::new(&[("a", "src/a/**")]);
     let script = env.path("script.txt");
     std::fs::write(&script, "init\nresult\n").unwrap();
-    let stop = Arc::new(AtomicBool::new(false));
-    let opts = RunOptions {
-        board: env.board.clone(),
-        workers: 1,
-        session: env.session_config(&script),
-        cwd: env.repo.root.clone(),
-        stop: stop.clone(),
-    };
+    let opts = env.run_options(&script);
+    let stop = opts.stop.clone();
     run(&env.store, env.repo.id().fold_case, opts, &mut |_| {}).unwrap();
     assert!(stop.load(Ordering::SeqCst));
+}
+
+#[test]
+fn auto_workers_wait_below_the_floor_and_claim_above_it() {
+    let tasks = [("a", "src/a/**"), ("b", "src/b/**"), ("c", "src/c/**")];
+    let args = ["--workers", "auto:3", "--reserve", "2G", "--json"];
+    let mem = |available: u64| format!("{available},{}", 16 * GIB);
+
+    // 1 GiB free under a 2 GiB reserve: the first session still starts (a board must make
+    // progress), each other one waits until nothing runs.
+    let low = Env::new(&tasks);
+    let dir = low.p("live");
+    let script = format!("init\nenter {dir}\nawait {dir} 2 1500\nleave {dir}\nresult\n");
+    let out = low
+        .command(&script, &args)
+        .env("THRUST_TEST_MEM", mem(GIB))
+        .env("THRUST_TEST_CPUS", "8")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert_eq!(low.counts("live"), [1, 1, 1], "{}", text(&out));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("below the memory floor"), "{}", text(&out));
+    // Logged once per change, not every tick.
+    let waits = err.matches("waiting for memory").count();
+    assert!((1..=3).contains(&waits), "{waits}\n{}", text(&out));
+    for k in ["a", "b", "c"] {
+        assert_eq!(low.task(k).status, TaskStatus::Done, "{k}\n{}", text(&out));
+    }
+
+    // 12 GiB free: all three at once.
+    let high = Env::new(&tasks);
+    let dir = high.p("live");
+    let script = format!("init\nenter {dir}\nawait {dir} 3 8000\nleave {dir}\nresult\n");
+    let out = high
+        .command(&script, &args)
+        .env("THRUST_TEST_MEM", mem(12 * GIB))
+        .env("THRUST_TEST_CPUS", "8")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let peak = high.counts("live").into_iter().max();
+    assert_eq!(peak, Some(3), "{}", text(&out));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("waiting for memory"), "{}", text(&out));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let last = stdout.lines().last().unwrap_or_default();
+    let rep: serde_json::Value = serde_json::from_str(last).unwrap();
+    assert_eq!(rep["workersMax"], 3, "{rep}");
+    assert_eq!(rep["stepDowns"], serde_json::json!([]), "{rep}");
+    assert_eq!(high.run_workers(), 3, "runs.workers stores the max");
+    // Each ended session's tree memory moved the estimate off its 1 GiB seed.
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        let est = high.session_mem_meta().expect("estimate saved");
+        let est: u64 = est.parse().unwrap();
+        assert!((256 << 20..GIB).contains(&est), "{est}");
+    }
+}
+
+#[test]
+fn step_down_requeues_the_newest_without_an_attempt() {
+    let env = Env::new(&[("a", "src/a/**"), ("b", "src/b/**")]);
+    let live = env.p("live");
+    let script = env.path("script.txt");
+    // Each session leaves work in its worktree, then holds on.
+    let steps = format!("init\nstdin wip.txt\nenter {live}\nhang\n");
+    std::fs::write(&script, steps).unwrap();
+    let available = Arc::new(AtomicU64::new(12 * GIB));
+    let mut opts = env.run_options(&script);
+    opts.workers = Workers::Fixed(2);
+    opts.machine = machine(available.clone());
+    let stop = StopOnDrop(opts.stop.clone());
+    let b = env.task("b");
+
+    let db = env.db.clone();
+    let fold = env.repo.id().fold_case;
+    let b_id = b.id.clone();
+    let live_dir = env.path("live");
+    let helper = std::thread::spawn(move || {
+        let _stop = stop;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let both = || std::fs::read_dir(&live_dir).map_or(0, |d| d.count()) == 2;
+        wait_until(deadline, "both sessions", both);
+        // Below half the 2 GiB reserve with two sessions running.
+        available.store(GIB / 2, Ordering::SeqCst);
+        let store = Store::open(&db, OpenMode::ReadWrite).unwrap();
+        let svc = Service::new(&store, fold);
+        wait_until(deadline, "b back to ready", || {
+            let t = svc.get_task(&b_id).unwrap();
+            t.is_some_and(|t| t.status == TaskStatus::Ready)
+        });
+        // Memory is back and a slot is free, but claiming waits out the step-down.
+        available.store(12 * GIB, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(1500));
+        session_count(&store)
+    });
+    let mut lines = Vec::new();
+    let mut log = |l: &str| lines.push(l.to_owned());
+    let rep = run(&env.store, env.repo.id().fold_case, opts, &mut log).unwrap();
+    let during_wait = helper.join().unwrap();
+    let log = lines.join("\n");
+    assert_eq!(during_wait, 2, "no claim in the cool-off\n{log}");
+
+    assert_eq!(rep.workers_max, 2);
+    assert_eq!(rep.step_downs.len(), 1, "{rep:?}");
+    let sd = &rep.step_downs[0];
+    assert_eq!(sd.task_key, "b", "the newest session is stopped");
+    assert_eq!(sd.available, Some(GIB / 2));
+    assert!(log.contains("low memory: stopped b (512M free)"), "{log}");
+
+    let rows = env.sessions();
+    let row = rows.iter().find(|r| r.1 == b.id).unwrap();
+    assert_eq!(
+        (row.2.as_deref(), row.3, row.4),
+        (Some("stepped_down"), 0, 0),
+        "no interruption, no requeue counted"
+    );
+    assert_eq!(recover::interruptions(&env.store, &b.id).unwrap(), 0);
+    assert_eq!(recover::plan_limit_requeues(&env.store, &b.id).unwrap(), 0);
+    let t = env.task("b");
+    assert_eq!((t.status, t.claimed_by), (TaskStatus::Ready, None));
+    let wt = env.repo.root.join(".thrust").join("worktrees").join("b");
+    assert!(!wt.join("wip.txt").exists(), "worktree reset");
+    let stashes = git(&env.repo.root, &["stash", "list"]);
+    assert!(stashes.contains("thrust-low-memory-b"), "{stashes}");
+    #[cfg(any(windows, target_os = "linux"))]
+    assert!(env.session_mem_meta().is_some(), "measured");
+}
+
+#[test]
+fn until_task_is_released_during_a_run() {
+    let env = Env::new(&[("a", "src/a/**"), ("b", "src/b/**")]);
+    let b = env.task("b");
+    env.svc()
+        .block_until(&b.id, "needs the go flag", "file:.git/go.flag")
+        .unwrap();
+    let started = env.path("started");
+    // Inside the git dir: a file in the checkout would make the merge target dirty.
+    let flag = env.repo.root.join(".git").join("go.flag");
+    let script = env.path("script.txt");
+    let (s, f) = (slash(&started), slash(&flag));
+    let steps = format!("init\nstdin {s}\nwaitfile {f} 30000\nresult\n");
+    std::fs::write(&script, steps).unwrap();
+    let mut opts = env.run_options(&script);
+    opts.unblock_every = Duration::from_millis(200);
+    let setter = std::thread::spawn(move || {
+        // Even when the session never starts, the flag ends its wait and so the run.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let seen = std::panic::catch_unwind(|| {
+            wait_until(deadline, "a session", || started.exists());
+        });
+        // After the start-of-run check: only a re-check during the run can release b.
+        std::thread::sleep(Duration::from_millis(300));
+        std::fs::write(&flag, "").unwrap();
+        seen.is_ok()
+    });
+    let mut lines = Vec::new();
+    let mut log = |l: &str| lines.push(l.to_owned());
+    run(&env.store, env.repo.id().fold_case, opts, &mut log).unwrap();
+    assert!(setter.join().unwrap(), "no session started");
+    let log = lines.join("\n");
+    assert!(log.contains("unblocked 1 task(s)"), "{log}");
+    let unblocked: Vec<String> = env
+        .store
+        .read(|c| {
+            let mut st = c.prepare(
+                "SELECT data_json FROM events WHERE task_id = ?1 AND type = 'task.unblocked'",
+            )?;
+            let rows = st
+                .query_map([&b.id], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            Ok(rows)
+        })
+        .unwrap();
+    assert_eq!(unblocked.len(), 1, "{unblocked:?}");
+    assert!(unblocked[0].contains("file:.git/go.flag"), "{unblocked:?}");
+    for k in ["a", "b"] {
+        assert_eq!(env.task(k).status, TaskStatus::Done, "{k}\n{log}");
+    }
 }
 
 #[cfg(unix)]
