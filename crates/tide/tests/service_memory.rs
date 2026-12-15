@@ -302,3 +302,113 @@ fn list_filters() {
     assert_eq!(svc.memory_list("/r", None, Some(&b1)).unwrap().len(), 1);
     assert_eq!(svc.memory_list("/other", None, None).unwrap().len(), 1);
 }
+
+fn blobs(pairs: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
+    pairs
+        .iter()
+        .map(|(p, s)| (p.to_string(), s.to_string()))
+        .collect()
+}
+
+#[test]
+fn promote_marks_active_or_rejected() {
+    let f = setup();
+    let (b, t) = board_task(&f, "/r");
+    let other = {
+        let svc = f.svc();
+        let b2 = create(&svc, "/r", "B2", vec![planned("z", &[])], None)
+            .board
+            .id;
+        task_by_key(&svc, &b2, "z").id
+    };
+    let svc = f.svc();
+    let ok = created(propose(
+        &svc,
+        &t,
+        "s1",
+        &mem("Good one", "alpha beta gamma", &["src/a.rs", "src/b.rs"]),
+    ));
+    let bad = created(propose(
+        &svc,
+        &t,
+        "s1",
+        &mem(
+            "Bad one",
+            "delta epsilon zeta",
+            &["src/a.rs", "src/gone.rs"],
+        ),
+    ));
+    let untouched = created(propose(
+        &svc,
+        &other,
+        "s2",
+        &mem("Other task", "eta theta iota", &["src/c.rs"]),
+    ));
+    f.store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO memory_exposures (item_id, task_id, at) VALUES (?1, ?2, 'x'), (?1, ?3, 'x')",
+                tide_store::rusqlite::params![ok.id, t, other],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        svc.memory_paths_for_task(&t).unwrap(),
+        ["src/a.rs", "src/b.rs", "src/gone.rs"]
+    );
+
+    let rep = svc
+        .memory_promote(
+            &t,
+            "0123456789abcdef0123",
+            &blobs(&[("src/a.rs", "sha-a"), ("src/b.rs", "sha-b")]),
+        )
+        .unwrap();
+    assert_eq!(rep.promoted, std::slice::from_ref(&ok.id));
+    assert_eq!(rep.rejected, std::slice::from_ref(&bad.id));
+
+    let got = svc.memory_get(&ok.id).unwrap();
+    assert_eq!(got.status, MemoryStatus::Active);
+    assert!(got.promoted_at.is_some());
+    let shas: Vec<Option<String>> = f
+        .store
+        .read(|c| {
+            let mut st = c.prepare(
+                "SELECT blob_sha FROM memory_citations WHERE item_id = ?1 ORDER BY path",
+            )?;
+            Ok(st
+                .query_map([&ok.id], |r| r.get(0))?
+                .collect::<Result<_, _>>()?)
+        })
+        .unwrap();
+    assert_eq!(shas, [Some("sha-a".to_string()), Some("sha-b".to_string())]);
+    let got = svc.memory_get(&bad.id).unwrap();
+    assert_eq!(got.status, MemoryStatus::Rejected);
+    let why = got.status_reason.unwrap();
+    assert!(
+        why.contains("cited path missing at 0123456789ab: src/gone.rs"),
+        "{why}"
+    );
+    assert_eq!(
+        svc.memory_get(&untouched.id).unwrap().status,
+        MemoryStatus::Quarantined
+    );
+    let landed: Vec<(String, i64)> = f
+        .store
+        .read(|c| {
+            let mut st =
+                c.prepare("SELECT task_id, landed FROM memory_exposures ORDER BY task_id")?;
+            Ok(st
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?)
+        })
+        .unwrap();
+    let want = |id: &str| landed.iter().find(|(t, _)| t == id).unwrap().1;
+    assert_eq!((want(&t), want(&other)), (1, 0));
+    assert!(
+        event_types(&f.store, &b)
+            .iter()
+            .any(|e| e == "memory.status")
+    );
+}

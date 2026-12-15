@@ -321,3 +321,73 @@ fn verify_review_cycle_during_run_conflict() {
             .ok
     );
 }
+
+#[test]
+fn shared_verify_green_promotes_memory_red_does_not() {
+    use tide_board::service::{MemoryKind, MemoryStatus, NewMemory};
+    let repo = tempfile::tempdir().unwrap();
+    let g = |args: &[&str]| {
+        let mut all = vec![
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t.invalid",
+            "-c",
+            "commit.gpgsign=false",
+        ];
+        all.extend_from_slice(args);
+        let o = std::process::Command::new("git")
+            .args(&all)
+            .current_dir(repo.path())
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{args:?}");
+    };
+    g(&["init", "-q", "-b", "main"]);
+    std::fs::write(repo.path().join("a.rs"), "fn a() {}\n").unwrap();
+    g(&["add", "."]);
+    g(&["commit", "-q", "-m", "init"]);
+
+    let (f, id) = started(vec![planned("a", &[]), planned("b", &[])], Some(&["check"]));
+    let svc = f.svc();
+    let propose = |task: &str, title: &str| {
+        let m = NewMemory {
+            kind: MemoryKind::Fact,
+            title: title.into(),
+            body: format!("{title} body"),
+            paths: vec!["a.rs".into()],
+        };
+        match svc.memory_propose(task, "s1", &m).unwrap() {
+            tide_board::service::ProposeOutcome::Created { item } => item.id,
+            o => panic!("{o:?}"),
+        }
+    };
+    let a = task_by_key(&svc, &id, "a");
+    review(&svc, &id, &a.id, None);
+    let ma = propose(&a.id, "green note");
+    let out = svc
+        .verify_with(&a.id, Some(repo.path()), None, |_, _| ran(1, "red"))
+        .unwrap();
+    assert!(!out.ok);
+    assert_eq!(
+        svc.memory_get(&ma).unwrap().status,
+        MemoryStatus::Quarantined
+    );
+
+    // Resubmit and verify green through the real entry point.
+    f.store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE boards SET verify_json = ?1 WHERE id = ?2",
+                tide_store::rusqlite::params![r#"["git","--version"]"#, id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    svc.mark_review(&a.id, "s1", None).unwrap();
+    let out = svc
+        .verify(&a.id, Some(repo.path()), None, Duration::from_secs(60))
+        .unwrap();
+    assert!(out.ok);
+    assert_eq!(svc.memory_get(&ma).unwrap().status, MemoryStatus::Active);
+}

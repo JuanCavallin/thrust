@@ -1397,3 +1397,63 @@ fn approve_after_rebase_lands_not_stale() {
     assert_eq!(repo.sha("refs/heads/main"), it.gate_sha.unwrap());
     assert_eq!(calls.borrow().len(), 2);
 }
+
+fn memory_for(svc: &Service<'_>, task: &str, title: &str, path: &str) -> String {
+    use tide_board::service::{MemoryKind, NewMemory, ProposeOutcome};
+    match svc
+        .memory_propose(
+            task,
+            "s1",
+            &NewMemory {
+                kind: MemoryKind::Fact,
+                title: title.into(),
+                body: format!("{title} body text"),
+                paths: vec![path.into()],
+            },
+        )
+        .unwrap()
+    {
+        ProposeOutcome::Created { item } => item.id,
+        o => panic!("{o:?}"),
+    }
+}
+
+#[test]
+fn land_promotes_task_memory() {
+    use tide_board::service::MemoryStatus;
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let b = wboard(&svc, &repo, &[("a", "src/a/**")]);
+    let (a, _) = done(&svc, &repo, &b, "a", "s1", |wt| {
+        add_commit(wt, "src/a/new.txt", "new\n");
+    });
+    let m = memory_for(&svc, &a, "Landed note", "src/a/new.txt");
+    assert_eq!(
+        svc.memory_get(&m).unwrap().status,
+        MemoryStatus::Quarantined
+    );
+    let r = run(&svc, &f, opts(red_file_verify(&Default::default())));
+    assert_eq!(item(&svc, &a).state, ItemState::Landed, "{r:?}");
+    assert_eq!(svc.memory_get(&m).unwrap().status, MemoryStatus::Active);
+}
+
+#[test]
+fn land_succeeds_when_promotion_fails() {
+    use tide_board::service::MemoryStatus;
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let b = wboard(&svc, &repo, &[("a", "src/a/**")]);
+    let (a, _) = done(&svc, &repo, &b, "a", "s1", |wt| {
+        add_commit(wt, "src/a/new.txt", "new\n");
+    });
+    // Cites a file the landed commit does not have.
+    let m = memory_for(&svc, &a, "Phantom note", "src/a/never.txt");
+    let r = run(&svc, &f, opts(red_file_verify(&Default::default())));
+    assert_eq!(item(&svc, &a).state, ItemState::Landed, "{r:?}");
+    assert_eq!(status(&svc, &a).0, TaskStatus::Done);
+    let got = svc.memory_get(&m).unwrap();
+    assert_eq!(got.status, MemoryStatus::Rejected);
+    assert!(got.status_reason.unwrap().contains("src/a/never.txt"));
+}

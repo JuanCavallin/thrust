@@ -6,6 +6,7 @@
 
 mod cmd;
 mod repo;
+pub mod tree;
 pub mod worktree;
 
 pub use cmd::{Git, Output, cleanup};

@@ -31,7 +31,7 @@ use crate::clock;
 pub use board::{BoardMode, BoardView, Counts, Replan};
 pub use memory::{
     MAX_BODY_BYTES, MAX_PER_BOARD, MAX_PER_SESSION, MAX_TITLE_CHARS, MemoryItem, MemoryKind,
-    MemoryStatus, NewMemory, ProposeOutcome,
+    MemoryStatus, NewMemory, PromoteReport, ProposeOutcome, promote_at,
 };
 pub use merge::{ItemState, MergeItem, StartedWorktree};
 pub use messages::{Message, Session};

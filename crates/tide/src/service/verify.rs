@@ -51,7 +51,7 @@ impl Service<'_> {
         toplevel: Option<&Path>,
         timeout: Duration,
     ) -> Result<VerifyOutcome> {
-        self.verify_with(task_id, cwd_override, toplevel, |argv, cwd| {
+        let outcome = self.verify_with(task_id, cwd_override, toplevel, |argv, cwd| {
             let mut r = run_bounded(RunSpec {
                 argv: argv.iter().map(OsString::from).collect(),
                 cwd: cwd.to_path_buf(),
@@ -67,7 +67,19 @@ impl Service<'_> {
                     .push_str(&format!("\ntimed out after {}ms", timeout.as_millis()));
             }
             r
-        })
+        })?;
+        if outcome.ok
+            && let Err(e) = super::promote_at(
+                self,
+                &tide_git::Git::new(&outcome.cwd),
+                &outcome.task.id,
+                "HEAD",
+            )
+        {
+            // Memory never changes the verify result.
+            crate::hooks::log_error(self.store().path(), "verify", &e.to_string());
+        }
+        Ok(outcome)
     }
 
     /// [`Service::verify`] with the command runner given, so a test can stand in for it.

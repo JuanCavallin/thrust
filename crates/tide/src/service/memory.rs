@@ -2,12 +2,15 @@
 //! repo files, and are listed, rejected and restored here. Promotion, staleness and injection
 //! live elsewhere.
 
+use std::collections::BTreeMap;
+
 use serde::Serialize;
 use serde_json::json;
 use tide_core::related::{RelatedQuery, RelatedTask, Strength, THRESHOLDS, find_related_with};
 use tide_core::scope::to_repo_path;
 use tide_core::state::TaskStatus;
-use tide_store::{Conn, EventType, rusqlite};
+use tide_git::{Git, tree::blobs_at};
+use tide_store::{Conn, EventType, Tx, rusqlite};
 
 use super::{BoardError, Code, Result, Service, bad_row, err, must_task};
 
@@ -95,6 +98,13 @@ pub struct MemoryItem {
     pub stale_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromoteReport {
+    pub promoted: Vec<String>,
+    pub rejected: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -373,24 +383,101 @@ impl Service<'_> {
             if !allowed(item.status) {
                 return err(
                     Code::Conflict,
-                    format!("memory item {id} is {}, not restorable", item.status.as_str()),
+                    format!(
+                        "memory item {id} is {}, not restorable",
+                        item.status.as_str()
+                    ),
                 );
             }
-            let at = tx.now();
-            tx.execute(
-                "UPDATE memory_items SET status = ?2, status_reason = ?3, updated_at = ?4, \
-                 stale_at = CASE WHEN ?2 = 'quarantined' THEN NULL ELSE stale_at END WHERE id = ?1",
-                rusqlite::params![id, to.as_str(), reason, at],
-            )?;
-            Self::event(
-                tx,
-                &item.origin_board_id,
-                EventType::MemoryStatus,
-                json!({ "id": id, "from": item.status.as_str(), "to": to.as_str(), "reason": reason }),
-                Some(&item.origin_task_id),
-                None,
-            )?;
+            transition(tx, &item, to, reason)?;
             get_item(tx, id)
         })
     }
+
+    /// Quarantined items of `task_id`: active iff every cited path is in `blobs` (their shas
+    /// are recorded), else rejected. Also marks the task's exposures as landed.
+    pub fn memory_promote(
+        &self,
+        task_id: &str,
+        rev: &str,
+        blobs: &BTreeMap<String, String>,
+    ) -> Result<PromoteReport> {
+        self.tx(|tx| {
+            let items = query_items(
+                tx,
+                "origin_task_id = ?1 AND status = 'quarantined'",
+                &[&task_id],
+            )?;
+            let mut rep = PromoteReport::default();
+            for item in items {
+                if let Some(missing) = item.paths.iter().find(|p| !blobs.contains_key(*p)) {
+                    let why = format!(
+                        "cited path missing at {}: {missing}",
+                        rev.get(..12).unwrap_or(rev)
+                    );
+                    transition(tx, &item, MemoryStatus::Rejected, Some(&why))?;
+                    rep.rejected.push(item.id);
+                    continue;
+                }
+                for p in &item.paths {
+                    tx.execute(
+                        "UPDATE memory_citations SET blob_sha = ?3 WHERE item_id = ?1 AND path = ?2",
+                        rusqlite::params![item.id, p, blobs[p]],
+                    )?;
+                }
+                transition(tx, &item, MemoryStatus::Active, None)?;
+                rep.promoted.push(item.id);
+            }
+            tx.execute(
+                "UPDATE memory_exposures SET landed = 1 WHERE task_id = ?1",
+                [task_id],
+            )?;
+            Ok(rep)
+        })
+    }
+
+    /// The union of cited paths of the task's quarantined items.
+    pub fn memory_paths_for_task(&self, task_id: &str) -> Result<Vec<String>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT DISTINCT mc.path FROM memory_citations mc \
+                 JOIN memory_items mi ON mi.id = mc.item_id \
+                 WHERE mi.origin_task_id = ?1 AND mi.status = 'quarantined' ORDER BY mc.path",
+            )?;
+            let rows = st.query_map([task_id], |r| r.get::<_, String>(0))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+}
+
+/// Moves `item` to `to`, stamping `promoted_at` on activation, and records the status event.
+fn transition(tx: &Tx, item: &MemoryItem, to: MemoryStatus, reason: Option<&str>) -> Result<()> {
+    let at = tx.now();
+    tx.execute(
+        "UPDATE memory_items SET status = ?2, status_reason = ?3, updated_at = ?4, \
+         stale_at = CASE WHEN ?2 = 'quarantined' THEN NULL ELSE stale_at END, \
+         promoted_at = CASE WHEN ?2 = 'active' THEN ?4 ELSE promoted_at END WHERE id = ?1",
+        rusqlite::params![item.id, to.as_str(), reason, at],
+    )?;
+    Service::event(
+        tx,
+        &item.origin_board_id,
+        EventType::MemoryStatus,
+        json!({ "id": item.id, "from": item.status.as_str(), "to": to.as_str(), "reason": reason }),
+        Some(&item.origin_task_id),
+        None,
+    )?;
+    Ok(())
+}
+
+/// Promotes `task_id`'s quarantined items against the blobs of `rev` in `git`'s repo. A git
+/// error is returned and the items stay quarantined; callers log it and carry on.
+pub fn promote_at(svc: &Service<'_>, git: &Git, task_id: &str, rev: &str) -> Result<PromoteReport> {
+    let paths = svc.memory_paths_for_task(task_id)?;
+    if paths.is_empty() {
+        return Ok(PromoteReport::default());
+    }
+    let blobs = blobs_at(git, rev, &paths)
+        .map_err(|e| BoardError::new(Code::Unavailable, format!("memory promotion: {e}")))?;
+    svc.memory_promote(task_id, rev, &blobs)
 }
