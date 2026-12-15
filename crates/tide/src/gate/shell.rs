@@ -2463,6 +2463,54 @@ const SAFE_ENV: &[&str] = &[
     "PYTHONDONTWRITEBYTECODE",
 ];
 
+/// Whether `cmd` is exactly one call of this very binary finishing a task:
+/// `<exe> task done <id> [--session <sid>]`. The runner's prompt tells a worker to run it, and it
+/// writes only the board DB, never a file in the worktree. The program must be the same file as
+/// `exe` (a script a worker wrote and named `tide` is not), with no redirect, pipe, glob or
+/// expansion, and only plain ids.
+pub fn is_own_task_done(cmd: &str, dialect: Dialect, exe: &std::path::Path) -> bool {
+    // PowerShell's call operator (`& "path" ...`): the tokenizer refuses a lone `&`, so one
+    // leading operator is dropped here and any other `&` still fails to tokenize.
+    let cmd = match dialect {
+        Dialect::PowerShell => cmd
+            .trim_start()
+            .strip_prefix('&')
+            .map_or(cmd, str::trim_start),
+        Dialect::Bash => cmd,
+    };
+    let toks = match dialect {
+        Dialect::Bash => posix_tokens(cmd),
+        Dialect::PowerShell => powershell_tokens(cmd),
+    };
+    let Ok(cmds) = toks.and_then(split) else {
+        return false;
+    };
+    let [c] = cmds.as_slice() else {
+        return false;
+    };
+    if c.piped || !c.redirects.is_empty() || c.words.iter().any(|w| w.expands || w.glob) {
+        return false;
+    }
+    let t: Vec<&str> = c.words.iter().map(|w| w.text.as_str()).collect();
+    let id = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+    };
+    let same_file = |prog: &str| match (std::fs::canonicalize(prog), std::fs::canonicalize(exe)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    match t.as_slice() {
+        [prog, "task", "done", rest @ ..] if same_file(prog) => match rest {
+            [task] => id(task),
+            [task, "--session", sid] => id(task) && id(sid),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// Classifies `cmd`. See the module docs.
 pub fn write_targets(cmd: &str, dialect: Dialect) -> ShellVerdict {
     write_targets_on(cmd, dialect, cfg!(windows))
@@ -2577,6 +2625,36 @@ mod tests {
         assert_eq!(off("Get-ChildItem -Recurse"), ReadOnly);
         // On Windows the same words are PowerShell's aliases.
         assert_eq!(write_targets_on("sort a", P, true), ReadOnly);
+    }
+
+    /// The runner tells a worker to run `<tide> task done`; only that exact call passes.
+    #[test]
+    fn own_task_done_is_recognized_and_nothing_else() {
+        let exe = std::env::current_exe().unwrap();
+        let p = exe.to_string_lossy().replace('\\', "/");
+        let ok = |c: &str, d| is_own_task_done(c, d, &exe);
+        use Dialect::{Bash as B, PowerShell as P};
+        assert!(ok(&format!("\"{p}\" task done t_1 --session s-1"), B));
+        assert!(ok(&format!("& \"{p}\" task done t_1 --session s-1"), P));
+        assert!(ok(&format!("\"{p}\" task done t_1"), B));
+        // Anything extra, chained, redirected or substituted is not it.
+        for bad in [
+            format!("\"{p}\" task done t_1; rm -rf src"),
+            format!("\"{p}\" task done t_1 && rm -rf src"),
+            format!("\"{p}\" task done t_1 > out.txt"),
+            format!("\"{p}\" task done t_1 | tee x"),
+            format!("\"{p}\" task done $(id)"),
+            format!("\"{p}\" task done t_*"),
+            format!("\"{p}\" task done t_1 --session s --board b"),
+            format!("\"{p}\" task claim t_1"),
+            format!("\"{p}\" board cancel"),
+            "tide task done t_1 --session s".to_owned(),
+            "./tide task done t_1 --session s".to_owned(),
+            "\"C:/nowhere/tide.exe\" task done t_1".to_owned(),
+        ] {
+            assert!(!ok(&bad, B), "{bad}");
+        }
+        assert!(!ok(&format!("& \"{p}\" task done t_1; Remove-Item x"), P));
     }
 
     fn w(paths: &[&str]) -> ShellVerdict {

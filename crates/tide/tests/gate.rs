@@ -247,6 +247,35 @@ fn gate_allows_inside_scope_noopinion_interactive() {
     assert_eq!(decision(&out).as_deref(), Some("deny"));
 }
 
+/// The runner's prompt tells a headless worker to run `<tide> task done <id> --session <sid>`.
+/// That exact call is allowed (it writes only the board DB); anything riding on it is not.
+#[test]
+fn headless_worker_may_run_its_own_task_done() {
+    let env = Env::new(&[("a", &["src/**"])], "planner");
+    env.claim("w1", "a");
+    let id = env.id("a");
+    let exe = env!("CARGO_BIN_EXE_tide").replace('\\', "/");
+    let done = format!("\"{exe}\" task done {id} --session w1");
+    let (_, out) = env.pre("w1", "Bash", json!({ "command": done }), HEADLESS);
+    assert_eq!(decision(&out).as_deref(), Some("allow"), "{out}");
+    let (_, out) = env.pre(
+        "w1",
+        "PowerShell",
+        json!({ "command": format!("& {done}") }),
+        HEADLESS,
+    );
+    assert_eq!(decision(&out).as_deref(), Some("allow"), "{out}");
+    for bad in [
+        format!("{done}; rm README.md"),
+        format!("{done} > README.md"),
+        format!("\"{exe}\" board cancel --session w1"),
+        format!("tide task done {id} --session w1"),
+    ] {
+        let (_, out) = env.pre("w1", "Bash", json!({ "command": bad }), HEADLESS);
+        assert_eq!(decision(&out).as_deref(), Some("deny"), "{bad}: {out}");
+    }
+}
+
 #[test]
 fn gate_backslash_and_case_variants() {
     let env = Env::new(&[("a", &["src/a.ts"])], "planner");

@@ -22,7 +22,7 @@ use serde_json::Value;
 use tide_core::scope::{RepoPath, Scope, to_repo_path};
 
 use crate::service::Task;
-use shell::{Dialect, ShellVerdict, Target, write_targets};
+use shell::{Dialect, ShellVerdict, Target, is_own_task_done, write_targets};
 
 /// A PreToolUse call as the gate reads it.
 #[derive(Debug, Clone)]
@@ -119,6 +119,10 @@ fn targets(input: &PreToolUse<'_>) -> Result<Touched, String> {
             } else {
                 Dialect::PowerShell
             };
+            // The runner's own "run `<tide> task done`" instruction writes only the board DB.
+            if std::env::current_exe().is_ok_and(|exe| is_own_task_done(&cmd, d, &exe)) {
+                return Ok(Touched::default());
+            }
             match write_targets(&cmd, d) {
                 ShellVerdict::ReadOnly => Ok(Touched::default()),
                 ShellVerdict::Writes(w) => {
