@@ -225,7 +225,7 @@ fn run_sql(db: &Path, sql: &str) -> Record {
         };
     }
     let mut st = conn.prepare(sql).expect("prepare sql step");
-    let names: Vec<String> = st.column_names().iter().map(|s| s.to_string()).collect();
+    let names: Vec<String> = st.column_names().map(|s| s.to_string()).collect();
     let mut rows = st.query([]).unwrap();
     let mut out = String::new();
     while let Some(r) = rows.next().unwrap() {
