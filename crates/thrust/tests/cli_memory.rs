@@ -192,7 +192,8 @@ fn memory_commands_round_trip_with_roles_and_escaping() {
     assert!(out.contains("paths: src/a/a.txt"), "{out}");
     assert!(!out.contains("<b>"), "{out}");
 
-    // The planner rejects with a reason, then restores.
+    // The planner rejects with a reason, then restores; the cited file is at HEAD, so the item
+    // is re-promoted at once.
     let (code, out, err) = thrust(&repo, &db, &["memory", "reject", &id, "stale", "advice"]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(out.trim(), format!("rejected {id} (gotcha, rejected)"));
@@ -204,7 +205,7 @@ fn memory_commands_round_trip_with_roles_and_escaping() {
     assert!(out.contains(&id), "{out}");
     let (code, out, err) = thrust(&repo, &db, &["memory", "restore", &id]);
     assert_eq!(code, 0, "{err}");
-    assert_eq!(out.trim(), format!("restored {id} (gotcha, quarantined)"));
+    assert_eq!(out.trim(), format!("restored {id} (gotcha, active)"));
     let (code, _, err) = thrust(&repo, &db, &["memory", "restore", &id]);
     assert_eq!(code, 1);
     assert!(err.starts_with("CONFLICT:"), "{err}");

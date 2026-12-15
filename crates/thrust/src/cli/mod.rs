@@ -661,7 +661,7 @@ impl Cx {
             }
             A::MemoryRestore => {
                 let id = self.a.need(2, "memory id")?.to_owned();
-                let item = self.svc()?.memory_restore(&id)?;
+                let item = crate::service::restore_at_head(&self.svc()?, &id)?;
                 e.ok(&item, || format!("restored {}", memory_line(&item)))
             }
             A::MsgSend => self.msg_send(&e),
@@ -1581,7 +1581,10 @@ impl Cx {
 
     fn task_dismiss(&self, e: &Emit) -> Out {
         let id = self.a.need(2, "proposal id")?.to_owned();
-        let reason = self.a.rest(3);
+        let reason = match self.a.rest(3) {
+            r if r.is_empty() => self.a.nonempty("reason").unwrap_or_default().to_owned(),
+            r => r,
+        };
         let by = self.a.nonempty("session");
         let p = self.svc()?.dismiss_proposal(
             &id,
@@ -1693,8 +1696,7 @@ impl Cx {
     }
 
     /// The board `board map` draws: `--board`, else the repo's open board. Never creates the
-    /// DB: the mod calls this on a timer.
-    /// The board and its count of open worker proposals.
+    /// DB: the mod calls this on a timer. Also returns the count of open worker proposals.
     fn map_board(&self) -> Result<Option<(BoardView, usize)>, CliError> {
         let explicit = self.a.nonempty("board");
         let key = match explicit {
@@ -1795,8 +1797,8 @@ struct ContextSession {
     bound_task_id: Option<String>,
 }
 
-/// One entry per proposal: `<id>  <status>  <op>  ` and its title in an untrusted block, then
-/// any duplicate note.
+/// One entry per proposal: `<id>  <status>  <op>  ` and, in one untrusted block, its title,
+/// reason and (when set) acceptance and scope, then any duplicate note.
 fn proposal_lines(rows: &[Proposal]) -> String {
     let mut lines = Vec::new();
     for p in rows {
@@ -1805,12 +1807,19 @@ fn proposal_lines(rows: &[Proposal]) -> String {
             (None, Some(id)) => format!("update {id}"),
             (None, None) => "update".to_owned(),
         };
+        let mut items = vec![title, format!("reason: {}", p.reason)];
+        if let Some(a) = &p.acceptance {
+            items.push(format!("acceptance: {a}"));
+        }
+        if let Some(s) = &p.write_scope {
+            items.push(format!("scope: {}", s.join(", ")));
+        }
         lines.push(format!(
             "{}  {}  {}  {}",
             p.id,
             p.status.as_str(),
             p.op.as_str(),
-            untrusted(&[title], Cap::ALL)
+            untrusted(&items, Cap::ALL)
         ));
         if let Some(d) = &p.duplicate_of {
             lines.push(format!("  duplicate of {d}"));

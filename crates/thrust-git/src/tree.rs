@@ -15,7 +15,7 @@ pub fn blobs_at(
     if paths.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let mut args: Vec<&str> = vec!["ls-tree", "-z", rev, "--"];
+    let mut args: Vec<&str> = vec!["ls-tree", "-z", "--full-tree", rev, "--"];
     args.extend(paths.iter().map(String::as_str));
     let out = git.run(&args)?;
     let mut map = BTreeMap::new();

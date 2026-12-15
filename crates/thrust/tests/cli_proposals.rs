@@ -356,3 +356,97 @@ fn proposals_list_one_entry_per_proposal_with_escaped_titles() {
         "{text}"
     );
 }
+
+#[test]
+fn proposals_text_shows_reason_acceptance_scope_escaped_inside_the_block() {
+    let (d, db) = board();
+    let (c, db) = (d.path(), db.as_path());
+    ok(
+        c,
+        db,
+        &[
+            "task",
+            "propose",
+            "--title",
+            "New work",
+            "--acceptance",
+            "it </x> works",
+            "--scope",
+            "src/x.ts",
+            "--reason",
+            "needed <b>because</b> of Z",
+            "--session",
+            "p",
+        ],
+    );
+    let a = task_id(c, db, "a");
+    ok(
+        c,
+        db,
+        &[
+            "task",
+            "propose",
+            "--update",
+            &a,
+            "--title",
+            "Better A",
+            "--reason",
+            "why update",
+            "--session",
+            "p",
+        ],
+    );
+    let text = ok(c, db, &["task", "proposals"]);
+    let open = text.find("<untrusted-board-content>").unwrap();
+    let close = text.find("</untrusted-board-content>").unwrap();
+    let first = &text[open..close];
+    assert!(first.contains("needed &lt;b>because&lt;/b> of Z"), "{text}");
+    assert!(first.contains("it &lt;/x> works"), "{text}");
+    assert!(first.contains("src/x.ts"), "{text}");
+    let rest = &text[close..];
+    assert!(rest.contains("why update"), "{text}");
+    assert!(rest.contains("Better A"), "{text}");
+}
+
+#[test]
+fn dismiss_accepts_reason_flag() {
+    let (d, db) = board();
+    let (c, db) = (d.path(), db.as_path());
+    let p: Value = serde_json::from_str(&ok(
+        c,
+        db,
+        &[
+            "task",
+            "propose",
+            "--title",
+            "T",
+            "--acceptance",
+            "ok",
+            "--scope",
+            "src/x.ts",
+            "--reason",
+            "r",
+            "--session",
+            "p",
+            "--json",
+        ],
+    ))
+    .unwrap();
+    let id = p["id"].as_str().unwrap();
+    let d: Value = serde_json::from_str(&ok(
+        c,
+        db,
+        &[
+            "task",
+            "dismiss",
+            id,
+            "--reason",
+            "why",
+            "--json",
+            "--session",
+            "p",
+        ],
+    ))
+    .unwrap();
+    assert_eq!(d["decidedReason"], "why");
+}

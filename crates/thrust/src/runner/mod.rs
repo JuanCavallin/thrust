@@ -514,9 +514,13 @@ impl Runner<'_> {
                 }
             };
         // A memory failure never blocks the run: the worker just starts without the block.
-        let memory = crate::service::memory_for_task(&self.svc, &Git::new(&wt.path), &task)
-            .map(|items| crate::service::memory_block(&items))
-            .unwrap_or_default();
+        let memory = match crate::service::memory_for_task(&self.svc, &Git::new(&wt.path), &task) {
+            Ok(items) => crate::service::memory_block(&items),
+            Err(e) => {
+                crate::hooks::log_error(self.svc.store().path(), "memory", &e.to_string());
+                String::new()
+            }
+        };
         let session =
             match spawn::claude_session(&self.opts.session, &task, &wt.path, &sid, &memory) {
                 Ok(s) => s,

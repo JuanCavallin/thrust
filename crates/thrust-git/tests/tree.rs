@@ -39,3 +39,19 @@ fn blobs_at_maps_existing_paths_only() {
         Err(GitError::InvalidRev(_))
     ));
 }
+
+#[test]
+fn blobs_at_from_subdirectory_cwd_finds_repo_root_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "-q", "-b", "main"]);
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+    fs::write(dir.path().join("src/a.rs"), "fn a() {}\n").unwrap();
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-q", "-m", "init"]);
+    let g = Git::new(dir.path().join("src"));
+    let m = blobs_at(&g, "HEAD", &["src/a.rs".to_string()]).unwrap();
+    assert_eq!(
+        m.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["src/a.rs"]
+    );
+}

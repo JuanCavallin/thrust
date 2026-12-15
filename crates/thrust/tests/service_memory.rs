@@ -767,3 +767,155 @@ fn fts_matches_inflected_words_by_prefix() {
     let got = f.svc().memory_candidates(&t, 10).unwrap();
     assert_eq!(ids(&got), vec![item.id.as_str()]);
 }
+
+#[test]
+fn for_task_from_subdirectory_cwd_does_not_mark_stale() {
+    let f = setup();
+    let repo = gitrepo::Repo::new();
+    let t = real_repo_task(&f, &repo, "lexer rewrite", "src/a/**");
+    let sha = repo.sha("HEAD:src/a/a.txt");
+    let item = active(
+        &f,
+        &t,
+        "s1",
+        &mem(
+            "Lexer facts",
+            "the file holds a shared line",
+            &["src/a/a.txt"],
+        ),
+        &[("src/a/a.txt", &sha)],
+    );
+    let git = thrust_git::Git::new(repo.root.join("src"));
+    let svc = f.svc();
+    assert_eq!(
+        ids(&memory_for_task(&svc, &git, &t).unwrap()),
+        vec![item.id.as_str()]
+    );
+    assert_eq!(
+        svc.memory_get(&item.id).unwrap().status,
+        MemoryStatus::Active
+    );
+}
+
+#[test]
+fn promote_at_marks_exposures_landed_when_task_proposed_nothing() {
+    let f = setup();
+    let (_b, t) = board_task(&f, "/r");
+    let svc = f.svc();
+    let other = created(propose(
+        &svc,
+        &t,
+        "s0",
+        &mem("Other note", "other body", &["x.rs"]),
+    ));
+    f.store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO memory_exposures (item_id, task_id, at) VALUES (?1, 'tk-nothing', 'x')",
+                thrust_store::rusqlite::params![other.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let repo = gitrepo::Repo::new();
+    let git = thrust_git::Git::new(&repo.root);
+    thrust_board::service::promote_at(&svc, &git, "tk-nothing", "HEAD").unwrap();
+    let landed: i64 = f
+        .store
+        .read(|c| Ok(c.query_row("SELECT landed FROM memory_exposures", [], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(landed, 1);
+}
+
+#[test]
+fn restore_at_head_repromotes_stale_item_with_fresh_sha() {
+    let f = setup();
+    let repo = gitrepo::Repo::new();
+    let t = real_repo_task(&f, &repo, "lexer rewrite", "src/a/**");
+    let old = repo.sha("HEAD:src/a/a.txt");
+    let item = active(
+        &f,
+        &t,
+        "s1",
+        &mem(
+            "Lexer facts",
+            "the file holds a shared line",
+            &["src/a/a.txt"],
+        ),
+        &[("src/a/a.txt", &old)],
+    );
+    gitrepo::write(&repo.root, "src/a/a.txt", "changed\n");
+    gitrepo::commit_all(&repo.root, "change");
+    let svc = f.svc();
+    assert!(
+        memory_for_task(&svc, &thrust_git::Git::new(&repo.root), &t)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        svc.memory_get(&item.id).unwrap().status,
+        MemoryStatus::Stale
+    );
+
+    let got = thrust_board::service::restore_at_head(&svc, &item.id).unwrap();
+    assert_eq!(got.status, MemoryStatus::Active);
+    let now = repo.sha("HEAD:src/a/a.txt");
+    let sha: Option<String> = f
+        .store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT blob_sha FROM memory_citations WHERE item_id = ?1",
+                [&item.id],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(sha, Some(now));
+    assert_ne!(sha.as_deref(), Some(old.as_str()));
+}
+
+#[test]
+fn restore_at_head_rejects_when_file_is_gone() {
+    let f = setup();
+    let repo = gitrepo::Repo::new();
+    let t = real_repo_task(&f, &repo, "lexer rewrite", "src/a/**");
+    let sha = repo.sha("HEAD:src/a/a.txt");
+    let item = active(
+        &f,
+        &t,
+        "s1",
+        &mem(
+            "Lexer facts",
+            "the file holds a shared line",
+            &["src/a/a.txt"],
+        ),
+        &[("src/a/a.txt", &sha)],
+    );
+    gitrepo::git(&repo.root, &["rm", "-q", "src/a/a.txt"]);
+    gitrepo::commit_all(&repo.root, "remove");
+    let svc = f.svc();
+    assert!(
+        memory_for_task(&svc, &thrust_git::Git::new(&repo.root), &t)
+            .unwrap()
+            .is_empty()
+    );
+    let got = thrust_board::service::restore_at_head(&svc, &item.id).unwrap();
+    assert_eq!(got.status, MemoryStatus::Rejected);
+    assert!(got.status_reason.unwrap().contains("src/a/a.txt"));
+}
+
+#[test]
+fn restore_at_head_git_failure_leaves_item_quarantined() {
+    let f = setup();
+    let (_b, t) = board_task(&f, "/r");
+    let svc = f.svc();
+    let item = created(propose(
+        &svc,
+        &t,
+        "s1",
+        &mem("Some note", "note body", &["src/a.rs"]),
+    ));
+    svc.memory_reject(&item.id, None).unwrap();
+    let got = thrust_board::service::restore_at_head(&svc, &item.id).unwrap();
+    assert_eq!(got.status, MemoryStatus::Quarantined);
+}

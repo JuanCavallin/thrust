@@ -347,6 +347,10 @@ fn billing_env_never_reaches_child() {
     let prompt = std::fs::read_to_string(env.path("stdin.txt")).unwrap();
     let t = env.task("a");
     assert!(prompt.contains("Task a") && prompt.contains(&format!("task done {}", t.id)));
+    assert!(
+        prompt.contains("task_propose") && prompt.contains("memory_propose"),
+        "{prompt}"
+    );
     // The session ended well: review, then the merge queue (verify `git --version`) lands it.
     assert_eq!(t.status, TaskStatus::Done, "{t:?}\n{}", text(&out));
 }

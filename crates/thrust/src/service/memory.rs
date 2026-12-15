@@ -378,6 +378,32 @@ impl Service<'_> {
         })
     }
 
+    /// Restores `id` to quarantine, then re-checks it against `blobs` (the blobs of `rev` for
+    /// its paths): active with fresh shas, or rejected with the missing path.
+    pub fn memory_restore_checked(
+        &self,
+        id: &str,
+        rev: &str,
+        blobs: &BTreeMap<String, String>,
+    ) -> Result<MemoryItem> {
+        self.tx(|tx| {
+            let item = get_item(tx, id)?;
+            if !matches!(item.status, MemoryStatus::Stale | MemoryStatus::Rejected) {
+                return err(
+                    Code::Conflict,
+                    format!(
+                        "memory item {id} is {}, not restorable",
+                        item.status.as_str()
+                    ),
+                );
+            }
+            transition(tx, &item, MemoryStatus::Quarantined, None)?;
+            let item = get_item(tx, id)?;
+            recheck(tx, item, rev, blobs)?;
+            get_item(tx, id)
+        })
+    }
+
     fn set_memory_status(
         &self,
         id: &str,
@@ -417,23 +443,12 @@ impl Service<'_> {
             )?;
             let mut rep = PromoteReport::default();
             for item in items {
-                if let Some(missing) = item.paths.iter().find(|p| !blobs.contains_key(*p)) {
-                    let why = format!(
-                        "cited path missing at {}: {missing}",
-                        rev.get(..12).unwrap_or(rev)
-                    );
-                    transition(tx, &item, MemoryStatus::Rejected, Some(&why))?;
-                    rep.rejected.push(item.id);
-                    continue;
+                let id = item.id.clone();
+                if recheck(tx, item, rev, blobs)? {
+                    rep.promoted.push(id);
+                } else {
+                    rep.rejected.push(id);
                 }
-                for p in &item.paths {
-                    tx.execute(
-                        "UPDATE memory_citations SET blob_sha = ?3 WHERE item_id = ?1 AND path = ?2",
-                        rusqlite::params![item.id, p, blobs[p]],
-                    )?;
-                }
-                transition(tx, &item, MemoryStatus::Active, None)?;
-                rep.promoted.push(item.id);
             }
             tx.execute(
                 "UPDATE memory_exposures SET landed = 1 WHERE task_id = ?1",
@@ -663,6 +678,27 @@ pub fn memory_block(items: &[MemoryItem]) -> String {
     )
 }
 
+/// Quarantined `item`: active iff every cited path is in `blobs` (shas recorded), else
+/// rejected. True when promoted.
+fn recheck(tx: &Tx, item: MemoryItem, rev: &str, blobs: &BTreeMap<String, String>) -> Result<bool> {
+    if let Some(missing) = item.paths.iter().find(|p| !blobs.contains_key(*p)) {
+        let why = format!(
+            "cited path missing at {}: {missing}",
+            rev.get(..12).unwrap_or(rev)
+        );
+        transition(tx, &item, MemoryStatus::Rejected, Some(&why))?;
+        return Ok(false);
+    }
+    for p in &item.paths {
+        tx.execute(
+            "UPDATE memory_citations SET blob_sha = ?3 WHERE item_id = ?1 AND path = ?2",
+            rusqlite::params![item.id, p, blobs[p]],
+        )?;
+    }
+    transition(tx, &item, MemoryStatus::Active, None)?;
+    Ok(true)
+}
+
 /// Moves `item` to `to`, stamping `promoted_at` on activation, and records the status event.
 fn transition(tx: &Tx, item: &MemoryItem, to: MemoryStatus, reason: Option<&str>) -> Result<()> {
     let at = tx.now();
@@ -688,12 +724,20 @@ fn transition(tx: &Tx, item: &MemoryItem, to: MemoryStatus, reason: Option<&str>
 /// error is returned and the items stay quarantined; callers log it and carry on.
 pub fn promote_at(svc: &Service<'_>, git: &Git, task_id: &str, rev: &str) -> Result<PromoteReport> {
     let paths = svc.memory_paths_for_task(task_id)?;
-    if paths.is_empty() {
-        return Ok(PromoteReport::default());
-    }
+    // No items still has exposures to mark landed, so `memory_promote` runs regardless.
     let blobs = blobs_at(git, rev, &paths)
         .map_err(|e| BoardError::new(Code::Unavailable, format!("memory promotion: {e}")))?;
     svc.memory_promote(task_id, rev, &blobs)
+}
+
+/// Restores `id` and re-checks it against HEAD of the item's repo. When git cannot answer the
+/// item stays quarantined (the restore itself still succeeds).
+pub fn restore_at_head(svc: &Service<'_>, id: &str) -> Result<MemoryItem> {
+    let item = svc.memory_get(id)?;
+    match blobs_at(&Git::new(&item.repo_root), "HEAD", &item.paths) {
+        Ok(b) => svc.memory_restore_checked(id, "HEAD", &b),
+        Err(_) => svc.memory_restore(id),
+    }
 }
 
 #[cfg(test)]

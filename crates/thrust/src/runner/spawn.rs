@@ -335,6 +335,8 @@ pub fn prompt(
          Acceptance: {acceptance}\n\
          Write scope (edits outside it are denied): {scope}\n\n\
          Work only in {wt}. Commit your changes with git when the acceptance is met.\n\
+         If you find needed work outside your write scope, propose it with the `task_propose` \
+         tool. Record durable repo facts with the `memory_propose` tool, citing the files.\n\
          When you are finished, run: \"{exe}\" task done {id} --session {sid}\n{memory}",
         key = task.key,
         title = task.title,
