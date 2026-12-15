@@ -8,7 +8,7 @@
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value};
 
-use crate::scope::{Scope, overlaps, to_repo_path};
+use crate::scope::{Scope, overlaps, split_repo, to_repo_path};
 
 /// Task fields the plan carries verbatim for `board push` (checked, never interpreted here).
 pub const EXTRA_FIELDS: [&str; 7] = [
@@ -467,14 +467,29 @@ pub fn check_scope(paths: &[String], fold_case: bool) -> Result<(Vec<String>, Sc
     }
     let mut out: Vec<String> = Vec::with_capacity(paths.len());
     for p in paths {
-        let norm = to_repo_path(&p.replace('\\', "/")).map_err(|_| BAD_SCOPE_MESSAGE.to_owned())?;
-        let norm = norm.as_str().to_owned();
+        let raw = p.replace('\\', "/");
+        let norm = to_repo_path(&raw).map_err(|_| BAD_SCOPE_MESSAGE.to_owned())?;
+        let norm = keep_anchored(&raw, norm.as_str());
         if !out.contains(&norm) {
             out.push(norm);
         }
     }
     let scope = Scope::parse(&out, fold_case).map_err(|_| BAD_SCOPE_MESSAGE.to_owned())?;
     Ok((out, scope))
+}
+
+/// The stored form of one scope entry. A glob with a slash is anchored (`./pyproject.toml`,
+/// `docs/`), but its normal form may have none, and a slash-less glob read back is a
+/// basename anywhere (spec §9.2). Such an entry keeps a `./` so it stays anchored.
+fn keep_anchored(raw: &str, norm: &str) -> String {
+    let (repo, rest) = split_repo(norm);
+    if !split_repo(raw).1.contains('/') || rest.contains('/') {
+        return norm.to_owned();
+    }
+    match repo {
+        Some(r) => format!("{r}:./{rest}"),
+        None => format!("./{rest}"),
+    }
 }
 
 struct Node<'a> {
@@ -716,6 +731,43 @@ pub fn check_plan(tasks: &[PlannedTask], fold_case: bool) -> PlanReport {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn stored_scope_keeps_anchoring() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        let (stored, _) = check_scope(
+            &s(&[
+                "./pyproject.toml",
+                "docs/",
+                "api:./Cargo.toml",
+                "./src/a.ts",
+                "*.md",
+            ]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            stored,
+            s(&[
+                "./pyproject.toml",
+                "./docs",
+                "api:./Cargo.toml",
+                "src/a.ts",
+                "*.md"
+            ])
+        );
+        // The stored form is what the gate and the conflict check parse later.
+        let root = Scope::parse(&stored[..1], false).unwrap();
+        let core = Scope::parse(&["packages/dsl-core/**"], false).unwrap();
+        assert!(
+            !overlaps(&root, &core),
+            "a root ./ file is not a basename anywhere"
+        );
+        assert!(overlaps(
+            &Scope::parse(&["pyproject.toml"], false).unwrap(),
+            &core
+        ));
+    }
 
     fn base() -> Value {
         json!({
