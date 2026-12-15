@@ -154,6 +154,11 @@ impl Store {
         self.clock = Box::new(clock);
     }
 
+    /// The store's clock outside a transaction: the value [`Tx::now`] would give.
+    pub fn now(&self) -> String {
+        (self.clock)()
+    }
+
     fn migrate(&self) -> Result<()> {
         // Every hook opens the store; reading the version outside a transaction keeps an
         // up-to-date file from taking the write lock on each open.

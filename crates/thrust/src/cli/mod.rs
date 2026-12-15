@@ -31,7 +31,7 @@ use crate::service::{
     authorize, mode_state, unique_key,
 };
 use args::{Args, UsageError, list};
-use output::{Cap, JsNum, clean, json_line, summary, summary_with, task_line, untrusted};
+use output::{Cap, JsNum, clean, json_line, summary, summary_until, task_line, untrusted};
 
 pub const USAGE: &str = "usage: thrust <command> [--json] [--session <id>] [--board <id>]
   plan check <file>
@@ -54,7 +54,8 @@ pub const USAGE: &str = "usage: thrust <command> [--json] [--session <id>] [--bo
   task accept <proposalId> [--related <taskId> --reason <why>] | dismiss <proposalId> [<reason>]
   task claim [<taskId>] [--agent <label>] | release <id> | note <id> <text> | done <id>
   task start <id> [--agent <label>]  (worktree mode: claims it and prints its worktree)
-  task verify <id> [--cwd <dir>] [--timeout <ms>] | retry <id> | cancel <id> | block <id> <reason>
+  task verify <id> [--cwd <dir>] [--timeout <ms>] | retry <id> | cancel <id>
+  task block <id> <reason> [--until needs:<prog>,mem:<size>,file:<path>,after:<time|30m>]
   memory propose <taskId> --kind fact|convention|interface|gotcha --title <t> --body <b>
                  --paths <a,b>
   memory ls [--status <s>] [--board <id>] | show <id> | reject <id> [<reason>] | restore <id>
@@ -688,7 +689,11 @@ impl Cx {
                 if reason.is_empty() {
                     return Err(usage("missing reason"));
                 }
-                let t = self.svc()?.block(&id, &reason)?;
+                let svc = self.svc()?;
+                let t = match self.a.value("until") {
+                    Some(until) => svc.block_until(&id, &reason, until)?,
+                    None => svc.block(&id, &reason)?,
+                };
                 e.ok(&t, || task_line(&t))
             }
             A::MergeRun => self.merge_run(&e),
@@ -846,10 +851,15 @@ impl Cx {
     fn board_show(&self, e: &Emit) -> Out {
         let svc = self.svc()?;
         let id = self.board_id(&svc)?;
-        let v = svc.show(&id)?;
+        let mut v = svc.show(&id)?;
         let Some((url, rid, _)) = remote_of(&v.board) else {
+            // A local board: blocks whose `--until` condition now holds are released first.
+            if !svc.release_satisfied(&id)?.is_empty() {
+                v = svc.show(&id)?;
+            }
             let open = svc.proposals(&id, Some(ProposalStatus::Proposed))?.len();
-            return e.ok(&v, || summary_with(&v, open));
+            let until = svc.unblock_conditions(&id)?;
+            return e.ok(&v, || summary_until(&v, open, &until));
         };
         // The server is optional for `show`: an unreachable one only costs the remote section.
         let (results, extra) = match remote::results(&url, &rid) {

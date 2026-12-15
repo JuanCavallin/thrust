@@ -1,8 +1,11 @@
 //! Text shapes shared by every command: the untrusted block, the board summary, task lines and
 //! JSON printed the way `JSON.stringify` prints it.
 
+use std::collections::HashMap;
+
 use serde::Serialize;
 use serde_json::Value;
+use thrust_core::state::TaskStatus;
 
 use crate::service::{BoardView, Task};
 
@@ -135,6 +138,16 @@ pub fn summary(v: &BoardView) -> String {
 
 /// [`summary`] plus a `proposals: N open` line when workers have open proposals.
 pub fn summary_with(v: &BoardView, open_proposals: usize) -> String {
+    summary_until(v, open_proposals, &HashMap::new())
+}
+
+/// [`summary_with`] plus `blocked (until <cond>)` for blocked tasks with a condition (task id to
+/// condition in `until`). The condition is agent-written, so it goes in the untrusted block.
+pub fn summary_until(
+    v: &BoardView,
+    open_proposals: usize,
+    until: &HashMap<String, String>,
+) -> String {
     let mut lines = vec![
         format!("{}  {}", v.board.id, v.board.status.as_str()),
         format!("  verify: {}", verify_line(&v.board.verify)),
@@ -154,6 +167,9 @@ pub fn summary_with(v: &BoardView, open_proposals: usize) -> String {
         }
         if let Some(n) = t.note.as_deref().filter(|n| !n.is_empty()) {
             s.push_str(&format!(" | note: {n}"));
+        }
+        if let Some(c) = until.get(&t.id).filter(|_| t.status == TaskStatus::Blocked) {
+            s.push_str(&format!(" | blocked (until {c})"));
         }
         items.push(s);
     }
