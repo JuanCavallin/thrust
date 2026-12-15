@@ -981,6 +981,74 @@ fn headless_worker_may_use_memory_tools() {
     }
 }
 
+/// A worker on a worktree-mode board whose session cwd is the main checkout (an Agent
+/// subagent bound by `[thrust-task:<id>]`) edits files in the worktree `task start` made: the
+/// gate judges them against that worktree, not as `.thrust/...` paths of the main checkout.
+#[test]
+fn started_worktree_is_the_gate_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = thrust_board::gate::contain::strip_verbatim(tmp.path().canonicalize().unwrap());
+    let repo = root.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    git(&["init", "-q", "-b", "main"], &repo);
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("src/a.ts"), "a\n").unwrap();
+    git(&["add", "-A"], &repo);
+    git(&["commit", "-q", "-m", "init"], &repo);
+    let plan = json!({ "request": "gate", "tasks": [{
+        "key": "a", "title": "task a", "acceptance": "ok", "writeScope": ["src/**"],
+        "dependsOnKeys": [], "workflowId": "default",
+    }]});
+    std::fs::write(root.join("plan.json"), plan.to_string()).unwrap();
+    let env = Env {
+        db: root.join("board.sqlite"),
+        root: root.clone(),
+        repo: repo.clone(),
+        _tmp: tmp,
+        ids: Vec::new(),
+    };
+    let plan_path = root.join("plan.json").display().to_string();
+    let v: Value = serde_json::from_str(&thrust(
+        &env,
+        &[
+            "board",
+            "create",
+            &plan_path,
+            "--session",
+            "planner",
+            "--mode",
+            "worktree",
+            "--target",
+            "main",
+            "--json",
+        ],
+    ))
+    .unwrap();
+    let id = v["tasks"][0]["id"].as_str().unwrap().to_owned();
+    thrust(&env, &["board", "start"]);
+    thrust(&env, &["task", "start", &id, "--session", "w1"]);
+    let wt = repo.join(".thrust").join("worktrees").join("a");
+    assert!(wt.join("src/a.ts").is_file());
+
+    let inside = wt.join("src/a.ts").display().to_string();
+    let (code, out) = env.pre("w1", "Edit", edit(&inside), &[]);
+    assert_eq!((code, out.as_str()), (0, ""), "{out}");
+    let (code, out) = env.pre("w1", "Edit", edit(&inside), HEADLESS);
+    assert_eq!(decision(&out).as_deref(), Some("allow"), "{code} {out}");
+    // Out of scope inside the worktree is still denied, and so is the main checkout.
+    let readme = wt.join("README.md").display().to_string();
+    let (_, out) = env.pre(
+        "w1",
+        "Write",
+        json!({"file_path": readme, "content": "x"}),
+        &[],
+    );
+    assert_eq!(decision(&out).as_deref(), Some("deny"), "{out}");
+    let main_file = repo.join("src/a.ts").display().to_string();
+    let (_, out) = env.pre("w1", "Edit", edit(&main_file), &[]);
+    assert_eq!(decision(&out).as_deref(), Some("deny"), "{out}");
+}
+
 /// M1: a recorded worktree that no longer exists denies a headless worker.
 #[test]
 fn review2_missing_recorded_worktree_denied_headless() {

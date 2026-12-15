@@ -397,6 +397,25 @@ impl<'s> Service<'s> {
             ),
         };
         match made {
+            // Recorded now, not only at review: the gate judges a worker's writes against the
+            // task's recorded worktree, and a worker whose cwd is the main checkout would
+            // otherwise see every worktree file as a protected `.thrust/` path.
+            Ok(w) if recorded.is_none() => {
+                let path = w.path.to_string_lossy().into_owned();
+                let branch = w.branch.clone();
+                let claimed = self.tx(|tx| {
+                    Self::patch(
+                        tx,
+                        &claimed.id,
+                        TaskPatch {
+                            review_worktree: Some(Some(path.clone())),
+                            review_branch: Some(Some(branch.clone())),
+                            ..Default::default()
+                        },
+                    )
+                })?;
+                Ok((claimed, w))
+            }
             Ok(w) => Ok((claimed, w)),
             Err(e) => {
                 // No worktree, no claim: leave the task ready for another try.
