@@ -168,6 +168,9 @@ impl Store {
                 binary: SCHEMA_VERSION,
             });
         }
+        if current > 0 {
+            self.backup_before_migrate(current)?;
+        }
         self.write(|tx| {
             // Re-read under the lock: another process may have migrated since the check above.
             let version = read_version(tx)?;
@@ -183,6 +186,60 @@ impl Store {
             Ok(())
         })
     }
+
+    /// Copies the file to [`backup_path`] before it is upgraded from `version`. An upgrade
+    /// cannot be undone (from v4 on, the Node plugin refuses the file), so the copy is the way
+    /// back. `VACUUM INTO` takes a consistent snapshot even while other processes have the file
+    /// open in WAL mode. An existing copy is kept: the first one is the oldest state. If the
+    /// copy fails, the migration does not run.
+    ///
+    /// The snapshot is taken outside the write lock (VACUUM cannot run in a transaction), so
+    /// another process may migrate first: the snapshot goes to a temp name and only becomes the
+    /// backup if it still holds `version`.
+    fn backup_before_migrate(&self, version: i64) -> Result<()> {
+        let dest = backup_path(&self.path, version);
+        if dest.exists() {
+            return Ok(());
+        }
+        let fail = |e: &dyn std::fmt::Display| {
+            StoreError::Invalid(format!(
+                "not upgrading the board database from v{version}: backup to {} failed: {e}",
+                dest.display()
+            ))
+        };
+        let mut tmp_name = dest.file_name().unwrap_or_default().to_os_string();
+        tmp_name.push(format!(".tmp-{}", std::process::id()));
+        let tmp = dest.with_file_name(tmp_name);
+        let tmp_str = tmp.to_str().ok_or_else(|| fail(&"the path is not UTF-8"))?;
+        let _ = std::fs::remove_file(&tmp);
+        let snap = self
+            .conn
+            .execute("VACUUM INTO ?1", [tmp_str])
+            .map_err(|e| fail(&e))
+            .and_then(|_| {
+                let c = Conn::open_with_flags(&tmp, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .map_err(|e| fail(&e))?;
+                read_version(&c)
+            });
+        let result = match snap {
+            // Someone else migrated between our check and the snapshot: their process took
+            // (or will take) the backup of the old version.
+            Ok(v) if v != version => Ok(()),
+            Ok(_) if dest.exists() => Ok(()),
+            Ok(_) => std::fs::rename(&tmp, &dest).map_err(|e| fail(&e)),
+            Err(e) => Err(e),
+        };
+        let _ = std::fs::remove_file(&tmp);
+        result
+    }
+}
+
+/// Where the copy of `db` taken before upgrading it from schema `version` goes:
+/// `board.sqlite` → `board.sqlite.v3.bak`.
+pub fn backup_path(db: &Path, version: i64) -> PathBuf {
+    let mut name = db.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".v{version}.bak"));
+    db.with_file_name(name)
 }
 
 fn check_not_newer(file: i64) -> Result<()> {
