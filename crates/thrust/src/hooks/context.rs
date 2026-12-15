@@ -107,6 +107,17 @@ pub fn no_board_line(cli: &str, session: &str) -> String {
     )
 }
 
+/// A board whose `thrust run` died without closing its `runs` row (spec runner-resilience §5).
+/// Ids, counts and our CLI path only, so it sits outside the untrusted block.
+pub fn dead_run_line(cli: &str, board_id: &str, interrupted: i64) -> String {
+    format!(
+        "Thrust run for board {board_id} stopped without cleaning up ({interrupted} sessions interrupted). \
+         Restart with `{cli} run --board {board_id}` after asking the user; its tasks recover automatically. \
+         To free memory, run `{cli} board pause` (running sessions finish, no new ones start) or use \
+         fewer workers; never kill thrust run."
+    )
+}
+
 fn describe_task(t: &Task) -> String {
     let scope = t.write_scope.join(", ");
     let mut s = format!(

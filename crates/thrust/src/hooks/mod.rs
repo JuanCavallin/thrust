@@ -26,7 +26,7 @@ use crate::service::{
     BoardError, ProposalStatus, Role, Service, Session, Task, allowed_modes, mode_state,
 };
 use adapter::{apply_actions, map_hook_event, str_field};
-use context::{StateInfo, block, message_item, no_board_line, session_context};
+use context::{StateInfo, block, dead_run_line, message_item, no_board_line, session_context};
 use evidence::{Kind, classify_command};
 use thrust_store::rusqlite::OptionalExtension;
 
@@ -778,7 +778,20 @@ impl Hook<'_> {
                 role: role.role,
                 modes,
             };
-            session_context(&views, cx.session, &delivered, &self.env.cli, Some(&state))
+            let mut ctx =
+                session_context(&views, cx.session, &delivered, &self.env.cli, Some(&state));
+            for v in &views {
+                // Advisory: a failed lookup only loses the hint, never the session's context.
+                match dead_run_sessions(svc, &v.board.id) {
+                    Ok(Some(n)) => {
+                        ctx.push('\n');
+                        ctx.push_str(&dead_run_line(&self.env.cli, &v.board.id, n));
+                    }
+                    Ok(None) => {}
+                    Err(e) => self.log(&e),
+                }
+            }
+            ctx
         } else {
             let held = cx.held()?;
             let mut parts = Vec::new();
@@ -1073,6 +1086,39 @@ fn has_event(svc: &Service<'_>, board_id: &str, ev: EventType, session: &str) ->
         )?)
     })
     .map_err(be)
+}
+
+/// The open sessions of `board_id`'s runs whose runner is gone (`ended_at IS NULL`, pid dead),
+/// or `None` when no such run exists. Read-only: recovery is `thrust run`'s job, never a hook's.
+fn dead_run_sessions(svc: &Service<'_>, board_id: &str) -> R<Option<i64>> {
+    svc.read(|c| {
+        let mut runs = c.prepare_cached(
+            "SELECT id, pid FROM runs WHERE board_id = ?1 AND ended_at IS NULL",
+        )?;
+        let open: Vec<(String, i64)> = runs
+            .query_map([board_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut dead = None;
+        for (run, pid) in open {
+            if runner_alive(pid) {
+                continue;
+            }
+            let n: i64 = c.query_row(
+                "SELECT COUNT(*) FROM run_sessions WHERE run_id = ?1 AND ended_at IS NULL",
+                [run],
+                |r| r.get(0),
+            )?;
+            dead = Some(dead.unwrap_or(0) + n);
+        }
+        Ok(dead)
+    })
+    .map_err(be)
+}
+
+/// Whether a `runs.pid` is a running process. This hook's own pid (a reused one) is not.
+fn runner_alive(pid: i64) -> bool {
+    u32::try_from(pid)
+        .is_ok_and(|p| p != 0 && p != std::process::id() && crate::proc::pid_alive(p))
 }
 
 /// Task ids this session was already shown as related work on the board.

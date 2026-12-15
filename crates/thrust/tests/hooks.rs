@@ -273,6 +273,138 @@ fn planner_context_announces_open_proposals_once() {
     }
 }
 
+/// A pid that was running a moment ago and is not now.
+fn dead_pid() -> u32 {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_thrust"))
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    child.wait().unwrap();
+    pid
+}
+
+#[test]
+fn session_start_reports_a_dead_run() {
+    use thrust_store::rusqlite::{Connection, params};
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    git_repo(&repo);
+    let db = tmp.path().join("board.sqlite");
+    let start = |session: &str| -> String {
+        let stdin = serde_json::json!({
+            "session_id": session, "cwd": repo.display().to_string(),
+            "hook_event_name": "SessionStart",
+        })
+        .to_string();
+        let out = hook("SessionStart", &stdin, &db, &repo, &[]);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        v["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    // No board (and no DB): no restart line, and the hook creates nothing.
+    let none = start("s0");
+    assert!(!none.contains("stopped without cleaning up"), "{none}");
+    assert!(!db.exists());
+
+    let plan = serde_json::json!({
+        "request": "p", "tasks": [
+            {"key": "a", "title": "Do A", "acceptance": "ok",
+             "writeScope": ["src/a.rs"], "dependsOnKeys": [], "workflowId": "default"},
+        ],
+    });
+    std::fs::write(tmp.path().join("plan.json"), plan.to_string()).unwrap();
+    for args in [
+        &["board", "create", "../plan.json", "--session", "p"][..],
+        &["board", "start", "--session", "p"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_thrust"))
+            .args(args)
+            .current_dir(&repo)
+            .env("THRUST_BOARD_DB", &db)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    }
+    let c = Connection::open(&db).unwrap();
+    let (board, task): (String, String) = c
+        .query_row("SELECT board_id, id FROM tasks", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    let add_run = |run: &str, pid: u32, sessions: usize| {
+        c.execute(
+            "INSERT INTO runs (id, board_id, pid, started_at, workers)
+             VALUES (?1, ?2, ?3, '2026-01-01T00:00:00Z', 2)",
+            params![run, board, pid],
+        )
+        .unwrap();
+        for i in 0..sessions {
+            c.execute(
+                "INSERT INTO run_sessions (id, run_id, task_id, pid, worktree, started_at)
+                 VALUES (?1, ?2, ?3, NULL, 'wt', '2026-01-01T00:00:00Z')",
+                params![format!("{run}-{i}"), run, task],
+            )
+            .unwrap();
+        }
+    };
+
+    // An open board with no run: unchanged.
+    let plain = start("s1");
+    assert!(plain.contains(&board), "{plain}");
+    assert!(!plain.contains("stopped without cleaning up"), "{plain}");
+
+    // A live runner (this test process): no line.
+    add_run("live", std::process::id(), 1);
+    let live = start("s2");
+    assert!(!live.contains("stopped without cleaning up"), "{live}");
+    c.execute("UPDATE runs SET ended_at = 'x' WHERE id = 'live'", [])
+        .unwrap();
+
+    // A runner that died with two sessions open: the line, with the CLI path and the rule.
+    add_run("dead", dead_pid(), 2);
+    let dead = start("s3");
+    // The same CLI path the context's `Board CLI:` line gives.
+    let cli = dead
+        .lines()
+        .find_map(|l| l.strip_prefix("Board CLI: "))
+        .and_then(|l| l.split(" <command>").next())
+        .unwrap()
+        .to_owned();
+    let line = dead
+        .lines()
+        .find(|l| l.contains("stopped without cleaning up"))
+        .unwrap_or_else(|| panic!("no restart line: {dead}"));
+    assert!(
+        line.contains(&format!(
+            "Thrust run for board {board} stopped without cleaning up (2 sessions interrupted)."
+        )),
+        "{line}"
+    );
+    assert!(
+        line.contains(&format!("Restart with `{cli} run --board {board}`")),
+        "{line}"
+    );
+    assert!(line.contains(&format!("`{cli} board pause`")), "{line}");
+    assert!(line.contains("never kill thrust run."), "{line}");
+    // Read-only: the hook neither recovered nor closed the run.
+    let open: i64 = c
+        .query_row(
+            "SELECT COUNT(*) FROM run_sessions WHERE run_id = 'dead' AND ended_at IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(open, 2);
+}
+
 #[test]
 fn first_prompt_after_claim_gets_repo_memory_once() {
     use thrust_board::service::{BoardMode, MemoryKind, NewMemory, ProposeOutcome, Service};
