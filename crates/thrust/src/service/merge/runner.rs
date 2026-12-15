@@ -14,7 +14,7 @@ use serde_json::json;
 use thrust_core::plan::PlannedTask;
 use thrust_core::state::TaskStatus;
 use thrust_git::{Git, worktree};
-use thrust_store::{EventType, Tx};
+use thrust_store::{Conn, EventType, Tx};
 
 use super::advance::{AdvanceError, Advanced, advance};
 use super::gate::{GateCx, GateOutcome, RUNNER_SESSION, tail_chars};
@@ -36,6 +36,8 @@ use crate::service::{
 pub const CAS_RETRIES: u32 = 2;
 /// Fix tasks a chain may get before a person has to look.
 pub const FIX_GENERATIONS: u32 = 2;
+/// The most `ui set --fix-limit` allows.
+pub const MAX_FIX_LIMIT: u32 = 3;
 /// A fix task's note, at most.
 pub const FIX_NOTE_CAP: usize = 2000;
 /// The subject of thrust's conflict-staging commit; recovery recognizes it.
@@ -658,11 +660,12 @@ impl Run<'_, '_, '_> {
                     .key
                     .strip_prefix(&format!("{}-fix-", root.key))
                     .and_then(|n| n.parse::<u32>().ok())
-                    .unwrap_or(FIX_GENERATIONS),
+                    .unwrap_or(u32::MAX),
             };
-            if generation >= FIX_GENERATIONS {
+            let limit = fix_limit(tx, &self.board.id);
+            if generation >= limit {
                 return Ok(Err(format!(
-                    "{kind} after {FIX_GENERATIONS} fix generations; a person has to look"
+                    "{kind} after {limit} fix generations; a person has to look"
                 )));
             }
             let fix_key = format!("{}-fix-{}", root.key, generation + 1);
@@ -772,6 +775,20 @@ impl Run<'_, '_, '_> {
         let _ = worktree::remove(&self.repo, &wt, false);
         None
     }
+}
+
+/// Fix generations a failed merge may spawn on this board: the person's `ui.fix_limit:<board>`
+/// setting (0..=3), else [`FIX_GENERATIONS`].
+pub fn fix_limit(c: &Conn, board: &str) -> u32 {
+    c.query_row(
+        "SELECT value FROM meta WHERE key = ?1",
+        [format!("ui.fix_limit:{board}")],
+        |r| r.get::<_, String>(0),
+    )
+    .ok()
+    .and_then(|v| v.parse::<u32>().ok())
+    .filter(|n| *n <= MAX_FIX_LIMIT)
+    .unwrap_or(FIX_GENERATIONS)
 }
 
 fn canon(p: &Path) -> PathBuf {

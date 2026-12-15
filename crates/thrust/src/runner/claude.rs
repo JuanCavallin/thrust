@@ -27,6 +27,8 @@ pub const TOOL_ERROR_TEXT_MAX: usize = 2000;
 /// Chars kept of assistant text, a result's text, and a serialized tool input; a session's
 /// stream can carry whole files, and the runner holds these per worker.
 pub const TEXT_CAP: usize = 64 * 1024;
+/// Chars kept of a tool result's one-line summary.
+pub const SUMMARY_CAP: usize = 120;
 /// Bytes read of one stdout line; the rest of a longer line is drained, never buffered.
 pub const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -50,7 +52,39 @@ pub enum StreamEvent {
         num_turns: u64,
         text: String,
         outcome: Outcome,
+        /// `total_cost_usd`, when the CLI reports it.
+        cost_usd: Option<f64>,
+        /// The session's token totals from the `result` line's `usage`.
+        usage: Option<Usage>,
     },
+}
+
+/// Token counts of one message (or of a whole session, on the `result` line).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Usage {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_creation: u64,
+}
+
+impl Usage {
+    /// Prompt-side tokens: fresh input plus both cache kinds.
+    pub fn tokens_in(&self) -> u64 {
+        self.input
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_creation)
+    }
+
+    fn from_json(v: &Value) -> Option<Usage> {
+        let n = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
+        v.is_object().then(|| Usage {
+            input: n("input_tokens"),
+            output: n("output_tokens"),
+            cache_read: n("cache_read_input_tokens"),
+            cache_creation: n("cache_creation_input_tokens"),
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -61,6 +95,13 @@ pub enum Block {
         name: String,
         input: Value,
     },
+    /// The message's `usage`, last in the assistant's blocks and only when the line has one.
+    /// The CLI repeats one message id (and its usage) on each of the message's content lines, so
+    /// a sum must keep one usage per `id`.
+    Usage {
+        id: Option<String>,
+        usage: Usage,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,6 +111,8 @@ pub struct ToolResult {
     /// From a failed Bash result's leading `Exit code N`; a denial has none.
     pub exit_code: Option<i64>,
     pub error_text: Option<String>,
+    /// A successful result's last non-empty output line, at most [`SUMMARY_CAP`] chars.
+    pub summary: Option<String>,
 }
 
 /// How a `result` line ended the session.
@@ -197,8 +240,8 @@ fn event(ev: &Value, now: Timestamp, tz: &TimeZone) -> Option<StreamEvent> {
                 other => other.to_string(),
             }),
         }),
-        ("assistant", _) => Some(StreamEvent::Assistant(
-            content(ev)
+        ("assistant", _) => {
+            let mut blocks: Vec<Block> = content(ev)
                 .filter_map(|b| match b.get("type").and_then(Value::as_str) {
                     Some("text") => str_of(b, "text").map(|t| Block::Text(cap(&t, TEXT_CAP))),
                     Some("tool_use") => Some(Block::ToolUse {
@@ -208,8 +251,18 @@ fn event(ev: &Value, now: Timestamp, tz: &TimeZone) -> Option<StreamEvent> {
                     }),
                     _ => None,
                 })
-                .collect(),
-        )),
+                .collect();
+            if let Some(usage) = ev.pointer("/message/usage").and_then(Usage::from_json) {
+                blocks.push(Block::Usage {
+                    id: ev
+                        .pointer("/message/id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    usage,
+                });
+            }
+            Some(StreamEvent::Assistant(blocks))
+        }
         ("user", _) => Some(StreamEvent::ToolResults(
             content(ev)
                 .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
@@ -228,17 +281,9 @@ fn content(ev: &Value) -> impl Iterator<Item = &Value> {
         .flatten()
 }
 
-fn tool_result(b: &Value) -> ToolResult {
-    let id = str_of(b, "tool_use_id");
-    if b.get("is_error").and_then(Value::as_bool) != Some(true) {
-        return ToolResult {
-            id,
-            is_error: false,
-            exit_code: None,
-            error_text: None,
-        };
-    }
-    let text = match b.get("content") {
+/// A tool result's text: a string, or the text parts of a content array.
+fn result_text(b: &Value) -> String {
+    match b.get("content") {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Array(parts)) => parts
             .iter()
@@ -246,7 +291,28 @@ fn tool_result(b: &Value) -> ToolResult {
             .collect::<Vec<_>>()
             .join("\n"),
         _ => String::new(),
-    };
+    }
+}
+
+fn tool_result(b: &Value) -> ToolResult {
+    let id = str_of(b, "tool_use_id");
+    if b.get("is_error").and_then(Value::as_bool) != Some(true) {
+        let text = result_text(b);
+        let summary = text
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .map(|l| clip(l, SUMMARY_CAP));
+        return ToolResult {
+            id,
+            is_error: false,
+            exit_code: None,
+            error_text: None,
+            summary,
+        };
+    }
+    let text = result_text(b);
     // Claude's Bash tool starts a failed result with `Exit code N`; a denial has no such line.
     let exit_code = text.strip_prefix("Exit code ").and_then(|rest| {
         let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
@@ -261,6 +327,7 @@ fn tool_result(b: &Value) -> ToolResult {
         is_error: true,
         exit_code,
         error_text: (!text.is_empty()).then(|| cap(&text, TOOL_ERROR_TEXT_MAX)),
+        summary: None,
     }
 }
 
@@ -298,6 +365,8 @@ fn result(ev: &Value, subtype: Option<&str>, now: Timestamp, tz: &TimeZone) -> S
         num_turns: ev.get("num_turns").and_then(Value::as_u64).unwrap_or(0),
         text,
         outcome,
+        cost_usd: ev.get("total_cost_usd").and_then(Value::as_f64),
+        usage: ev.get("usage").and_then(Usage::from_json),
     }
 }
 
@@ -305,6 +374,18 @@ fn result(ev: &Value, subtype: Option<&str>, now: Timestamp, tz: &TimeZone) -> S
 fn cap(s: &str, max: usize) -> String {
     match s.char_indices().nth(max) {
         Some((i, _)) => format!("{}…", &s[..i]),
+        None => s.to_owned(),
+    }
+}
+
+/// At most `max` chars in all: a longer string is cut and its last char becomes `…`.
+pub fn clip(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some(_) if max > 0 => {
+            let end = s.char_indices().nth(max - 1).map_or(s.len(), |(i, _)| i);
+            format!("{}…", &s[..end])
+        }
+        Some(_) => String::new(),
         None => s.to_owned(),
     }
 }
@@ -471,6 +552,92 @@ mod tests {
     }
 
     #[test]
+    fn assistant_lines_carry_message_id_and_usage() {
+        let ev = parse(json!({"type": "assistant", "message": {"id": "msg_1",
+            "content": [{"type": "text", "text": "hi"}],
+            "usage": {"input_tokens": 3, "output_tokens": 7,
+                      "cache_read_input_tokens": 100, "cache_creation_input_tokens": 5}}}))
+        .unwrap();
+        let usage = Usage {
+            input: 3,
+            output: 7,
+            cache_read: 100,
+            cache_creation: 5,
+        };
+        assert_eq!(usage.tokens_in(), 108);
+        assert_eq!(
+            ev,
+            StreamEvent::Assistant(vec![
+                Block::Text("hi".into()),
+                Block::Usage {
+                    id: Some("msg_1".into()),
+                    usage
+                }
+            ])
+        );
+        // No usage on the line: no usage block.
+        let plain = parse(json!({"type": "assistant", "message": {"content": []}})).unwrap();
+        assert_eq!(plain, StreamEvent::Assistant(vec![]));
+    }
+
+    #[test]
+    fn result_line_carries_cost_and_usage_totals() {
+        let ev = parse(
+            json!({"type": "result", "subtype": "success", "result": "ok",
+            "total_cost_usd": 0.0425, "usage": {"input_tokens": 10, "output_tokens": 20,
+            "cache_read_input_tokens": 30}}),
+        )
+        .unwrap();
+        match ev {
+            StreamEvent::Result {
+                cost_usd, usage, ..
+            } => {
+                assert_eq!(cost_usd, Some(0.0425));
+                let u = usage.unwrap();
+                assert_eq!(
+                    (u.input, u.output, u.cache_read, u.cache_creation),
+                    (10, 20, 30, 0)
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        match parse(json!({"type": "result", "subtype": "success", "result": ""})).unwrap() {
+            StreamEvent::Result {
+                cost_usd, usage, ..
+            } => assert_eq!((cost_usd, usage), (None, None)),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn successful_tool_results_keep_their_last_nonblank_line() {
+        let ev = parse(json!({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "a", "content": "running\n23/24 passed\n\n"},
+            {"type": "tool_result", "tool_use_id": "b",
+             "content": [{"type": "text", "text": "x".repeat(300)}]},
+            {"type": "tool_result", "tool_use_id": "c", "is_error": true,
+             "content": "Exit code 2\nboom"}]}}))
+        .unwrap();
+        let StreamEvent::ToolResults(rs) = ev else {
+            panic!("not tool results")
+        };
+        assert_eq!(rs[0].summary.as_deref(), Some("23/24 passed"));
+        let long = rs[1].summary.as_deref().unwrap();
+        assert_eq!(long.chars().count(), SUMMARY_CAP);
+        assert!(long.ends_with('…'));
+        assert_eq!(rs[2].summary, None);
+        assert_eq!(rs[2].exit_code, Some(2));
+    }
+
+    #[test]
+    fn clip_bounds_by_chars() {
+        assert_eq!(clip("abc", 3), "abc");
+        assert_eq!(clip("abcd", 3), "ab…");
+        assert_eq!(clip("ééééé", 3), "éé…");
+        assert_eq!(clip("abc", 0), "");
+    }
+
+    #[test]
     fn init_with_an_api_key_source_aborts_the_session() {
         let ok = init(Some("none"));
         assert_eq!(
@@ -504,6 +671,8 @@ mod tests {
                 num_turns: 3,
                 text: "all done".into(),
                 outcome: Outcome::Done,
+                cost_usd: None,
+                usage: None,
             })
         );
         assert_eq!(
@@ -601,19 +770,22 @@ mod tests {
                     id: Some("t1".into()),
                     is_error: false,
                     exit_code: None,
-                    error_text: None
+                    error_text: None,
+                    summary: Some("ok".into()),
                 },
                 ToolResult {
                     id: Some("t2".into()),
                     is_error: true,
                     exit_code: Some(2),
                     error_text: Some("Exit code 2\nboom".into()),
+                    summary: None,
                 },
                 ToolResult {
                     id: Some("t3".into()),
                     is_error: true,
                     exit_code: None,
                     error_text: Some("denied: outside the task's writeScope".into()),
+                    summary: None,
                 },
             ]))
         );

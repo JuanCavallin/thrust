@@ -362,3 +362,344 @@ fn actions_refuse_another_board_and_unknown_commands() {
         &["ui", "ask", "--session", "p", "--body", "no board"],
     );
 }
+
+use thrust_store::rusqlite::{Connection, params};
+
+/// Seeds a run with one session for `task` (an id) and the given steps `(tool, summary, result)`.
+fn seed_session(db: &Path, task: &str, steps: &[(&str, &str, Option<&str>)]) {
+    let c = Connection::open(db).unwrap();
+    let board: String = c
+        .query_row("SELECT board_id FROM tasks WHERE id = ?1", [task], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    c.execute(
+        "INSERT INTO runs (id, board_id, pid, started_at, workers)
+         VALUES ('r1', ?1, 1, '2026-01-01T00:00:00Z', 1)",
+        [board],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO run_sessions (id, run_id, task_id, worktree, started_at, tokens_in,
+           tokens_out, cost_usd, last_text)
+         VALUES ('s1', 'r1', ?1, 'wt', '2026-01-01T00:00:00Z', 1200, 300, 0.25, 'Fixing the test')",
+        [task],
+    )
+    .unwrap();
+    for (i, (tool, summary, result)) in steps.iter().enumerate() {
+        c.execute(
+            "INSERT INTO run_steps (session_id, at, tool, summary, result)
+             VALUES ('s1', ?1, ?2, ?3, ?4)",
+            params![format!("2026-01-01T00:00:0{i}Z"), tool, summary, result],
+        )
+        .unwrap();
+    }
+}
+
+fn task_id(snap: &Value, key: &str) -> String {
+    row(snap, key)["id"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn snapshot_rows_gain_run_and_attempt_and_the_old_fields_stay() {
+    let (d, db, _) = board();
+    let (c, db) = (d.path(), db.as_path());
+    let before = snapshot(c, db, "p");
+    let a = row(&before, "a");
+    assert_eq!(a["run"], Value::Null);
+    assert_eq!(a["attempt"], 0);
+    assert_eq!(before["ui"]["fix_limit"], 2);
+    assert_eq!(before["ui"]["target"], Value::Null);
+    for k in [
+        "id", "owner", "label", "agent", "headless", "note", "reason", "evidence", "until",
+        "start", "updated", "rev", "merge", "gate", "fix", "branch", "scope",
+    ] {
+        assert!(a.get(k).is_some(), "row lost {k}");
+    }
+
+    let id = task_id(&before, "a");
+    seed_session(
+        db,
+        &id,
+        &[
+            ("Read", "src/a.ts", Some("ok")),
+            ("Bash", "cargo test", Some("23/24 passed")),
+        ],
+    );
+    let after = snapshot(c, db, "p");
+    assert_eq!(
+        row(&after, "a")["run"],
+        json!({"session": "s1", "started": "2026-01-01T00:00:00Z", "ended": null,
+               "tokens_in": 1200, "tokens_out": 300, "cost": 0.25, "text": "Fixing the test",
+               "step": {"at": "2026-01-01T00:00:01Z", "tool": "Bash", "summary": "cargo test",
+                        "result": "23/24 passed"}})
+    );
+    // Every other field is what it was.
+    let (mut x, mut y) = (row(&before, "a"), row(&after, "a"));
+    for v in [&mut x, &mut y] {
+        v.as_object_mut().unwrap().remove("run");
+    }
+    assert_eq!(x, y);
+    assert_eq!(row(&after, "b")["run"], Value::Null);
+}
+
+#[test]
+fn activity_lists_steps_oldest_first_and_reads_only() {
+    let (d, db, bid) = board();
+    let (c, db) = (d.path(), db.as_path());
+    let id = task_id(&snapshot(c, db, "p"), "a");
+    let args = ["ui", "activity", "--board", &bid, "--task", &id];
+    let empty: Value = serde_json::from_str(&ok(c, db, &args)).unwrap();
+    assert_eq!(empty, json!({"v": 1, "task": id, "run": null, "steps": []}));
+
+    let many: Vec<(&str, String, Option<&str>)> = (0..45)
+        .map(|i| ("Read", format!("f{i:02}"), None))
+        .collect();
+    let steps: Vec<(&str, &str, Option<&str>)> =
+        many.iter().map(|(t, s, r)| (*t, s.as_str(), *r)).collect();
+    seed_session(db, &id, &steps);
+    let v: Value = serde_json::from_str(&ok(c, db, &args)).unwrap();
+    let got = v["steps"].as_array().unwrap();
+    assert_eq!(got.len(), 40);
+    assert_eq!(got[0]["summary"], "f05");
+    assert_eq!(got[39]["summary"], "f44");
+    assert_eq!(v["run"]["tokens_out"], 300);
+    assert_eq!(v["run"]["step"]["summary"], "f44");
+
+    // By key too; another board's or an unknown task is refused.
+    let by_key: Value = serde_json::from_str(&ok(
+        c,
+        db,
+        &["ui", "activity", "--board", &bid, "--task", "a"],
+    ))
+    .unwrap();
+    assert_eq!(by_key["steps"].as_array().unwrap().len(), 40);
+    assert!(
+        refused(c, db, &["ui", "activity", "--board", &bid, "--task", "zzz"]).contains("No such")
+    );
+
+    let none = d.path().join("none.sqlite");
+    refused(c, &none, &args);
+    assert!(!none.exists(), "activity created the DB");
+}
+
+/// A worktree-mode board on main with task `a` started by session `w`; returns its worktree.
+fn wt_board() -> (tempfile::TempDir, PathBuf, String, PathBuf) {
+    let d = tempfile::tempdir().unwrap();
+    git(d.path(), &["init", "-q", "-b", "main"]);
+    std::fs::write(d.path().join("base.txt"), "one\ntwo\n").unwrap();
+    git(d.path(), &["add", "."]);
+    git(d.path(), &["commit", "-q", "-m", "init"]);
+    let db = d.path().join("board.sqlite");
+    let plan = json!({"request": "demo", "tasks": [plan_task("a", &[]), plan_task("b", &["a"])]});
+    std::fs::write(d.path().join("plan.json"), plan.to_string()).unwrap();
+    ok(
+        d.path(),
+        &db,
+        &[
+            "board",
+            "create",
+            "plan.json",
+            "--session",
+            "p",
+            "--mode",
+            "worktree",
+            "--target",
+            "main",
+        ],
+    );
+    ok(d.path(), &db, &["board", "start", "--session", "p"]);
+    let snap = snapshot(d.path(), &db, "p");
+    let id = snap["board"].as_str().unwrap().to_owned();
+    let a = task_id(&snap, "a");
+    ok(d.path(), &db, &["task", "start", &a, "--session", "w"]);
+    let wt = d.path().join(".thrust").join("worktrees").join("a");
+    assert!(wt.is_dir(), "{wt:?}");
+    (d, db, id, wt)
+}
+
+#[test]
+fn changes_counts_committed_uncommitted_and_binary_files() {
+    let (d, db, bid, wt) = wt_board();
+    let (c, db) = (d.path(), db.as_path());
+    let a = task_id(&snapshot(c, db, "p"), "a");
+    let args = ["ui", "changes", "--board", &bid, "--task", &a];
+
+    let v: Value = serde_json::from_str(&ok(c, db, &args)).unwrap();
+    assert_eq!(v["files"], json!([]));
+    assert!(v["note"].is_string(), "{v}");
+
+    std::fs::write(wt.join("new.txt"), "x\ny\nz\n").unwrap();
+    git(&wt, &["add", "new.txt"]);
+    git(&wt, &["commit", "-q", "-m", "work"]);
+    std::fs::write(wt.join("base.txt"), "one\nTWO\nthree\n").unwrap(); // uncommitted
+    std::fs::write(wt.join("img.bin"), [0u8, 159, 146, 150, 0]).unwrap();
+    git(&wt, &["add", "img.bin"]);
+    let v: Value = serde_json::from_str(&ok(c, db, &args)).unwrap();
+    assert_eq!(v["v"], 1);
+    assert_eq!(v["task"], a);
+    assert_eq!(v["base"].as_str().unwrap().len(), 40, "{v}");
+    assert_eq!(v["note"], Value::Null);
+    let mut files: Vec<Value> = v["files"].as_array().unwrap().clone();
+    files.sort_by_key(|f| f["path"].as_str().unwrap().to_owned());
+    assert_eq!(
+        files,
+        [
+            json!({"path": "base.txt", "added": 2, "removed": 1}),
+            json!({"path": "img.bin", "added": null, "removed": null}),
+            json!({"path": "new.txt", "added": 3, "removed": 0}),
+        ]
+    );
+}
+
+#[test]
+fn changes_on_a_shared_board_or_a_missing_worktree_is_empty_with_a_note() {
+    let (d, db, bid) = board();
+    let (c, db) = (d.path(), db.as_path());
+    let a = task_id(&snapshot(c, db, "p"), "a");
+    let v: Value = serde_json::from_str(&ok(
+        c,
+        db,
+        &["ui", "changes", "--board", &bid, "--task", &a],
+    ))
+    .unwrap();
+    assert_eq!(
+        (v["files"].clone(), v["base"].clone()),
+        (json!([]), Value::Null)
+    );
+    assert!(v["note"].as_str().unwrap().contains("Shared"), "{v}");
+
+    let (d, db, bid, wt) = wt_board();
+    let (c, db) = (d.path(), db.as_path());
+    let b = task_id(&snapshot(c, db, "p"), "b");
+    let v: Value = serde_json::from_str(&ok(
+        c,
+        db,
+        &["ui", "changes", "--board", &bid, "--task", &b],
+    ))
+    .unwrap();
+    assert_eq!(v["files"], json!([]));
+    assert!(v["note"].as_str().unwrap().contains("No worktree"), "{v}");
+    assert!(wt.is_dir());
+}
+
+#[test]
+fn set_is_the_planners_and_round_trips_approval_and_fix_limit() {
+    let (d, db, bid, _wt) = wt_board();
+    let (c, db) = (d.path(), db.as_path());
+    let set = |session: &str, extra: &[&str]| {
+        let mut a = vec!["ui", "set", "--board", &bid, "--session", session];
+        a.extend_from_slice(extra);
+        thrust(c, db, &a)
+    };
+    assert_ne!(
+        set("w", &["--approval", "manual"]).0,
+        0,
+        "a worker may not set"
+    );
+    assert_eq!(snapshot(c, db, "p")["ui"]["approval"], "auto");
+    assert_eq!(snapshot(c, db, "p")["ui"]["target"], "main");
+
+    assert_eq!(set("p", &["--approval", "manual", "--fix-limit", "3"]).0, 0);
+    let ui = snapshot(c, db, "p")["ui"].clone();
+    assert_eq!(
+        (ui["approval"].clone(), ui["fix_limit"].clone()),
+        (json!("manual"), json!(3))
+    );
+    assert_eq!(set("p", &["--fix-limit", "0"]).0, 0);
+    assert_eq!(snapshot(c, db, "p")["ui"]["fix_limit"], 0);
+
+    assert!(set("p", &["--fix-limit", "4"]).2.contains("0 to 3"));
+    assert!(set("p", &["--fix-limit", "x"]).2.contains("0 to 3"));
+    assert_ne!(set("p", &["--approval", "sometimes"]).0, 0);
+    assert_ne!(set("p", &[]).0, 0, "nothing to set");
+    assert_eq!(snapshot(c, db, "p")["ui"]["fix_limit"], 0);
+
+    // Approval is a worktree-board setting.
+    let (d2, db2, bid2) = board();
+    let (code, _, err) = thrust(
+        d2.path(),
+        &db2,
+        &[
+            "ui",
+            "set",
+            "--board",
+            &bid2,
+            "--session",
+            "p",
+            "--approval",
+            "manual",
+        ],
+    );
+    assert_ne!(code, 0);
+    assert!(err.contains("worktree"), "{err}");
+}
+
+#[test]
+fn stop_needs_a_chain_and_the_revision_the_person_saw() {
+    let (d, db, bid) = board();
+    let (c, db) = (d.path(), db.as_path());
+    ok(c, db, &["task", "claim", "--session", "w"]); // w is a worker
+    let a = task_id(&snapshot(c, db, "p"), "a");
+    let rev = |snap: &Value, key: &str| row(snap, key)["rev"].as_str().unwrap().to_owned();
+    let stop = |session: &str, key: &str, rev: &str| {
+        thrust(
+            c,
+            db,
+            &[
+                "ui",
+                "stop",
+                "--board",
+                &bid,
+                "--session",
+                session,
+                "--key",
+                key,
+                "--rev",
+                rev,
+            ],
+        )
+    };
+    let snap = snapshot(c, db, "p");
+    assert!(
+        stop("p", &a, &rev(&snap, "a"))
+            .2
+            .contains("No active fix chain")
+    );
+    assert!(stop("p", &a, "0:stale").2.contains("Board changed"));
+
+    // A pending fix task in a's chain: stopping cancels it (only for the planner).
+    ok(
+        c,
+        db,
+        &[
+            "task",
+            "add",
+            "--session",
+            "p",
+            "--key",
+            "a-fix-1",
+            "--title",
+            "Fix a",
+            "--acceptance",
+            "w",
+            "--scope",
+            "src/a.ts",
+        ],
+    );
+    let snap = snapshot(c, db, "p");
+    assert_eq!(row(&snap, "a")["attempt"], 1);
+    assert_eq!(row(&snap, "a-fix-1")["attempt"], 1);
+    assert_ne!(stop("w", &a, &rev(&snap, "a")).0, 0);
+    let (code, _, err) = stop("p", &a, &rev(&snap, "a"));
+    assert_eq!(code, 0, "{err}");
+    let snap = snapshot(c, db, "p");
+    let fix = task_id(&snap, "a-fix-1");
+    let status = ok(c, db, &["board", "show", "--session", "p", "--board", &bid]);
+    assert!(status.contains("cancelled"), "{status} {fix}");
+    assert!(
+        stop("p", &a, &rev(&snap, "a"))
+            .2
+            .contains("No active fix chain")
+    );
+}

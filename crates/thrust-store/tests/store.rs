@@ -61,11 +61,11 @@ const V3_TABLES: &[&str] = &[
 ];
 
 #[test]
-fn fresh_db_reaches_v7() {
+fn fresh_db_reaches_v8() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("nested/dir/board.sqlite");
     let store = Store::open(&path, OpenMode::ReadWrite).unwrap();
-    assert_eq!(SCHEMA_VERSION, 7);
+    assert_eq!(SCHEMA_VERSION, 8);
     assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
     assert_eq!(meta(&store, "claim_seq").as_deref(), Some("0"));
     let (jm, fk, bt, sync): (String, i64, i64, i64) = store
@@ -531,7 +531,11 @@ fn v4_db_migrates_to_v5() {
                     "ended_at",
                     "outcome",
                     "interruptions",
-                    "plan_limit_requeues"
+                    "plan_limit_requeues",
+                    "tokens_in",
+                    "tokens_out",
+                    "cost_usd",
+                    "last_text"
                 ]
             );
             let mode: String =

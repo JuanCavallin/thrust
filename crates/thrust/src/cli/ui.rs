@@ -18,6 +18,7 @@ const CLIP: usize = 400;
 impl Cx {
     pub(super) fn ui(&self, cmd: &str) -> Out {
         let empty = || Ok((r#"{"v":1,"board":null}"#.to_owned(), 0));
+        let read_only = matches!(cmd, "snapshot" | "activity" | "changes");
         let Some(repo) = self.repo_key()? else {
             return if cmd == "snapshot" {
                 empty()
@@ -28,6 +29,9 @@ impl Cx {
         let mut db = match Store::open(&db_path(), OpenMode::NoCreate) {
             Ok(db) => db,
             Err(StoreError::NotFound(_)) if cmd == "snapshot" => return empty(),
+            Err(StoreError::NotFound(_)) if read_only => {
+                return Err(BoardError::new(Code::NotFound, "No board database yet").into());
+            }
             Err(e) => return Err(e.into()),
         };
         clock::install(&mut db);
@@ -40,6 +44,19 @@ impl Cx {
             let data = svc.read(|c| snapshot(&svc, c, &repo, board, session, &path))?;
             return Ok((json_line(&data), 0));
         }
+        if read_only {
+            let board = board.ok_or_else(|| usage("--board required"))?;
+            let task = self
+                .a
+                .nonempty("task")
+                .ok_or_else(|| usage("--task required"))?;
+            let data = if cmd == "activity" {
+                svc.read(|c| activity(c, &repo, board, task))?
+            } else {
+                svc.read(|c| changes(c, &repo, board, task))?
+            };
+            return Ok((json_line(&data), 0));
+        }
         let act = Act {
             svc: &svc,
             repo: &repo,
@@ -48,6 +65,8 @@ impl Cx {
             key: self.a.nonempty("key").unwrap_or_default(),
             rev: self.a.nonempty("rev"),
             body: self.a.nonempty("body").unwrap_or_default().trim(),
+            approval: self.a.nonempty("approval"),
+            fix_limit: self.a.nonempty("fix-limit"),
         };
         svc.tx(|tx| act.run(tx, cmd))?;
         Ok((r#"{"ok":true}"#.into(), 0))
@@ -63,6 +82,8 @@ struct Act<'a> {
     key: &'a str,
     rev: Option<&'a str>,
     body: &'a str,
+    approval: Option<&'a str>,
+    fix_limit: Option<&'a str>,
 }
 
 fn stale() -> BoardError {
@@ -92,6 +113,8 @@ impl Act<'_> {
             "answer" => self.answer(tx),
             "accept" | "dismiss" => self.proposal(cmd == "accept"),
             "approve" | "reject" | "retry" => self.review(tx, cmd),
+            "stop" => self.stop(tx),
+            "set" => self.set(tx, &b),
             _ => Err(BoardError::new(Code::Invalid, "Unknown UI command")),
         }
     }
@@ -147,6 +170,81 @@ impl Act<'_> {
         } else {
             self.svc
                 .dismiss_proposal(self.key, Some(&self.sid), Some(self.body))?;
+        }
+        Ok(())
+    }
+
+    /// `set`: the board's merge approval (worktree boards) and its fix-chain limit.
+    fn set(&self, tx: &Tx, b: &service::Board) -> service::Result<()> {
+        let limit = self
+            .fix_limit
+            .map(|v| {
+                v.parse::<u32>()
+                    .ok()
+                    .filter(|n| *n <= merge::runner::MAX_FIX_LIMIT)
+                    .ok_or_else(|| BoardError::new(Code::Invalid, "--fix-limit takes 0 to 3"))
+            })
+            .transpose()?;
+        if self.approval.is_none() && limit.is_none() {
+            return Err(BoardError::new(
+                Code::Invalid,
+                "Give --approval or --fix-limit",
+            ));
+        }
+        if self.approval.is_some() && b.mode != service::BoardMode::Worktree {
+            return Err(BoardError::new(
+                Code::Conflict,
+                "Merge approval applies to worktree boards only",
+            ));
+        }
+        if let Some(a) = self.approval {
+            self.svc.set_merge_approval(self.board, a)?;
+        }
+        if let Some(n) = limit {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta(key,value) VALUES(?1,?2)",
+                [format!("ui.fix_limit:{}", self.board), n.to_string()],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// `stop` ("Stop recovery"): cancels the task's pending, ready and running fix tasks and
+    /// leaves its merge item held, against the revision the person saw.
+    fn stop(&self, tx: &Tx) -> service::Result<()> {
+        let t = self.svc.get_task(self.key)?.ok_or_else(stale)?;
+        let m = merge::queue::latest_for_task(tx, self.key)?;
+        if t.board_id != self.board || self.rev != Some(revision(tx, &t, m.as_ref())?.as_str()) {
+            return Err(stale());
+        }
+        let prefix = format!("{}-fix-", chain_root(&t.key).0);
+        let active: Vec<Task> = service::list_tasks(tx, self.board)?
+            .into_iter()
+            .filter(|x| {
+                x.key
+                    .strip_prefix(&prefix)
+                    .is_some_and(|n| n.parse::<u32>().is_ok())
+                    && matches!(x.status.as_str(), "pending" | "ready" | "running")
+            })
+            .collect();
+        if active.is_empty() {
+            return Err(BoardError::new(
+                Code::Conflict,
+                "No active fix chain to stop for this task.",
+            ));
+        }
+        for f in &active {
+            self.svc.cancel_task(&f.id)?;
+        }
+        if let Some(i) = m
+            && i.state != merge::ItemState::Landed
+        {
+            merge::queue::set_state_in(
+                tx,
+                &i.id,
+                merge::ItemState::Held,
+                Some("recovery stopped"),
+            )?;
         }
         Ok(())
     }
@@ -237,6 +335,31 @@ struct Facts {
     evidence: Option<String>,
     headless: bool,
     seq: i64,
+    /// The task's latest headless session, as [`run_sql`] builds it.
+    run: Option<Value>,
+}
+
+/// The latest `run_sessions` row of the task bound to `?{p}`, with its newest step, as one JSON
+/// object (the snapshot row's and `ui activity`'s `run`).
+fn run_sql(p: u8) -> String {
+    format!(
+        "(SELECT json_object('session', s.id, 'started', s.started_at, 'ended', s.ended_at, \
+           'tokens_in', s.tokens_in, 'tokens_out', s.tokens_out, 'cost', s.cost_usd, \
+           'text', s.last_text, \
+           'step', (SELECT json_object('at', x.at, 'tool', x.tool, 'summary', x.summary, \
+                                       'result', x.result) \
+                    FROM run_steps x WHERE x.session_id = s.id ORDER BY x.id DESC LIMIT 1)) \
+         FROM run_sessions s WHERE s.task_id = ?{p} ORDER BY s.started_at DESC, s.rowid DESC LIMIT 1)"
+    )
+}
+
+/// Parses [`run_sql`]'s output; the nested `step` came through as JSON text.
+fn run_value(raw: Option<String>) -> Option<Value> {
+    let mut v: Value = serde_json::from_str(&raw?).ok()?;
+    if let Some(Value::String(s)) = v.get("step") {
+        v["step"] = serde_json::from_str(s).unwrap_or(Value::Null);
+    }
+    Some(v)
 }
 
 fn facts(c: &Conn, t: &Task) -> service::Result<Facts> {
@@ -251,7 +374,9 @@ fn facts(c: &Conn, t: &Task) -> service::Result<Facts> {
          (SELECT substr(json_extract(data_json,'$.output'),-480) FROM evidence \
           WHERE task_id=?2 AND kind='verify' ORDER BY id DESC LIMIT 1), \
          EXISTS(SELECT 1 FROM run_sessions WHERE id=?3 AND task_id=?2 AND ended_at IS NULL), \
-         (SELECT coalesce(max(seq),0) FROM events WHERE board_id=?1 AND task_id=?2)"
+         (SELECT coalesce(max(seq),0) FROM events WHERE board_id=?1 AND task_id=?2), \
+         {}",
+        run_sql(2)
     );
     let params = thrust_store::rusqlite::params![t.board_id, t.id, t.claimed_by];
     Ok(c.prepare_cached(&sql)?.query_row(params, |r| {
@@ -261,6 +386,7 @@ fn facts(c: &Conn, t: &Task) -> service::Result<Facts> {
             evidence: r.get(2)?,
             headless: r.get(3)?,
             seq: r.get(4)?,
+            run: run_value(r.get(5)?),
         })
     })?)
 }
@@ -279,6 +405,27 @@ fn fix_key<'a>(t: &Task, m: Option<&'a merge::MergeItem>) -> Option<&'a str> {
         .as_deref()?
         .split_once(" → ")
         .map(|(_, key)| key)
+}
+
+/// A task key split into its chain's root key and, for a fix task (`<root>-fix-<n>`), its n.
+fn chain_root(key: &str) -> (&str, Option<u32>) {
+    key.rsplit_once("-fix-")
+        .and_then(|(root, n)| Some((root, n.parse::<u32>().ok()?)))
+        .map_or((key, None), |(r, n)| (r, Some(n)))
+}
+
+/// The fix generation reached in the chain of the task `key`: the highest `<root>-fix-<n>` on
+/// the board, 0 when it has none.
+fn attempt_of(tasks: &[Task], key: &str) -> u32 {
+    let root = chain_root(key).0;
+    tasks
+        .iter()
+        .filter_map(|t| match chain_root(&t.key) {
+            (r, Some(n)) if r == root => Some(n),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 fn clip(s: Option<&str>) -> String {
@@ -304,7 +451,7 @@ fn board_counts(c: &Conn, id: &str) -> service::Result<Value> {
 
 /// The pane's per-task facts beyond the map: owner and agent identity, timing, recovery and
 /// merge state.
-fn row(c: &Conn, t: &Task, until: Option<&String>) -> service::Result<Value> {
+fn row(c: &Conn, t: &Task, until: Option<&String>, attempt: u32) -> service::Result<Value> {
     let m = merge::queue::latest_for_task(c, &t.id)?;
     let f = facts(c, t)?;
     let gate = m.as_ref().and_then(|x| x.reason.as_deref());
@@ -332,6 +479,8 @@ fn row(c: &Conn, t: &Task, until: Option<&String>) -> service::Result<Value> {
         "fix": fix_key(t, m.as_ref()),
         "branch": t.review_branch,
         "scope": scope,
+        "run": f.run,
+        "attempt": attempt,
     }))
 }
 
@@ -374,7 +523,7 @@ fn snapshot(
     let rows = v
         .tasks
         .iter()
-        .map(|t| row(c, t, conditions.get(&t.id)))
+        .map(|t| row(c, t, conditions.get(&t.id), attempt_of(&v.tasks, &t.key)))
         .collect::<service::Result<Vec<_>>>()?;
     let role = sid
         .map(|s| svc.role_of(s, Some(repo)))
@@ -396,6 +545,10 @@ fn snapshot(
         "title": b.title,
         "mode": b.mode,
         "approval": b.merge_approval,
+        "fix_limit": merge::runner::fix_limit(c, &b.id),
+        "target": (b.mode == service::BoardMode::Worktree)
+            .then_some(b.target_ref.as_deref())
+            .flatten(),
         "managed": b.managed_on().is_some(),
         "role": role,
         "boards": boards,
@@ -409,4 +562,122 @@ fn snapshot(
         "db": db,
     });
     Ok(out)
+}
+
+/// The board and task a read-only command names, checked against the caller's repository. The
+/// task is given by id, or by key within the board.
+fn resolve(
+    c: &Conn,
+    repo: &str,
+    board: &str,
+    task: &str,
+) -> service::Result<(service::Board, Task)> {
+    let missing = || BoardError::new(Code::NotFound, "No such board or task");
+    let b = service::get_board(c, board)?.ok_or_else(missing)?;
+    if b.repo_root != repo {
+        return Err(missing());
+    }
+    let t = match service::get_task(c, task)? {
+        Some(t) if t.board_id == b.id => Some(t),
+        _ => service::list_tasks(c, &b.id)?
+            .into_iter()
+            .find(|t| t.key == task),
+    };
+    Ok((b, t.ok_or_else(missing)?))
+}
+
+/// `ui activity`: the task's latest session and the tail of its steps, oldest first.
+fn activity(c: &Conn, repo: &str, board: &str, task: &str) -> service::Result<Value> {
+    let (_, t) = resolve(c, repo, board, task)?;
+    let raw: Option<String> =
+        c.query_row(&format!("SELECT {}", run_sql(1)), [&t.id], |r| r.get(0))?;
+    let run = run_value(raw);
+    let steps = match run.as_ref().and_then(|r| r["session"].as_str()) {
+        Some(sid) => {
+            let mut st = c.prepare_cached(
+                "SELECT at, tool, summary, result FROM (SELECT id, at, tool, summary, result \
+                 FROM run_steps WHERE session_id = ?1 ORDER BY id DESC LIMIT ?2) ORDER BY id",
+            )?;
+            st.query_map(
+                thrust_store::rusqlite::params![sid, service::activity::MAX_STEPS as i64],
+                |r| {
+                    Ok(json!({
+                        "at": r.get::<_, String>(0)?,
+                        "tool": r.get::<_, String>(1)?,
+                        "summary": r.get::<_, String>(2)?,
+                        "result": r.get::<_, Option<String>>(3)?,
+                    }))
+                },
+            )?
+            .collect::<Result<Vec<_>, _>>()?
+        }
+        None => Vec::new(),
+    };
+    Ok(json!({"v": 1, "task": task, "run": run, "steps": steps}))
+}
+
+/// Files listed by `ui changes`, at most.
+const MAX_FILES: usize = 200;
+
+/// `ui changes`: `git diff --numstat` of the task's worktree against the merge base with the
+/// board's target, uncommitted work included.
+fn changes(c: &Conn, repo: &str, board: &str, task: &str) -> service::Result<Value> {
+    let (b, t) = resolve(c, repo, board, task)?;
+    let empty =
+        |why: &str| Ok(json!({"v": 1, "task": task, "base": null, "files": [], "note": why}));
+    if b.mode != service::BoardMode::Worktree {
+        return empty("Shared board: tasks have no worktree of their own.");
+    }
+    let Some(target) = b.target_ref.as_deref() else {
+        return empty("The board has no target branch.");
+    };
+    let from_run: Option<String> = c
+        .query_row(
+            "SELECT worktree FROM run_sessions WHERE task_id = ?1 \
+             ORDER BY started_at DESC, rowid DESC LIMIT 1",
+            [&t.id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let wt = [from_run, t.review_worktree.clone()]
+        .into_iter()
+        .flatten()
+        .map(std::path::PathBuf::from)
+        .find(|p| p.is_dir());
+    let Some(wt) = wt else {
+        return empty("No worktree on disk for this task.");
+    };
+    let git_err = |e: thrust_git::GitError| BoardError::new(Code::Unavailable, e.to_string());
+    thrust_git::validate_rev(target).map_err(git_err)?;
+    let g = Git::new(&wt);
+    let base = match g.run(&["merge-base", target, "HEAD"]) {
+        Ok(o) => o.text().trim().to_owned(),
+        Err(_) => return empty("No common history with the target branch."),
+    };
+    thrust_git::validate_rev(&base).map_err(git_err)?;
+    let out = g
+        .run(&["diff", "--numstat", "-z", "--no-renames", &base, "--"])
+        .map_err(git_err)?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let all: Vec<Value> = text
+        .split('\0')
+        .filter_map(|rec| {
+            let mut p = rec.trim_start_matches('\n').splitn(3, '\t');
+            let (a, r, path) = (p.next()?, p.next()?, p.next()?);
+            Some(json!({
+                "path": path,
+                "added": a.parse::<u64>().ok(),
+                "removed": r.parse::<u64>().ok(),
+            }))
+        })
+        .collect();
+    let note = if all.is_empty() {
+        Some("No changes against the target branch.".to_owned())
+    } else if all.len() > MAX_FILES {
+        Some(format!("Showing {MAX_FILES} of {} files.", all.len()))
+    } else {
+        None
+    };
+    let files: Vec<Value> = all.into_iter().take(MAX_FILES).collect();
+    Ok(json!({"v": 1, "task": task, "base": base, "files": files, "note": note}))
 }

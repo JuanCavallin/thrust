@@ -118,6 +118,16 @@ pub const MIGRATIONS: &[&str] = &[
     // v7: a machine-checkable condition (`thrust_core::unblock`, normalized) that moves a blocked
     // task back to ready on its own. NULL unless the task is blocked with `--until`.
     r#"ALTER TABLE tasks ADD COLUMN unblock_when TEXT;"#,
+    // v8: what a headless session is doing, for the board UI: spend so far, its last words, and
+    // a bounded tail of tool steps (the service keeps the newest 40 per session).
+    r#"ALTER TABLE run_sessions ADD COLUMN tokens_in INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE run_sessions ADD COLUMN tokens_out INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE run_sessions ADD COLUMN cost_usd REAL;
+   ALTER TABLE run_sessions ADD COLUMN last_text TEXT;
+   CREATE TABLE run_steps (
+     id INTEGER PRIMARY KEY, session_id TEXT NOT NULL REFERENCES run_sessions(id) ON DELETE CASCADE,
+     at TEXT NOT NULL, tool TEXT NOT NULL, summary TEXT NOT NULL, result TEXT);
+   CREATE INDEX run_steps_session ON run_steps(session_id);"#,
 ];
 
 /// The schema version this binary writes.

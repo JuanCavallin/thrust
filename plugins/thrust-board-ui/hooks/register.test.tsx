@@ -94,9 +94,11 @@ test('board_no_args_display_only', async ($, on) => {
   const r = await $.command.run(typed('thrust-board:board'))
 
   expect(r.isTextDisplayOnly).toBe(true)
-  expect(r.text).toContain('○')
+  expect(r.text).toContain('│ ▸ join  │ Title of join  │ · Pending')
   expect(r.text).toContain('✓')
   expect(r.text).toContain('<untrusted-board-content>')
+  expect(r.text).toContain('┌')
+  expect(r.text).toContain('Waits on')
   expect(beneath).toBe(0)
   expect(runs[0]).toEqual(['thrust', 'board', 'map', '--json'])
 })

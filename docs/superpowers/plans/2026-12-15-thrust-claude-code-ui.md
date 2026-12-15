@@ -46,8 +46,31 @@ section 5 merge approval/reject/retry actions guarded by task revision, and sect
 and private decision discussion. Covered by `crates/thrust/tests/cli_ui.rs` and
 `plugins/thrust-board-ui/hooks/panel.test.tsx`.
 
+Redesign to the thrust-v2 mockups (`output/imagegen/thrust-v2`): `/thrust-board` and the band's
+`↗ THRUST` open one full-window board (Esc steps back, then closes); `/thrust-board text` prints
+the box-drawn table. Sessions aligns Agent · Task / Last output · Status · Wall · Est.; rows open
+the Agent page (Activity · Changes · Usage), the Recovery page (five steps, attempt N/limit, stop
+recovery), a Decision (branch → target, checks, discuss, fork) or task detail. Map draws dependency
+chains. Options sets merge approval and recovery attempts (`thrust ui set`). Binary side: schema v8
+(`run_sessions` tokens, cost and last text; `run_steps`), `thrust ui activity|changes|set|stop`,
+snapshot `run`, `attempt`, `ui.fix_limit`, `ui.target`, and the stream parser's usage, cost and
+tool-result summaries (`service::activity`).
+
+TODO:
+
+- **Window adapters.** `↗ Open in new window` and `↗ Fork decision` open a second console on
+  Windows only (`thrust ui viewer`). Build adapters for macOS (Terminal/iTerm via a launch ticket
+  and a Unix domain socket) and Linux (the user's terminal emulator, same socket), following the
+  security rules in section 6. Until then those platforms open the same pages inside the board.
+- **Spend wiring for headless workers.** `service::Activity` collects steps, tokens and cost from
+  the stream; the runner still has to feed it: a `Session` field (`Activity::new(Some(&worktree))`),
+  `activity.observe(&ev, Clock::now())` per event, and `record_activity(&svc, &run_session_id,
+  &delta)` on each runner tick. Deferred to a board task after `runner-wire`, which owns
+  `runner/mod.rs` and `runner/spawn.rs`. Until it lands, headless rows show `—` for spend.
+
 Not done: section 5 runner-side bounded retry for transient worker failures (owned by the runner
-board task), recovery pause/resume, request-changes as a revision transition, named assignment,
+board task), request-changes as a revision transition, named assignment (the form shows `Next available
+worker` only),
 and the performance measurements in the last section. Workers do not yet know to use
 `thrust ui ask`; the skills need a line for it.
 

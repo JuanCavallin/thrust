@@ -3,6 +3,7 @@ import type { EngineInterface, Register, Timer } from 'claude-code'
 
 import type { MapJson, MapTaskRef, TaskStatus } from '../types'
 
+import { boxTable, look, waitsOn } from './look'
 import { Panel, PANE } from './panel'
 import type { Page } from './panel'
 import type { Board } from './model'
@@ -50,8 +51,10 @@ const TIMED_OUT = 'thrust timed out reading the board · retrying'
 const INSTALL =
   'Install thrust: install.sh (macOS, Linux) or install.ps1 (Windows) from the thrust-board releases, or `cargo install thrust-board`. Then check `thrust --version`.'
 const ALIAS = 'thrust-board'
-/** `/thrust-board <arg>`: which pane page each argument opens. Anything else prints the map. */
+/** `/thrust-board <arg>`: which page each argument opens the board on. `text` and anything unknown
+ * print the board table instead; `pane` docks the board beside the chat instead of full window. */
 const PAGES: Record<string, Page | undefined> = {
+  '': 'Sessions',
   pane: 'Sessions',
   full: 'Sessions',
   sessions: 'Sessions',
@@ -95,10 +98,7 @@ const COLOR: Record<TaskStatus, string> = {
 type Read = { map: MapJson | null; error: string | null }
 
 /** Board text is untrusted: it is shown only inside the marker, with `<` escaped. */
-const untrusted = (s: string) =>
-  `<untrusted-board-content>${s.replace(/</g, '&lt;')}</untrusted-board-content>`
-
-const cut = (s: string, n: number) => (s.length > n ? s.slice(0, n - 1) + '…' : s)
+const escapeLt = (s: string) => s.replace(/</g, '&lt;')
 
 /** Turns one `$.process.run` result into a map or the reason there is none. */
 function parse(r: { exitCode: number; stdout: string; stderr: string }): Read {
@@ -126,49 +126,51 @@ function parse(r: { exitCode: number; stdout: string; stderr: string }): Read {
 
 const hasBoard = (m: MapJson | null): m is MapJson => m !== null && !!m.board
 
-function countsLine(m: MapJson): string {
-  const c = m.counts
-  return [
-    `✓ ${c.done} done`,
-    `● ${c.running} running`,
-    `◐ ${c.review} review`,
-    `○ ${c.ready + c.queued} ready`,
-    `· ${c.pending} pending`,
-    `✗ ${c.failed} failed`,
-    `⊘ ${c.blocked + c.cancelled} blocked`,
-  ].join('  ')
-}
-
-/** The same picture `thrust board map` draws: a column per layer, `▸` on the critical path. */
+/**
+ * The board as a box-drawn table in dependency order: Task (`▸` on the critical path), Title, State
+ * and what it still waits on. Board text stays inside the untrusted-content marker.
+ */
 export function renderText(m: MapJson, columns: number): string {
   const critical = new Set(m.critical)
-  const cell = (t: MapTaskRef) => `${GLYPH[t.status]}${critical.has(t.key) ? '▸' : ' '}${t.key}`
-  const lines: string[] = [`board ${untrusted(m.board ?? '')}`]
-  const layers = m.layers
-  if (layers.length > 8 || columns < 40) {
-    const body = layers.map((l, i) => `L${i}: ${l.map(t => cut(cell(t), 24)).join(', ')}`).join('\n')
-    lines.push(untrusted(body))
-  } else if (layers.length > 0) {
-    const room = Math.max(6, Math.floor((columns - 3 * (layers.length - 1)) / layers.length))
-    const cols = layers.map((l, i) => [`L${i}`, ...l.map(t => cut(cell(t), room))])
-    const widths = cols.map(c => Math.max(...c.map(s => s.length)))
-    const rows = Math.max(...cols.map(c => c.length))
-    const grid: string[] = []
-    for (let r = 0; r < rows; r++) {
-      grid.push(
-        cols
-          .map((c, i) => (c[r] ?? '').padEnd(widths[i] ?? 0))
-          .join(' | ')
-          .trimEnd(),
-      )
-    }
-    lines.push(untrusted(grid.join('\n')))
-  }
-  lines.push(countsLine(m))
-  if (m.critical.length > 0) {
-    lines.push(`▸ critical path (${m.critical.length}): ${untrusted(m.critical.join(' → '))}`)
-  }
-  return lines.join('\n')
+  const refs = m.layers.flat()
+  const status = new Map(refs.map(t => [t.key, t.status] as const))
+  const merge = new Map(m.merge.map(x => [x.key, x.state] as const))
+  const rows = new Map((m.ui?.rows ?? []).map(r => [r.id, r] as const))
+  const wide = columns >= 60
+  const body = refs.map(t => {
+    const r = rows.get(t.id)
+    const l = look(t.status, { fixing: !!r?.fix, until: !!r?.until, merge: merge.get(t.key) })
+    const waits = waitsOn(m.edges, status, t.key)
+    const cols = [
+      (critical.has(t.key) ? '▸ ' : '  ') + t.key,
+      l.glyph + ' ' + l.word,
+      waits.join(', ') || '–',
+    ]
+    if (wide) cols.splice(1, 0, t.title)
+    return cols.map(escapeLt)
+  })
+  const head = wide ? ['Task', 'Title', 'State', 'Waits on'] : ['Task', 'State', 'Waits on']
+  const c = m.counts
+  const progress = [`${c.done}/${c.total} done`]
+  for (const [n, word] of [
+    [c.running, 'running'],
+    [c.review, 'review'],
+    [c.ready + c.queued, 'ready'],
+    [c.pending, 'pending'],
+    [c.failed, 'failed'],
+    [c.blocked, 'blocked'],
+  ] as const)
+    if (n > 0) progress.push(`${n} ${word}`)
+  // Cells are escaped before measuring, so an `&lt;` keeps the columns aligned.
+  const inner = [
+    escapeLt(m.ui ? m.ui.title + ' · ' + m.ui.state + ' · ' + m.ui.mode : 'board ' + (m.board ?? '')),
+    refs.length ? boxTable(head, body, Math.max(40, columns - 2)) : '(no tasks)',
+  ]
+  if (m.critical.length > 0) inner.push(escapeLt(`▸ critical path: ${m.critical.join(' → ')}`))
+  return [
+    `↗ THRUST  ${progress.join(' · ')}`,
+    `<untrusted-board-content>${inner.join('\n')}</untrusted-board-content>`,
+  ].join('\n')
 }
 
 /** `board 4/9 · 2 running · 1 queued · 1 blocked · 2 proposals`, only the parts that are not zero. */
@@ -309,9 +311,21 @@ async function tick($: EngineInterface): Promise<void> {
   }
 }
 
-/** What `/board` (no arguments) and `/thrust-board` print: for the person, sent nowhere. */
-async function display($: EngineInterface, columns: number) {
+/** `/thrust-board [page]`: opens the board there. Where no surface can show it, and for `text`, the
+ * board table is printed instead, for the person and sent nowhere. */
+async function openBoard($: EngineInterface, arg: string, columns: number) {
+  const page = Object.hasOwn(PAGES, arg) ? PAGES[arg] : undefined
+  if (!page) return display($, columns)
   const got = await refresh($)
+  if (got.error !== null || !hasBoard(got.map) || got.map.ui?.version !== 1) return display($, columns, got)
+  const placed = await panel.open(hostFor($), page, arg === 'pane' ? 'dock' : 'full').catch(() => false)
+  if (!placed) return display($, columns, got)
+  return { text: 'Board opened · Esc steps back, then returns here.', isTextDisplayOnly: true as const }
+}
+
+/** What `/thrust-board text` prints: for the person, sent nowhere. */
+async function display($: EngineInterface, columns: number, read?: Read) {
+  const got = read ?? (await refresh($))
   let text: string
   if (got.error === NOT_INSTALLED) text = `thrust is not installed. ${INSTALL}`
   else if (got.error !== null) text = got.error
@@ -332,7 +346,7 @@ export const register: Register = (on, options) => {
     await $.command.register({
       name: ALIAS,
       description:
-        'Board map (no tokens). Args: pane | full | map | inbox | boards | new | message | options',
+        'Open the board (no tokens). Args: map | inbox | boards | new | message | options | pane | text',
     })
     stopTimer()
     panel.reset()
@@ -351,25 +365,34 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
-  // With arguments the core plugin's prompt runs; bare, the map is drawn and sent nowhere. The
+  // With arguments the core plugin's prompt runs; bare, the board opens and nothing is sent. The
   // core command is namespaced (`thrust-board:board`); `board` covers a host that hands the short
   // spelling through. Matchers are spelled literally so `claude plugin validate` reads them.
   on('command.run', { command: ['board', 'thrust-board:board'] }, async ($, e, next) => {
     if ((e.args ?? '').trim() !== '') return next(e)
-    return display($, e.presentation?.columns ?? 80)
+    return openBoard($, '', e.presentation?.columns ?? 80)
   }).catch(($, e, next) => next(e))
 
-  on('command.run', { command: 'thrust-board' }, async ($, e) => {
-    const arg = (e.args ?? '').trim()
-    const page = Object.hasOwn(PAGES, arg) ? PAGES[arg] : undefined
-    if (page) {
-      const opened = await panel.open(hostFor($), page, arg === 'full')
-      return {
-        text: opened ? 'Board pane opened.' : 'Pane unavailable on this surface. Try /thrust-board.',
-        isTextDisplayOnly: true as const,
-      }
+  on('command.run', { command: 'thrust-board' }, async ($, e) =>
+    openBoard($, (e.args ?? '').trim(), e.presentation?.columns ?? 80),
+  )
+
+  // Escape in the board steps back a page; only at Sessions does it close the board.
+  on('ui.close', async ($, e, next) => {
+    if (e.id !== PANE || e.origin.kind !== 'person') return next(e)
+    // Answered without `next`, the pane stays open.
+    if (await panel.escape(hostFor($))) return { value: undefined }
+    return next(e)
+  })
+
+  // The focused row draws the selection band.
+  on('ui.focus', { requestId: PANE }, async ($, e, next) => {
+    const key = e.element ?? ''
+    if (key !== panel.focused) {
+      panel.focused = key
+      await update($, redraw, n => n + 1)
     }
-    return display($, e.presentation?.columns ?? 80)
+    return next(e)
   })
 
   // Refresh after a tool that may change the board; the call itself is never held or refused,

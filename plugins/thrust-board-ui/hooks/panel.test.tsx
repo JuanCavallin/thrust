@@ -113,8 +113,8 @@ const PANE = {
   props: {
     title: 'Thrust',
     isFocused: true,
-    bodyColumns: 70,
-    placement: 'dock',
+    bodyColumns: 110,
+    placement: 'full',
     scroll: { offset: 0, bodyRows: 30 },
     view: {},
   },
@@ -225,8 +225,9 @@ test('band_shows_progress_inbox_and_board_switcher', async ($, on) => {
   expect(h.runs[0]).toEqual(['thrust', 'ui', 'snapshot', '--json', '--session', 'sid-main'])
   const ui = await $.ui.mount(BAND)
   const shown = await texts(ui)
-  expect(shown).toContain('↗ Thrust 1/4')
-  expect(shown).toContain('Inbox 2')
+  expect(shown).toContain('↗ THRUST')
+  expect(shown).toContain('1/4 done · 2 running · ~$0.31')
+  expect(shown).toContain('Inbox (2)')
   expect(shown).toContain('⇄ 2 boards')
   await ui.unmount()
 })
@@ -256,7 +257,7 @@ test('sessions_rows_show_task_state_time_spend_and_output', async ($, on) => {
   expect(shown).toContain('~$0.31')
   expect(shown).toContain('Running tests')
   // Finished work is collapsed into a count.
-  expect((await ui.find({ key: 'history' }))?.text).toContain('Finished · 1')
+  expect((await ui.find({ key: 'history' }))?.text).toContain('1 completed')
   expect(shown).not.toContain('Set up auth')
   await ui.unmount()
 })
@@ -323,7 +324,8 @@ test('message_to_all_reports_each_recipient', async ($, on) => {
   expect(shown).toContain('w2 · queued')
   expect(shown).toContain('h1 · Error: session sess-h is not on this board')
   // Only the failed recipient stays selected, so a retry never repeats the delivered send.
-  expect(shown).toContain('To · h1')
+  expect(shown).toContain('[h1 ×]')
+  expect(shown).not.toContain('[w2 ×]')
   await ui.unmount()
 })
 
@@ -351,8 +353,11 @@ test('agent_view_loads_activity_on_open_and_returns_to_main', async ($, on) => {
   await $.command.run(typed('thrust-board', 'pane'))
   const ui = await $.ui.mount(PANE)
   await ui.press({ key: 'task-left' })
-  await ui.press({ key: 'activity' })
-  expect(await texts(ui)).toContain('assistant › Running the expiry tests')
+  const shown = await texts(ui)
+  expect(shown).toContain('Running the expiry tests')
+  expect(shown).toContain('Bash')
+  // Messages from this page go to the agent shown.
+  expect(shown).toContain('[w2 ×]')
 
   await ui.press({ key: 'open' })
   await ui.press({ key: 'home' })
@@ -477,5 +482,206 @@ test('switching_boards_reads_at_once_even_with_the_database_unchanged', async ($
   await ui.press({ key: 'board-b2' })
   expect(h.runs.filter(r => r[2] === 'snapshot').length).toBe(before + 1)
   expect(h.runs.at(-1)).toContain('b2')
+  await ui.unmount()
+})
+
+test('map_page_draws_each_chain_of_tasks_and_opens_a_step', async ($, on) => {
+  host(on)
+  await $.command.run(typed('thrust-board', 'map'))
+  const ui = await $.ui.mount(PANE)
+  const shown = await texts(ui)
+  expect(shown).toContain('Dependency map')
+  // root feeds left directly; right and side start their own chains from root.
+  expect(shown).toContain('▸ ✓ root')
+  expect(shown).toContain('▸ ● w2 · left')
+  expect(shown).toContain('root →')
+  expect(shown).toContain('Select a step to inspect its status')
+  await ui.press({ key: 'node-left' })
+  expect(await texts(ui)).toContain('Fix expiry handling')
+  await ui.unmount()
+})
+
+/** A board where `left` failed its merge check and `fixer` (headless w5) is repairing it. */
+function recovering() {
+  const snap = structuredClone(SNAP) as typeof SNAP & Record<string, unknown>
+  snap.layers[1]!.push({ id: 'fixer', key: 'fixer', title: 'Fix expiry handling', status: 'running' })
+  snap.edges.push(['left', 'fixer'])
+  const ui = snap.ui as Record<string, unknown>
+  ui.fix_limit = 2
+  ui.target = 'main'
+  const rows = ui.rows as Record<string, unknown>[]
+  Object.assign(rows[1]!, {
+    fix: 'fixer',
+    attempt: 1,
+    gate: 'Expected 401, received 500',
+    evidence: 'test result: FAILED. 23 passed; 1 failed',
+  })
+  rows.push(row('fixer', { owner: 'sess-f', label: 'w5', headless: true }))
+  return snap
+}
+
+test('recovery_page_shows_attempts_steps_and_stops_after_a_confirm', async ($, on) => {
+  const h = host(on, argv => (argv[2] === 'snapshot' ? { stdout: recovering() } : undefined))
+  await $.command.run(typed('thrust-board'))
+  const ui = await $.ui.mount(PANE)
+  let shown = await texts(ui)
+  expect(shown).toContain('↻ Recovering')
+  expect(shown).toContain('Fix attempt 1/2 assigned to w5')
+  expect(shown).toContain('w5 is fixing left. Other work continues.')
+
+  await ui.press({ key: 'task-left' })
+  shown = await texts(ui)
+  expect(shown).toContain('Automatic recovery')
+  expect(shown).toContain('Attempt 1/2')
+  expect(shown).toContain('23/24 passed')
+  expect(shown).toContain('Assigned fix to w5')
+  expect(shown).toContain('Correcting fix expiry handling')
+
+  await ui.press({ key: 'stop-recovery' })
+  expect(h.runs.some(r => r[2] === 'stop')).toBe(false)
+  await ui.press({ key: 'stop-recovery' })
+  expect(h.runs.find(r => r[2] === 'stop')?.slice(0, 7)).toEqual([
+    'thrust',
+    'ui',
+    'stop',
+    '--key',
+    'left',
+    '--rev',
+    'rev-left',
+  ])
+  await ui.unmount()
+})
+
+test('headless_worker_shows_recorded_steps_changes_and_spend', async ($, on) => {
+  const run = {
+    session: 'run-12345678',
+    started: '2026-12-15T10:00:00.000Z',
+    ended: null,
+    tokens_in: 12000,
+    tokens_out: 3000,
+    cost: 0.12,
+    text: 'Checking the cookie case next',
+    step: { at: '2026-12-15T10:05:00.000Z', tool: 'Bash', summary: 'npm test', result: '23/24 passed' },
+  }
+  const snap = structuredClone(SNAP)
+  Object.assign(snap.ui.rows[3]!, { run })
+  const h = host(on, argv =>
+    argv[2] === 'snapshot'
+      ? { stdout: snap }
+      : argv[2] === 'activity'
+        ? {
+            stdout: {
+              v: 1,
+              task: 'side',
+              run,
+              steps: [
+                {
+                  at: '2026-12-15T10:03:00.000Z',
+                  tool: 'Read',
+                  summary: 'src/auth/refresh.ts',
+                  result: null,
+                },
+                { at: '2026-12-15T10:04:00.000Z', tool: 'Edit', summary: 'src/side.ts', result: null },
+                run.step,
+              ],
+            },
+          }
+        : argv[2] === 'changes'
+          ? {
+              stdout: {
+                v: 1,
+                task: 'side',
+                base: 'abc',
+                files: [{ path: 'src/side.ts', added: 12, removed: 3 }],
+                note: null,
+              },
+            }
+          : undefined,
+  )
+  await $.command.run(typed('thrust-board'))
+  const ui = await $.ui.mount(PANE)
+  let shown = await texts(ui)
+  // The row: last step as output, dollars from the run.
+  expect(shown).toContain('Bash npm test · 23/24 passed')
+  expect(shown).toContain('~$0.12')
+
+  await ui.press({ key: 'task-side' })
+  expect(h.runs.find(r => r[2] === 'activity')?.slice(0, 5)).toEqual([
+    'thrust',
+    'ui',
+    'activity',
+    '--task',
+    'side',
+  ])
+  shown = await texts(ui)
+  expect(shown).toContain('Headless run   run-1234')
+  expect(shown).toContain('src/auth/refresh.ts')
+  expect(shown).toContain('↳ 23/24 passed')
+  expect(shown).toContain('Checking the cookie case next')
+
+  await ui.press({ key: 'sub-Changes' })
+  shown = await texts(ui)
+  expect(shown).toContain('src/side.ts')
+  expect(shown).toContain('+12')
+  expect(shown).toContain('−3')
+
+  await ui.press({ key: 'sub-Usage' })
+  shown = await texts(ui)
+  expect(shown).toContain('12,000')
+  expect(shown).toContain('3,000')
+  await ui.unmount()
+})
+
+test('options_change_merge_approval_and_recovery_attempts', async ($, on) => {
+  const h = host(on, argv => (argv[2] === 'snapshot' ? { stdout: recovering() } : undefined))
+  await $.command.run(typed('thrust-board', 'options'))
+  const ui = await $.ui.mount(PANE)
+  const shown = await texts(ui)
+  expect(shown).toContain('Manual approval')
+  expect(shown).toContain('2 ↻')
+  await ui.press({ key: 'approval' })
+  expect(h.runs.find(r => r[2] === 'set')?.slice(0, 5)).toEqual(['thrust', 'ui', 'set', '--approval', 'auto'])
+  await ui.press({ key: 'fix-limit' })
+  expect(
+    h.runs
+      .filter(r => r[2] === 'set')
+      .at(-1)
+      ?.slice(0, 5),
+  ).toEqual(['thrust', 'ui', 'set', '--fix-limit', '3'])
+  await ui.unmount()
+})
+
+test('new_task_dependencies_are_checkboxes', async ($, on) => {
+  const h = host(on, argv => (argv[2] === 'related' ? { stdout: [] } : undefined))
+  await $.command.run(typed('thrust-board', 'new'))
+  const ui = await $.ui.mount(PANE)
+  await ui.input({ key: 'title', text: 'Validate missing cookies', kind: 'change' })
+  await ui.input({ key: 'acceptance', text: 'No cookie returns 401', kind: 'change' })
+  await ui.input({ key: 'scope', text: 'src/cookies.ts', kind: 'change' })
+  await ui.press({ key: 'dep-left' })
+  expect((await ui.find({ key: 'dep-left' }))?.text).toContain('[x]')
+  await ui.press({ key: 'create' })
+  const add = h.runs.find(r => r[2] === 'add')
+  expect(add?.[add.indexOf('--after') + 1]).toBe('left')
+  expect(await texts(ui)).toContain('No duplicate tasks found')
+  await ui.unmount()
+})
+
+test('decision_shows_branch_target_and_checks', async ($, on) => {
+  host(on, argv => {
+    if (argv[2] !== 'snapshot') return undefined
+    const snap = recovering()
+    Object.assign((snap.ui.rows as Record<string, unknown>[])[2]!, { evidence: '24 passed; 0 failed' })
+    return { stdout: snap }
+  })
+  await $.command.run(typed('thrust-board', 'inbox'))
+  const ui = await $.ui.mount(PANE)
+  await ui.press({ key: 'issue-right' })
+  const shown = await texts(ui)
+  expect(shown).toContain('Update login flow')
+  expect(shown).toContain('thrust/right → main')
+  expect(shown).toContain('✓ 24/24 passed')
+  await ui.press({ key: 'discuss' })
+  expect(await ui.find({ key: 'discussion-main' })).toBeDefined()
   await ui.unmount()
 })

@@ -37,6 +37,8 @@ const VALUE_FLAGS: &[&str] = &[
     "since",
     "until",
     "rev",
+    "task",
+    "fix-limit",
 ];
 
 const BOOL_FLAGS: &[&str] = &[

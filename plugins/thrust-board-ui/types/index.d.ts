@@ -85,6 +85,33 @@ export type Snapshot = {
     possibleDuplicateOf: string | null
   }[]
   rows: Row[]
+  /** The merge target branch of a worktree board, null for a shared one; absent from older binaries. */
+  target?: string | null
+  /** Fix generations the merge queue tries before it stops; absent from older binaries. */
+  fix_limit?: number
+}
+/** One tool step of a headless run, as the runner recorded it. Every string is untrusted. */
+export type RunStep = { at: string; tool: string; summary: string; result: string | null }
+/** The task's latest headless run session: time, spend and what it did last. */
+export type RunInfo = {
+  session: string
+  started: string
+  ended: string | null
+  tokens_in: number
+  tokens_out: number
+  cost: number | null
+  text: string | null
+  step: RunStep | null
+}
+/** `thrust ui activity`: a run's recent steps, oldest first. */
+export type ActivityJson = { v: 1; task: string; run: RunInfo | null; steps: RunStep[] }
+/** `thrust ui changes`: the task's files against its base. */
+export type ChangesJson = {
+  v: 1
+  task: string
+  base: string
+  files: { path: string; added: number | null; removed: number | null }[]
+  note: string | null
 }
 export type Row = {
   id: string
@@ -104,6 +131,10 @@ export type Row = {
   fix: string | null
   branch: string | null
   scope: string[]
+  /** The latest headless run of this task; absent from older binaries. */
+  run?: RunInfo | null
+  /** The fix generation reached in this task's chain, 0 when none; absent from older binaries. */
+  attempt?: number
 }
 
 export type BoardSummary = {

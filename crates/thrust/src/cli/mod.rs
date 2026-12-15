@@ -69,6 +69,10 @@ pub const USAGE: &str = "usage: thrust <command> [--json] [--session <id>] [--bo
   ui ask --board <id> --body <question>   (a question for the person; any session)
   ui answer --board <id> --key <questionId> --body <reply> | accept|dismiss --key <proposalId>
   ui approve|reject|retry --board <id> --key <taskId> --rev <revision> [--body <reason>]
+  ui stop --board <id> --key <taskId> --rev <revision>   (end a task's fix chain; its merge stays held)
+  ui set --board <id> [--approval auto|manual] [--fix-limit 0..3]   (planner only)
+  ui activity --board <id> --task <taskId>   (a task's session: spend, last words, tool steps)
+  ui changes --board <id> --task <taskId>    (files changed in the task's worktree; read-only)
   db check [--json]                 (exit 1 on errors)
   gate refusals [--since 7d] [--json]   (what the scope gate refused, grouped)
   doctor [--json]

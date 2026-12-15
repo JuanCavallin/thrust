@@ -7,31 +7,41 @@ no tokens and starts no process other than that short read.
 
 ## What you get
 
-- **Band** above the prompt: `↗ Thrust 3/6 · 2 running · ⇄ 2 boards · Inbox 2`. Click it to open
-  the pane; click `Inbox` to go straight to decisions. Hidden when the repository has no open board.
-- **Pane** (`/thrust-board pane`), with four tabs:
-  - **Sessions**: one row per active task with its owner, state, wall time, estimated spend (`—`
-    when unknown) and last output. Finished work collapses into a count. Select a row for scope,
-    branch, last check, dependencies and automatic recovery; `Open chat` switches Claude to a
-    native agent, `Main chat` switches back.
-  - **Map**: dependency layers with the critical path marked (`▸`).
-  - **Inbox**: only what needs you: agent questions, worker proposals, merges awaiting approval
-    and failures with no automatic fix running. Automatic recovery is listed apart and never
-    counts toward the badge. Every action needs a second press to confirm and is refused if the
-    task changed since you looked.
-  - **Options**: density, spend estimates, hide, and the board's verification policy.
-- **Boards** (`/thrust-board boards`, or `⇄` in the band): every open board in the repository with
-  progress, running and attention counts. Switch, pause or resume a board, or start a new one.
-- **Messages** (`@ Message`, `/thrust-board message`): `@w2 @h1 text`, `@workers`, `@all`. Native
-  agents get the message at once; headless workers get it in their board inbox at their next
-  pickup. Each recipient's result is shown and only failed ones stay selected for a retry.
-  Without an address the text becomes an editable draft in the main prompt; it never overwrites
-  one you are writing.
-- **New task** (`n`, `/thrust-board new`): a structured form that checks related work first and
-  asks why separate work is needed. A worker session submits a proposal instead.
+`/thrust-board` (or `/board` with no arguments) opens the board full window, as the thrust-v2
+mockups draw it. Esc steps back one page; at Sessions it returns to the chat. `[m] minimize`
+leaves the band.
 
-`/board` with no arguments (or `/thrust-board`) prints the map for you alone; with arguments it
-goes to the core plugin's board skill as before.
+- **Band** above the prompt, the minimized board: `↗ THRUST 3/6 done · 2 running · 1 recovering ·
+  ~$1.00  Inbox (2)  ⇄ 2 boards`. Click `↗ THRUST` to open the board, `Inbox` to go to decisions.
+- **Sessions**: one row per agent at work, under Agent · Task / Last output · Status · Wall · Est.
+  Arrow keys move the selection band; Enter or a click opens the row. Queued tasks follow as
+  `› key · title` with what they wait on, and finished work folds into `▶ N completed`.
+- **Agent page**: a worker's title, status, wall time and spend, with Activity (timed tool steps
+  and results), Changes (files with +/- counts) and Usage (time, tokens, spend). Message it from
+  the `To [w2 ×] [w5 ×] ❯` box; `@` adds recipients. `Open chat` switches Claude to a native agent.
+- **Recovery page**: a failed check's automatic fix, as five steps (identified, assigned,
+  correcting, reverify, resume merge) with the attempt count. `Open worker`, `Intervene`, and
+  `Stop recovery` (confirmed, against the revision shown).
+- **Map**: how the tasks connect, one chain per path (`✓ plan → ● w2 · fix → Merge`), the critical
+  path marked `▸`, shared inputs shown as `(+ key)` and `⤷ key` where a chain feeds another.
+  Every step opens its page.
+- **Inbox**: Needs you (questions, proposals, merges waiting, failures with no fix), Recovering
+  (with attempts), and Resolved. A decision shows its branch → target, test count and actions;
+  each action needs a second press and is refused if the task changed since you looked.
+  `Discuss with main` drafts in the main prompt; `↗ Fork decision` opens a private discussion
+  that returns only a recommendation.
+- **New task**: Structured (title, acceptance, write scope, dependency checkboxes) or Quick. It
+  checks related work first; a worker session submits a proposal instead.
+- **Options**: density, cost estimates, verified merges (automatic or manual approval), recovery
+  attempts, and the board switcher (switch, pause, resume, new board).
+
+`/thrust-board map|inbox|boards|new|message|options` opens on that page, `/thrust-board pane`
+docks the board beside the chat instead of full window, and `/thrust-board text` prints the board
+as a box-drawn table for you alone (also the fallback where no pane can be shown).
+
+Wall time and spend for headless `thrust run` workers come from the runner's record of each
+session (tokens as they arrive, dollars once the session reports them); session agents report
+their own. Tasks with neither show `—`.
 
 ## What runs where
 
@@ -41,7 +51,7 @@ goes to the core plugin's board skill as before.
 | Native subagent activity and chat | Yes (`Open chat`, `Main chat`) | No |
 | Message to a headless `thrust run` worker | Yes (board inbox) | No, delivery waits for the worker's next pickup |
 | Private decision discussion | Yes (a small model call per question, shown first) | No |
-| Second window on an agent or decision | Optional, Windows only (`↗ New window`) | Yes: `thrust ui viewer`, a console the mod opens and owns |
+| Second window on an agent or decision | Optional, Windows only (`↗ Open in new window`, `↗ Fork decision`) | Yes: `thrust ui viewer`, a console the mod opens and owns. macOS and Linux open the same pages inside the board (TODO: platform adapters) |
 
 A second window never attaches a second Claude to the same session. Claude Code allows one
 interactive attachment per background session (a second `claude attach` takes the session over),

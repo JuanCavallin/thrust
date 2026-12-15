@@ -5,6 +5,7 @@
 //! Time comes from the store's clock (`Tx::now`), so leases and event stamps agree; see
 //! [`crate::clock`].
 
+pub mod activity;
 mod board;
 mod memory;
 pub mod merge;
@@ -30,6 +31,7 @@ use thrust_store::{Conn, EventType, Store, StoreError, Tx, rusqlite};
 
 use crate::clock;
 
+pub use activity::{Activity, Delta, record_activity};
 pub use board::{BoardMode, BoardView, Counts, Replan};
 pub use memory::{
     MAX_BODY_BYTES, MAX_INJECT, MAX_INJECT_CHARS, MAX_PER_BOARD, MAX_PER_SESSION, MAX_TITLE_CHARS,
