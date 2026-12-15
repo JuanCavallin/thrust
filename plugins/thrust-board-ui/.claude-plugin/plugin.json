@@ -1,0 +1,23 @@
+{
+  "name": "thrust-board-ui",
+  "displayName": "Thrust Board UI",
+  "version": "0.0.1",
+  "description": "Draws /board, a board pane and a counts band from `thrust board map --json`, with no tokens spent.",
+  "author": {
+    "name": "Juan Cavallin",
+    "url": "https://github.com/JuanCavallin"
+  },
+  "homepage": "https://github.com/JuanCavallin/thrust/blob/main/plugins/thrust-board-ui/README.md",
+  "repository": "https://github.com/JuanCavallin/thrust",
+  "license": "MIT",
+  "keywords": ["task-board", "mod", "pane"],
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "binaryPath": {
+      "type": "string",
+      "title": "thrust binary",
+      "description": "Absolute path to the thrust binary. Leave empty to use thrust from PATH.",
+      "sensitive": false
+    }
+  }
+}

@@ -50,21 +50,21 @@ jobs:
         run: python -m pip install ziglang==0.13.0 cargo-zigbuild==0.19.8
       - name: Build (zig, musl)
         if: matrix.zig
-        run: cargo zigbuild --release --locked -p tide-board --target ${{ matrix.target }}
+        run: cargo zigbuild --release --locked -p thrust-board --target ${{ matrix.target }}
       - name: Build
         if: ${{ !matrix.zig }}
-        run: cargo build --release --locked -p tide-board --target ${{ matrix.target }}
+        run: cargo build --release --locked -p thrust-board --target ${{ matrix.target }}
       - name: Size check and package
         shell: bash
         run: |
           set -eu
           ext=""; case "${{ matrix.target }}" in *windows*) ext=".exe";; esac
-          bin="target/${{ matrix.target }}/release/tide$ext"
+          bin="target/${{ matrix.target }}/release/thrust$ext"
           size=$(wc -c < "$bin" | tr -d ' ')
-          echo "tide$ext is $size bytes (limit $MAX_BYTES)"
+          echo "thrust$ext is $size bytes (limit $MAX_BYTES)"
           [ "$size" -lt "$MAX_BYTES" ] || { echo "binary over the 6 MB limit"; exit 1; }
           [ -f LICENSE ] || { echo "LICENSE missing"; exit 1; }
-          name="tide-board-${{ matrix.target }}"
+          name="thrust-board-${{ matrix.target }}"
           mkdir -p "dist/$name"
           cp "$bin" LICENSE "dist/$name/"
           cd dist
@@ -101,25 +101,25 @@ jobs:
           sed "s/^\$Tag = 'v.*/\$Tag = '${TAG}'/" install.ps1 > dist/install.ps1
           grep -q "^TAG=\"${TAG}\"" dist/install.sh
           grep -q "^\$Tag = '${TAG}'" dist/install.ps1
-          grep -q 'TIDE_TAG' dist/install.sh
+          grep -q 'THRUST_TAG' dist/install.sh
       - name: Build MCPB bundles
         run: |
           python3 - <<'PY'
           import glob, json, os, tarfile, zipfile
           tag = os.environ["TAG"]
-          for arc in sorted(glob.glob("dist/tide-board-*")):
+          for arc in sorted(glob.glob("dist/thrust-board-*")):
               base = os.path.basename(arc)
               if not (base.endswith(".tar.gz") or base.endswith(".zip")):
                   continue
-              target = base[len("tide-board-"):].removesuffix(".tar.gz").removesuffix(".zip")
-              exe = "tide.exe" if "windows" in target else "tide"
+              target = base[len("thrust-board-"):].removesuffix(".tar.gz").removesuffix(".zip")
+              exe = "thrust.exe" if "windows" in target else "thrust"
               if arc.endswith(".zip"):
-                  data = zipfile.ZipFile(arc).read(f"tide-board-{target}/{exe}")
+                  data = zipfile.ZipFile(arc).read(f"thrust-board-{target}/{exe}")
               else:
-                  data = tarfile.open(arc).extractfile(f"tide-board-{target}/{exe}").read()
+                  data = tarfile.open(arc).extractfile(f"thrust-board-{target}/{exe}").read()
               manifest = {
                   "manifest_version": "0.2",
-                  "name": "tide-board",
+                  "name": "thrust-board",
                   "version": tag[1:],
                   "description": "Task board, scope gate and merge queue for Claude Code sessions.",
                   "author": {"name": "Juan Cavallin"},
@@ -129,7 +129,7 @@ jobs:
                       "mcp_config": {"command": "${__dirname}/" + exe, "args": ["mcp"]},
                   },
               }
-              with zipfile.ZipFile(f"dist/tide-board-{target}.mcpb", "w", zipfile.ZIP_DEFLATED) as z:
+              with zipfile.ZipFile(f"dist/thrust-board-{target}.mcpb", "w", zipfile.ZIP_DEFLATED) as z:
                   z.writestr("manifest.json", json.dumps(manifest, indent=2))
                   info = zipfile.ZipInfo(exe)
                   info.external_attr = 0o755 << 16
@@ -140,7 +140,7 @@ jobs:
         working-directory: dist
         run: |
           set -eu
-          sha256sum tide-board-* install.sh install.ps1 > SHA256SUMS
+          sha256sum thrust-board-* install.sh install.ps1 > SHA256SUMS
           cat SHA256SUMS
       - name: Fill server.json from SHA256SUMS
         run: |

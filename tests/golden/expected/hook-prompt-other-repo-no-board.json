@@ -11,7 +11,7 @@
   },
   {
     "exit": 0,
-    "stdout": "{\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"additionalContext\":\"Tide board CLI: <cli> <command> --session sq. No open board here; modes: show, new, plan.\"}}\n",
+    "stdout": "{\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"additionalContext\":\"Thrust board CLI: <cli> <command> --session sq. No open board here; modes: show, new, plan.\"}}\n",
     "stderr": ""
   },
   {

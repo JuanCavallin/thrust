@@ -846,7 +846,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "tide-board"
+name = "thrust-board"
 version = "0.0.1"
 dependencies = [
  "assert_cmd",
@@ -858,16 +858,16 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
- "tide-core",
- "tide-git",
- "tide-store",
+ "thrust-core",
+ "thrust-git",
+ "thrust-store",
  "ureq",
  "uuid",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
-name = "tide-core"
+name = "thrust-core"
 version = "0.0.1"
 dependencies = [
  "insta",
@@ -878,7 +878,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "tide-git"
+name = "thrust-git"
 version = "0.0.1"
 dependencies = [
  "fs4",
@@ -887,7 +887,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "tide-store"
+name = "thrust-store"
 version = "0.0.1"
 dependencies = [
  "jiff",

@@ -1,0 +1,1682 @@
+//! The `thrust` command line: board-lite's commands with its flag names, exit codes (0 ok, 1 a
+//! board error or a failed check, 2 a usage error) and text formats, plus `board map` and the
+//! board create modes. `--json` prints one line.
+
+pub mod args;
+pub mod dbcheck;
+pub mod doctor;
+pub mod output;
+mod remote;
+
+use std::cell::OnceCell;
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use std::str::FromStr;
+use std::time::Duration;
+
+use serde::Serialize;
+use serde_json::{Value, json};
+use thrust_core::edit::{EditOp, Update, parse_edit_ops_value};
+use thrust_core::map::{MapTask, layout, render_json, render_text};
+use thrust_core::plan::{PlanFile, check_plan, parse_plan_file};
+use thrust_core::related::{RelatedHit, RelatedQuery};
+use thrust_git::{Git, RepoId};
+use thrust_store::{OpenMode, Store, StoreError};
+
+use crate::clock;
+use crate::service::{
+    BoardAction, BoardError, BoardMode, BoardView, Code, DEFAULT_VERIFY_TIMEOUT, Message,
+    NewProposal, NewTask, Proposal, ProposalOp, ProposalStatus, Role, RouteMode, Service, Task,
+    WorktreeInfo, allowed_modes, authorize, mode_state, unique_key,
+};
+use args::{Args, UsageError, list};
+use output::{Cap, JsNum, clean, json_line, summary, summary_with, task_line, untrusted};
+
+pub const USAGE: &str = "usage: thrust <command> [--json] [--session <id>] [--board <id>]
+  plan check <file>
+  board create <file> [--title <t>] [--mode shared|worktree] [--target <branch>]
+               [--approval auto|manual]
+  board start | pause | resume | cancel | show | list [--all] | edit <ops.json>
+  board map [--json] [--width <n>] [--ascii]
+  board replan <planFile> [--dry-run]
+  board push [--api <url>] [--plan-only]
+  board context [--json]
+  board intent --mode <m> (--explicit | --inferred)
+  task add --title <t> --acceptance <a> --scope <a,b> [--after <k1,k2>] [--key <k>]
+           [--related <id> --reason <why>]  (needed to add past a strong match)
+  task amend <id> <text>
+  task update <id> [--title <t>] [--acceptance <a>] [--scope <a,b>] | rm <id>
+  task related [--text <t>] [--paths a,b] [--symbols a,b]
+  task propose --title <t> --acceptance <a> --scope <a,b> [--after <k1,k2>] --reason <why>
+  task propose --update <taskId> [--title <t>] [--acceptance <a>] [--scope <a,b>] --reason <why>
+  task proposals [--status proposed|accepted|dismissed|duplicate|all]
+  task accept <proposalId> [--related <taskId> --reason <why>] | dismiss <proposalId> [<reason>]
+  task claim [<taskId>] [--agent <label>] | release <id> | note <id> <text> | done <id>
+  task start <id> [--agent <label>]  (worktree mode: claims it and prints its worktree)
+  task verify <id> [--cwd <dir>] [--timeout <ms>] | retry <id> | cancel <id> | block <id> <reason>
+  msg send [--to <sessionId>] <text> | inbox
+  merge run [--board <id>] [--once] | status [--json] | approve <taskId> | reject <taskId> <reason>
+  run --board <id> [--workers N] [--turn-cap N] [--timeout 30m] [--json]   (headless claude sessions)
+  db check [--json]                 (exit 1 on errors)
+  doctor [--json]
+  mcp                               (MCP over stdio; session from THRUST_SESSION)
+Given --session, a session that holds a task on a board another session created is a worker and
+may only act on its own task; editing and replanning are the planner's.";
+
+const MESSAGE_CAP: Cap = Cap::MESSAGES;
+
+/// Why a command stopped.
+#[derive(Debug)]
+pub enum CliError {
+    Usage(String),
+    Board(BoardError),
+}
+
+impl From<UsageError> for CliError {
+    fn from(e: UsageError) -> Self {
+        CliError::Usage(e.0)
+    }
+}
+
+impl From<BoardError> for CliError {
+    fn from(e: BoardError) -> Self {
+        CliError::Board(e)
+    }
+}
+
+impl From<StoreError> for CliError {
+    fn from(e: StoreError) -> Self {
+        CliError::Board(e.into())
+    }
+}
+
+fn usage(msg: impl Into<String>) -> CliError {
+    CliError::Usage(msg.into())
+}
+
+fn board_err(code: Code, msg: impl Into<String>) -> CliError {
+    CliError::Board(BoardError::new(code, msg))
+}
+
+type Out = Result<(String, i32), CliError>;
+
+/// What a command prints on success: JSON with `--json`, else the text.
+struct Emit {
+    json: bool,
+}
+
+impl Emit {
+    fn ok(&self, value: &impl Serialize, text: impl FnOnce() -> String) -> Out {
+        self.with(value, text, 0)
+    }
+
+    fn with(&self, value: &impl Serialize, text: impl FnOnce() -> String, code: i32) -> Out {
+        Ok((if self.json { json_line(value) } else { text() }, code))
+    }
+}
+
+/// Runs one command line (without the program name) and returns the exit code. Output goes to
+/// this process's stdout and stderr.
+pub fn run(argv: &[String]) -> i32 {
+    match argv.first().map(String::as_str) {
+        // Hooks must exit 0 whatever they are given: a non-zero exit can erase a user prompt.
+        Some("hook") => return crate::hooks::run(&argv[1..]),
+        Some("mcp") => return crate::mcp::run(&argv[1..]),
+        Some("run") => return crate::runner::cli(&argv[1..]),
+        Some("--version" | "-V") if argv.len() == 1 => {
+            print_out(&format!("thrust {}", env!("CARGO_PKG_VERSION")));
+            return 0;
+        }
+        Some("--help" | "-h" | "help") if argv.len() == 1 => {
+            print_out(USAGE);
+            return 0;
+        }
+        _ => {}
+    }
+    let cwd = match std::env::current_dir() {
+        Ok(d) => d,
+        Err(e) => {
+            print_err(&format!("cannot read the current directory: {e}\n"));
+            return 1;
+        }
+    };
+    let mut cx = Cx::new(cwd);
+    match cx.dispatch(argv) {
+        Ok((text, code)) => {
+            print_out(&text);
+            code
+        }
+        Err(CliError::Usage(m)) => {
+            print_err(&format!("{m}\n{USAGE}\n"));
+            2
+        }
+        Err(CliError::Board(e)) => {
+            if e.problems.is_empty() {
+                print_err(&format!("{e}\n"));
+            } else {
+                // A refused plan: its message, then every problem (TS `PlanInvalidError`).
+                let mut s = format!("{}\n", e.message);
+                for p in &e.problems {
+                    s.push_str(&format!("  {}: {}\n", problem_code(p), p.message));
+                }
+                print_err(&s);
+            }
+            1
+        }
+    }
+}
+
+/// Runs one command line without printing: its output and exit code, or why it stopped. The
+/// MCP server runs its tools this way.
+pub fn exec(cwd: &Path, argv: &[String]) -> Result<(String, i32), CliError> {
+    Cx::new(cwd.to_path_buf()).dispatch(argv)
+}
+
+fn problem_code(p: &thrust_core::plan::Problem) -> String {
+    serde_json::to_value(p.code)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// A closed pipe is not an error worth a panic: the reader is gone.
+fn print_out(s: &str) {
+    let mut o = std::io::stdout().lock();
+    let _ = writeln!(o, "{s}");
+    let _ = o.flush();
+}
+
+fn print_err(s: &str) {
+    let mut e = std::io::stderr().lock();
+    let _ = e.write_all(s.as_bytes());
+    let _ = e.flush();
+}
+
+/// `THRUST_BOARD_DB`, else `~/.thrust/board.sqlite`.
+pub fn db_path() -> PathBuf {
+    if let Some(p) = std::env::var_os("THRUST_BOARD_DB").filter(|p| !p.is_empty()) {
+        return PathBuf::from(p);
+    }
+    home_dir().join(".thrust").join("board.sqlite")
+}
+
+fn home_dir() -> PathBuf {
+    let keys: &[&str] = if cfg!(windows) {
+        &["USERPROFILE", "HOME"]
+    } else {
+        &["HOME"]
+    };
+    keys.iter()
+        .find_map(|k| std::env::var_os(k).filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// `path.resolve(cwd, p)`: absolute, with `.` and `..` folded lexically.
+pub fn resolve(cwd: &Path, p: &str) -> PathBuf {
+    let joined = cwd.join(p);
+    let mut out = PathBuf::new();
+    for c in joined.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(
+                    out.components().next_back(),
+                    None | Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    out.pop();
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn file_name(p: &Path) -> String {
+    p.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Reads and parses a plan file; every failure is `INVALID` naming the file.
+fn load_plan(path: &Path) -> Result<PlanFile, CliError> {
+    let label = path.display().to_string();
+    let text = std::fs::read_to_string(path).map_err(|e| {
+        board_err(
+            Code::Invalid,
+            format!("Cannot read {label}: {}", io_text(&e)),
+        )
+    })?;
+    parse_plan_file(&text).map_err(|e| board_err(Code::Invalid, e.message_for(&label)))
+}
+
+/// An io error by its kind (`entity not found`): the same words on every platform, where the
+/// OS text and code are not.
+fn io_text(e: &std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => "no such file".to_owned(),
+        k => k.to_string(),
+    }
+}
+
+/// The JS `Number(s)` of a `--timeout` value, as milliseconds.
+fn parse_ms(s: &str) -> Option<f64> {
+    let t = s.trim();
+    let v = if t.is_empty() {
+        0.0
+    } else if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u64::from_str_radix(h, 16).ok()? as f64
+    } else if t.chars().all(|c| c.is_ascii_digit() || "+-.eE".contains(c)) {
+        t.parse::<f64>().ok()?
+    } else {
+        return None;
+    };
+    (v.is_finite() && v > 0.0).then_some(v)
+}
+
+/// The remote a board was pushed to: TS `remoteOf` (a `url` and a `boardId`).
+fn remote_of(b: &crate::service::Board) -> Option<(String, String, Option<bool>)> {
+    let r = b.remote.as_ref()?;
+    let url = r.get("url")?.as_str()?.to_owned();
+    let id = r.get("boardId")?.as_str()?.to_owned();
+    Some((url, id, r.get("started").and_then(Value::as_bool)))
+}
+
+/// One related hit, in the Node field order with JS numbers.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HitOut<'a> {
+    task_id: &'a str,
+    status: &'a str,
+    score: JsNum,
+    strength: thrust_core::related::Strength,
+    signals: SignalsOut,
+    shas: &'a [String],
+}
+
+#[derive(Serialize)]
+struct SignalsOut {
+    text: Option<JsNum>,
+    paths: Option<JsNum>,
+    symbols: Option<JsNum>,
+}
+
+impl<'a> From<&'a RelatedHit> for HitOut<'a> {
+    fn from(h: &'a RelatedHit) -> Self {
+        HitOut {
+            task_id: &h.task_id,
+            status: h.status.as_str(),
+            score: JsNum(h.score),
+            strength: h.strength,
+            signals: SignalsOut {
+                text: h.signals.text.map(JsNum),
+                paths: h.signals.paths.map(JsNum),
+                symbols: h.signals.symbols.map(JsNum),
+            },
+            shas: &h.shas,
+        }
+    }
+}
+
+fn js_num_text(f: f64) -> String {
+    serde_json::to_string(&JsNum(f)).expect("numbers serialize")
+}
+
+/// One hit as a line; the title and scope are another session's text, so it goes inside the
+/// untrusted block.
+fn hit_line(h: &RelatedHit, t: &Task) -> String {
+    let title = output::slice_utf16(&output::collapse(&t.title), 120).to_owned();
+    let scope: Vec<&str> = t.write_scope.iter().take(3).map(String::as_str).collect();
+    format!(
+        "{} [{}, {} {}] {} (scope {})",
+        t.id,
+        h.status.as_str(),
+        strength_str(h.strength),
+        js_num_text(h.score),
+        title,
+        scope.join(", ")
+    )
+}
+
+fn strength_str(s: thrust_core::related::Strength) -> &'static str {
+    match s {
+        thrust_core::related::Strength::Weak => "weak",
+        thrust_core::related::Strength::Strong => "strong",
+    }
+}
+
+/// One line per replan op, naming tasks by key. Titles come from the caller's own plan file.
+fn describe_ops(ops: &[EditOp], key_of: &dyn Fn(&str) -> String) -> Vec<String> {
+    let mut out = Vec::new();
+    for op in ops {
+        match op {
+            EditOp::Add { tasks } => {
+                for t in tasks {
+                    out.push(format!("add {}: {}", t.key, clean(&t.title, 200)));
+                }
+            }
+            EditOp::Remove { task_id } => out.push(format!("remove {}", key_of(task_id))),
+            EditOp::Scope {
+                task_id,
+                write_scope,
+            } => {
+                let s: Vec<String> = write_scope.iter().map(|s| clean(s, 200)).collect();
+                out.push(format!("scope {}: {}", key_of(task_id), s.join(", ")));
+            }
+            EditOp::Update(u) => {
+                let mut f = Vec::new();
+                if u.title.is_some() {
+                    f.push("title");
+                }
+                if u.acceptance.is_some() {
+                    f.push("acceptance");
+                }
+                if u.depends_on.is_some() {
+                    f.push("dependsOn");
+                }
+                out.push(format!("update {}: {}", key_of(&u.task_id), f.join(", ")));
+            }
+        }
+    }
+    out
+}
+
+/// `merge run`'s text: one line per item, reasons (git output, paths) in the untrusted block.
+fn merge_report_text(r: &crate::service::merge::runner::DrainReport) -> String {
+    let mut lines = Vec::new();
+    for x in &r.recovered {
+        lines.push(format!(
+            "recovered {}: {}{}",
+            x.task_id,
+            if x.landed { "landed" } else { "re-queued" },
+            if x.aborted_rebase {
+                " (rebase aborted)"
+            } else {
+                ""
+            }
+        ));
+    }
+    for i in &r.items {
+        let fix = i
+            .fix_task
+            .as_deref()
+            .map(|f| format!(" -> fix task {f}"))
+            .unwrap_or_default();
+        lines.push(format!("{}  {}{fix}", i.task_id, i.state));
+    }
+    for p in &r.paused {
+        lines.push(format!(
+            "board {} paused: base red at {}",
+            p.board_id, p.target_sha
+        ));
+    }
+    if r.items.is_empty() && r.recovered.is_empty() && r.paused.is_empty() {
+        lines.push("merge queue: nothing queued".to_owned());
+    }
+    let reasons: Vec<String> = r
+        .items
+        .iter()
+        .filter_map(|i| i.reason.as_ref().map(|why| format!("{}: {why}", i.task_id)))
+        .chain(r.stopped.iter().map(|s| format!("stopped: {s}")))
+        .collect();
+    let block = untrusted(&reasons, output::Cap::ALL);
+    if !block.is_empty() {
+        lines.push(block);
+    }
+    lines.join("\n")
+}
+
+/// One process's command context: the cwd, its repo (looked up once) and the store (opened on
+/// first use, as TS does, so `plan check` never touches the DB).
+struct Cx {
+    cwd: PathBuf,
+    repo: OnceCell<Option<RepoId>>,
+    store: OnceCell<Store>,
+    a: Args,
+}
+
+impl Cx {
+    fn new(cwd: PathBuf) -> Cx {
+        Cx {
+            cwd,
+            repo: OnceCell::new(),
+            store: OnceCell::new(),
+            a: Args::default(),
+        }
+    }
+
+    fn repo(&self) -> Result<Option<&RepoId>, CliError> {
+        if self.repo.get().is_none() {
+            let r = thrust_git::repo_key(&self.cwd)
+                .map_err(|e| board_err(Code::Unavailable, e.to_string()))?;
+            let _ = self.repo.set(r);
+        }
+        Ok(self.repo.get().and_then(Option::as_ref))
+    }
+
+    fn need_repo(&self) -> Result<&RepoId, CliError> {
+        self.repo()?
+            .ok_or_else(|| usage("not inside a git repository"))
+    }
+
+    fn repo_key(&self) -> Result<Option<String>, CliError> {
+        Ok(self.repo()?.map(|r| r.key.clone()))
+    }
+
+    /// The repo's `core.ignorecase`; outside a repo, the platform's usual filesystem.
+    fn fold_case(&self) -> bool {
+        match self.repo() {
+            Ok(Some(r)) => r.fold_case,
+            _ => cfg!(any(windows, target_os = "macos")),
+        }
+    }
+
+    fn store(&self) -> Result<&Store, CliError> {
+        if self.store.get().is_none() {
+            let mut s = Store::open(&db_path(), OpenMode::ReadWrite)?;
+            clock::install(&mut s);
+            let _ = self.store.set(s);
+        }
+        Ok(self.store.get().expect("just opened"))
+    }
+
+    fn svc(&self) -> Result<Service<'_>, CliError> {
+        let fold = self.fold_case();
+        Ok(Service::new(self.store()?, fold))
+    }
+
+    fn session(&self) -> Result<String, CliError> {
+        self.a
+            .nonempty("session")
+            .map(str::to_owned)
+            .ok_or_else(|| usage("--session <id> is required"))
+    }
+
+    /// `--board`, else the repo's open board, else its newest one.
+    fn board_id(&self, svc: &Service<'_>) -> Result<String, CliError> {
+        if let Some(id) = self.a.nonempty("board") {
+            return Ok(svc.resolve_board("", Some(id))?.id);
+        }
+        let key = self.need_repo()?.key.clone();
+        Ok(svc.resolve_board(&key, None)?.id)
+    }
+
+    fn dispatch(&mut self, argv: &[String]) -> Out {
+        self.a = Args::parse(argv)?;
+        let e = Emit {
+            json: self.a.has("json"),
+        };
+        let group = self.a.pos.first().cloned().unwrap_or_default();
+        let cmd = self.a.pos.get(1).cloned().unwrap_or_default();
+        let action_name = format!("{group}.{cmd}");
+        if action_name == "board.map" {
+            return self.board_map(&e);
+        }
+        if action_name == "db.check" {
+            return dbcheck::cmd(&e, &db_path());
+        }
+        if action_name == "doctor." {
+            return doctor::cmd(&e, &self.cwd, &db_path());
+        }
+        let Ok(action) = BoardAction::from_str(&action_name) else {
+            return Err(usage(if self.a.pos.is_empty() {
+                "no command".to_owned()
+            } else {
+                format!("unknown command: {}", self.a.pos.join(" "))
+            }));
+        };
+        // Advisory: the gate runs only when the caller says who it is. `plan check` never
+        // needs the DB.
+        if let Some(sid) = self.a.nonempty("session")
+            && action != BoardAction::PlanCheck
+        {
+            let key = self.repo_key()?;
+            let role = self.svc()?.role_of(sid, key.as_deref())?;
+            authorize(
+                &role,
+                action,
+                self.a
+                    .pos
+                    .get(2)
+                    .map(String::as_str)
+                    .filter(|s| !s.is_empty()),
+            )?;
+        }
+        use BoardAction as A;
+        match action {
+            A::PlanCheck => self.plan_check(&e),
+            A::BoardCreate => self.board_create(&e),
+            A::BoardList => self.board_list(&e),
+            A::BoardStart => self.lifecycle(&e, |s, id| s.start(id)),
+            A::BoardPause => self.lifecycle(&e, |s, id| s.pause(id)),
+            A::BoardResume => self.lifecycle(&e, |s, id| s.resume(id)),
+            A::BoardCancel => self.lifecycle(&e, |s, id| s.cancel(id)),
+            A::BoardShow => self.board_show(&e),
+            A::BoardPush => self.board_push(&e),
+            A::BoardEdit => self.board_edit(&e),
+            A::BoardReplan => self.board_replan(&e),
+            A::BoardContext => self.board_context(&e),
+            A::BoardIntent => self.board_intent(&e),
+            A::TaskClaim => self.task_claim(&e),
+            A::TaskRelease => {
+                let sid = self.session()?;
+                let id = self.a.need(2, "task id")?.to_owned();
+                let t = self.svc()?.release(&id, &sid)?;
+                e.ok(&t, || task_line(&t))
+            }
+            A::TaskDone => self.task_done(&e),
+            A::TaskStart => self.task_start(&e),
+            A::TaskNote | A::TaskAmend => {
+                let sid = self.session()?;
+                let id = self.a.need(2, "task id")?.to_owned();
+                let text = self.a.rest(3);
+                let note = action == A::TaskNote;
+                if text.is_empty() {
+                    return Err(usage(if note {
+                        "missing note text"
+                    } else {
+                        "missing amend text"
+                    }));
+                }
+                let svc = self.svc()?;
+                let t = if note {
+                    svc.note(&id, &sid, &text)?
+                } else {
+                    svc.amend(&id, &sid, &text)?
+                };
+                e.ok(&t, || task_line(&t))
+            }
+            A::TaskVerify => self.task_verify(&e),
+            A::TaskRetry | A::TaskCancel => {
+                let id = self.a.need(2, "task id")?.to_owned();
+                let svc = self.svc()?;
+                let t = if action == A::TaskRetry {
+                    svc.retry(&id)?
+                } else {
+                    svc.cancel_task(&id)?
+                };
+                e.ok(&t, || task_line(&t))
+            }
+            A::TaskAdd => self.task_add(&e),
+            A::TaskRelated => self.task_related(&e),
+            A::TaskUpdate => self.task_update(&e),
+            A::TaskPropose => self.task_propose(&e),
+            A::TaskProposals => self.task_proposals(&e),
+            A::TaskAccept => self.task_accept(&e),
+            A::TaskDismiss => self.task_dismiss(&e),
+            A::TaskRm => {
+                let id = self.a.need(2, "task id")?.to_owned();
+                let svc = self.svc()?;
+                let bid = self.task_board(&svc, &id)?;
+                let v = svc.edit(&bid, &[EditOp::Remove { task_id: id }])?;
+                e.ok(&v, || summary(&v))
+            }
+            A::TaskBlock => {
+                let id = self.a.need(2, "task id")?.to_owned();
+                let reason = self.a.rest(3);
+                if reason.is_empty() {
+                    return Err(usage("missing reason"));
+                }
+                let t = self.svc()?.block(&id, &reason)?;
+                e.ok(&t, || task_line(&t))
+            }
+            A::MergeRun => self.merge_run(&e),
+            A::MergeStatus => self.merge_status(&e),
+            A::MergeApprove => {
+                let id = self.a.need(2, "task id")?.to_owned();
+                let it = crate::service::merge::approve(&self.svc()?, &id)?;
+                e.ok(&it, || {
+                    format!("{} re-queued for the merge gate", it.task_id)
+                })
+            }
+            A::MergeReject => {
+                let id = self.a.need(2, "task id")?.to_owned();
+                let reason = self.a.rest(3);
+                if reason.is_empty() {
+                    return Err(usage("missing reason"));
+                }
+                let it = crate::service::merge::reject(&self.svc()?, &id, &reason)?;
+                e.ok(&it, || format!("{} rejected; its task failed", it.task_id))
+            }
+            A::MsgSend => self.msg_send(&e),
+            A::MsgInbox => self.msg_inbox(&e),
+        }
+    }
+
+    fn lifecycle(
+        &self,
+        e: &Emit,
+        f: impl Fn(&Service<'_>, &str) -> crate::service::Result<BoardView>,
+    ) -> Out {
+        let svc = self.svc()?;
+        let id = self.board_id(&svc)?;
+        let v = f(&svc, &id)?;
+        e.ok(&v, || summary(&v))
+    }
+
+    /// The board a task id names, else the usual resolution.
+    fn task_board(&self, svc: &Service<'_>, id: &str) -> Result<String, CliError> {
+        match svc.get_task(id)? {
+            Some(t) => Ok(t.board_id),
+            None => self.board_id(svc),
+        }
+    }
+
+    fn plan_check(&self, e: &Emit) -> Out {
+        let file = resolve(&self.cwd, self.a.need(2, "plan file")?);
+        let plan = load_plan(&file)?;
+        let r = check_plan(&plan.tasks, self.fold_case());
+        let code = if r.ok { 0 } else { 1 };
+        e.with(
+            &r,
+            || {
+                if r.ok {
+                    let waves = r.waves.as_ref().map_or(0, Vec::len);
+                    format!("plan ok: {} tasks in {waves} waves", plan.tasks.len())
+                } else {
+                    let lines: Vec<String> = r
+                        .problems
+                        .iter()
+                        .map(|p| format!("  {}: {}", problem_code(p), p.message))
+                        .collect();
+                    format!("plan invalid:\n{}", lines.join("\n"))
+                }
+            },
+            code,
+        )
+    }
+
+    fn board_create(&self, e: &Emit) -> Out {
+        let repo = self.need_repo()?.clone();
+        let file = resolve(&self.cwd, self.a.need(2, "plan file")?);
+        let plan = load_plan(&file)?;
+        let mode = match self.a.value("mode") {
+            None => BoardMode::Shared,
+            Some(m) => BoardMode::parse(m)
+                .ok_or_else(|| usage("--mode must be one of shared, worktree"))?,
+        };
+        // Worktree mode merges into the branch checked out here unless --target names one.
+        let target = match (mode, self.a.value("target")) {
+            (BoardMode::Worktree, None) => Some(
+                crate::service::merge::current_branch(&self.cwd).ok_or_else(|| {
+                    board_err(
+                        Code::Invalid,
+                        "HEAD is detached here; pass --target <branch> for the merge target",
+                    )
+                })?,
+            ),
+            (_, t) => t.map(str::to_owned),
+        };
+        let approval = self.a.value("approval");
+        if let Some(a) = approval
+            && (mode != BoardMode::Worktree || !matches!(a, "auto" | "manual"))
+        {
+            return Err(usage("--approval auto|manual needs --mode worktree"));
+        }
+        let svc = self.svc()?;
+        let mut v = svc.create_board(
+            &repo,
+            &plan,
+            self.a.value("title"),
+            &file_name(&file),
+            mode,
+            target.as_deref(),
+            self.a.nonempty("session"),
+        )?;
+        if let Some(a) = approval.filter(|a| *a != "auto") {
+            svc.set_merge_approval(&v.board.id, a)?;
+            v = svc.show(&v.board.id)?;
+        }
+        e.ok(&v, || summary(&v))
+    }
+
+    fn board_list(&self, e: &Emit) -> Out {
+        let svc = self.svc()?;
+        let repo = if self.a.has("all") {
+            None
+        } else {
+            Some(self.need_repo()?.key.clone())
+        };
+        let rows = svc.list(repo.as_deref())?;
+        e.ok(&rows, || {
+            if rows.is_empty() {
+                return "no boards".to_owned();
+            }
+            // Titles are session text: they go in the block, ids and statuses stay outside.
+            let mut lines: Vec<String> = rows
+                .iter()
+                .map(|b| format!("{}  {}", b.id, b.status.as_str()))
+                .collect();
+            let items: Vec<String> = rows
+                .iter()
+                .map(|b| format!("{}: {}", b.id, b.title))
+                .collect();
+            lines.push(untrusted(&items, Cap::ALL));
+            lines.join("\n")
+        })
+    }
+
+    fn board_show(&self, e: &Emit) -> Out {
+        let svc = self.svc()?;
+        let id = self.board_id(&svc)?;
+        let v = svc.show(&id)?;
+        let Some((url, rid, _)) = remote_of(&v.board) else {
+            let open = svc.proposals(&id, Some(ProposalStatus::Proposed))?.len();
+            return e.ok(&v, || summary_with(&v, open));
+        };
+        // The server is optional for `show`: an unreachable one only costs the remote section.
+        let (results, extra) = match remote::results(&url, &rid) {
+            Ok(r) => {
+                let text = remote::format_results(&r);
+                (r, text)
+            }
+            Err(why) => (
+                Value::Null,
+                // The server's error text is not ours: one escaped line, capped.
+                format!(
+                    "(remote {url} board {rid}: results unavailable: {})",
+                    clean(&why, 200)
+                ),
+            ),
+        };
+        let value = ShowOut {
+            view: &v,
+            remote_results: results,
+        };
+        e.ok(&value, || format!("{}\n{extra}", summary(&v)))
+    }
+
+    fn board_push(&self, e: &Emit) -> Out {
+        let svc = self.svc()?;
+        let id = self.board_id(&svc)?;
+        let base = self
+            .a
+            .value("api")
+            .map(str::to_owned)
+            .or_else(|| std::env::var("THRUST_URL").ok())
+            .unwrap_or_else(|| remote::DEFAULT_API.to_owned());
+        let r = remote::push(&svc, &id, &base, self.a.has("plan-only"))?;
+        e.ok(&r, || {
+            format!(
+                "pushed to {} as {}{}",
+                r.url,
+                r.remote_board_id,
+                if r.started {
+                    "; local claims are closed, manage it on the server"
+                } else {
+                    " (not started)"
+                }
+            )
+        })
+    }
+
+    fn board_edit(&self, e: &Emit) -> Out {
+        let file = resolve(&self.cwd, self.a.need(2, "ops file")?);
+        let ops: Value = std::fs::read_to_string(&file)
+            .map_err(|err| io_text(&err))
+            .and_then(|t| serde_json::from_str(&t).map_err(|err| err.to_string()))
+            .map_err(|why| usage(format!("cannot read {}: {why}", file.display())))?;
+        if !ops.is_array() {
+            return Err(usage("ops file must hold a JSON array"));
+        }
+        let parsed = parse_edit_ops_value(&ops).map_err(BoardError::from)?;
+        let svc = self.svc()?;
+        let id = self.board_id(&svc)?;
+        let v = svc.edit(&id, &parsed)?;
+        e.ok(&v, || summary(&v))
+    }
+
+    fn board_replan(&self, e: &Emit) -> Out {
+        let plan = load_plan(&resolve(&self.cwd, self.a.need(2, "plan file")?))?;
+        let svc = self.svc()?;
+        let bid = self.board_id(&svc)?;
+        let before = svc.show(&bid)?;
+        let dry = self.a.has("dry-run");
+        let r = svc.replan(&bid, &plan.tasks, dry)?;
+        let key_of = |id: &str| {
+            before
+                .tasks
+                .iter()
+                .find(|t| t.id == id)
+                .map_or_else(|| id.to_owned(), |t| t.key.clone())
+        };
+        let mut lines = describe_ops(&r.diff.ops, &key_of);
+        for n in &r.diff.not_in_plan {
+            lines.push(format!(
+                "not in the plan, left alone ({}): {}",
+                n.status.as_str(),
+                n.key.as_deref().unwrap_or(&n.id)
+            ));
+        }
+        for u in &r.diff.unmatched {
+            lines.push(format!("no plan key, left alone: {u}"));
+        }
+        let value = ReplanOut {
+            dry_run: dry,
+            ops: &r.diff.ops,
+            not_in_plan: r
+                .diff
+                .not_in_plan
+                .iter()
+                .map(|n| NotInPlanOut {
+                    id: &n.id,
+                    key: n.key.as_deref(),
+                    status: n.status.as_str(),
+                })
+                .collect(),
+            unmatched: &r.diff.unmatched,
+            board: r.board.as_ref(),
+        };
+        e.ok(&value, || {
+            let mut out = vec![if dry {
+                "replan (dry run, nothing changed):".to_owned()
+            } else {
+                "replan:".to_owned()
+            }];
+            if lines.is_empty() {
+                out.push("  no changes".to_owned());
+            }
+            out.extend(lines.iter().map(|l| format!("  {l}")));
+            out.join("\n")
+        })
+    }
+
+    fn board_context(&self, e: &Emit) -> Out {
+        let sid = self.session()?;
+        let svc = self.svc()?;
+        let key = self.repo_key()?;
+        let role = svc.role_of(&sid, key.as_deref())?;
+        let views = match &key {
+            Some(k) => svc.open_boards(k)?,
+            None => Vec::new(),
+        };
+        let modes = allowed_modes(&role, &mode_state(&views, &role.own_tasks));
+        let boards: Vec<ContextBoard<'_>> = views
+            .iter()
+            .map(|v| ContextBoard {
+                id: &v.board.id,
+                title: &v.board.title,
+                status: v.board.status.as_str(),
+                parent_task_id: None,
+                depth: 0,
+                counts: v.counts,
+                backend: if v.board.managed_on().is_some() {
+                    "server"
+                } else {
+                    "lite"
+                },
+                remote: remote_of(&v.board).and(v.board.remote.as_ref()),
+            })
+            .collect();
+        let bound = role.own_tasks.first().cloned();
+        let value = ContextOut {
+            repo_key: key.clone(),
+            session: ContextSession {
+                id: sid.clone(),
+                role: role.role,
+                bound_task_id: bound.clone(),
+            },
+            boards,
+            held: role.own_tasks.clone(),
+            allowed_modes: modes.clone(),
+        };
+        e.ok(&value, || {
+            let role_name = match role.role {
+                crate::service::Role::Planner => "planner",
+                crate::service::Role::Worker => "worker",
+            };
+            let mut lines = vec![format!(
+                "session {sid}: {role_name}{}",
+                bound.map(|b| format!(", bound to {b}")).unwrap_or_default()
+            )];
+            let held = role.own_tasks.join(", ");
+            lines.push(format!(
+                "held: {}",
+                if held.is_empty() { "none" } else { &held }
+            ));
+            let modes: Vec<&str> = modes.iter().map(|m| m.as_str()).collect();
+            lines.push(format!("modes: {}", modes.join(", ")));
+            for v in &views {
+                lines.push(format!(
+                    "{}  {}  {}  {}",
+                    v.board.id,
+                    v.board.status.as_str(),
+                    if v.board.managed_on().is_some() {
+                        "server"
+                    } else {
+                        "lite"
+                    },
+                    output::counts_line(&v.counts)
+                ));
+            }
+            let items: Vec<String> = views
+                .iter()
+                .map(|v| format!("{}: {}", v.board.id, v.board.title))
+                .collect();
+            let block = untrusted(&items, Cap::ALL);
+            if !block.is_empty() {
+                lines.push(block);
+            }
+            lines.join("\n")
+        })
+    }
+
+    fn board_intent(&self, e: &Emit) -> Out {
+        let sid = self.session()?;
+        let explicit = self.a.has("explicit");
+        if explicit == self.a.has("inferred") {
+            return Err(usage("pass exactly one of --explicit or --inferred"));
+        }
+        let mode = self
+            .a
+            .value("mode")
+            .and_then(RouteMode::parse)
+            .ok_or_else(|| {
+                let all: Vec<&str> = RouteMode::ALL.iter().map(|m| m.as_str()).collect();
+                usage(format!("--mode must be one of {}", all.join(", ")))
+            })?;
+        let svc = self.svc()?;
+        let key = self.repo_key()?;
+        let current = match &key {
+            Some(k) => svc.board_for_repo(k)?.map(|v| v.board.id),
+            None => None,
+        };
+        let bid = self.a.value("board").map(str::to_owned).or(current);
+        let seq = svc.record_intent(
+            &sid,
+            mode.as_str(),
+            explicit,
+            bid.as_deref(),
+            key.as_deref(),
+        )?;
+        e.ok(
+            &IntentOut {
+                seq,
+                mode: mode.as_str(),
+                explicit,
+            },
+            || format!("intent {} recorded (event {seq})", mode.as_str()),
+        )
+    }
+
+    fn task_claim(&self, e: &Emit) -> Out {
+        let sid = self.session()?;
+        let svc = self.svc()?;
+        let bid = self.board_id(&svc)?;
+        let t = svc.claim(
+            &bid,
+            &sid,
+            self.a
+                .pos
+                .get(2)
+                .map(String::as_str)
+                .filter(|s| !s.is_empty()),
+            self.a.nonempty("agent"),
+        )?;
+        match &t {
+            Some(t) => {
+                // Worktree mode: `task done` from this checkout is refused; work in a task
+                // worktree instead.
+                let worktree = svc
+                    .get_board(&t.board_id)?
+                    .is_some_and(|b| b.mode == BoardMode::Worktree);
+                e.ok(t, || {
+                    let line = format!("claimed {}", task_line(t));
+                    if worktree {
+                        format!(
+                            "{line}\nthis board runs in worktree mode: run `thrust task start {}` and work in the printed worktree",
+                            t.id
+                        )
+                    } else {
+                        line
+                    }
+                })
+            }
+            None => e.with(&Value::Null, || "nothing to claim".to_owned(), 1),
+        }
+    }
+
+    fn task_done(&self, e: &Emit) -> Out {
+        let sid = self.session()?;
+        let id = self.a.need(2, "task id")?.to_owned();
+        let svc = self.svc()?;
+        // Recorded so verify runs in this worktree, wherever the verifier stands. A checkout of
+        // another repository would make verify run, and pass, on unrelated code.
+        let here = self.repo()?.cloned();
+        if let Some(t) = svc.get_task(&id)?
+            && let Some(b) = svc.get_board(&t.board_id)?
+            && here.as_ref().map(|h| h.key.as_str()) != Some(b.repo_root.as_str())
+        {
+            return Err(board_err(
+                Code::Conflict,
+                "run task done inside a worktree of this board's repository",
+            ));
+        }
+        let wt = here.map(|h| {
+            let git = Git::new(&h.toplevel);
+            let out = |args: &[&str]| {
+                git.run(args)
+                    .ok()
+                    .map(|o| o.text().trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            };
+            WorktreeInfo {
+                main: crate::service::merge::is_main_worktree(&h.toplevel),
+                worktree: h.toplevel.display().to_string(),
+                branch: out(&["rev-parse", "--abbrev-ref", "HEAD"]),
+                head: out(&["rev-parse", "HEAD"]),
+            }
+        });
+        let t = svc.mark_review(&id, &sid, wt.as_ref())?;
+        e.ok(&t, || task_line(&t))
+    }
+
+    fn task_start(&self, e: &Emit) -> Out {
+        let sid = self.session()?;
+        let id = self.a.need(2, "task id")?.to_owned();
+        let svc = self.svc()?;
+        let (t, wt) = svc.start_task(&id, &sid, self.a.nonempty("agent"), &self.cwd)?;
+        e.ok(
+            &json!({ "task": t, "worktree": wt.path, "branch": wt.branch, "created": wt.created }),
+            || {
+                format!(
+                    "started {}\nworktree: {}\nbranch: {}\ncd into the worktree and work there; task done from inside it",
+                    task_line(&t),
+                    wt.path.display(),
+                    wt.branch
+                )
+            },
+        )
+    }
+
+    /// `merge run`: takes the merge lock (a held lock names its holder and exits 0) and drains
+    /// the queue: one board with `--board`, else every board in the DB.
+    fn merge_run(&self, e: &Emit) -> Out {
+        use crate::service::merge::lock::{Acquire, MergeLock};
+        let db = db_path();
+        let svc = self.svc()?;
+        let board = match self.a.nonempty("board") {
+            Some(id) => Some(svc.resolve_board("", Some(id))?.id),
+            None => None,
+        };
+        let io = |e: std::io::Error| board_err(Code::Unavailable, format!("merge lock: {e}"));
+        let lock = match MergeLock::acquire(&db).map_err(io)? {
+            Acquire::Got(l) => l,
+            Acquire::Held(h) => {
+                let who = h.as_ref().map_or_else(
+                    || "another process".to_owned(),
+                    |h| format!("pid {} since {}", h.pid, h.started_at),
+                );
+                return e.ok(&json!({ "running": false, "holder": h }), || {
+                    format!("merge run already running ({who}); nothing to do")
+                });
+            }
+        };
+        let mut o = crate::service::merge::runner::DrainOptions::new(self.a.has("once"));
+        o.board = board;
+        let r = crate::service::merge::runner::drain_with(&svc, &lock, o)?;
+        e.ok(&r, || merge_report_text(&r))
+    }
+
+    fn merge_status(&self, e: &Emit) -> Out {
+        let svc = self.svc()?;
+        let board = match self.a.nonempty("board") {
+            Some(id) => Some(svc.resolve_board("", Some(id))?.id),
+            None => match self.repo_key()? {
+                Some(k) => svc.resolve_board(&k, None).ok().map(|b| b.id),
+                None => None,
+            },
+        };
+        let items = crate::service::merge::runner::status(&svc, board.as_deref())?;
+        e.ok(&items, || {
+            if items.is_empty() {
+                return "merge queue: empty".to_owned();
+            }
+            let mut lines: Vec<String> = items
+                .iter()
+                .map(|i| format!("{}  {}  attempt {}", i.task_id, i.state, i.attempt))
+                .collect();
+            let reasons: Vec<String> = items
+                .iter()
+                .filter_map(|i| i.reason.as_ref().map(|r| format!("{}: {r}", i.task_id)))
+                .collect();
+            let block = untrusted(&reasons, output::Cap::ALL);
+            if !block.is_empty() {
+                lines.push(block);
+            }
+            lines.join("\n")
+        })
+    }
+
+    fn task_verify(&self, e: &Emit) -> Out {
+        let id = self.a.need(2, "task id")?.to_owned();
+        let timeout = match self.a.value("timeout") {
+            None => DEFAULT_VERIFY_TIMEOUT,
+            Some(ms) => parse_ms(ms)
+                .map(|ms| Duration::from_secs_f64(ms / 1000.0))
+                .ok_or_else(|| usage("--timeout must be a positive number of milliseconds"))?,
+        };
+        let svc = self.svc()?;
+        let explicit = self.a.nonempty("cwd").map(|d| resolve(&self.cwd, d));
+        let recorded = svc.get_task(&id)?.and_then(|t| t.review_worktree);
+        let toplevel = if explicit.is_none() && recorded.is_none() {
+            Some(self.need_repo()?.toplevel.clone())
+        } else {
+            None
+        };
+        let r = svc.verify(&id, explicit.as_deref(), toplevel.as_deref(), timeout)?;
+        let code = if r.ok { 0 } else { 1 };
+        e.with(
+            &VerifyOut {
+                ok: r.ok,
+                task: &r.task,
+            },
+            || {
+                format!(
+                    "ran {} in {}\n{}: {}",
+                    serde_json::to_string(&r.argv).expect("strings serialize"),
+                    r.cwd.display(),
+                    if r.ok { "verified" } else { "verify failed" },
+                    task_line(&r.task)
+                )
+            },
+            code,
+        )
+    }
+
+    fn task_add(&self, e: &Emit) -> Out {
+        let title = self.a.nonempty("title").map(str::to_owned);
+        let acceptance = self.a.nonempty("acceptance").map(str::to_owned);
+        let scope = list(self.a.value("scope"));
+        let Some(title) = title else {
+            return Err(usage("--title is required"));
+        };
+        let Some(acceptance) = acceptance else {
+            return Err(usage("--acceptance is required"));
+        };
+        if scope.is_empty() {
+            return Err(usage("--scope a,b is required"));
+        }
+        let related = self.a.nonempty("related");
+        let reason = self.a.nonempty("reason");
+        if related.is_some() != reason.is_some() {
+            return Err(usage("--related and --reason go together"));
+        }
+        let svc = self.svc()?;
+        let bid = self.board_id(&svc)?;
+        let taken: Vec<String> = svc.show(&bid)?.tasks.into_iter().map(|t| t.key).collect();
+        let key = match self.a.value("key") {
+            Some(k) => k.to_owned(),
+            None => unique_key(&title, &taken),
+        };
+        let t = svc.add_task(
+            &bid,
+            &NewTask {
+                key,
+                title,
+                acceptance,
+                write_scope: scope,
+                depends_on_keys: list(self.a.value("after")),
+            },
+            self.a.value("session"),
+            related.zip(reason),
+        )?;
+        e.ok(&t, || format!("added {}", task_line(&t)))
+    }
+
+    fn task_related(&self, e: &Emit) -> Out {
+        let text = self.a.nonempty("text").map(str::to_owned);
+        let paths = list(self.a.value("paths"));
+        let symbols = list(self.a.value("symbols"));
+        if text.is_none() && paths.is_empty() && symbols.is_empty() {
+            return Err(usage("pass --text, --paths or --symbols"));
+        }
+        let svc = self.svc()?;
+        let bid = self.board_id(&svc)?;
+        let hits = svc.related(
+            &bid,
+            &RelatedQuery {
+                text,
+                paths,
+                symbols,
+                exclude_task_ids: Vec::new(),
+            },
+        )?;
+        let out: Vec<HitOut<'_>> = hits.iter().map(HitOut::from).collect();
+        let mut items = Vec::new();
+        for h in &hits {
+            if let Some(t) = svc.get_task(&h.task_id)? {
+                items.push(hit_line(h, &t));
+            }
+        }
+        e.ok(&out, || {
+            if hits.is_empty() {
+                return "no related tasks".to_owned();
+            }
+            let mut lines: Vec<String> = hits
+                .iter()
+                .map(|h| {
+                    format!(
+                        "{}  {}  {} {}",
+                        h.task_id,
+                        h.status.as_str(),
+                        strength_str(h.strength),
+                        js_num_text(h.score)
+                    )
+                })
+                .collect();
+            lines.push(untrusted(&items, Cap::ALL));
+            lines.join("\n")
+        })
+    }
+
+    fn task_update(&self, e: &Emit) -> Out {
+        let id = self.a.need(2, "task id")?.to_owned();
+        let svc = self.svc()?;
+        let bid = self.task_board(&svc, &id)?;
+        let title = self.a.value("title").map(str::to_owned);
+        let acceptance = self.a.value("acceptance").map(str::to_owned);
+        let mut ops = Vec::new();
+        if title.is_some() || acceptance.is_some() {
+            ops.push(EditOp::Update(Update {
+                task_id: id.clone(),
+                title,
+                acceptance,
+                ..Default::default()
+            }));
+        }
+        if let Some(scope) = self.a.value("scope") {
+            ops.push(EditOp::Scope {
+                task_id: id.clone(),
+                write_scope: list(Some(scope)),
+            });
+        }
+        if ops.is_empty() {
+            return Err(usage(
+                "nothing to update: pass --title, --acceptance or --scope",
+            ));
+        }
+        let v = svc.edit(&bid, &ops)?;
+        e.ok(&v, || summary(&v))
+    }
+
+    fn task_propose(&self, e: &Emit) -> Out {
+        let sid = self.session()?;
+        let Some(reason) = self.a.nonempty("reason").map(str::to_owned) else {
+            return Err(usage("--reason is required"));
+        };
+        let title = self.a.nonempty("title").map(str::to_owned);
+        let acceptance = self.a.nonempty("acceptance").map(str::to_owned);
+        let scope = list(self.a.value("scope"));
+        let update = self.a.nonempty("update").map(str::to_owned);
+        let proposal = if let Some(task_id) = update {
+            if title.is_none() && acceptance.is_none() && scope.is_empty() {
+                return Err(usage(
+                    "nothing to propose: pass --title, --acceptance or --scope",
+                ));
+            }
+            NewProposal {
+                op: ProposalOp::Update,
+                task_id: Some(task_id),
+                title,
+                acceptance,
+                write_scope: (!scope.is_empty()).then_some(scope),
+                depends_on_keys: Vec::new(),
+                reason,
+            }
+        } else {
+            let Some(title) = title else {
+                return Err(usage("--title is required"));
+            };
+            let Some(acceptance) = acceptance else {
+                return Err(usage("--acceptance is required"));
+            };
+            if scope.is_empty() {
+                return Err(usage("--scope a,b is required"));
+            }
+            NewProposal {
+                op: ProposalOp::Add,
+                task_id: None,
+                title: Some(title),
+                acceptance: Some(acceptance),
+                write_scope: Some(scope),
+                depends_on_keys: list(self.a.value("after")),
+                reason,
+            }
+        };
+        let svc = self.svc()?;
+        let bid = match &proposal.task_id {
+            Some(id) => self.task_board(&svc, id)?,
+            None => self.board_id(&svc)?,
+        };
+        let key = self.repo_key()?;
+        let role = svc.role_of(&sid, key.as_deref())?;
+        let from_task = if role.role == Role::Worker {
+            let mut own = None;
+            for id in &role.own_tasks {
+                if svc.get_task(id)?.is_some_and(|t| t.board_id == bid) {
+                    own = Some(id.clone());
+                    break;
+                }
+            }
+            Some(own.ok_or_else(|| {
+                BoardError::new(
+                    Code::Forbidden,
+                    "workers may only propose on the board of their own task",
+                )
+            })?)
+        } else {
+            None
+        };
+        let p = svc.propose(&bid, &sid, from_task.as_deref(), &proposal)?;
+        e.ok(&p, || {
+            format!("proposed\n{}", proposal_lines(std::slice::from_ref(&p)))
+        })
+    }
+
+    fn task_proposals(&self, e: &Emit) -> Out {
+        let status = match self.a.nonempty("status") {
+            None | Some("proposed") => Some(ProposalStatus::Proposed),
+            Some("all") => None,
+            Some(s) => Some(ProposalStatus::parse(s).ok_or_else(|| {
+                usage("--status must be proposed, accepted, dismissed, duplicate or all")
+            })?),
+        };
+        let svc = self.svc()?;
+        let bid = self.board_id(&svc)?;
+        let rows = svc.proposals(&bid, status)?;
+        e.ok(&rows, || {
+            if rows.is_empty() {
+                "no proposals".to_owned()
+            } else {
+                proposal_lines(&rows)
+            }
+        })
+    }
+
+    fn task_accept(&self, e: &Emit) -> Out {
+        let id = self.a.need(2, "proposal id")?.to_owned();
+        let related = self.a.nonempty("related");
+        let reason = self.a.nonempty("reason");
+        if related.is_some() != reason.is_some() {
+            return Err(usage("--related and --reason go together"));
+        }
+        let by = self.a.nonempty("session");
+        let (p, v) = self.svc()?.accept_proposal(&id, by, related.zip(reason))?;
+        e.ok(&json!({"proposal": p, "board": v}), || {
+            format!(
+                "accepted\n{}\n{}",
+                proposal_lines(std::slice::from_ref(&p)),
+                summary(&v)
+            )
+        })
+    }
+
+    fn task_dismiss(&self, e: &Emit) -> Out {
+        let id = self.a.need(2, "proposal id")?.to_owned();
+        let reason = self.a.rest(3);
+        let by = self.a.nonempty("session");
+        let p = self.svc()?.dismiss_proposal(
+            &id,
+            by,
+            (!reason.is_empty()).then_some(reason.as_str()),
+        )?;
+        e.ok(&p, || {
+            format!("dismissed\n{}", proposal_lines(std::slice::from_ref(&p)))
+        })
+    }
+
+    fn msg_send(&self, e: &Emit) -> Out {
+        let sid = self.session()?;
+        let svc = self.svc()?;
+        let bid = self.board_id(&svc)?;
+        let to = self.a.value("to").map(str::to_owned);
+        let body = self.a.rest(2);
+        if body.is_empty() {
+            return Err(usage("missing message text"));
+        }
+        let id = svc.send(&bid, &sid, to.as_deref(), &body)?;
+        e.ok(&json!({"id": id, "to": to}), || {
+            format!(
+                "sent message {id}{}",
+                to.as_deref()
+                    .filter(|t| !t.is_empty())
+                    .map(|t| format!(" to {t}"))
+                    .unwrap_or_default()
+            )
+        })
+    }
+
+    fn msg_inbox(&self, e: &Emit) -> Out {
+        let sid = self.session()?;
+        let svc = self.svc()?;
+        let bid = self.board_id(&svc)?;
+        let rows: Vec<Message> = svc.inbox(&sid, &bid)?;
+        if let Some(last) = rows.last() {
+            svc.mark_read(&sid, last.id)?;
+        }
+        e.ok(&rows, || {
+            let items: Vec<String> = rows
+                .iter()
+                .map(|m| format!("from {}: {}", m.from_session, m.body))
+                .collect();
+            let block = untrusted(&items, MESSAGE_CAP);
+            if block.is_empty() {
+                "no unread messages".to_owned()
+            } else {
+                block
+            }
+        })
+    }
+
+    /// `thrust board map`: the board laid out by dependency depth (spec §7). With no open board
+    /// it still exits 0 (`{"v":1,"board":null}`): the UI mod reads that as "no board".
+    fn board_map(&self, e: &Emit) -> Out {
+        let width = match self.a.value("width") {
+            Some(w) => w
+                .trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|w| *w > 0)
+                .ok_or_else(|| usage("--width must be a positive number of columns"))?,
+            None => std::env::var("COLUMNS")
+                .ok()
+                .and_then(|c| c.trim().parse::<u16>().ok())
+                .filter(|w| *w > 0)
+                .unwrap_or(80),
+        };
+        let ascii = self.a.has("ascii")
+            || std::env::var("THRUST_ASCII").is_ok_and(|v| !v.is_empty() && v != "0");
+        let Some((view, open)) = self.map_board()? else {
+            let text = if e.json {
+                r#"{"v":1,"board":null}"#
+            } else {
+                "no open board in this repository"
+            };
+            return Ok((text.to_owned(), 0));
+        };
+        let tasks: Vec<MapTask> = view
+            .tasks
+            .iter()
+            .map(|t| MapTask {
+                id: t.id.clone(),
+                key: t.key.clone(),
+                title: t.title.clone(),
+                status: t.status,
+                depends_on: t
+                    .depends_on
+                    .iter()
+                    .filter_map(|d| view.tasks.iter().position(|x| x.id == *d))
+                    .collect(),
+            })
+            .collect();
+        // The merge queue (Task 18) has no entries yet.
+        let model = layout(&tasks, &[]);
+        let mut json = render_json(&model, &tasks, &view.board.id);
+        json["proposals"] = json!({ "open": open });
+        e.ok(&json, || {
+            let text = render_text(&model, &tasks, width, ascii);
+            format!(
+                "{}  {}\n{}",
+                view.board.id,
+                view.board.status.as_str(),
+                text.trim_end_matches('\n')
+            )
+        })
+    }
+
+    /// The board `board map` draws: `--board`, else the repo's open board. Never creates the
+    /// DB: the mod calls this on a timer.
+    /// The board and its count of open worker proposals.
+    fn map_board(&self) -> Result<Option<(BoardView, usize)>, CliError> {
+        let explicit = self.a.nonempty("board");
+        let key = match explicit {
+            Some(_) => None,
+            None => match self.repo_key()? {
+                Some(k) => Some(k),
+                None => return Ok(None),
+            },
+        };
+        let store = match Store::open(&db_path(), OpenMode::NoCreate) {
+            Ok(s) => s,
+            Err(StoreError::NotFound(_)) => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        let svc = Service::new(&store, self.fold_case());
+        let view = match (explicit, key) {
+            (Some(id), _) => Some(svc.show(id)?),
+            (None, Some(k)) => svc.board_for_repo(&k)?,
+            (None, None) => None,
+        };
+        let Some(view) = view else { return Ok(None) };
+        let open = svc
+            .proposals(&view.board.id, Some(ProposalStatus::Proposed))?
+            .len();
+        Ok(Some((view, open)))
+    }
+}
+
+// JSON shapes, in the Node field order.
+
+#[derive(Serialize)]
+struct ShowOut<'a> {
+    #[serde(flatten)]
+    view: &'a BoardView,
+    #[serde(rename = "remoteResults")]
+    remote_results: Value,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReplanOut<'a> {
+    dry_run: bool,
+    ops: &'a [EditOp],
+    not_in_plan: Vec<NotInPlanOut<'a>>,
+    unmatched: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    board: Option<&'a BoardView>,
+}
+
+#[derive(Serialize)]
+struct NotInPlanOut<'a> {
+    id: &'a str,
+    key: Option<&'a str>,
+    status: &'a str,
+}
+
+#[derive(Serialize)]
+struct VerifyOut<'a> {
+    ok: bool,
+    task: &'a Task,
+}
+
+#[derive(Serialize)]
+struct IntentOut<'a> {
+    seq: i64,
+    mode: &'a str,
+    explicit: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ContextBoard<'a> {
+    id: &'a str,
+    title: &'a str,
+    status: &'a str,
+    parent_task_id: Option<&'a str>,
+    depth: u32,
+    counts: crate::service::Counts,
+    backend: &'a str,
+    remote: Option<&'a Value>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ContextOut<'a> {
+    repo_key: Option<String>,
+    session: ContextSession,
+    boards: Vec<ContextBoard<'a>>,
+    held: Vec<String>,
+    allowed_modes: Vec<RouteMode>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ContextSession {
+    id: String,
+    role: crate::service::Role,
+    bound_task_id: Option<String>,
+}
+
+/// One entry per proposal: `<id>  <status>  <op>  ` and its title in an untrusted block, then
+/// any duplicate note.
+fn proposal_lines(rows: &[Proposal]) -> String {
+    let mut lines = Vec::new();
+    for p in rows {
+        let title = match (&p.title, &p.task_id) {
+            (Some(t), _) => t.clone(),
+            (None, Some(id)) => format!("update {id}"),
+            (None, None) => "update".to_owned(),
+        };
+        lines.push(format!(
+            "{}  {}  {}  {}",
+            p.id,
+            p.status.as_str(),
+            p.op.as_str(),
+            untrusted(&[title], Cap::ALL)
+        ));
+        if let Some(d) = &p.duplicate_of {
+            lines.push(format!("  duplicate of {d}"));
+        } else if let Some(d) = &p.possible_duplicate_of {
+            lines.push(format!("  possible duplicate of {d}"));
+        }
+    }
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeout_like_js_number() {
+        assert_eq!(parse_ms("1500"), Some(1500.0));
+        assert_eq!(parse_ms(" 2e3 "), Some(2000.0));
+        assert_eq!(parse_ms("0"), None);
+        assert_eq!(parse_ms("soon"), None);
+        assert_eq!(parse_ms(""), None);
+        assert_eq!(parse_ms("-5"), None);
+    }
+
+    #[test]
+    fn resolve_folds_dots() {
+        let base = if cfg!(windows) {
+            Path::new(r"C:\a\b")
+        } else {
+            Path::new("/a/b")
+        };
+        assert_eq!(resolve(base, "./c/../d"), base.join("d"));
+        assert_eq!(resolve(base, "."), base.to_path_buf());
+    }
+}

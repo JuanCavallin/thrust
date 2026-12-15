@@ -1,5 +1,0 @@
----
-source: crates/tide-core/tests/map_snapshots.rs
-expression: "text(&[], &[], 100, false)"
----
-board is empty

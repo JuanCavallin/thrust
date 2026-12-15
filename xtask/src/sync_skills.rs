@@ -1,7 +1,7 @@
 //! `cargo xtask sync-skills [--check]`: copies the plan-format block of `docs/plan-format.md`
 //! into the skills that teach it. Installed plugins only carry their own directory, so the block
 //! cannot be a link. `--check` changes nothing and fails when a copy differs; CI runs it, and
-//! `crates/tide/tests/plugin_shim.rs` (`skills_in_sync`) includes this file to run the same check.
+//! `crates/thrust/tests/plugin_shim.rs` (`skills_in_sync`) includes this file to run the same check.
 //!
 //! std only, so that test can `#[path]`-include it without the xtask crate's dependencies.
 
@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const SOURCE: &str = "docs/plan-format.md";
-pub const TARGETS: &[&str] = &["plugins/tide-board/skills/board/SKILL.md"];
+pub const TARGETS: &[&str] = &["plugins/thrust-board/skills/board/SKILL.md"];
 const BEGIN: &str = "<!-- plan-format:begin -->";
 const END: &str = "<!-- plan-format:end -->";
 
@@ -86,7 +86,7 @@ mod tests {
             std::env::temp_dir().join(format!("xtask-sync-{}-{}", std::process::id(), skill.len()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("docs")).unwrap();
-        fs::create_dir_all(dir.join("plugins/tide-board/skills/board")).unwrap();
+        fs::create_dir_all(dir.join("plugins/thrust-board/skills/board")).unwrap();
         fs::write(
             dir.join(SOURCE),
             format!("intro\n{BEGIN}\nnew rules\n{END}\noutro\n"),
@@ -121,7 +121,7 @@ mod tests {
 
     #[test]
     fn repo_skills_are_in_sync() {
-        // Also compiled into crates/tide's shim test, so find the root rather than assume it.
+        // Also compiled into crates/thrust's shim test, so find the root rather than assume it.
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .ancestors()
             .find(|d| d.join(SOURCE).is_file())

@@ -47,7 +47,7 @@
       "stdin": {
         "tool_name": "Bash",
         "tool_input": {
-          "command": "tide-board task verify t_x"
+          "command": "thrust-board task verify t_x"
         }
       }
     },

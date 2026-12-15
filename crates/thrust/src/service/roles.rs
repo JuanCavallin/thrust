@@ -1,0 +1,292 @@
+//! Session roles and the role gate, exactly board-lite's `roles.ts`. A session is a worker iff
+//! it holds a running task on a board another session created; workers may only act on their
+//! own task, and editing or replanning is the planner's.
+
+use std::str::FromStr;
+
+use serde::Serialize;
+use thrust_core::state::{BoardStatus, TaskStatus};
+
+use super::{BoardError, BoardView, Code, Result, Service, get_board, held_by};
+
+macro_rules! actions {
+    ($($variant:ident => $name:literal,)*) => {
+        /// Every `group.cmd` of the CLI; the CLI's command table is keyed on this.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum BoardAction {
+            $($variant,)*
+        }
+
+        impl BoardAction {
+            pub const ALL: &'static [BoardAction] = &[$(BoardAction::$variant,)*];
+
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(BoardAction::$variant => $name,)*
+                }
+            }
+        }
+
+        impl FromStr for BoardAction {
+            type Err = BoardError;
+            fn from_str(s: &str) -> Result<Self> {
+                match s {
+                    $($name => Ok(BoardAction::$variant),)*
+                    _ => Err(BoardError::new(Code::Invalid, format!("unknown command: {s}"))),
+                }
+            }
+        }
+    };
+}
+
+actions! {
+    PlanCheck => "plan.check",
+    BoardCreate => "board.create",
+    BoardStart => "board.start",
+    BoardPause => "board.pause",
+    BoardResume => "board.resume",
+    BoardCancel => "board.cancel",
+    BoardShow => "board.show",
+    BoardList => "board.list",
+    BoardEdit => "board.edit",
+    BoardReplan => "board.replan",
+    BoardPush => "board.push",
+    BoardContext => "board.context",
+    BoardIntent => "board.intent",
+    TaskAdd => "task.add",
+    TaskUpdate => "task.update",
+    TaskRm => "task.rm",
+    TaskClaim => "task.claim",
+    TaskStart => "task.start",
+    TaskRelease => "task.release",
+    TaskNote => "task.note",
+    TaskDone => "task.done",
+    TaskVerify => "task.verify",
+    TaskRetry => "task.retry",
+    TaskCancel => "task.cancel",
+    TaskBlock => "task.block",
+    TaskRelated => "task.related",
+    TaskAmend => "task.amend",
+    TaskPropose => "task.propose",
+    TaskProposals => "task.proposals",
+    TaskAccept => "task.accept",
+    TaskDismiss => "task.dismiss",
+    MsgSend => "msg.send",
+    MsgInbox => "msg.inbox",
+    MergeRun => "merge.run",
+    MergeStatus => "merge.status",
+    MergeApprove => "merge.approve",
+    MergeReject => "merge.reject",
+}
+
+impl std::fmt::Display for BoardAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Planner,
+    Worker,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRole {
+    pub id: String,
+    pub role: Role,
+    /// Running tasks the session holds on open boards of the repo.
+    pub own_tasks: Vec<String>,
+}
+
+/// Worker commands that need no task.
+const WORKER_FREE: [BoardAction; 11] = [
+    BoardAction::BoardShow,
+    BoardAction::BoardList,
+    BoardAction::BoardContext,
+    BoardAction::BoardIntent,
+    BoardAction::PlanCheck,
+    BoardAction::TaskRelated,
+    BoardAction::TaskPropose,
+    BoardAction::TaskProposals,
+    BoardAction::MsgSend,
+    BoardAction::MsgInbox,
+    BoardAction::MergeStatus,
+];
+/// Worker commands that act on one of the worker's own tasks.
+const WORKER_OWN: [BoardAction; 6] = [
+    BoardAction::TaskNote,
+    BoardAction::TaskAmend,
+    BoardAction::TaskDone,
+    BoardAction::TaskVerify,
+    BoardAction::TaskBlock,
+    BoardAction::TaskRelease,
+];
+
+impl Service<'_> {
+    /// The session's role over the repo's open boards (all repos when `repo` is `None`). A
+    /// board with no recorded creator (made before roles existed) never makes anyone a worker.
+    pub fn role_of(&self, session: &str, repo: Option<&str>) -> Result<SessionRole> {
+        self.read(|c| {
+            let held = held_by(c, session, repo)?;
+            let mut worker = false;
+            for t in &held {
+                let creator = get_board(c, &t.board_id)?.and_then(|b| b.created_by_session);
+                if creator.is_some_and(|c| c != session) {
+                    worker = true;
+                    break;
+                }
+            }
+            Ok(SessionRole {
+                id: session.to_owned(),
+                role: if worker { Role::Worker } else { Role::Planner },
+                own_tasks: held.into_iter().map(|t| t.id).collect(),
+            })
+        })
+    }
+}
+
+/// FORBIDDEN when the role may not run `action` (on `task_id`). Planners may run everything.
+pub fn authorize(r: &SessionRole, action: BoardAction, task_id: Option<&str>) -> Result<()> {
+    if r.role == Role::Planner || WORKER_FREE.contains(&action) {
+        return Ok(());
+    }
+    let own = r.own_tasks.join(", ");
+    let only_own = || {
+        Err(BoardError::new(
+            Code::Forbidden,
+            format!("workers may only act on their own task {own}"),
+        ))
+    };
+    // `task start` is a claim plus a worktree.
+    if matches!(action, BoardAction::TaskClaim | BoardAction::TaskStart) {
+        return if r.own_tasks.is_empty() {
+            Ok(())
+        } else {
+            only_own()
+        };
+    }
+    if WORKER_OWN.contains(&action) {
+        return match task_id {
+            Some(id) if r.own_tasks.iter().any(|t| t == id) => Ok(()),
+            _ => only_own(),
+        };
+    }
+    Err(BoardError::new(
+        Code::Forbidden,
+        format!(
+            "workers may not {}; ask the planner (msg send)",
+            action.as_str().replacen('.', " ", 1)
+        ),
+    ))
+}
+
+/// The modes the board skill may route to (TS `BoardMode` in `@thrust/shared`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RouteMode {
+    Show,
+    Add,
+    Update,
+    Rm,
+    Replan,
+    New,
+    Plan,
+    Run,
+    Work,
+}
+
+impl RouteMode {
+    pub const ALL: [RouteMode; 9] = [
+        RouteMode::Show,
+        RouteMode::Add,
+        RouteMode::Update,
+        RouteMode::Rm,
+        RouteMode::Replan,
+        RouteMode::New,
+        RouteMode::Plan,
+        RouteMode::Run,
+        RouteMode::Work,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RouteMode::Show => "show",
+            RouteMode::Add => "add",
+            RouteMode::Update => "update",
+            RouteMode::Rm => "rm",
+            RouteMode::Replan => "replan",
+            RouteMode::New => "new",
+            RouteMode::Plan => "plan",
+            RouteMode::Run => "run",
+            RouteMode::Work => "work",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<RouteMode> {
+        RouteMode::ALL.into_iter().find(|m| m.as_str() == s)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModeBoard {
+    pub status: BoardStatus,
+    pub ready: usize,
+    /// Pushed and started on a server: local claims are closed.
+    pub managed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModeState {
+    pub boards: Vec<ModeBoard>,
+    /// How many tasks the session holds.
+    pub held: usize,
+}
+
+pub fn mode_state(views: &[BoardView], held: &[String]) -> ModeState {
+    ModeState {
+        boards: views
+            .iter()
+            .map(|v| ModeBoard {
+                status: v.board.status,
+                ready: v.counts.get(TaskStatus::Ready),
+                managed: v.board.managed_on().is_some(),
+            })
+            .collect(),
+        held: held.len(),
+    }
+}
+
+/// The modes the board skill may route to for this session; it never works around the gate.
+pub fn allowed_modes(r: &SessionRole, s: &ModeState) -> Vec<RouteMode> {
+    let can_work = s.held > 0
+        || s.boards
+            .iter()
+            .any(|b| !b.managed && b.status == BoardStatus::Running && b.ready > 0);
+    if r.role == Role::Worker {
+        return if can_work {
+            vec![RouteMode::Show, RouteMode::Work]
+        } else {
+            vec![RouteMode::Show]
+        };
+    }
+    let mut modes = vec![RouteMode::Show];
+    if !s.boards.is_empty() {
+        modes.extend([
+            RouteMode::Add,
+            RouteMode::Update,
+            RouteMode::Rm,
+            RouteMode::Replan,
+        ]);
+    }
+    modes.extend([RouteMode::New, RouteMode::Plan]);
+    if !s.boards.is_empty() {
+        modes.push(RouteMode::Run);
+    }
+    if can_work {
+        modes.push(RouteMode::Work);
+    }
+    modes
+}

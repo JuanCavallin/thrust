@@ -2,10 +2,10 @@
 
 ## PreToolUse hook latency
 
-Every tool call in a Claude Code session runs `tide hook PreToolUse` as a fresh process, so its
+Every tool call in a Claude Code session runs `thrust hook PreToolUse` as a fresh process, so its
 wall time is added to each call. Budget: **p95 ≤ 30 ms on Windows** (plan Global Constraints).
 
-Run: `cargo bench -p tide-board --bench hook` (add `TIDE_BENCH_ENFORCE=1` to exit 1 over
+Run: `cargo bench -p thrust-board --bench hook` (add `THRUST_BENCH_ENFORCE=1` to exit 1 over
 budget). The bench builds a repo with 5 open boards of 32 tasks each and times 200 runs per case,
 after 10 warm-up runs, from process spawn to exit:
 
@@ -43,4 +43,4 @@ Profile notes:
   most 2000 entries since round 2; past that the command is unknown). The bench's target does not exist, so neither cost shows up in it.
 - Round 2's quiet runs ran the bench binary only after 15 s with no rustc, cargo or linker
   process. Each run then checked that none had started during it.
-- `tide --version` alone (process start, no DB) is about 10 ms of the totals above.
+- `thrust --version` alone (process start, no DB) is about 10 ms of the totals above.

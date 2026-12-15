@@ -1,8 +1,8 @@
 # Hook payloads
 
 Real Claude Code hook inputs, captured on 2026-12-14 with Claude Code 2.1.346 on Windows 11
-(Task 13 spike). A scratch repo's `.claude/settings.json` ran `tide hook <Event>` with
-`TIDE_HOOK_DUMP=<dir>` for PreToolUse, PostToolUse, SubagentStart and SubagentStop. One
+(Task 13 spike). A scratch repo's `.claude/settings.json` ran `thrust hook <Event>` with
+`THRUST_HOOK_DUMP=<dir>` for PreToolUse, PostToolUse, SubagentStart and SubagentStop. One
 `claude -p --model haiku` run dispatched an Agent call with `isolation: "worktree"`, and the
 subagent wrote one file.
 
@@ -26,10 +26,10 @@ What they show (spec §6, "which task a call belongs to"):
 - `cwd` of every subagent event is its worktree, `<repo>/.claude/worktrees/agent-<agent_id>`.
   `tool_input.file_path` is absolute, inside that worktree.
 - SubagentStart has `agent_id`, `agent_type`, `cwd` and `prompt_id`, but not the Agent call's
-  prompt or `tool_use_id`, so nothing ties it to a `[tide-task:<id>]` tag directly. tide
+  prompt or `tool_use_id`, so nothing ties it to a `[thrust-task:<id>]` tag directly. thrust
   binds them by order: the Agent PreToolUse records the tag, and the next SubagentStart in
   that session takes it when exactly one tagged Agent call is waiting.
 - SubagentStop's `background_tasks[].description` repeats the Agent call's `description`.
 
-`crates/tide/tests/gate.rs` (`subagent_calls_judged_against_bound_task`) replays these files
+`crates/thrust/tests/gate.rs` (`subagent_calls_judged_against_bound_task`) replays these files
 against a test repo.

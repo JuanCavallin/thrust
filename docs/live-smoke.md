@@ -7,13 +7,13 @@ run. It is never part of CI.
 
 1. Make a scratch git repo with a 3-task worktree-mode board. Task A changes an interface. Task
    B's tests assume the old interface (the deliberate cross-task break). Task C is independent.
-2. Run `tide run --workers 2 --turn-cap 30`.
+2. Run `thrust run --workers 2 --turn-cap 30`.
 3. Expect:
    - A lands.
    - B's gate goes red, a fix task is created, and B then lands.
-   - `tide db check` reports no errors.
+   - `thrust db check` reports no errors.
    - No API billing: `apiKeySource` is `none` in the session logs.
-4. Record the date, `tide --version`, the task outcomes and the log excerpts below.
+4. Record the date, `thrust --version`, the task outcomes and the log excerpts below.
 
 ## Results
 

@@ -7,7 +7,7 @@ six targets, checks each binary is under 6 MB, builds per-target `.mcpb` bundles
 - `server.json` in the repo is a template with placeholder hashes. The workflow rewrites the
   version, URLs and `file_sha256` values from `SHA256SUMS` into a `server.json` release asset and
   fails if any placeholder remains. Submitting that file to the MCP Registry is owner-gated.
-- The `.mcpb` manifest shape (binary server, `tide mcp`) follows the MCPB 0.2 spec and has not
+- The `.mcpb` manifest shape (binary server, `thrust mcp`) follows the MCPB 0.2 spec and has not
   been validated against a real registry submission.
 - Tags pushed with `GITHUB_TOKEN` do not trigger `release.yml`; use a PAT in release-please or
   run the workflow by hand with the tag.

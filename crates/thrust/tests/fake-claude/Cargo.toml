@@ -1,0 +1,19 @@
+# A stand-in for `claude -p --output-format stream-json`, for the runner's tests only. It lives
+# under crates/thrust/tests/ (cargo does not package nested crates, and `tests/<dir>/` is only an
+# auto-discovered test when it holds a main.rs) and is never released.
+[package]
+name = "fake-claude"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "fake-claude"
+path = "src/main.rs"
+test = false
+doctest = false
+
+[dependencies]
+serde_json = { workspace = true }
