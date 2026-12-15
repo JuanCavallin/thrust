@@ -7,12 +7,12 @@
   {
     "exit": 1,
     "stdout": "",
-    "stderr": "UNAVAILABLE: No Tide server at http://127.0.0.1:1\n"
+    "stderr": "UNAVAILABLE: No Thrust server at http://127.0.0.1:1\n"
   },
   {
     "exit": 1,
     "stdout": "",
-    "stderr": "UNAVAILABLE: No Tide server at http://127.0.0.1:1\n"
+    "stderr": "UNAVAILABLE: No Thrust server at http://127.0.0.1:1\n"
   },
   {
     "exit": 0,

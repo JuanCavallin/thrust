@@ -1,10 +1,10 @@
-# tide-board
+# thrust-board
 
-A lean Rust binary, `tide`, plus Claude Code plugins: a task board, a scope gate, a zero-token
+A lean Rust binary, `thrust`, plus Claude Code plugins: a task board, a scope gate, a zero-token
 board UI, a worktree merge queue and a headless runner. Work in progress.
 
-Design: [docs/superpowers/specs/2026-12-14-tide-board-rust-design.md](docs/superpowers/specs/2026-12-14-tide-board-rust-design.md).
-Plan: [docs/superpowers/plans/2026-12-14-tide-board-rust.md](docs/superpowers/plans/2026-12-14-tide-board-rust.md).
+Design: [docs/superpowers/specs/2026-12-14-thrust-board-rust-design.md](docs/superpowers/specs/2026-12-14-thrust-board-rust-design.md).
+Plan: [docs/superpowers/plans/2026-12-14-thrust-board-rust.md](docs/superpowers/plans/2026-12-14-thrust-board-rust.md).
 
 ## Install
 
@@ -19,38 +19,38 @@ sh install.sh
 ```
 
 ```powershell
-# Windows: installs to %LOCALAPPDATA%\tide\bin
+# Windows: installs to %LOCALAPPDATA%\thrust\bin
 Invoke-WebRequest https://github.com/JuanCavallin/thrust/releases/latest/download/install.ps1 -OutFile install.ps1
 ./install.ps1
 ```
 
-Then run `tide doctor`. Coming from the Node plugin: [docs/migrating-from-node-plugin.md](docs/migrating-from-node-plugin.md).
+Then run `thrust doctor`. Coming from the Node plugin: [docs/migrating-from-node-plugin.md](docs/migrating-from-node-plugin.md).
 
 ## Build
 
 ```sh
 cargo build --release
-./target/release/tide --version
+./target/release/thrust --version
 ```
 
 ## Board modes
 
 - **shared** (default): workers commit on the checked-out branch or in Claude Code
-  `isolation: "worktree"` checkouts. `tide task done <id>` moves a task to review and
-  `tide task verify <id>` runs the board's verify command where it was done; green is done.
-- **worktree** (`tide board create plan.json --mode worktree [--target <branch>]
+  `isolation: "worktree"` checkouts. `thrust task done <id>` moves a task to review and
+  `thrust task verify <id>` runs the board's verify command where it was done; green is done.
+- **worktree** (`thrust board create plan.json --mode worktree [--target <branch>]
   [--approval auto|manual]`): each task gets its own worktree and a merge queue lands it.
-  - `tide task start <id>` claims the task and creates its worktree (`.tide/worktrees/<key>`, on
-    branch `tide/<board>/<key>` from the target's tip). Work and commit there, then run
-    `tide task done <id>` from inside it: that enqueues a merge item. `task done` in the main
+  - `thrust task start <id>` claims the task and creates its worktree (`.thrust/worktrees/<key>`, on
+    branch `thrust/<board>/<key>` from the target's tip). Work and commit there, then run
+    `thrust task done <id>` from inside it: that enqueues a merge item. `task done` in the main
     checkout is refused, since the queue commits, rebases and resets the recorded worktree.
-  - `tide merge run [--board <id>] [--once]` drains the queue: rebase onto the target, run the
+  - `thrust merge run [--board <id>] [--once]` drains the queue: rebase onto the target, run the
     board's verify, then fast-forward the target. Conflicts and red verifies become fix tasks.
     `TaskCompleted` and `Stop` hooks start it in the background; it is safe to run by hand.
-  - `tide merge status` lists items. With `--approval manual`, a green item waits for
-    `tide merge approve <taskId>` (or `tide merge reject <taskId> <reason>`).
+  - `thrust merge status` lists items. With `--approval manual`, a green item waits for
+    `thrust merge approve <taskId>` (or `thrust merge reject <taskId> <reason>`).
   - `task verify` does not apply: the merge queue's verify is the gate.
-- **`tide run --board <id> [--workers N] [--turn-cap N] [--timeout 30m]`** works a worktree-mode
+- **`thrust run --board <id> [--workers N] [--turn-cap N] [--timeout 30m]`** works a worktree-mode
   board unattended: it starts headless `claude -p` sessions (default 2 workers, 30 minutes
   each), one task worktree per session, and drains the merge queue as tasks finish. It spends
   your own Claude plan through your `claude` login and never uses an API key: a session that
@@ -61,16 +61,16 @@ cargo build --release
 
 The repo is its own Claude Code marketplace (`.claude-plugin/marketplace.json`):
 
-- [`plugins/tide-board`](plugins/tide-board/README.md): skills, commands and hooks. Text only;
-  every hook calls the `tide` binary through `hooks/run.sh`, and stays silent when the binary is
+- [`plugins/thrust-board`](plugins/thrust-board/README.md): skills, commands and hooks. Text only;
+  every hook calls the `thrust` binary through `hooks/run.sh`, and stays silent when the binary is
   missing or the wrong version.
-- [`plugins/tide-board-ui`](plugins/tide-board-ui/README.md): a mod that draws `/board`, a
-  board pane and a counts band from `tide board map --json`, with no tokens spent.
+- [`plugins/thrust-board-ui`](plugins/thrust-board-ui/README.md): a mod that draws `/board`, a
+  board pane and a counts band from `thrust board map --json`, with no tokens spent.
 
 ```sh
 claude plugin marketplace add JuanCavallin/thrust
-claude plugin install tide-board@tide-board
-claude plugin install tide-board-ui@tide-board
+claude plugin install thrust-board@thrust-board
+claude plugin install thrust-board-ui@thrust-board
 ```
 
 `cargo xtask sync-skills` copies the plan-format block of `docs/plan-format.md` into the board

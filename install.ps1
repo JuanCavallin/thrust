@@ -1,16 +1,16 @@
-# Installs the `tide` binary from a GitHub release, after checking its SHA-256 against the
+# Installs the `thrust` binary from a GitHub release, after checking its SHA-256 against the
 # release's SHA256SUMS. Fails closed: a mismatch or a missing entry installs nothing.
 # Release assets carry a copy of this file with $Tag set to the release tag.
-# Override for testing: $env:TIDE_TAG, $env:TIDE_INSTALL_DIR.
+# Override for testing: $env:THRUST_TAG, $env:THRUST_INSTALL_DIR.
 $ErrorActionPreference = 'Stop'
 
 $Tag = 'v0.0.1'
 $Repo = 'JuanCavallin/thrust'
 
-if ($env:TIDE_TAG) { $Tag = $env:TIDE_TAG }
+if ($env:THRUST_TAG) { $Tag = $env:THRUST_TAG }
 if ($Tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$') { throw "invalid release tag: $Tag" }
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-$Dest = if ($env:TIDE_INSTALL_DIR) { $env:TIDE_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'tide\bin' }
+$Dest = if ($env:THRUST_INSTALL_DIR) { $env:THRUST_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'thrust\bin' }
 $Base = "https://github.com/$Repo/releases/download/$Tag"
 
 $arch = $env:PROCESSOR_ARCHITEW6432
@@ -20,9 +20,9 @@ switch ($arch) {
   'ARM64' { $target = 'aarch64-pc-windows-msvc' }
   default { throw "unsupported CPU $arch" }
 }
-$asset = "tide-board-$target.zip"
+$asset = "thrust-board-$target.zip"
 
-$tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("tide-install-" + [System.Guid]::NewGuid().ToString('N'))
+$tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("thrust-install-" + [System.Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tmp | Out-Null
 try {
   Write-Host "Downloading $asset ($Tag)"
@@ -42,12 +42,12 @@ try {
   Write-Host 'SHA-256 verified'
 
   Expand-Archive -Path (Join-Path $tmp $asset) -DestinationPath $tmp -Force
-  $bin = Join-Path $tmp "tide-board-$target\tide.exe"
-  if (-not (Test-Path $bin)) { throw 'archive did not contain tide.exe' }
+  $bin = Join-Path $tmp "thrust-board-$target\thrust.exe"
+  if (-not (Test-Path $bin)) { throw 'archive did not contain thrust.exe' }
 
   New-Item -ItemType Directory -Path $Dest -Force | Out-Null
-  Copy-Item -Path $bin -Destination (Join-Path $Dest 'tide.exe') -Force
-  Write-Host "Installed $(Join-Path $Dest 'tide.exe')"
+  Copy-Item -Path $bin -Destination (Join-Path $Dest 'thrust.exe') -Force
+  Write-Host "Installed $(Join-Path $Dest 'thrust.exe')"
 
   $onPath = ($env:PATH -split ';') | Where-Object { $_.TrimEnd('\') -eq $Dest.TrimEnd('\') }
   if (-not $onPath) {

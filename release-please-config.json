@@ -2,7 +2,7 @@
   "packages": {
     ".": {
       "release-type": "simple",
-      "package-name": "tide-board",
+      "package-name": "thrust-board",
       "extra-files": [
         {
           "type": "toml",
@@ -11,12 +11,12 @@
         },
         {
           "type": "json",
-          "path": "plugins/tide-board/.claude-plugin/plugin.json",
+          "path": "plugins/thrust-board/.claude-plugin/plugin.json",
           "jsonpath": "$.version"
         },
         {
           "type": "json",
-          "path": "plugins/tide-board-ui/.claude-plugin/plugin.json",
+          "path": "plugins/thrust-board-ui/.claude-plugin/plugin.json",
           "jsonpath": "$.version"
         }
       ]

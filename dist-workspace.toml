@@ -19,5 +19,5 @@ targets = [
 checksum = "sha256"
 unix-archive = ".tar.gz"
 windows-archive = ".zip"
-# Binary is `tide`, from package tide-board.
+# Binary is `thrust`, from package thrust-board.
 allow-dirty = ["ci"]

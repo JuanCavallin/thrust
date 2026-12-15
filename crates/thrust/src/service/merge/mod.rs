@@ -1,0 +1,390 @@
+//! Worktree mode (spec §4) and its merge queue (spec §5): each task works in its own worktree on
+//! its own branch, and `task done` enqueues the branch for a test-gated merge into the board's
+//! target branch.
+
+pub mod advance;
+pub mod conflict;
+pub mod gate;
+pub mod lock;
+pub mod queue;
+pub mod recover;
+pub mod runner;
+pub mod trigger;
+
+use std::path::{Path, PathBuf};
+
+use thrust_git::{Git, GitError, worktree};
+use thrust_store::rusqlite;
+
+pub use queue::{ItemState, MergeItem};
+
+use super::{BoardError, Code, Result, Service, WorktreeInfo};
+
+/// Where `task start` puts task worktrees, relative to the main worktree.
+pub const WORKTREES_DIR: &str = ".thrust/worktrees";
+/// The `info/exclude` line that keeps task worktrees out of `git status`.
+const WORKTREES_EXCLUDE: &str = "/.thrust/worktrees/";
+
+pub(crate) fn git_err(e: GitError) -> BoardError {
+    BoardError::new(Code::Unavailable, format!("git: {e}"))
+}
+
+/// The first 8 characters of a board id's uuid: `b_1234abcd-...` gives `1234abcd`.
+pub fn board_short(board_id: &str) -> String {
+    board_id
+        .strip_prefix("b_")
+        .unwrap_or(board_id)
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .collect()
+}
+
+/// The branch `task start` creates: `thrust/<boardShort>/<key>`.
+pub fn task_branch(board_id: &str, key: &str) -> String {
+    format!("thrust/{}/{key}", board_short(board_id))
+}
+
+/// Whether thrust made this branch (so thrust may delete it once it lands).
+pub fn is_thrust_branch(branch: &str) -> bool {
+    branch.starts_with("thrust/")
+}
+
+/// The main worktree of the repo `git` runs in (entry 0 of `worktree list`).
+pub(crate) fn main_worktree(git: &Git) -> Result<PathBuf> {
+    worktree::list(git)
+        .map_err(git_err)?
+        .into_iter()
+        .next()
+        .map(|w| w.path)
+        .ok_or_else(|| BoardError::new(Code::Unavailable, "git listed no worktrees"))
+}
+
+/// `<common-dir>/info/exclude`.
+fn exclude_file(git: &Git) -> Result<PathBuf> {
+    let common = git
+        .run(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .map_err(git_err)?
+        .text();
+    Ok(PathBuf::from(common.trim()).join("info").join("exclude"))
+}
+
+/// Appends each of `patterns` missing from `info/exclude`. The file is shared by every worktree
+/// of the repo.
+pub(crate) fn ensure_excluded(git: &Git, patterns: &[String]) -> Result<()> {
+    if patterns.is_empty() {
+        return Ok(());
+    }
+    let file = exclude_file(git)?;
+    let io = |e: std::io::Error| {
+        BoardError::new(
+            Code::Unavailable,
+            format!("cannot update {}: {e}", file.display()),
+        )
+    };
+    let text = match std::fs::read_to_string(&file) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(io(e)),
+    };
+    let have: Vec<&str> = text.lines().map(str::trim).collect();
+    let missing: Vec<&String> = patterns
+        .iter()
+        .filter(|p| !have.contains(&p.as_str()))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let mut out = text.clone();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    for p in missing {
+        out.push_str(p);
+        out.push('\n');
+    }
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(io)?;
+    }
+    std::fs::write(&file, out).map_err(io)
+}
+
+/// The SHA a branch points at, or `None` when there is no such branch.
+pub(crate) fn branch_sha(git: &Git, branch: &str) -> Result<Option<String>> {
+    thrust_git::validate_rev(branch).map_err(git_err)?;
+    let full = if branch.starts_with("refs/") {
+        branch.to_owned()
+    } else {
+        format!("refs/heads/{branch}")
+    };
+    match git.run(&["rev-parse", "--verify", "-q", &format!("{full}^{{commit}}")]) {
+        Ok(o) => Ok(Some(o.text().trim().to_owned())),
+        Err(GitError::Failed { code: Some(1), .. }) => Ok(None),
+        Err(e) => Err(git_err(e)),
+    }
+}
+
+/// The branch checked out at `dir`, or `None` when HEAD is detached.
+pub fn current_branch(dir: &Path) -> Option<String> {
+    Git::new(dir)
+        .run(&["symbolic-ref", "-q", "--short", "HEAD"])
+        .ok()
+        .map(|o| o.text().trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+/// What `task done` records for the worktree at `dir` (its toplevel, branch and HEAD).
+pub fn worktree_info(dir: &Path) -> Option<WorktreeInfo> {
+    let git = Git::new(dir);
+    let top = git.run(&["rev-parse", "--show-toplevel"]).ok()?.text();
+    let head = git
+        .run(&["rev-parse", "HEAD"])
+        .ok()
+        .map(|o| o.text().trim().to_owned());
+    let top = PathBuf::from(top.trim());
+    Some(WorktreeInfo {
+        main: is_main_worktree(&top),
+        worktree: top.display().to_string(),
+        branch: current_branch(dir),
+        head,
+    })
+}
+
+/// True when `toplevel` is the repository's main worktree, the first `git worktree list`
+/// entry. Only a positive match counts: a git failure leaves it a linked worktree.
+pub fn is_main_worktree(toplevel: &Path) -> bool {
+    let Ok(list) = thrust_git::worktree::list(&Git::new(toplevel)) else {
+        return false;
+    };
+    let canon = |p: &Path| std::fs::canonicalize(p).ok();
+    list.first().is_some_and(|first| {
+        !first.bare && canon(&first.path).is_some_and(|f| Some(f) == canon(toplevel))
+    })
+}
+
+/// Where `task start` puts (or found) a task's worktree.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct StartedWorktree {
+    pub path: PathBuf,
+    pub branch: String,
+    /// False when an existing worktree was reused (a fix task, or a second start).
+    pub created: bool,
+}
+
+/// Creates (or reuses) the worktree of `key` on `branch`, from `base` when the branch is new.
+pub(crate) fn make_task_worktree(
+    git: &Git,
+    key: &str,
+    branch: &str,
+    base: &str,
+) -> Result<StartedWorktree> {
+    let main = main_worktree(git)?;
+    ensure_excluded(git, &[WORKTREES_EXCLUDE.to_owned()])?;
+    let path = main.join(WORKTREES_DIR).join(key);
+    let listed = worktree::list(git).map_err(git_err)?;
+    if let Some(w) = listed
+        .iter()
+        .find(|w| !w.prunable && w.branch.as_deref() == Some(branch))
+    {
+        return Ok(StartedWorktree {
+            path: w.path.clone(),
+            branch: branch.to_owned(),
+            created: false,
+        });
+    }
+    if branch_sha(git, branch)?.is_some() {
+        // The branch survived an earlier worktree (released task): check it out again.
+        let p = path.to_str().ok_or_else(|| {
+            BoardError::new(Code::Invalid, "the worktree path is not valid UTF-8")
+        })?;
+        git.run_admin(&["worktree", "add", "-q", "--", p, branch])
+            .map_err(git_err)?;
+    } else {
+        worktree::add(git, &path, branch, base).map_err(git_err)?;
+    }
+    Ok(StartedWorktree {
+        path,
+        branch: branch.to_owned(),
+        created: true,
+    })
+}
+
+// ---- git helpers for the merge path (hooks are off in every `Git` call) -------------------------
+
+/// `git rev-parse --verify <rev>^{commit}`.
+pub(crate) fn commit_of(git: &Git, rev: &str) -> Result<String> {
+    Ok(git
+        .run(&["rev-parse", "--verify", "-q", &format!("{rev}^{{commit}}")])
+        .map_err(git_err)?
+        .text()
+        .trim()
+        .to_owned())
+}
+
+/// `-c user.name=thrust -c user.email=...` when the repo has no identity, so thrust's own commits
+/// (leftovers, staged conflicts, rebases) never fail on a machine without one.
+pub(crate) fn ident(git: &Git) -> Vec<&'static str> {
+    match git.run(&["config", "--get", "user.email"]) {
+        Ok(_) => Vec::new(),
+        Err(_) => vec![
+            "-c",
+            "user.name=thrust",
+            "-c",
+            "user.email=thrust@localhost",
+        ],
+    }
+}
+
+/// Runs `args` with the identity fallback in front.
+pub(crate) fn run_ident(
+    git: &Git,
+    args: &[&str],
+) -> std::result::Result<thrust_git::Output, GitError> {
+    let mut all = ident(git);
+    all.extend_from_slice(args);
+    git.run(&all)
+}
+
+/// Whether the worktree at `dir` is in the middle of a rebase.
+pub(crate) fn mid_rebase(dir: &Path) -> bool {
+    let git = Git::new(dir);
+    ["rebase-merge", "rebase-apply"].iter().any(|p| {
+        git.run(&["rev-parse", "--path-format=absolute", "--git-path", p])
+            .map(|o| PathBuf::from(o.text().trim()).exists())
+            .unwrap_or(false)
+    })
+}
+
+/// Paths with unmerged entries in the index.
+pub(crate) fn unmerged_paths(git: &Git) -> Vec<String> {
+    git.run(&["diff", "--name-only", "--diff-filter=U", "-z"])
+        .map(|o| {
+            o.stdout
+                .split(|b| *b == 0)
+                .filter(|s| !s.is_empty())
+                .map(|s| String::from_utf8_lossy(s).into_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+// ---- pause, approve, reject ---------------------------------------------------------------------
+
+fn pause_key(board_id: &str) -> String {
+    format!("merge_paused:{board_id}")
+}
+
+/// The target SHA at which a base-red gate paused the board's merges.
+pub(crate) fn paused_at(c: &thrust_store::Conn, board_id: &str) -> Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+    Ok(c.query_row(
+        "SELECT value FROM meta WHERE key = ?1",
+        [pause_key(board_id)],
+        |r| r.get(0),
+    )
+    .optional()?)
+}
+
+pub(crate) fn set_paused(tx: &thrust_store::Tx, board_id: &str, t0: Option<&str>) -> Result<()> {
+    match t0 {
+        Some(t) => tx.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![pause_key(board_id), t],
+        )?,
+        None => tx.execute("DELETE FROM meta WHERE key = ?1", [pause_key(board_id)])?,
+    };
+    Ok(())
+}
+
+/// The reason an approved item carries until it lands.
+pub(crate) const APPROVED: &str = "approved";
+/// The reason of an item a person sent back to the queue (held or stale): a retry, which is
+/// not an approval, so a manual-approval board still parks it once it is green.
+pub(crate) const RETRY: &str = "retry requested";
+
+/// `thrust merge approve <taskId>`: re-queues the task's item that waits for a person
+/// (awaiting approval, held, or stale while its task is still in review). It restarts at
+/// validation, since the target may have moved. Approving lifts a base-red pause.
+pub fn approve(svc: &Service<'_>, task_id: &str) -> Result<MergeItem> {
+    svc.tx(|tx| {
+        let it = queue::latest_for_task(tx, task_id)?.ok_or_else(|| {
+            BoardError::new(Code::NotFound, format!("no merge item for {task_id}"))
+        })?;
+        let waiting = match it.state {
+            ItemState::AwaitingApproval | ItemState::Held => true,
+            ItemState::Stale => {
+                crate::service::must_task(tx, task_id)?.status
+                    == thrust_core::state::TaskStatus::Review
+            }
+            _ => false,
+        };
+        if !waiting {
+            return crate::service::err(
+                Code::Conflict,
+                format!(
+                    "the merge item of {task_id} is {}; nothing to approve",
+                    it.state
+                ),
+            );
+        }
+        set_paused(tx, &it.board_id, None)?;
+        let why = if it.state == ItemState::AwaitingApproval {
+            APPROVED
+        } else {
+            RETRY
+        };
+        queue::requeue(tx, &it.id, Some(why), false)
+    })
+}
+
+/// `thrust merge reject <taskId> <reason>`: a person refuses the merge. The item goes stale and the
+/// task fails with the reason, so it can be retried.
+pub fn reject(svc: &Service<'_>, task_id: &str, reason: &str) -> Result<MergeItem> {
+    if reason.trim().is_empty() {
+        return crate::service::err(Code::Invalid, "reject needs a reason");
+    }
+    svc.tx(|tx| {
+        let it = queue::latest_for_task(tx, task_id)?.ok_or_else(|| {
+            BoardError::new(Code::NotFound, format!("no merge item for {task_id}"))
+        })?;
+        if matches!(it.state, ItemState::Landed | ItemState::Running) {
+            return crate::service::err(
+                Code::Conflict,
+                format!("the merge item of {task_id} is {}", it.state),
+            );
+        }
+        let why = format!("rejected: {reason}");
+        let t = crate::service::must_task(tx, task_id)?;
+        if t.status == thrust_core::state::TaskStatus::Review {
+            Service::set_status(
+                tx,
+                &t,
+                thrust_core::state::TaskStatus::Failed,
+                crate::service::StatusOpts {
+                    reason: Some(&why),
+                    clear_claim: true,
+                    ..Default::default()
+                },
+            )?;
+        }
+        queue::set_state_in(tx, &it.id, ItemState::Stale, Some(&why))
+    })
+}
+
+impl Service<'_> {
+    /// `auto` lands green items; `manual` parks them for `thrust merge approve`.
+    pub fn set_merge_approval(&self, board_id: &str, value: &str) -> Result<()> {
+        if !matches!(value, "auto" | "manual") {
+            return crate::service::err(Code::Invalid, "merge approval must be auto or manual");
+        }
+        self.tx(|tx| {
+            crate::service::must_board(tx, board_id)?;
+            tx.execute(
+                "UPDATE boards SET merge_approval = ?1, updated_at = ?2 WHERE id = ?3",
+                rusqlite::params![value, tx.now(), board_id],
+            )?;
+            Ok(())
+        })
+    }
+}

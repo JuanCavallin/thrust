@@ -16,7 +16,7 @@
   },
   {
     "exit": 0,
-    "stdout": "{\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"additionalContext\":\"Tide board <b1> for this repository is managed on server http://srv:9 (remote board rb); its tasks are not worked locally.\\nBoard CLI: <cli> <command>. `<cli> board show` reads the server's results; add `--session sm` to msg commands.\\nBoard state (you are planner): <b1> running ready:1 running:0. Modes: show, add, update, rm, replan, new, plan, run. Route board requests with the board skill.\"}}\n",
+    "stdout": "{\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"additionalContext\":\"Thrust board <b1> for this repository is managed on server http://srv:9 (remote board rb); its tasks are not worked locally.\\nBoard CLI: <cli> <command>. `<cli> board show` reads the server's results; add `--session sm` to msg commands.\\nBoard state (you are planner): <b1> running ready:1 running:0. Modes: show, add, update, rm, replan, new, plan, run. Route board requests with the board skill.\"}}\n",
     "stderr": ""
   },
   {

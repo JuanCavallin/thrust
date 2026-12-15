@@ -1,5 +1,5 @@
 //! Golden-output normalizer, the Rust twin of `tools/record-golden/normalize.mjs`. The recorder
-//! normalizes the TS bundle's outputs with the JS copy; the Task 11 harness normalizes `tide`'s
+//! normalizes the TS bundle's outputs with the JS copy; the Task 11 harness normalizes `thrust`'s
 //! with this one. Both run the shared vectors in `tests/golden/normalize-cases.json`.
 //!
 //! Three passes, in this order:
@@ -11,7 +11,7 @@
 //!    scenario; other uuids become `<uuid>`;
 //! 3. ISO-8601 timestamps become `<ts>`.
 
-// Used by the tide golden harness (`#[path]`-included there) and by this crate's tests; the
+// Used by the thrust golden harness (`#[path]`-included there) and by this crate's tests; the
 // xtask binary itself does not call it yet.
 #![cfg_attr(not(test), allow(dead_code))]
 
@@ -440,7 +440,7 @@ mod tests {
     #[test]
     fn shared_vectors_match_the_js_normalizer() {
         // The first ancestor holding the vectors: this module is also compiled into the
-        // `tide` golden harness (`crates/tide/tests/golden.rs`), two levels deeper.
+        // `thrust` golden harness (`crates/thrust/tests/golden.rs`), two levels deeper.
         let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .ancestors()
             .map(|d| d.join("tests/golden/normalize-cases.json"))

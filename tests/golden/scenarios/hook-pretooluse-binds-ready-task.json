@@ -1,6 +1,6 @@
 {
   "name": "hook-pretooluse-binds-ready-task",
-  "mirrors": "hooks: PreToolUse (Agent) binds a dispatched subagent's [tide-task:<id>] ready task to the session",
+  "mirrors": "hooks: PreToolUse (Agent) binds a dispatched subagent's [thrust-task:<id>] ready task to the session",
   "steps": [
     {
       "argv": [
@@ -52,7 +52,7 @@
         "tool_name": "Agent",
         "tool_input": {
           "description": "implement b",
-          "prompt": "Work on [tide-task:<t2>] now"
+          "prompt": "Work on [thrust-task:<t2>] now"
         }
       }
     },
@@ -69,7 +69,7 @@
         "tool_name": "Task",
         "tool_input": {
           "subagent_type": "general-purpose",
-          "prompt": "again [tide-task:<t2>]"
+          "prompt": "again [thrust-task:<t2>]"
         }
       }
     },
@@ -82,7 +82,7 @@
       "stdin": {
         "tool_name": "Agent",
         "tool_input": {
-          "prompt": "[tide-task:t_unknown]"
+          "prompt": "[thrust-task:t_unknown]"
         }
       }
     },
@@ -95,7 +95,7 @@
       "stdin": {
         "tool_name": "Bash",
         "tool_input": {
-          "command": "[tide-task:<t1>]"
+          "command": "[thrust-task:<t1>]"
         }
       }
     },

@@ -1,10 +1,10 @@
 # Plan format
 
 The task format the board plugin teaches. `cargo xtask sync-skills` copies the block below into
-`plugins/tide-board/skills/board/SKILL.md` (installed plugins only carry their own directory, so
+`plugins/thrust-board/skills/board/SKILL.md` (installed plugins only carry their own directory, so
 it cannot be a link); `cargo xtask sync-skills --check` and `cargo test --workspace` fail when the
-skill's copy differs. Edit it here. The rules come from `tide-core`'s plan check
-(`crates/tide-core/src/plan.rs`).
+skill's copy differs. Edit it here. The rules come from `thrust-core`'s plan check
+(`crates/thrust-core/src/plan.rs`).
 
 <!-- plan-format:begin -->
 <!-- Generated from docs/plan-format.md by `cargo xtask sync-skills`: edit that file, not this block. -->

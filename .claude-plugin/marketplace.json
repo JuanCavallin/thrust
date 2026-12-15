@@ -1,22 +1,22 @@
 {
-  "name": "tide-board",
+  "name": "thrust-board",
   "owner": {
     "name": "Juan Cavallin",
     "url": "https://github.com/JuanCavallin"
   },
   "metadata": {
-    "description": "The tide-board plugin (board, hooks, scope gate) and its zero-token board UI mod."
+    "description": "The thrust-board plugin (board, hooks, scope gate) and its zero-token board UI mod."
   },
   "plugins": [
     {
-      "name": "tide-board",
-      "source": "./plugins/tide-board",
-      "description": "Local task board for Claude Code sessions, run by the tide binary."
+      "name": "thrust-board",
+      "source": "./plugins/thrust-board",
+      "description": "Local task board for Claude Code sessions, run by the thrust binary."
     },
     {
-      "name": "tide-board-ui",
-      "source": "./plugins/tide-board-ui",
-      "description": "Draws /board, a board pane and a counts band from `tide board map --json`, with no tokens spent."
+      "name": "thrust-board-ui",
+      "source": "./plugins/thrust-board-ui",
+      "description": "Draws /board, a board pane and a counts band from `thrust board map --json`, with no tokens spent."
     }
   ]
 }

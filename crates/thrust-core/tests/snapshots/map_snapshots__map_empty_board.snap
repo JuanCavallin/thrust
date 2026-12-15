@@ -1,0 +1,5 @@
+---
+source: crates/thrust-core/tests/map_snapshots.rs
+expression: "text(&[], &[], 100, false)"
+---
+board is empty

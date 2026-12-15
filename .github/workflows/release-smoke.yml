@@ -39,15 +39,15 @@ jobs:
         run: |
           Invoke-WebRequest "https://github.com/JuanCavallin/thrust/releases/download/$env:TAG/install.ps1" -OutFile install.ps1
           ./install.ps1
-          "$env:LOCALAPPDATA\tide\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          "$env:LOCALAPPDATA\thrust\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
       - name: Version, doctor, size
         shell: bash
         run: |
           set -eu
-          tide --version
-          tide doctor --json > doctor.json
+          thrust --version
+          thrust doctor --json > doctor.json
           python3 -c "import json,sys; d=json.load(open('doctor.json')); sys.exit(0 if d.get('version') else 'doctor.json has no version')"
-          bin="$(command -v tide)"
+          bin="$(command -v thrust)"
           size=$(wc -c < "$bin" | tr -d ' ')
           echo "$bin is $size bytes (limit $MAX_BYTES)"
           [ "$size" -lt "$MAX_BYTES" ] || { echo "binary over the 6 MB limit"; exit 1; }
@@ -55,8 +55,8 @@ jobs:
         shell: bash
         run: |
           set -eu
-          export TIDE_BOARD_DB="$RUNNER_TEMP/smoke.sqlite"
-          rm -f "$TIDE_BOARD_DB"
+          export THRUST_BOARD_DB="$RUNNER_TEMP/smoke.sqlite"
+          rm -f "$THRUST_BOARD_DB"
           cat > plan.json <<'JSON'
           {"request": "release smoke", "tasks": [
             {"key": "a", "title": "Task A", "acceptance": "a done", "writeScope": ["a/**"], "dependsOnKeys": [], "workflowId": "default"},
@@ -64,8 +64,8 @@ jobs:
             {"key": "c", "title": "Task C", "acceptance": "c done", "writeScope": ["c/**"], "dependsOnKeys": ["a"], "workflowId": "default"}
           ]}
           JSON
-          tide plan check plan.json
-          tide board create plan.json
-          tide board show | tee show.txt
+          thrust plan check plan.json
+          thrust board create plan.json
+          thrust board show | tee show.txt
           for t in "Task A" "Task B" "Task C"; do grep -q "$t" show.txt; done
-          tide db check
+          thrust db check

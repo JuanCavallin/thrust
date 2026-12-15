@@ -1,0 +1,43 @@
+[package]
+name = "thrust-board"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Board, scope gate and merge queue for Claude Code sessions"
+
+[[bin]]
+name = "thrust"
+path = "src/main.rs"
+
+[features]
+# Lets `THRUST_TEST_NOW` override the clock (golden scenarios, tests). Never in a release build.
+test-clock = []
+
+[dependencies]
+fs4.workspace = true
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+thrust-core = { path = "../thrust-core" }
+thrust-git = { path = "../thrust-git" }
+thrust-store = { path = "../thrust-store" }
+ureq.workspace = true
+rustls.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+assert_cmd.workspace = true
+tempfile.workspace = true
+
+[[bench]]
+name = "hook"
+harness = false

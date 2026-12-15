@@ -1,0 +1,131 @@
+//! `thrust doctor` through the binary. The Claude config dir and the `claude` binary are pointed at
+//! temp paths, so the person's own settings and CLI are never read.
+
+use std::path::Path;
+use std::process::Command;
+
+use serde_json::Value;
+
+const SECRET: &str = "sk-secret-do-not-print";
+
+fn doctor(home: &Path, extra: &[(&str, &str)], args: &[&str]) -> (i32, String, String) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_thrust"));
+    cmd.arg("doctor")
+        .args(args)
+        .current_dir(home)
+        .env("THRUST_CLAUDE_HOME", home.join(".claude"))
+        .env("THRUST_CLAUDE_BIN", home.join("no-claude-here"))
+        .env("THRUST_BOARD_DB", home.join("board.sqlite"));
+    for (k, v) in extra {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8(out.stdout).unwrap(),
+        String::from_utf8(out.stderr).unwrap(),
+    )
+}
+
+fn settings(home: &Path, enabled: &str) {
+    let dir = home.join(".claude");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("settings.json"),
+        format!(r#"{{"theme":"dark","enabledPlugins":{enabled}}}"#),
+    )
+    .unwrap();
+}
+
+fn json(out: &str) -> Value {
+    assert_eq!(out.lines().count(), 1, "--json prints one line: {out}");
+    serde_json::from_str(out).unwrap()
+}
+
+#[test]
+fn doctor_detects_both_plugins() {
+    let home = tempfile::tempdir().unwrap();
+    settings(
+        home.path(),
+        r#"{"thrust-board@thrust-local":true,"thrust-board@thrust-board":true,"thrust-board-ui@thrust-board":true}"#,
+    );
+    let (_, out, err) = doctor(home.path(), &[], &["--json"]);
+    let v = json(&out);
+    assert_eq!(v["plugins"]["node"], true, "{v} {err}");
+    assert_eq!(v["plugins"]["rust"], true);
+    assert_eq!(v["plugins"]["ui"], true);
+    let warnings = v["warnings"].to_string();
+    assert!(
+        warnings.contains("claude plugin uninstall thrust-board@thrust-local"),
+        "says what to do: {warnings}"
+    );
+
+    let (_, text, _) = doctor(home.path(), &[], &[]);
+    assert!(text.contains("thrust-board@thrust-local"), "{text}");
+
+    // Only this plugin: no warning about the Node one.
+    settings(
+        home.path(),
+        r#"{"thrust-board@thrust-local":false,"thrust-board@thrust-board":true}"#,
+    );
+    let (_, out, _) = doctor(home.path(), &[], &["--json"]);
+    let v = json(&out);
+    assert_eq!(v["plugins"]["node"], false);
+    assert_eq!(v["plugins"]["rust"], true);
+    assert!(!v["warnings"].to_string().contains("thrust-local"), "{v}");
+}
+
+#[test]
+fn doctor_reads_no_settings_when_absent() {
+    let home = tempfile::tempdir().unwrap();
+    let (_, out, _) = doctor(home.path(), &[], &["--json"]);
+    let v = json(&out);
+    assert_eq!(v["plugins"]["node"], false);
+    assert_eq!(v["plugins"]["rust"], false);
+    assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(v["claude"]["found"], false);
+    assert_eq!(v["mods"]["supported"], false);
+    assert_eq!(v["db"]["exists"], false);
+    assert!(
+        !home.path().join("board.sqlite").exists(),
+        "doctor must never create the DB"
+    );
+    assert_eq!(v["git"]["found"], true, "{v}");
+    assert_eq!(v["git"]["ok"], true, "{v}");
+}
+
+#[test]
+fn doctor_reports_db_version() {
+    let home = tempfile::tempdir().unwrap();
+    let db = home.path().join("board.sqlite");
+    // Any command that opens the store read-write creates and migrates it.
+    let st = Command::new(env!("CARGO_BIN_EXE_thrust"))
+        .args(["board", "list", "--json"])
+        .current_dir(home.path())
+        .env("THRUST_BOARD_DB", &db)
+        .output()
+        .unwrap();
+    assert!(db.exists(), "{st:?}");
+    let (_, out, _) = doctor(home.path(), &[], &["--json"]);
+    let v = json(&out);
+    assert_eq!(v["db"]["exists"], true);
+    assert_eq!(v["db"]["version"], 5);
+    assert_eq!(v["db"]["binaryVersion"], 5);
+    assert_eq!(v["db"]["writeLocked"], false);
+}
+
+#[test]
+fn doctor_never_prints_secret_values() {
+    let home = tempfile::tempdir().unwrap();
+    let env = [("ANTHROPIC_API_KEY", SECRET), ("OPENAI_API_KEY", SECRET)];
+    let (_, out, err) = doctor(home.path(), &env, &["--json"]);
+    assert!(!out.contains(SECRET) && !err.contains(SECRET), "{out}{err}");
+    let v = json(&out);
+    let names = v["billingEnv"].to_string();
+    assert!(names.contains("ANTHROPIC_API_KEY"), "{names}");
+    assert!(names.contains("OPENAI_API_KEY"), "{names}");
+
+    let (_, out, err) = doctor(home.path(), &env, &[]);
+    assert!(!out.contains(SECRET) && !err.contains(SECRET), "{out}{err}");
+    assert!(out.contains("ANTHROPIC_API_KEY"), "{out}");
+}

@@ -1,15 +1,15 @@
 #!/bin/sh
-# Installs the `tide` binary from a GitHub release, after checking its SHA-256 against the
+# Installs the `thrust` binary from a GitHub release, after checking its SHA-256 against the
 # release's SHA256SUMS. Fails closed: a mismatch or a missing entry installs nothing.
 # Release assets carry a copy of this file with TAG set to the release tag.
-# Override for testing: TIDE_TAG, TIDE_INSTALL_DIR.
+# Override for testing: THRUST_TAG, THRUST_INSTALL_DIR.
 set -eu
 
 TAG="v0.0.1"
 REPO="JuanCavallin/thrust"
 
-TAG="${TIDE_TAG:-$TAG}"
-DEST="${TIDE_INSTALL_DIR:-$HOME/.local/bin}"
+TAG="${THRUST_TAG:-$TAG}"
+DEST="${THRUST_INSTALL_DIR:-$HOME/.local/bin}"
 
 fail() { echo "install.sh: $*" >&2; exit 1; }
 
@@ -27,7 +27,7 @@ case "$(uname -m)" in
   *) fail "unsupported CPU $(uname -m)" ;;
 esac
 target="$arch-$os"
-asset="tide-board-$target.tar.gz"
+asset="thrust-board-$target.tar.gz"
 
 if command -v curl >/dev/null 2>&1; then
   fetch() { curl --proto '=https' --tlsv1.2 -fsSL -o "$2" "$1"; }
@@ -60,14 +60,14 @@ actual="$(hash_of "$tmp/$asset")"
 echo "SHA-256 verified"
 
 tar -xzf "$tmp/$asset" -C "$tmp"
-bin="$tmp/tide-board-$target/tide"
-[ -f "$bin" ] || fail "archive did not contain tide"
+bin="$tmp/thrust-board-$target/thrust"
+[ -f "$bin" ] || fail "archive did not contain thrust"
 
 mkdir -p "$DEST"
-cp "$bin" "$DEST/tide.new"
-chmod 755 "$DEST/tide.new"
-mv -f "$DEST/tide.new" "$DEST/tide"
-echo "Installed $DEST/tide"
+cp "$bin" "$DEST/thrust.new"
+chmod 755 "$DEST/thrust.new"
+mv -f "$DEST/thrust.new" "$DEST/thrust"
+echo "Installed $DEST/thrust"
 
 case ":$PATH:" in
   *":$DEST:"*) ;;

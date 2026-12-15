@@ -1,0 +1,468 @@
+//! One headless `claude` session (spec §10.4): `claude -p --output-format stream-json --verbose
+//! --settings <tmp>` in the task's worktree, the prompt on stdin, billing env stripped, in its
+//! own process tree so a timeout or an abort kills everything it started.
+//!
+//! The settings route every hook to `thrust hook <Event>`; the child env carries `THRUST_HEADLESS=1`
+//! (the gate fails closed) and `THRUST_SESSION`. stdout is read with [`read_line_capped`], so a
+//! session cannot grow the runner's memory with one huge line.
+//!
+//! The settings file decides which commands run as hooks, so it lives in a directory only the
+//! user can write: `<db dir>/run/<boardId>/<sessionId>/`, created `0700` on unix, refused when
+//! another user owns it (a shared temp dir would let them swap it).
+
+use std::ffi::OsString;
+use std::io::{BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::time::{Duration, Instant};
+
+use jiff::tz::TimeZone;
+use serde_json::{Value, json};
+
+use super::claude::{
+    API_KEY_BILLING, Abort, MAX_LINE_BYTES, Outcome, ReadLine, Stream, StreamEvent, line_abort,
+    read_line_capped,
+};
+use super::limits::PlanLimit;
+use crate::clock::Clock;
+use crate::proc::{EnvPolicy, TreeChild, TreeKiller, spawn_tree};
+use crate::service::Task;
+
+/// Bytes kept of one stderr line.
+const STDERR_LINE_BYTES: usize = 64 * 1024;
+/// How long the pipes may stay open after the root exits (a grandchild holding them).
+const PIPE_GRACE: Duration = Duration::from_secs(2);
+
+/// The hook events a headless session reports, each to `thrust hook <Event>`.
+const HOOK_EVENTS: &[&str] = &[
+    "SessionStart",
+    "UserPromptSubmit",
+    "Stop",
+    "SessionEnd",
+    "SubagentStart",
+    "SubagentStop",
+    "TaskCreated",
+    "TaskCompleted",
+    "PreToolUse",
+    "PostToolUse",
+    "PostToolUseFailure",
+];
+
+/// What every session of a run shares.
+#[derive(Debug, Clone)]
+pub struct SessionConfig {
+    /// The `claude` program (resolved through PATH and npm shims at spawn).
+    pub claude: OsString,
+    /// The `thrust` binary the hooks run.
+    pub thrust: PathBuf,
+    /// The board DB, handed to the hooks.
+    pub db: PathBuf,
+    pub turn_cap: Option<u32>,
+    pub timeout: Duration,
+    /// Extra variables for every session (after billing ones are stripped); tests use it to
+    /// script the fake `claude`.
+    pub env: Vec<(OsString, OsString)>,
+}
+
+/// How a session ended.
+#[derive(Debug, Clone, PartialEq)]
+pub enum End {
+    Done,
+    PlanLimit(PlanLimit),
+    /// `code` is `API_KEY_BILLING`, `TIMEOUT`, `MAX_TURNS` or `CLI_ERROR`.
+    Failed {
+        code: String,
+        detail: String,
+    },
+}
+
+enum Msg {
+    Stdout(ReadLine),
+    Stderr(ReadLine),
+    Closed,
+}
+
+/// A running session. [`Session::poll`] pumps its output and says when it has ended.
+pub struct Session {
+    pub id: String,
+    pub task_id: String,
+    pub task_key: String,
+    pub worktree: PathBuf,
+    pub pid: u32,
+    child: TreeChild,
+    rx: Receiver<Msg>,
+    open_pipes: usize,
+    pub stream: Stream,
+    deadline: Instant,
+    timeout: Duration,
+    abort: Option<Abort>,
+    timed_out: bool,
+    result: Option<Outcome>,
+    limit: Option<PlanLimit>,
+    exited: Option<(ExitStatus, Instant)>,
+    settings_dir: PathBuf,
+}
+
+/// Where a board's session settings live: `<db dir>/run/<boardId>`.
+pub fn settings_root(db: &Path, board_id: &str) -> PathBuf {
+    db.parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("run")
+        .join(board_id)
+}
+
+/// Creates `dir` (and `run/` above it) private to this user: `0700` on unix, refusing a
+/// symlink or a directory another user owns. Windows: the DB dir's ACL already applies.
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    if let Some(parent) = dir.parent()
+        && parent.file_name().is_some_and(|n| n == "run")
+    {
+        private_one(parent)?;
+    }
+    private_one(dir)
+}
+
+fn private_one(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    let b = {
+        let mut b = std::fs::DirBuilder::new();
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        b
+    };
+    #[cfg(not(unix))]
+    let b = std::fs::DirBuilder::new();
+    match b.create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let meta = std::fs::symlink_metadata(dir)?;
+    if !meta.is_dir() {
+        return Err(std::io::Error::other(format!(
+            "{} is not a directory",
+            dir.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // SAFETY: geteuid has no preconditions.
+        let me = unsafe { libc::geteuid() };
+        if meta.uid() != me {
+            return Err(std::io::Error::other(format!(
+                "{} belongs to another user; refusing to keep session settings there",
+                dir.display()
+            )));
+        }
+        if meta.mode() & 0o077 != 0 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
+}
+
+/// Removes the settings of `board_id`'s earlier sessions (the caller holds the runner lock, so
+/// none of them is in use).
+pub fn sweep_settings(db: &Path, board_id: &str) -> std::io::Result<()> {
+    let root = settings_root(db, board_id);
+    let entries = match std::fs::read_dir(&root) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for e in entries {
+        let p = e?.path();
+        if std::fs::symlink_metadata(&p)?.is_dir() {
+            std::fs::remove_dir_all(&p)?;
+        } else {
+            std::fs::remove_file(&p)?;
+        }
+    }
+    Ok(())
+}
+
+/// Starts `claude` on `task` in `worktree` as session `session_id`.
+pub fn claude_session(
+    cfg: &SessionConfig,
+    task: &Task,
+    worktree: &Path,
+    session_id: &str,
+) -> std::io::Result<Session> {
+    let root = settings_root(&cfg.db, &task.board_id);
+    private_dir(&root)?;
+    let settings_dir = root.join(session_id);
+    private_one(&settings_dir)?;
+    let settings = settings_dir.join("settings.json");
+    std::fs::write(&settings, settings_json(&cfg.thrust).to_string())?;
+
+    let mut argv: Vec<OsString> = [
+        cfg.claude.clone(),
+        "-p".into(),
+        "--output-format".into(),
+        "stream-json".into(),
+        "--verbose".into(),
+        "--settings".into(),
+        settings.clone().into_os_string(),
+        "--session-id".into(),
+        session_id.into(),
+    ]
+    .into();
+    if let Some(n) = cfg.turn_cap {
+        argv.extend(["--max-turns".into(), n.to_string().into()]);
+    }
+    let mut extra: Vec<(OsString, OsString)> = cfg.env.clone();
+    extra.extend([
+        ("THRUST_HEADLESS".into(), "1".into()),
+        ("THRUST_SESSION".into(), session_id.into()),
+        ("THRUST_BOARD_DB".into(), cfg.db.clone().into_os_string()),
+    ]);
+    let mut child = match spawn_tree(&argv, worktree, &EnvPolicy::StripBilling, &extra) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&settings_dir);
+            return Err(e);
+        }
+    };
+    let pid = child.child.id();
+
+    let prompt = prompt(task, worktree, session_id, &cfg.thrust);
+    if let Some(mut stdin) = child.child.stdin.take() {
+        // A child that never reads stdin must not block the runner.
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(prompt.as_bytes());
+        });
+    }
+    let (tx, rx) = mpsc::channel();
+    let mut open_pipes = 0;
+    if let Some(out) = child.child.stdout.take() {
+        pump(
+            out,
+            MAX_LINE_BYTES,
+            tx.clone(),
+            Msg::Stdout,
+            Some(child.killer()),
+        );
+        open_pipes += 1;
+    }
+    if let Some(err) = child.child.stderr.take() {
+        pump(err, STDERR_LINE_BYTES, tx, Msg::Stderr, None);
+        open_pipes += 1;
+    }
+    Ok(Session {
+        id: session_id.to_owned(),
+        task_id: task.id.clone(),
+        task_key: task.key.clone(),
+        worktree: worktree.to_path_buf(),
+        pid,
+        child,
+        rx,
+        open_pipes,
+        stream: Stream::default(),
+        deadline: Instant::now() + cfg.timeout,
+        timeout: cfg.timeout,
+        abort: None,
+        timed_out: false,
+        result: None,
+        limit: None,
+        exited: None,
+        settings_dir,
+    })
+}
+
+/// Forwards `pipe` line by line. With `abort_kill` (stdout), an init that reports API-key
+/// billing kills the tree right here, so the kill never waits for the runner's loop.
+fn pump(
+    pipe: impl Read + Send + 'static,
+    cap: usize,
+    tx: Sender<Msg>,
+    wrap: fn(ReadLine) -> Msg,
+    abort_kill: Option<TreeKiller>,
+) {
+    std::thread::spawn(move || {
+        let mut r = BufReader::new(pipe);
+        while let Ok(Some(line)) = read_line_capped(&mut r, cap) {
+            if let Some(k) = &abort_kill
+                && line_abort(&line.text).is_some()
+            {
+                k.kill();
+            }
+            if tx.send(wrap(line)).is_err() {
+                return;
+            }
+        }
+        let _ = tx.send(Msg::Closed);
+    });
+}
+
+/// The `--settings` file: every hook event to `"<thrust>" hook <Event>`, for all tools.
+pub fn settings_json(thrust: &Path) -> Value {
+    // Forward slashes: Claude Code runs hook commands through a shell (Git Bash on Windows),
+    // where a backslash path is fragile; Windows accepts either.
+    let exe = thrust.to_string_lossy().replace('\\', "/");
+    let mut hooks = serde_json::Map::new();
+    for ev in HOOK_EVENTS {
+        hooks.insert(
+            (*ev).to_owned(),
+            json!([{ "matcher": "", "hooks": [{
+                "type": "command",
+                "command": format!("\"{exe}\" hook {ev}"),
+                "timeout": 30,
+            }]}]),
+        );
+    }
+    json!({ "hooks": hooks })
+}
+
+/// The task as the session's prompt.
+pub fn prompt(task: &Task, worktree: &Path, session_id: &str, thrust: &Path) -> String {
+    let exe = thrust.to_string_lossy().replace('\\', "/");
+    format!(
+        "You are a headless thrust worker. Work on exactly one task, then stop.\n\n\
+         Task {key}: {title}\n\
+         Acceptance: {acceptance}\n\
+         Write scope (edits outside it are denied): {scope}\n\n\
+         Work only in {wt}. Commit your changes with git when the acceptance is met.\n\
+         When you are finished, run: \"{exe}\" task done {id} --session {sid}\n",
+        key = task.key,
+        title = task.title,
+        acceptance = task.acceptance,
+        scope = task.write_scope.join(", "),
+        wt = worktree.display(),
+        id = task.id,
+        sid = session_id,
+    )
+}
+
+impl Session {
+    /// Pumps what arrived, applies an abort or the timeout, and returns the end once the
+    /// process has exited and its output is read.
+    pub fn poll(&mut self) -> Option<End> {
+        let tz = TimeZone::system();
+        loop {
+            match self.rx.try_recv() {
+                Ok(Msg::Stdout(line)) => {
+                    if let Some(ev) = self.stream.stdout_read_line(&line, Clock::now(), &tz) {
+                        self.observe(ev);
+                    }
+                }
+                Ok(Msg::Stderr(line)) => self.stream.stderr_line(&line.text),
+                Ok(Msg::Closed) => self.open_pipes = self.open_pipes.saturating_sub(1),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.open_pipes = 0;
+                    break;
+                }
+            }
+        }
+        let now = Instant::now();
+        if self.abort.is_none() && !self.timed_out && now >= self.deadline {
+            self.timed_out = true;
+            self.child.kill_tree();
+        }
+        if self.exited.is_none()
+            && let Ok(Some(st)) = self.child.child.try_wait()
+        {
+            self.exited = Some((st, now));
+        }
+        let (status, at) = self.exited?;
+        if self.open_pipes > 0 && now.duration_since(at) < PIPE_GRACE {
+            return None;
+        }
+        // Whatever the session started (a grandchild holding the pipes, a detached server)
+        // ends with it, as `run_bounded` does.
+        self.child.kill_tree();
+        Some(self.end(status))
+    }
+
+    fn observe(&mut self, ev: StreamEvent) {
+        if self.abort.is_none()
+            && let Some(a) = ev.abort()
+        {
+            self.abort = Some(a);
+            self.child.kill_tree();
+            return;
+        }
+        match ev {
+            StreamEvent::Result { outcome, .. } => self.result = Some(outcome),
+            StreamEvent::PlanLimit(l) => self.limit = Some(l),
+            _ => {}
+        }
+    }
+
+    fn end(&self, status: ExitStatus) -> End {
+        if let Some(a) = &self.abort {
+            return End::Failed {
+                code: a.code.to_owned(),
+                detail: a.detail.clone(),
+            };
+        }
+        if self.timed_out {
+            return End::Failed {
+                code: "TIMEOUT".into(),
+                detail: format!("session ran over {}s", self.timeout.as_secs()),
+            };
+        }
+        if let Some(l) = &self.limit {
+            return End::PlanLimit(l.clone());
+        }
+        let tail_limit = || {
+            self.stream
+                .tail_plan_limit(Clock::now(), &TimeZone::system())
+        };
+        match &self.result {
+            Some(Outcome::Done) => End::Done,
+            Some(Outcome::PlanLimit(l)) => End::PlanLimit(l.clone()),
+            Some(Outcome::Failed { code, detail }) => match tail_limit() {
+                Some(l) => End::PlanLimit(l),
+                None => End::Failed {
+                    code: code.as_str().to_owned(),
+                    detail: detail.clone(),
+                },
+            },
+            None => match tail_limit() {
+                Some(l) => End::PlanLimit(l),
+                None => {
+                    let last: Vec<&str> = self.stream.tail.lines().collect();
+                    let tail = last[last.len().saturating_sub(3)..].join(" | ");
+                    End::Failed {
+                        code: "CLI_ERROR".into(),
+                        detail: format!(
+                            "exited with {} and no result: {}",
+                            status.code().map_or("a signal".into(), |c| c.to_string()),
+                            tail.chars().take(400).collect::<String>()
+                        ),
+                    }
+                }
+            },
+        }
+    }
+
+    /// Whether the session's root process has exited (its output may still be unread).
+    pub fn has_exited(&mut self) -> bool {
+        matches!(self.child.child.try_wait(), Ok(Some(_)))
+    }
+
+    /// Kills the session's tree and waits up to `wait` for its root to exit (the runner is
+    /// stopping; the worktree is reset next, so nothing may still write to it).
+    pub fn kill(&mut self, wait: Duration) {
+        self.child.kill_tree();
+        let deadline = Instant::now() + wait;
+        while !self.has_exited() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Whether the session was aborted for API-key billing.
+    pub fn billing_abort(&self) -> bool {
+        self.abort
+            .as_ref()
+            .is_some_and(|a| a.code == API_KEY_BILLING)
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.settings_dir);
+    }
+}

@@ -59,7 +59,7 @@
       "stdin": {
         "tool_name": "Agent",
         "tool_input": {
-          "prompt": "[tide-task:<t1>]"
+          "prompt": "[thrust-task:<t1>]"
         }
       }
     },

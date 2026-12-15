@@ -15,7 +15,7 @@
   "tool_name": "Agent",
   "tool_input": {
     "description": "Create notes.txt in worktree",
-    "prompt": "Create the file notes.txt containing the word hello using the Write tool, then stop. [tide-task:x_spike]",
+    "prompt": "Create the file notes.txt containing the word hello using the Write tool, then stop. [thrust-task:x_spike]",
     "subagent_type": "general-purpose",
     "isolation": "worktree"
   },
