@@ -391,3 +391,34 @@ fn shared_verify_green_promotes_memory_red_does_not() {
     assert!(out.ok);
     assert_eq!(svc.memory_get(&ma).unwrap().status, MemoryStatus::Active);
 }
+
+#[test]
+fn verify_green_even_when_promotion_git_fails() {
+    use tide_board::service::{MemoryKind, MemoryStatus, NewMemory, ProposeOutcome};
+    let (f, id) = started(vec![planned("a", &[])], Some(&["git", "--version"]));
+    let svc = f.svc();
+    let a = task_by_key(&svc, &id, "a");
+    review(&svc, &id, &a.id, None);
+    let m = NewMemory {
+        kind: MemoryKind::Fact,
+        title: "note".into(),
+        body: "note body".into(),
+        paths: vec!["a.rs".into()],
+    };
+    let ProposeOutcome::Created { item } = svc.memory_propose(&a.id, "s1", &m).unwrap() else {
+        panic!("not created")
+    };
+    // A cwd that is not a git repo: verify passes, the ls-tree behind promotion fails.
+    let plain = tempfile::tempdir().unwrap();
+    let out = svc
+        .verify(&a.id, Some(plain.path()), None, Duration::from_secs(60))
+        .unwrap();
+    assert!(out.ok);
+    assert_eq!(out.task.status, TaskStatus::Done);
+    assert_eq!(
+        svc.memory_get(&item.id).unwrap().status,
+        MemoryStatus::Quarantined
+    );
+    let log = std::fs::read_to_string(f.dir.path().join("board-hook.log")).unwrap();
+    assert!(log.contains("\tverify\t"), "{log}");
+}

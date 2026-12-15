@@ -1439,7 +1439,7 @@ fn land_promotes_task_memory() {
 }
 
 #[test]
-fn land_succeeds_when_promotion_fails() {
+fn land_rejects_memory_citing_missing_path() {
     use tide_board::service::MemoryStatus;
     let repo = Repo::new();
     let f = setup();

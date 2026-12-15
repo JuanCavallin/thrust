@@ -849,6 +849,11 @@ pub(crate) fn record_landed(
 /// logged and the item stays quarantined: memory never changes the land result.
 pub(crate) fn promote_landed(svc: &Service<'_>, repo: &Git, it: &MergeItem) {
     let Some(gate) = it.gate_sha.as_deref() else {
+        crate::hooks::log_error(
+            svc.store().path(),
+            "merge",
+            &format!("landed item {} has no gate sha; memory not promoted", it.id),
+        );
         return;
     };
     if let Err(e) = crate::service::promote_at(svc, repo, &it.task_id, gate) {

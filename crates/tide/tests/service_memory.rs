@@ -412,3 +412,41 @@ fn promote_marks_active_or_rejected() {
             .any(|e| e == "memory.status")
     );
 }
+
+#[test]
+fn promote_at_git_failure_leaves_items_quarantined() {
+    let f = setup();
+    let (_b, t) = board_task(&f, "/r");
+    let svc = f.svc();
+    let item = created(propose(
+        &svc,
+        &t,
+        "s1",
+        &mem("Some note", "note body", &["src/a.rs"]),
+    ));
+    f.store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO memory_exposures (item_id, task_id, at) VALUES (?1, ?2, 'x')",
+                tide_store::rusqlite::params![item.id, t],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    // Not a repo, and an invalid rev: both fail before anything is written.
+    let not_repo = tempfile::tempdir().unwrap();
+    let git = tide_git::Git::new(not_repo.path());
+    for rev in ["HEAD", "--x"] {
+        let e = tide_board::service::promote_at(&svc, &git, &t, rev).unwrap_err();
+        assert_eq!(e.code, Code::Unavailable, "{e}");
+    }
+    assert_eq!(
+        svc.memory_get(&item.id).unwrap().status,
+        MemoryStatus::Quarantined
+    );
+    let landed: i64 = f
+        .store
+        .read(|c| Ok(c.query_row("SELECT landed FROM memory_exposures", [], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(landed, 0);
+}
