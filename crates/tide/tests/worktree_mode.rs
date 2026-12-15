@@ -220,6 +220,19 @@ fn done_in_main_checkout_is_refused() {
     assert_eq!(merge::queue::list(&svc, Some(&b)).unwrap().len(), 1);
 }
 
+/// When git cannot list the worktrees (here: no repository at all) or the path does not
+/// resolve, the check counts it as the person's checkout, so `task done` is refused rather than
+/// letting the drain run there.
+#[test]
+fn main_worktree_check_fails_closed() {
+    let repo = Repo::new();
+    let plain = repo.dir.path().join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    assert!(merge::is_main_worktree(&plain));
+    assert!(merge::is_main_worktree(&repo.dir.path().join("missing")));
+    assert!(merge::is_main_worktree(&repo.root));
+}
+
 /// Final review I2: `task claim` on a worktree-mode board points at `task start`.
 #[test]
 fn claim_on_worktree_board_hints_task_start() {

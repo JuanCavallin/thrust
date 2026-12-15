@@ -31,7 +31,8 @@ pub struct WorktreeInfo {
     pub branch: Option<String>,
     pub head: Option<String>,
     /// The repository's main worktree (the first `git worktree list` entry): the person's own
-    /// checkout, where a worktree-mode board never enqueues work.
+    /// checkout, where a worktree-mode board never enqueues work. Also true when git could not
+    /// tell (see `merge::is_main_worktree`).
     pub main: bool,
 }
 

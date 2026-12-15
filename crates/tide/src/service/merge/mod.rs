@@ -150,15 +150,20 @@ pub fn worktree_info(dir: &Path) -> Option<WorktreeInfo> {
     })
 }
 
-/// True when `toplevel` is the repository's main worktree, the first `git worktree list`
-/// entry. Only a positive match counts: a git failure leaves it a linked worktree.
+/// True when `toplevel` is, or may be, the repository's main worktree (the first
+/// `git worktree list` entry). Fails closed: when git cannot list the worktrees or `toplevel`
+/// cannot be resolved, it counts as the main checkout, because a wrong "linked" lets the merge
+/// drain commit, rebase and reset in the person's own checkout, while a wrong "main" only
+/// refuses one `task done`.
 pub fn is_main_worktree(toplevel: &Path) -> bool {
     let Ok(list) = tide_git::worktree::list(&Git::new(toplevel)) else {
-        return false;
+        return true;
     };
-    let canon = |p: &Path| std::fs::canonicalize(p).ok();
+    let Ok(top) = std::fs::canonicalize(toplevel) else {
+        return true;
+    };
     list.first().is_some_and(|first| {
-        !first.bare && canon(&first.path).is_some_and(|f| Some(f) == canon(toplevel))
+        !first.bare && std::fs::canonicalize(&first.path).is_ok_and(|f| f == top)
     })
 }
 
