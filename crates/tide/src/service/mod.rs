@@ -6,6 +6,7 @@
 //! [`crate::clock`].
 
 mod board;
+mod memory;
 pub mod merge;
 mod messages;
 mod roles;
@@ -28,6 +29,10 @@ use tide_store::{Conn, EventType, Store, StoreError, Tx, rusqlite};
 use crate::clock;
 
 pub use board::{BoardMode, BoardView, Counts, Replan};
+pub use memory::{
+    MAX_BODY_BYTES, MAX_PER_BOARD, MAX_PER_SESSION, MAX_TITLE_CHARS, MemoryItem, MemoryKind,
+    MemoryStatus, NewMemory, ProposeOutcome,
+};
 pub use merge::{ItemState, MergeItem, StartedWorktree};
 pub use messages::{Message, Session};
 pub use roles::{
