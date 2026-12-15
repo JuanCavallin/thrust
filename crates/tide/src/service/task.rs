@@ -76,7 +76,7 @@ pub fn guard_message(hit: &RelatedHit, task: &Task) -> String {
 }
 
 /// A lite task as matcher input; structured criteria ride along when the plan has them.
-fn related_task(t: &Task) -> RelatedTask {
+pub(crate) fn related_task(t: &Task) -> RelatedTask {
     RelatedTask {
         id: t.id.clone(),
         key: Some(t.key.clone()),
@@ -91,6 +91,30 @@ fn related_task(t: &Task) -> RelatedTask {
             .map(|c| c.iter().map(|c| c.text.clone()).collect())
             .unwrap_or_default(),
     }
+}
+
+/// A JS-style slug of a title, `-2`, `-3` on collision.
+pub fn unique_key(title: &str, taken: &[String]) -> String {
+    // title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60)
+    let mut slug = String::new();
+    for c in title.to_lowercase().chars() {
+        if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            slug.push(c);
+        } else if !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let mut base: String = slug.trim_matches('-').chars().take(60).collect();
+    if base.is_empty() {
+        base = "task".into();
+    }
+    let mut key = base.clone();
+    let mut n = 2;
+    while taken.contains(&key) {
+        key = format!("{base}-{n}");
+        n += 1;
+    }
+    key
 }
 
 fn utf16_len(s: &str) -> usize {
@@ -649,7 +673,21 @@ impl<'s> Service<'s> {
         self.read(|c| Self::related_in(c, board_id, q))
     }
 
-    fn related_in(c: &Conn, board_id: &str, q: &RelatedQuery) -> Result<Vec<RelatedHit>> {
+    pub(crate) fn related_in(
+        c: &Conn,
+        board_id: &str,
+        q: &RelatedQuery,
+    ) -> Result<Vec<RelatedHit>> {
+        Self::related_in_with(c, board_id, q, Vec::new())
+    }
+
+    /// [`Self::related_in`] with `extra` matcher inputs (open proposals) next to the tasks.
+    pub(crate) fn related_in_with(
+        c: &Conn,
+        board_id: &str,
+        q: &RelatedQuery,
+        extra: Vec<RelatedTask>,
+    ) -> Result<Vec<RelatedHit>> {
         let mut st = c.prepare_cached(
             "SELECT e.task_id, e.data_json FROM evidence e JOIN tasks t ON t.id = e.task_id
              WHERE t.board_id = ?1 AND e.kind = 'commit' AND e.ok = 1 ORDER BY e.id DESC",
@@ -685,7 +723,9 @@ impl<'s> Service<'s> {
                 symbols: Vec::new(),
             });
         }
-        let tasks: Vec<RelatedTask> = list_tasks(c, board_id)?.iter().map(related_task).collect();
+        let mut tasks: Vec<RelatedTask> =
+            list_tasks(c, board_id)?.iter().map(related_task).collect();
+        tasks.extend(extra);
         Ok(find_related(q, &tasks, &commits))
     }
 
@@ -871,5 +911,21 @@ mod tests {
             .unwrap();
         assert_eq!(at, "2026-03-01T10:30:00.001Z");
         assert_eq!(data, r#"{"previous":"s1"}"#);
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::unique_key;
+
+    #[test]
+    fn unique_key_slugs_and_suffixes() {
+        assert_eq!(unique_key("Extra work!", &[]), "extra-work");
+        assert_eq!(
+            unique_key("Extra work", &["extra-work".into()]),
+            "extra-work-2"
+        );
+        assert_eq!(unique_key("!!!", &[]), "task");
+        assert_eq!(unique_key("  --Ünïcode  ok--", &[]), "n-code-ok");
     }
 }

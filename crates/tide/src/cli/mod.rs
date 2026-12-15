@@ -26,7 +26,7 @@ use tide_store::{OpenMode, Store, StoreError};
 use crate::clock;
 use crate::service::{
     BoardAction, BoardError, BoardMode, BoardView, Code, DEFAULT_VERIFY_TIMEOUT, Message, NewTask,
-    RouteMode, Service, Task, WorktreeInfo, allowed_modes, authorize, mode_state,
+    RouteMode, Service, Task, WorktreeInfo, allowed_modes, authorize, mode_state, unique_key,
 };
 use args::{Args, UsageError, list};
 use output::{Cap, JsNum, clean, json_line, summary, task_line, untrusted};
@@ -253,30 +253,6 @@ fn io_text(e: &std::io::Error) -> String {
         std::io::ErrorKind::NotFound => "no such file".to_owned(),
         k => k.to_string(),
     }
-}
-
-/// A JS-style slug of a title, `-2`, `-3` on collision.
-fn unique_key(title: &str, taken: &[String]) -> String {
-    // title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60)
-    let mut slug = String::new();
-    for c in title.to_lowercase().chars() {
-        if c.is_ascii_lowercase() || c.is_ascii_digit() {
-            slug.push(c);
-        } else if !slug.ends_with('-') {
-            slug.push('-');
-        }
-    }
-    let mut base: String = slug.trim_matches('-').chars().take(60).collect();
-    if base.is_empty() {
-        base = "task".into();
-    }
-    let mut key = base.clone();
-    let mut n = 2;
-    while taken.contains(&key) {
-        key = format!("{base}-{n}");
-        n += 1;
-    }
-    key
 }
 
 /// The JS `Number(s)` of a `--timeout` value, as milliseconds.
@@ -1512,17 +1488,6 @@ struct ContextSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn unique_key_slugs_and_suffixes() {
-        assert_eq!(unique_key("Extra work!", &[]), "extra-work");
-        assert_eq!(
-            unique_key("Extra work", &["extra-work".into()]),
-            "extra-work-2"
-        );
-        assert_eq!(unique_key("!!!", &[]), "task");
-        assert_eq!(unique_key("  --Ünïcode  ok--", &[]), "n-code-ok");
-    }
 
     #[test]
     fn timeout_like_js_number() {

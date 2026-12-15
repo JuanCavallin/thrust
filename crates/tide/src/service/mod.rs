@@ -8,6 +8,7 @@
 mod board;
 pub mod merge;
 mod messages;
+mod proposals;
 mod roles;
 mod task;
 mod verify;
@@ -30,11 +31,14 @@ use crate::clock;
 pub use board::{BoardMode, BoardView, Counts, Replan};
 pub use merge::{ItemState, MergeItem, StartedWorktree};
 pub use messages::{Message, Session};
+pub use proposals::{
+    MAX_OPEN_PER_BOARD, MAX_OPEN_PER_SESSION, NewProposal, Proposal, ProposalOp, ProposalStatus,
+};
 pub use roles::{
     BoardAction, ModeBoard, ModeState, Role, RouteMode, SessionRole, allowed_modes, authorize,
     mode_state,
 };
-pub use task::{Evidence, NOTE_CAP, NewTask, WorktreeInfo, guard_message};
+pub use task::{Evidence, NOTE_CAP, NewTask, WorktreeInfo, guard_message, unique_key};
 pub use verify::{DEFAULT_VERIFY_TIMEOUT, VERIFY_OUTPUT_CAP, VERIFY_OUTPUT_TAIL, VerifyOutcome};
 
 /// The default claim lease.
