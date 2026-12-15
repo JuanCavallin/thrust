@@ -92,3 +92,11 @@ harness should normalize or skip them; `tide` is not expected to reproduce them 
 - Hook failures injected through test doubles (locked DB, a throwing related lookup, git calls
   counted) and stdin read errors.
 - `recordEvidence` refusing `verify` evidence: no CLI or hook path reaches it.
+
+## Additions (memory and proposals)
+
+New behavior with no TS counterpart; the golden scenarios never run these commands.
+
+- `task propose` (new task, or `--update <taskId>`), `task proposals [--status ...]`,
+  `task accept <proposalId>` and `task dismiss <proposalId> [<reason>]`. Workers may propose and
+  list on the board of their own task; accept and dismiss are the planner's.

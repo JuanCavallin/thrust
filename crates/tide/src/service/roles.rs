@@ -67,6 +67,10 @@ actions! {
     TaskBlock => "task.block",
     TaskRelated => "task.related",
     TaskAmend => "task.amend",
+    TaskPropose => "task.propose",
+    TaskProposals => "task.proposals",
+    TaskAccept => "task.accept",
+    TaskDismiss => "task.dismiss",
     MsgSend => "msg.send",
     MsgInbox => "msg.inbox",
     MergeRun => "merge.run",
@@ -98,13 +102,15 @@ pub struct SessionRole {
 }
 
 /// Worker commands that need no task.
-const WORKER_FREE: [BoardAction; 9] = [
+const WORKER_FREE: [BoardAction; 11] = [
     BoardAction::BoardShow,
     BoardAction::BoardList,
     BoardAction::BoardContext,
     BoardAction::BoardIntent,
     BoardAction::PlanCheck,
     BoardAction::TaskRelated,
+    BoardAction::TaskPropose,
+    BoardAction::TaskProposals,
     BoardAction::MsgSend,
     BoardAction::MsgInbox,
     BoardAction::MergeStatus,

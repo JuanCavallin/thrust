@@ -25,8 +25,9 @@ use tide_store::{OpenMode, Store, StoreError};
 
 use crate::clock;
 use crate::service::{
-    BoardAction, BoardError, BoardMode, BoardView, Code, DEFAULT_VERIFY_TIMEOUT, Message, NewTask,
-    RouteMode, Service, Task, WorktreeInfo, allowed_modes, authorize, mode_state, unique_key,
+    BoardAction, BoardError, BoardMode, BoardView, Code, DEFAULT_VERIFY_TIMEOUT, Message,
+    NewProposal, NewTask, Proposal, ProposalOp, ProposalStatus, Role, RouteMode, Service, Task,
+    WorktreeInfo, allowed_modes, authorize, mode_state, unique_key,
 };
 use args::{Args, UsageError, list};
 use output::{Cap, JsNum, clean, json_line, summary, task_line, untrusted};
@@ -46,6 +47,10 @@ pub const USAGE: &str = "usage: tide <command> [--json] [--session <id>] [--boar
   task amend <id> <text>
   task update <id> [--title <t>] [--acceptance <a>] [--scope <a,b>] | rm <id>
   task related [--text <t>] [--paths a,b] [--symbols a,b]
+  task propose --title <t> --acceptance <a> --scope <a,b> [--after <k1,k2>] --reason <why>
+  task propose --update <taskId> [--title <t>] [--acceptance <a>] [--scope <a,b>] --reason <why>
+  task proposals [--status proposed|accepted|dismissed|duplicate|all]
+  task accept <proposalId> [--related <taskId> --reason <why>] | dismiss <proposalId> [<reason>]
   task claim [<taskId>] [--agent <label>] | release <id> | note <id> <text> | done <id>
   task start <id> [--agent <label>]  (worktree mode: claims it and prints its worktree)
   task verify <id> [--cwd <dir>] [--timeout <ms>] | retry <id> | cancel <id> | block <id> <reason>
@@ -596,6 +601,10 @@ impl Cx {
             A::TaskAdd => self.task_add(&e),
             A::TaskRelated => self.task_related(&e),
             A::TaskUpdate => self.task_update(&e),
+            A::TaskPropose => self.task_propose(&e),
+            A::TaskProposals => self.task_proposals(&e),
+            A::TaskAccept => self.task_accept(&e),
+            A::TaskDismiss => self.task_dismiss(&e),
             A::TaskRm => {
                 let id = self.a.need(2, "task id")?.to_owned();
                 let svc = self.svc()?;
@@ -1291,6 +1300,132 @@ impl Cx {
         e.ok(&v, || summary(&v))
     }
 
+    fn task_propose(&self, e: &Emit) -> Out {
+        let sid = self.session()?;
+        let Some(reason) = self.a.nonempty("reason").map(str::to_owned) else {
+            return Err(usage("--reason is required"));
+        };
+        let title = self.a.nonempty("title").map(str::to_owned);
+        let acceptance = self.a.nonempty("acceptance").map(str::to_owned);
+        let scope = list(self.a.value("scope"));
+        let update = self.a.nonempty("update").map(str::to_owned);
+        let proposal = if let Some(task_id) = update {
+            if title.is_none() && acceptance.is_none() && scope.is_empty() {
+                return Err(usage(
+                    "nothing to propose: pass --title, --acceptance or --scope",
+                ));
+            }
+            NewProposal {
+                op: ProposalOp::Update,
+                task_id: Some(task_id),
+                title,
+                acceptance,
+                write_scope: (!scope.is_empty()).then_some(scope),
+                depends_on_keys: Vec::new(),
+                reason,
+            }
+        } else {
+            let Some(title) = title else {
+                return Err(usage("--title is required"));
+            };
+            let Some(acceptance) = acceptance else {
+                return Err(usage("--acceptance is required"));
+            };
+            if scope.is_empty() {
+                return Err(usage("--scope a,b is required"));
+            }
+            NewProposal {
+                op: ProposalOp::Add,
+                task_id: None,
+                title: Some(title),
+                acceptance: Some(acceptance),
+                write_scope: Some(scope),
+                depends_on_keys: list(self.a.value("after")),
+                reason,
+            }
+        };
+        let svc = self.svc()?;
+        let bid = match &proposal.task_id {
+            Some(id) => self.task_board(&svc, id)?,
+            None => self.board_id(&svc)?,
+        };
+        let key = self.repo_key()?;
+        let role = svc.role_of(&sid, key.as_deref())?;
+        let from_task = if role.role == Role::Worker {
+            let mut own = None;
+            for id in &role.own_tasks {
+                if svc.get_task(id)?.is_some_and(|t| t.board_id == bid) {
+                    own = Some(id.clone());
+                    break;
+                }
+            }
+            Some(own.ok_or_else(|| {
+                BoardError::new(
+                    Code::Forbidden,
+                    "workers may only propose on the board of their own task",
+                )
+            })?)
+        } else {
+            None
+        };
+        let p = svc.propose(&bid, &sid, from_task.as_deref(), &proposal)?;
+        e.ok(&p, || {
+            format!("proposed\n{}", proposal_lines(std::slice::from_ref(&p)))
+        })
+    }
+
+    fn task_proposals(&self, e: &Emit) -> Out {
+        let status = match self.a.nonempty("status") {
+            None | Some("proposed") => Some(ProposalStatus::Proposed),
+            Some("all") => None,
+            Some(s) => Some(ProposalStatus::parse(s).ok_or_else(|| {
+                usage("--status must be proposed, accepted, dismissed, duplicate or all")
+            })?),
+        };
+        let svc = self.svc()?;
+        let bid = self.board_id(&svc)?;
+        let rows = svc.proposals(&bid, status)?;
+        e.ok(&rows, || {
+            if rows.is_empty() {
+                "no proposals".to_owned()
+            } else {
+                proposal_lines(&rows)
+            }
+        })
+    }
+
+    fn task_accept(&self, e: &Emit) -> Out {
+        let id = self.a.need(2, "proposal id")?.to_owned();
+        let related = self.a.nonempty("related");
+        let reason = self.a.nonempty("reason");
+        if related.is_some() != reason.is_some() {
+            return Err(usage("--related and --reason go together"));
+        }
+        let by = self.a.nonempty("session");
+        let (p, v) = self.svc()?.accept_proposal(&id, by, related.zip(reason))?;
+        e.ok(&json!({"proposal": p, "board": v}), || {
+            format!(
+                "accepted\n{}\n{}",
+                proposal_lines(std::slice::from_ref(&p)),
+                summary(&v)
+            )
+        })
+    }
+
+    fn task_dismiss(&self, e: &Emit) -> Out {
+        let id = self.a.need(2, "proposal id")?.to_owned();
+        let reason = self.a.rest(3);
+        let by = self.a.nonempty("session");
+        let p = self.svc()?.dismiss_proposal(
+            &id,
+            by,
+            (!reason.is_empty()).then_some(reason.as_str()),
+        )?;
+        e.ok(&p, || {
+            format!("dismissed\n{}", proposal_lines(std::slice::from_ref(&p)))
+        })
+    }
+
     fn msg_send(&self, e: &Emit) -> Out {
         let sid = self.session()?;
         let svc = self.svc()?;
@@ -1483,6 +1618,28 @@ struct ContextSession {
     id: String,
     role: crate::service::Role,
     bound_task_id: Option<String>,
+}
+
+/// One line per proposal, then the untrusted block with the titles.
+fn proposal_lines(rows: &[Proposal]) -> String {
+    let mut lines = Vec::new();
+    let mut items = Vec::new();
+    for p in rows {
+        let mut line = format!("{}  {}  {}", p.id, p.status.as_str(), p.op.as_str());
+        if let Some(d) = &p.duplicate_of {
+            line.push_str(&format!("  duplicate of {d}"));
+        } else if let Some(d) = &p.possible_duplicate_of {
+            line.push_str(&format!("  possible duplicate of {d}"));
+        }
+        lines.push(line);
+        items.push(match (&p.title, &p.task_id) {
+            (Some(t), _) => t.clone(),
+            (None, Some(id)) => format!("update {id}"),
+            (None, None) => "update".to_owned(),
+        });
+    }
+    lines.push(untrusted(&items, Cap::ALL));
+    lines.join("\n")
 }
 
 #[cfg(test)]

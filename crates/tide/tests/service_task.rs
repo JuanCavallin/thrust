@@ -1042,7 +1042,7 @@ fn workers_may_amend_only_their_own_task() {
 
 #[test]
 fn board_actions_round_trip() {
-    assert_eq!(BoardAction::ALL.len(), 33);
+    assert_eq!(BoardAction::ALL.len(), 37);
     for a in BoardAction::ALL {
         assert_eq!(a.as_str().parse::<BoardAction>().unwrap(), *a);
     }
@@ -1110,4 +1110,15 @@ fn mode_state_from_views() {
     );
     assert_eq!(s.held, 0);
     let _ = id;
+}
+
+#[test]
+fn workers_may_propose_but_not_decide() {
+    authorize(&worker(&["t1"]), BoardAction::TaskPropose, None).unwrap();
+    authorize(&worker(&["t1"]), BoardAction::TaskProposals, None).unwrap();
+    for a in [BoardAction::TaskAccept, BoardAction::TaskDismiss] {
+        let e = expect_err(authorize(&worker(&["t1"]), a, None), Code::Forbidden);
+        assert!(e.message.contains("ask the planner"), "{}", e.message);
+        authorize(&planner(), a, None).unwrap();
+    }
 }

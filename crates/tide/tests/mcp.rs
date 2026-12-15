@@ -116,13 +116,17 @@ fn task_id(cwd: &Path, db: &Path, key: &str) -> String {
         .to_owned()
 }
 
-const TOOLS: [&str; 8] = [
+const TOOLS: [&str; 12] = [
     "board_show",
     "board_map",
     "task_claim",
     "task_note",
     "task_done",
     "task_related",
+    "task_propose",
+    "task_proposals",
+    "task_accept",
+    "task_dismiss",
     "msg_send",
     "msg_inbox",
 ];
@@ -434,4 +438,38 @@ fn mcp_line_over_the_cap_keeps_serving() {
     assert_eq!(r.len(), 2, "{r:?}");
     assert_eq!(r[0]["error"]["code"], -32700);
     assert_eq!(r[1]["id"], 2);
+}
+
+#[test]
+fn mcp_task_propose_needs_a_reason_and_round_trips() {
+    let (d, db) = board("Do A");
+    let (_, r) = serve(
+        d.path(),
+        &db,
+        Some("p"),
+        &[
+            call(
+                1,
+                "task_propose",
+                json!({"title": "T", "acceptance": "a", "scope": ["src/x.ts"]}),
+            ),
+            call(
+                2,
+                "task_propose",
+                json!({"title": "Add x", "acceptance": "a", "scope": ["src/x.ts"], "reason": "why"}),
+            ),
+            call(3, "task_proposals", json!({})),
+        ],
+    );
+    assert_eq!(r[0]["error"]["code"], json!(-32602), "{}", r[0]);
+    assert_eq!(r[1]["result"]["isError"], false, "{}", r[1]);
+    let id = payload(&r[1])["id"].as_str().unwrap().to_owned();
+    assert_eq!(payload(&r[2])[0]["id"], id.as_str());
+    let (_, r) = serve(
+        d.path(),
+        &db,
+        Some("p"),
+        &[call(1, "task_dismiss", json!({"id": id, "reason": "no"}))],
+    );
+    assert_eq!(payload(&r[0])["status"], "dismissed", "{}", r[0]);
 }
