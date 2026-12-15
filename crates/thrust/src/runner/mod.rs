@@ -15,6 +15,7 @@
 //! every session's tree is killed, its worktree stash-reset, its task released without counting
 //! anything, and the run closed. Sessions never outlive the runner unsupervised.
 
+mod admit;
 pub mod claude;
 pub mod limits;
 mod pattern;
