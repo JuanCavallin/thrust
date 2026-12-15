@@ -48,6 +48,8 @@ export type MapJson = {
   /** Keys on the critical path (longest chain of not-done tasks), in order. */
   critical: string[]
   merge: MapMerge[]
+  /** Worker proposals awaiting the planner; absent from an older binary. */
+  proposals?: { open: number }
 }
 
 declare module 'claude-code' {

@@ -21,7 +21,9 @@ use tide_store::{EventType, OpenMode, Store, StoreError};
 use crate::cli::output::{JsNum, collapse, slice_utf16};
 use crate::clock;
 use crate::gate::{self, Decision, GateCtx, HeldTask, PreToolUse, Worktree, decide};
-use crate::service::{BoardError, Service, Session, Task, allowed_modes, mode_state};
+use crate::service::{
+    BoardError, ProposalStatus, Role, Service, Session, Task, allowed_modes, mode_state,
+};
 use adapter::{apply_actions, map_hook_event, str_field};
 use context::{StateInfo, block, message_item, no_board_line, session_context};
 use evidence::{Kind, classify_command};
@@ -756,6 +758,19 @@ impl Hook<'_> {
         if let Some(last) = delivered.last() {
             svc.mark_read(cx.session, last.id).map_err(be)?;
         }
+        if let Some(v) = view {
+            match self.proposals_context(cx, &v.board.id) {
+                Ok(b) if !b.is_empty() => {
+                    ctx = if ctx.is_empty() {
+                        b
+                    } else {
+                        format!("{ctx}\n{b}")
+                    };
+                }
+                Ok(_) => {}
+                Err(e) => self.log(&e),
+            }
+        }
         if !is_start && let Some(v) = view {
             match self.related_block(cx, &v.board.id) {
                 Ok(b) if !b.is_empty() => {
@@ -770,6 +785,65 @@ impl Hook<'_> {
             }
         }
         Ok(context_out(event, &ctx))
+    }
+
+    /// The open-proposals block for a planner session, or `''` when none are open or none are
+    /// newer than the last one this session was shown. Records `proposals.shown` with the
+    /// largest rowid shown, so a proposal is announced once however many prompts follow.
+    fn proposals_context(&self, cx: &Cx<'_>, board_id: &str) -> R<String> {
+        let svc = cx.svc;
+        if svc.role_of(cx.session, Some(cx.key)).map_err(be)?.role != Role::Planner {
+            return Ok(String::new());
+        }
+        let open = svc
+            .proposals(board_id, Some(ProposalStatus::Proposed))
+            .map_err(be)?;
+        if open.is_empty() {
+            return Ok(String::new());
+        }
+        let (newest, shown) = svc
+            .read(|c| {
+                let newest: i64 = c.query_row(
+                    "SELECT COALESCE(MAX(rowid), 0) FROM task_proposals \
+                     WHERE board_id = ?1 AND status = 'proposed'",
+                    tide_store::rusqlite::params![board_id],
+                    |r| r.get(0),
+                )?;
+                let last: Option<String> = c
+                    .query_row(
+                        "SELECT data_json FROM events WHERE board_id = ?1 AND type = ?2 \
+                         AND session_id = ?3 ORDER BY seq DESC LIMIT 1",
+                        tide_store::rusqlite::params![
+                            board_id,
+                            EventType::ProposalsShown.as_str(),
+                            cx.session
+                        ],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                // A malformed row only means the block may be shown again.
+                let shown = last
+                    .and_then(|d| serde_json::from_str::<Value>(&d).ok())
+                    .and_then(|v| v.get("upto").and_then(Value::as_i64))
+                    .unwrap_or(0);
+                Ok((newest, shown))
+            })
+            .map_err(be)?;
+        if newest <= shown {
+            return Ok(String::new());
+        }
+        svc.tx(|tx| {
+            Service::event(
+                tx,
+                board_id,
+                EventType::ProposalsShown,
+                json!({ "upto": newest, "open": open.len() }),
+                None,
+                Some(cx.session),
+            )
+        })
+        .map_err(be)?;
+        Ok(context::proposals_block(&open, &self.env.cli))
     }
 
     /// The related-work block for a prompt, or `''` when the session holds a task, the prompt

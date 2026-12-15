@@ -5,7 +5,7 @@
 use tide_core::state::TaskStatus;
 
 use crate::cli::output::{Cap, untrusted};
-use crate::service::{BoardView, Message, Role, RouteMode, Task};
+use crate::service::{BoardView, Message, Proposal, Role, RouteMode, Task};
 
 const MAX_ITEMS: usize = 10;
 /// Per-item caps, tried in order until the context fits.
@@ -37,6 +37,30 @@ pub fn block(items: &[String], cap: usize) -> String {
 /// A message as one untrusted-block item.
 pub fn message_item(m: &Message) -> String {
     format!("from {}: {}", m.from_session, m.body)
+}
+
+/// What workers proposed and the planner has not decided: a count and the first three titles.
+/// Empty when nothing is open.
+pub fn proposals_block(open: &[Proposal], cli: &str) -> String {
+    if open.is_empty() {
+        return String::new();
+    }
+    let mut out = format!(
+        "Open proposals from workers: {}. Review with `{cli} task proposals` and accept or dismiss only on the user's word.",
+        open.len()
+    );
+    for p in open.iter().take(3) {
+        let title = p
+            .title
+            .clone()
+            .unwrap_or_else(|| format!("update {}", p.task_id.as_deref().unwrap_or("a task")));
+        out.push_str(&format!(
+            "\n- {}: {}",
+            p.id,
+            untrusted(&[title], Cap::DEFAULT)
+        ));
+    }
+    out
 }
 
 fn counts_of(v: &BoardView) -> String {

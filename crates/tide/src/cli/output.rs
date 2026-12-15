@@ -130,11 +130,19 @@ fn verify_line(v: &Option<Value>) -> String {
 /// A board as Claude reads it through Bash: ids, statuses, keys and the verify argv outside the
 /// block; titles, notes and claimant ids (written by sessions) inside it.
 pub fn summary(v: &BoardView) -> String {
+    summary_with(v, 0)
+}
+
+/// [`summary`] plus a `proposals: N open` line when workers have open proposals.
+pub fn summary_with(v: &BoardView, open_proposals: usize) -> String {
     let mut lines = vec![
         format!("{}  {}", v.board.id, v.board.status.as_str()),
         format!("  verify: {}", verify_line(&v.board.verify)),
         format!("  {}", counts_line(&v.counts)),
     ];
+    if open_proposals > 0 {
+        lines.push(format!("  proposals: {open_proposals} open"));
+    }
     for t in &v.tasks {
         lines.push(format!("  {}  {:<9} {}", t.id, t.status.as_str(), t.key));
     }

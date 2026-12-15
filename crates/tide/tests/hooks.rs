@@ -191,3 +191,82 @@ fn prompt_trigger_blocks_with_map() {
         assert!(!out.contains("\"decision\""), "{p}: {out}");
     }
 }
+
+#[test]
+fn planner_context_announces_open_proposals_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    git_repo(&repo);
+    let db = tmp.path().join("board.sqlite");
+    let plan = serde_json::json!({
+        "request": "p", "tasks": [
+            {"key": "a", "title": "Do A", "acceptance": "ok",
+             "writeScope": ["src/a.rs"], "dependsOnKeys": [], "workflowId": "default"},
+        ],
+    });
+    std::fs::write(tmp.path().join("plan.json"), plan.to_string()).unwrap();
+    let cli = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_tide"))
+            .args(args)
+            .current_dir(&repo)
+            .env("TIDE_BOARD_DB", &db)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    cli(&["board", "create", "../plan.json", "--session", "p"]);
+    cli(&["board", "start", "--session", "p"]);
+    let task = {
+        let v: serde_json::Value =
+            serde_json::from_str(&cli(&["board", "show", "--json"])).unwrap();
+        v["tasks"][0]["id"].as_str().unwrap().to_owned()
+    };
+    cli(&["task", "claim", &task, "--session", "w"]);
+    let propose = |title: &str| {
+        cli(&[
+            "task",
+            "propose",
+            "--title",
+            title,
+            "--acceptance",
+            "ok",
+            "--scope",
+            "src/x.rs",
+            "--reason",
+            "r",
+            "--session",
+            "w",
+        ]);
+    };
+    propose("First <b>");
+    propose("Second");
+
+    let context = |event: &str, session: &str| -> String {
+        let stdin = serde_json::json!({
+            "session_id": session, "cwd": repo.display().to_string(),
+            "hook_event_name": event, "prompt": "hello",
+        })
+        .to_string();
+        let out = hook(event, &stdin, &db, &repo, &[]);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let start = context("SessionStart", "s9");
+    assert!(start.contains("Open proposals from workers: 2"), "{start}");
+    assert!(start.contains("First &lt;b>"), "{start}");
+    assert!(!start.contains("<b>"), "{start}");
+    // Nothing new: not repeated.
+    let again = context("UserPromptSubmit", "s9");
+    assert!(!again.contains("Open proposals"), "{again}");
+    // A new proposal announces itself again.
+    propose("Third");
+    let more = context("UserPromptSubmit", "s9");
+    assert!(more.contains("Open proposals from workers: 3"), "{more}");
+    // A worker never sees it.
+    for event in ["SessionStart", "UserPromptSubmit"] {
+        let w = context(event, "w");
+        assert!(!w.contains("Open proposals"), "{event}: {w}");
+    }
+}

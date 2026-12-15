@@ -87,3 +87,49 @@ fn map_draws_an_open_board_in_text_and_json() {
     assert_eq!(code, 2);
     assert!(err.starts_with("--width must be a positive number of columns\nusage: tide "));
 }
+
+#[test]
+fn map_json_counts_open_proposals() {
+    let r = repo();
+    let db = r.path().join("board.sqlite");
+    let plan = r#"{"request":"demo","tasks":[
+        {"key":"a","title":"Do A","acceptance":"w","writeScope":["src/a.ts"],"dependsOnKeys":[],"workflowId":"default"}]}"#;
+    std::fs::write(r.path().join("plan.json"), plan).unwrap();
+    for args in [
+        vec!["board", "create", "plan.json", "--session", "p"],
+        vec!["board", "start", "--session", "p"],
+    ] {
+        let (code, _, err) = tide(r.path(), &db, &args);
+        assert_eq!(code, 0, "{err}");
+    }
+    let open = || {
+        let (code, out, _) = tide(r.path(), &db, &["board", "map", "--json"]);
+        assert_eq!(code, 0);
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["v"], 1);
+        v["proposals"]["open"].clone()
+    };
+    assert_eq!(open(), 0);
+    let (code, _, err) = tide(
+        r.path(),
+        &db,
+        &[
+            "task",
+            "propose",
+            "--title",
+            "More",
+            "--acceptance",
+            "ok",
+            "--scope",
+            "src/m.ts",
+            "--reason",
+            "r",
+            "--session",
+            "p",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(open(), 1);
+    let (_, out, _) = tide(r.path(), &db, &["board", "show"]);
+    assert!(out.contains("  proposals: 1 open\n"), "{out}");
+}

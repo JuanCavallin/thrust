@@ -10,7 +10,7 @@ The CLI is `tide` (or the full binary path the SessionStart hook names); the hoo
 **Dispatched by a planner** (your prompt carries `[tide-task:<id>]`, the CLI, `--session` and `--board`): the task is already bound to the planner's session. Do not claim it. Use exactly the CLI, `--session` and `--board` from your prompt for `task note`, `task done` and `msg` commands, then continue at step 2.
 
 1. Claim before you work: `tide task claim <taskId> --session <id>` (no id takes the first ready task).
-2. Stay inside the task's `writeScope`. Do not edit files outside it; if you need to, `msg send` or `task block <id> <reason>`.
+2. Stay inside the task's `writeScope`. Do not edit files outside it; if you need to, `msg send` or `task block <id> <reason>`. When you find needed work outside your scope, propose it and carry on with your task: `tide task propose --title <t> --acceptance <a> --scope <a,b> --reason <why> --session <id>` (or `--update <taskId>` to suggest a change to a pending task). Do not message the planner for it; the planner reviews proposals with the user.
 3. Record progress with `task note <id> "<text>"`. Commit your work; commits and test runs are recorded as evidence by hooks.
 4. When the acceptance criteria are met, run `task done <id>` (moves it to review), then `task verify <id>`. Only `task verify` can make a task done, and only when the board's verify command passes. Never claim a task is complete on your own word.
 

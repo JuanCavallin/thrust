@@ -170,6 +170,34 @@ test('band_shows_counts_with_a_board', async ($, on) => {
   }
 })
 
+test('band_shows_open_proposals_only_when_there_are_some', async ($, on) => {
+  engine(on)
+  let json: unknown = { ...DIAMOND, proposals: { open: 2 } }
+  on('process.run', () => ({
+    value: {
+      exitCode: 0,
+      stdout: JSON.stringify(json),
+      stderr: '',
+      isStdoutTruncated: false,
+      isStderrTruncated: false,
+    },
+  }))
+  const band = async () => {
+    await $.command.run(typed('tide-board'))
+    const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+    const text = (await ui.find({ type: 'Text' }))?.text
+    await ui.unmount()
+    return text
+  }
+
+  expect(await band()).toBe('board 1/4 · 1 running · 1 review · 2 proposals')
+  json = { ...DIAMOND, proposals: { open: 0 } }
+  expect(await band()).toBe('board 1/4 · 1 running · 1 review')
+  // An older binary prints no proposals field.
+  json = DIAMOND
+  expect(await band()).toBe('board 1/4 · 1 running · 1 review')
+})
+
 test('pane_refresh_only_when_placed', async ($, on) => {
   const clock = engine(on)
   const runs = tide(on, DIAMOND)

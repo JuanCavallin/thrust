@@ -119,7 +119,7 @@ export function renderText(m: MapJson, columns: number): string {
   return lines.join('\n')
 }
 
-/** `board 4/9 · 2 running · 1 queued · 1 blocked`, only the parts that are not zero. */
+/** `board 4/9 · 2 running · 1 queued · 1 blocked · 2 proposals`, only the parts that are not zero. */
 export function bandText(m: MapJson): string {
   const c = m.counts
   const parts = [`board ${c.done}/${c.total}`]
@@ -132,6 +132,8 @@ export function bandText(m: MapJson): string {
   ] as const) {
     if (n > 0) parts.push(`${n} ${label}`)
   }
+  const open = m.proposals?.open ?? 0
+  if (open > 0) parts.push(`${open} ${open === 1 ? 'proposal' : 'proposals'}`)
   return parts.join(' · ')
 }
 

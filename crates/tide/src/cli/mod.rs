@@ -30,7 +30,7 @@ use crate::service::{
     WorktreeInfo, allowed_modes, authorize, mode_state, unique_key,
 };
 use args::{Args, UsageError, list};
-use output::{Cap, JsNum, clean, json_line, summary, task_line, untrusted};
+use output::{Cap, JsNum, clean, json_line, summary, summary_with, task_line, untrusted};
 
 pub const USAGE: &str = "usage: tide <command> [--json] [--session <id>] [--board <id>]
   plan check <file>
@@ -762,7 +762,8 @@ impl Cx {
         let id = self.board_id(&svc)?;
         let v = svc.show(&id)?;
         let Some((url, rid, _)) = remote_of(&v.board) else {
-            return e.ok(&v, || summary(&v));
+            let open = svc.proposals(&id, Some(ProposalStatus::Proposed))?.len();
+            return e.ok(&v, || summary_with(&v, open));
         };
         // The server is optional for `show`: an unreachable one only costs the remote section.
         let (results, extra) = match remote::results(&url, &rid) {
@@ -1487,7 +1488,7 @@ impl Cx {
         };
         let ascii = self.a.has("ascii")
             || std::env::var("TIDE_ASCII").is_ok_and(|v| !v.is_empty() && v != "0");
-        let Some(view) = self.map_board()? else {
+        let Some((view, open)) = self.map_board()? else {
             let text = if e.json {
                 r#"{"v":1,"board":null}"#
             } else {
@@ -1512,7 +1513,9 @@ impl Cx {
             .collect();
         // The merge queue (Task 18) has no entries yet.
         let model = layout(&tasks, &[]);
-        e.ok(&render_json(&model, &tasks, &view.board.id), || {
+        let mut json = render_json(&model, &tasks, &view.board.id);
+        json["proposals"] = json!({ "open": open });
+        e.ok(&json, || {
             let text = render_text(&model, &tasks, width, ascii);
             format!(
                 "{}  {}\n{}",
@@ -1525,7 +1528,8 @@ impl Cx {
 
     /// The board `board map` draws: `--board`, else the repo's open board. Never creates the
     /// DB: the mod calls this on a timer.
-    fn map_board(&self) -> Result<Option<BoardView>, CliError> {
+    /// The board and its count of open worker proposals.
+    fn map_board(&self) -> Result<Option<(BoardView, usize)>, CliError> {
         let explicit = self.a.nonempty("board");
         let key = match explicit {
             Some(_) => None,
@@ -1540,11 +1544,16 @@ impl Cx {
             Err(err) => return Err(err.into()),
         };
         let svc = Service::new(&store, self.fold_case());
-        match (explicit, key) {
-            (Some(id), _) => Ok(Some(svc.show(id)?)),
-            (None, Some(k)) => Ok(svc.board_for_repo(&k)?),
-            (None, None) => Ok(None),
-        }
+        let view = match (explicit, key) {
+            (Some(id), _) => Some(svc.show(id)?),
+            (None, Some(k)) => svc.board_for_repo(&k)?,
+            (None, None) => None,
+        };
+        let Some(view) = view else { return Ok(None) };
+        let open = svc
+            .proposals(&view.board.id, Some(ProposalStatus::Proposed))?
+            .len();
+        Ok(Some((view, open)))
     }
 }
 
@@ -1620,25 +1629,29 @@ struct ContextSession {
     bound_task_id: Option<String>,
 }
 
-/// One line per proposal, then the untrusted block with the titles.
+/// One entry per proposal: `<id>  <status>  <op>  ` and its title in an untrusted block, then
+/// any duplicate note.
 fn proposal_lines(rows: &[Proposal]) -> String {
     let mut lines = Vec::new();
-    let mut items = Vec::new();
     for p in rows {
-        let mut line = format!("{}  {}  {}", p.id, p.status.as_str(), p.op.as_str());
-        if let Some(d) = &p.duplicate_of {
-            line.push_str(&format!("  duplicate of {d}"));
-        } else if let Some(d) = &p.possible_duplicate_of {
-            line.push_str(&format!("  possible duplicate of {d}"));
-        }
-        lines.push(line);
-        items.push(match (&p.title, &p.task_id) {
+        let title = match (&p.title, &p.task_id) {
             (Some(t), _) => t.clone(),
             (None, Some(id)) => format!("update {id}"),
             (None, None) => "update".to_owned(),
-        });
+        };
+        lines.push(format!(
+            "{}  {}  {}  {}",
+            p.id,
+            p.status.as_str(),
+            p.op.as_str(),
+            untrusted(&[title], Cap::ALL)
+        ));
+        if let Some(d) = &p.duplicate_of {
+            lines.push(format!("  duplicate of {d}"));
+        } else if let Some(d) = &p.possible_duplicate_of {
+            lines.push(format!("  possible duplicate of {d}"));
+        }
     }
-    lines.push(untrusted(&items, Cap::ALL));
     lines.join("\n")
 }
 
