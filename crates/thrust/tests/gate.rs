@@ -963,6 +963,24 @@ fn headless_worker_may_propose_but_not_decide() {
     }
 }
 
+/// A headless worker may propose, list and show repo memory.
+#[test]
+fn headless_worker_may_use_memory_tools() {
+    let env = Env::new(&[("a", &["src/**"])], "planner");
+    env.claim("w1", "a");
+    for tool in [
+        "mcp__thrust__memory_propose",
+        "mcp__thrust__memory_ls",
+        "mcp__thrust__memory_show",
+    ] {
+        assert_eq!(
+            env.pre("w1", tool, json!({}), HEADLESS),
+            (0, String::new()),
+            "{tool}"
+        );
+    }
+}
+
 /// M1: a recorded worktree that no longer exists denies a headless worker.
 #[test]
 fn review2_missing_recorded_worktree_denied_headless() {

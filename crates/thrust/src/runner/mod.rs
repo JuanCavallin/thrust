@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 use fs4::fs_std::FileExt;
 use jiff::{SignedDuration, Timestamp};
 use thrust_core::state::{BoardStatus, TaskStatus};
+use thrust_git::Git;
 use thrust_store::rusqlite::{OptionalExtension, params};
 use thrust_store::{OpenMode, Store};
 
@@ -512,23 +513,28 @@ impl Runner<'_> {
                     return Ok(());
                 }
             };
-        let session = match spawn::claude_session(&self.opts.session, &task, &wt.path, &sid) {
-            Ok(s) => s,
-            Err(e) => {
-                // Not the task's fault: give it back and stop trying it in this run.
-                let _ = self.svc.release(&task.id, &sid);
-                self.skip.insert(task.id.clone());
-                log(&format!("{}: cannot start claude: {e}", task.key));
-                self.report.sessions.push(SessionReport {
-                    session_id: sid,
-                    task_id: task.id,
-                    task_key: task.key,
-                    outcome: "SPAWN_ERROR".into(),
-                    detail: e.to_string(),
-                });
-                return Ok(());
-            }
-        };
+        // A memory failure never blocks the run: the worker just starts without the block.
+        let memory = crate::service::memory_for_task(&self.svc, &Git::new(&wt.path), &task)
+            .map(|items| crate::service::memory_block(&items))
+            .unwrap_or_default();
+        let session =
+            match spawn::claude_session(&self.opts.session, &task, &wt.path, &sid, &memory) {
+                Ok(s) => s,
+                Err(e) => {
+                    // Not the task's fault: give it back and stop trying it in this run.
+                    let _ = self.svc.release(&task.id, &sid);
+                    self.skip.insert(task.id.clone());
+                    log(&format!("{}: cannot start claude: {e}", task.key));
+                    self.report.sessions.push(SessionReport {
+                        session_id: sid,
+                        task_id: task.id,
+                        task_key: task.key,
+                        outcome: "SPAWN_ERROR".into(),
+                        detail: e.to_string(),
+                    });
+                    return Ok(());
+                }
+            };
         self.store
             .write(|tx| {
                 tx.execute(

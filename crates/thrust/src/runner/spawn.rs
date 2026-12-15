@@ -188,6 +188,7 @@ pub fn claude_session(
     task: &Task,
     worktree: &Path,
     session_id: &str,
+    memory: &str,
 ) -> std::io::Result<Session> {
     let root = settings_root(&cfg.db, &task.board_id);
     private_dir(&root)?;
@@ -226,7 +227,7 @@ pub fn claude_session(
     };
     let pid = child.child.id();
 
-    let prompt = prompt(task, worktree, session_id, &cfg.thrust);
+    let prompt = prompt(task, worktree, session_id, &cfg.thrust, memory);
     if let Some(mut stdin) = child.child.stdin.take() {
         // A child that never reads stdin must not block the runner.
         std::thread::spawn(move || {
@@ -315,15 +316,26 @@ pub fn settings_json(thrust: &Path) -> Value {
 }
 
 /// The task as the session's prompt.
-pub fn prompt(task: &Task, worktree: &Path, session_id: &str, thrust: &Path) -> String {
+pub fn prompt(
+    task: &Task,
+    worktree: &Path,
+    session_id: &str,
+    thrust: &Path,
+    memory: &str,
+) -> String {
     let exe = thrust.to_string_lossy().replace('\\', "/");
+    let memory = if memory.is_empty() {
+        String::new()
+    } else {
+        format!("\n{memory}\n")
+    };
     format!(
         "You are a headless thrust worker. Work on exactly one task, then stop.\n\n\
          Task {key}: {title}\n\
          Acceptance: {acceptance}\n\
          Write scope (edits outside it are denied): {scope}\n\n\
          Work only in {wt}. Commit your changes with git when the acceptance is met.\n\
-         When you are finished, run: \"{exe}\" task done {id} --session {sid}\n",
+         When you are finished, run: \"{exe}\" task done {id} --session {sid}\n{memory}",
         key = task.key,
         title = task.title,
         acceptance = task.acceptance,
@@ -331,6 +343,7 @@ pub fn prompt(task: &Task, worktree: &Path, session_id: &str, thrust: &Path) -> 
         wt = worktree.display(),
         id = task.id,
         sid = session_id,
+        memory = memory,
     )
 }
 

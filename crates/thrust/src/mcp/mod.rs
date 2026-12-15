@@ -231,7 +231,10 @@ impl Server {
         if let Some(s) = &self.session {
             argv.push("--session".to_owned());
             argv.push(s.clone());
-        } else if !matches!(name, "board_show" | "board_map" | "task_related") {
+        } else if !matches!(
+            name,
+            "board_show" | "board_map" | "task_related" | "memory_ls" | "memory_show"
+        ) {
             return Ok(tools::error_result(
                 "INVALID: no session; set THRUST_SESSION in this server's environment",
                 &[],

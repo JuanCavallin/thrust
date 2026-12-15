@@ -71,6 +71,11 @@ actions! {
     TaskProposals => "task.proposals",
     TaskAccept => "task.accept",
     TaskDismiss => "task.dismiss",
+    MemoryPropose => "memory.propose",
+    MemoryLs => "memory.ls",
+    MemoryShow => "memory.show",
+    MemoryReject => "memory.reject",
+    MemoryRestore => "memory.restore",
     MsgSend => "msg.send",
     MsgInbox => "msg.inbox",
     MergeRun => "merge.run",
@@ -102,7 +107,7 @@ pub struct SessionRole {
 }
 
 /// Worker commands that need no task.
-const WORKER_FREE: [BoardAction; 11] = [
+const WORKER_FREE: [BoardAction; 13] = [
     BoardAction::BoardShow,
     BoardAction::BoardList,
     BoardAction::BoardContext,
@@ -114,15 +119,18 @@ const WORKER_FREE: [BoardAction; 11] = [
     BoardAction::MsgSend,
     BoardAction::MsgInbox,
     BoardAction::MergeStatus,
+    BoardAction::MemoryLs,
+    BoardAction::MemoryShow,
 ];
 /// Worker commands that act on one of the worker's own tasks.
-const WORKER_OWN: [BoardAction; 6] = [
+const WORKER_OWN: [BoardAction; 7] = [
     BoardAction::TaskNote,
     BoardAction::TaskAmend,
     BoardAction::TaskDone,
     BoardAction::TaskVerify,
     BoardAction::TaskBlock,
     BoardAction::TaskRelease,
+    BoardAction::MemoryPropose,
 ];
 
 impl Service<'_> {

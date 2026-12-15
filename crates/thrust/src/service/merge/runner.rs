@@ -540,6 +540,7 @@ impl Run<'_, '_, '_> {
                 note.extend(self.cleanup(it, task));
                 let note = (!note.is_empty()).then(|| note.join("; "));
                 let after = record_landed(self.svc, it, note)?;
+                promote_landed(self.svc, &Git::new(&self.board.repo_root), &after);
                 (Step::Next, after)
             }
             End::Stale(why) => {
@@ -842,6 +843,22 @@ pub(crate) fn record_landed(
         }
         Ok(i)
     })
+}
+
+/// Promotes the landed task's memory against the commit that reached the target. A failure is
+/// logged and the item stays quarantined: memory never changes the land result.
+pub(crate) fn promote_landed(svc: &Service<'_>, repo: &Git, it: &MergeItem) {
+    let Some(gate) = it.gate_sha.as_deref() else {
+        crate::hooks::log_error(
+            svc.store().path(),
+            "merge",
+            &format!("landed item {} has no gate sha; memory not promoted", it.id),
+        );
+        return;
+    };
+    if let Err(e) = crate::service::promote_at(svc, repo, &it.task_id, gate) {
+        crate::hooks::log_error(svc.store().path(), "merge", &e.to_string());
+    }
 }
 
 /// A fix landed: every failed task of its chain (the first task and earlier fixes) is done,

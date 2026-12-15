@@ -95,8 +95,19 @@ harness should normalize or skip them; `thrust` is not expected to reproduce the
 
 ## Additions (memory and proposals)
 
-New behavior with no TS counterpart; the golden scenarios never run these commands.
+New behavior with no TS counterpart; no golden scenario covers it, and the existing scenarios are
+unchanged.
 
 - `task propose` (new task, or `--update <taskId>`), `task proposals [--status ...]`,
   `task accept <proposalId>` and `task dismiss <proposalId> [<reason>]`. Workers may propose and
   list on the board of their own task; accept and dismiss are the planner's.
+- `memory propose <taskId> --kind --title --body --paths`, `memory ls [--status] [--board]`,
+  `memory show <id>`, `memory reject <id> [<reason>]`, `memory restore <id>`: repo memory a
+  worker records and a planner reviews. MCP tools `memory_propose`, `memory_ls`, `memory_show`.
+  Workers may propose on their own task and list or show; reject and restore are the planner's.
+- `task claim` and `task start` print, and with `--json` carry as `memory`, the repo memory that
+  applies to the task. A failure while retrieving it injects nothing and is logged to
+  `board-hook.log`.
+- `db check` reports `memory: N active, N quarantined, N stale, N rejected` (`memory` in
+  `--json`) and warns about quarantined items older than 30 days. A warning leaves the exit code
+  alone.

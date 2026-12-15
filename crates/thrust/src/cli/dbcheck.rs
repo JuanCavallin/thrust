@@ -12,6 +12,9 @@ use thrust_store::rusqlite::{Connection, OpenFlags, OptionalExtension};
 use super::output::clean;
 use super::{Emit, Out};
 
+/// A quarantined item older than this has not landed in a month: the planner should look at it.
+const QUARANTINE_WARN_DAYS: i64 = 30;
+
 /// The most rows one check reports; a badly damaged file would otherwise print thousands.
 const MAX_PER_CHECK: usize = 50;
 
@@ -39,6 +42,15 @@ impl Finding {
     }
 }
 
+/// Memory items by status.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, Default)]
+pub struct MemoryCounts {
+    pub active: i64,
+    pub quarantined: i64,
+    pub stale: i64,
+    pub rejected: i64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Report {
@@ -46,6 +58,8 @@ pub struct Report {
     pub path: String,
     pub schema_version: Option<i64>,
     pub binary_version: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory: Option<MemoryCounts>,
     pub errors: Vec<Finding>,
     pub warnings: Vec<Finding>,
 }
@@ -65,6 +79,12 @@ impl Report {
                 self.path
             )
         }];
+        if let Some(m) = &self.memory {
+            lines.push(format!(
+                "memory: {} active, {} quarantined, {} stale, {} rejected",
+                m.active, m.quarantined, m.stale, m.rejected
+            ));
+        }
         // Ids and statuses come from the file, which anything could have written.
         for (kind, list) in [("error", &self.errors), ("warning", &self.warnings)] {
             for f in list {
@@ -86,6 +106,7 @@ pub fn check(db: &Path) -> Report {
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
     let mut schema_version = None;
+    let mut memory = None;
     match open(db) {
         Err(msg) => errors.push(Finding::new("open", msg)),
         Ok(conn) => {
@@ -101,6 +122,7 @@ pub fn check(db: &Path) -> Report {
                 c.orphans();
                 c.status_drift();
                 c.dead_runners();
+                memory = c.memory(&mut warnings);
             }
         }
     }
@@ -109,6 +131,7 @@ pub fn check(db: &Path) -> Report {
         path: db.display().to_string(),
         schema_version,
         binary_version: SCHEMA_VERSION,
+        memory,
         errors,
         warnings,
     }
@@ -343,6 +366,49 @@ impl Checker<'_> {
                 )
             });
         }
+    }
+
+    /// Memory items by status, and a warning when quarantined ones have waited too long. `None`
+    /// before the schema that has the table.
+    fn memory(&mut self, warnings: &mut Vec<Finding>) -> Option<MemoryCounts> {
+        if !self.has_table("memory_items") {
+            return None;
+        }
+        let rows = self.rows(
+            "memory",
+            "SELECT status, COUNT(*) FROM memory_items GROUP BY status",
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        );
+        let mut counts = MemoryCounts::default();
+        for (status, n) in rows {
+            match status.as_str() {
+                "active" => counts.active = n,
+                "quarantined" => counts.quarantined = n,
+                "stale" => counts.stale = n,
+                "rejected" => counts.rejected = n,
+                _ => {}
+            }
+        }
+        // Timestamps are fixed-width ISO strings, so they order as text.
+        let cutoff = crate::clock::iso(
+            crate::clock::Clock::now()
+                - jiff::SignedDuration::from_hours(24 * QUARANTINE_WARN_DAYS),
+        );
+        let old: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM memory_items WHERE status = 'quarantined' AND created_at < ?1",
+                [cutoff],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if old > 0 {
+            warnings.push(Finding::new(
+                "memory_quarantine",
+                format!("{old} quarantined memory items older than {QUARANTINE_WARN_DAYS} days"),
+            ));
+        }
+        Some(counts)
     }
 
     /// A `running` merge item whose runner is gone holds the queue until someone resets it.

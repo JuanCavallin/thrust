@@ -31,6 +31,8 @@ const VALUE_FLAGS: &[&str] = &[
     "width",
     "approval",
     "update",
+    "kind",
+    "body",
     "status",
 ];
 
