@@ -21,6 +21,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod mem;
+pub use mem::{MemInfo, TEST_MEM_ENV, fresh_path, system_memory};
+
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]

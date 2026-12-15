@@ -23,6 +23,59 @@ impl Tree {
         // SAFETY: killpg has no memory-safety preconditions; ESRCH (group gone) is fine.
         unsafe { libc::killpg(self.pgid, libc::SIGKILL) };
     }
+
+    /// The summed `VmRSS` of every process in the group, scanning `/proc/*/stat`. `None` when
+    /// no member is found (the group is gone) or `/proc` cannot be read.
+    #[cfg(target_os = "linux")]
+    pub(super) fn memory_bytes(&self) -> Option<u64> {
+        let mut total = 0u64;
+        for entry in std::fs::read_dir("/proc").ok()?.flatten() {
+            let name = entry.file_name();
+            let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            // A process may exit between the listing and the reads: skip it.
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                continue;
+            };
+            if stat_pgid(&stat) != Some(self.pgid) {
+                continue;
+            }
+            let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+                continue;
+            };
+            if let Some(kb) = status_vm_rss_kb(&status) {
+                total = total.saturating_add(kb.saturating_mul(1024));
+            }
+        }
+        (total > 0).then_some(total)
+    }
+
+    /// No cheap per-group memory without `/proc`.
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn memory_bytes(&self) -> Option<u64> {
+        None
+    }
+}
+
+/// The pgrp field of a `/proc/<pid>/stat` line. The command name may hold spaces and
+/// parentheses, so the fields are read after its last `)`: state, ppid, pgrp.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn stat_pgid(stat: &str) -> Option<libc::pid_t> {
+    let rest = &stat[stat.rfind(')')? + 1..];
+    rest.split_whitespace().nth(2)?.parse().ok()
+}
+
+/// `VmRSS` in kB from `/proc/<pid>/status` (absent for a zombie or kernel thread).
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn status_vm_rss_kb(status: &str) -> Option<u64> {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("VmRSS:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
 }
 
 pub(super) fn kill_orphan_group(pid: u32, session: &str) -> bool {
@@ -80,4 +133,19 @@ pub(super) fn pid_alive(pid: u32) -> bool {
     }
     // EPERM: the process exists but belongs to another user.
     io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proc_parsers() {
+        assert_eq!(stat_pgid("42 (a) b) S 1 77 77 0 -1"), Some(77));
+        assert_eq!(stat_pgid("42 (sh) S 1"), None);
+        assert_eq!(stat_pgid("garbage"), None);
+        let status = "Name:\tsh\nVmPeak:\t  9000 kB\nVmRSS:\t    1234 kB\nThreads:\t1\n";
+        assert_eq!(status_vm_rss_kb(status), Some(1234));
+        assert_eq!(status_vm_rss_kb("Name:\tkworker\n"), None);
+    }
 }

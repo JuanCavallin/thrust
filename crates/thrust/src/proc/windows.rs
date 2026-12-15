@@ -20,7 +20,7 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, TerminateJobObject,
+    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
@@ -35,6 +35,26 @@ impl Tree {
     pub(super) fn kill(&self) {
         // SAFETY: `job` is a valid job handle owned by this value until drop.
         unsafe { TerminateJobObject(self.job, 1) };
+    }
+
+    /// The job's peak committed memory (`PeakJobMemoryUsed`): Windows keeps no current total
+    /// for a job, and the peak is an upper estimate. `None` when the query fails or is 0.
+    pub(super) fn memory_bytes(&self) -> Option<u64> {
+        // SAFETY: a zeroed JOBOBJECT_EXTENDED_LIMIT_INFORMATION is a valid out-parameter.
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `job` is valid until drop; `info` lives across the call and the size matches
+        // the information class.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.job,
+                JobObjectExtendedLimitInformation,
+                (&mut info as *mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        let peak = u64::try_from(info.PeakJobMemoryUsed).ok()?;
+        (ok != 0 && peak > 0).then_some(peak)
     }
 }
 
