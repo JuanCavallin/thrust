@@ -556,7 +556,9 @@ impl Service<'_> {
     }
 }
 
-/// FTS5 MATCH expression over the text's related tokens; `None` when no token survives.
+/// FTS5 MATCH expression over the text's related tokens; `None` when no token survives. Tokens
+/// are stemmed and the index is not, so each is a quoted prefix term (`"migrat"*`); the quotes
+/// keep any FTS syntax inert.
 fn fts_query(text: &str) -> Option<String> {
     let tokens = related_tokens(text);
     if tokens.is_empty() {
@@ -565,7 +567,7 @@ fn fts_query(text: &str) -> Option<String> {
     Some(
         tokens
             .iter()
-            .map(|t| format!("\"{t}\""))
+            .map(|t| format!("\"{}\"*", t.replace('"', "\"\"")))
             .collect::<Vec<_>>()
             .join(" OR "),
     )

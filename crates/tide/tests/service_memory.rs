@@ -752,3 +752,18 @@ fn memory_block_escapes() {
     );
     assert!(!out.contains("<tag>"));
 }
+
+#[test]
+fn fts_matches_inflected_words_by_prefix() {
+    let f = setup();
+    let t = scoped_task(&f, "/r", "Add the migration runner", "", "src/a/**");
+    let item = active(
+        &f,
+        &t,
+        "s1",
+        &mem("Ordering", "migrations run in order", &["other/y.rs"]),
+        &[("other/y.rs", "1")],
+    );
+    let got = f.svc().memory_candidates(&t, 10).unwrap();
+    assert_eq!(ids(&got), vec![item.id.as_str()]);
+}
