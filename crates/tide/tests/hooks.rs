@@ -85,7 +85,13 @@ fn hook_no_db_creates_nothing() {
         });
         let o = hook(event, &input.to_string(), &db, &repo, &[]);
         assert_eq!(o.status.code(), Some(0), "{event}");
-        assert!(o.stdout.is_empty(), "{event}");
+        if event == "SessionStart" {
+            // First run in a repo: one hint line, still no DB.
+            let out = String::from_utf8_lossy(&o.stdout);
+            assert!(out.contains("tide-board:board skill"), "{out}");
+        } else {
+            assert!(o.stdout.is_empty(), "{event}");
+        }
     }
     assert!(!db.exists());
     assert!(!db.parent().unwrap().exists(), "nothing under ~/.tide");

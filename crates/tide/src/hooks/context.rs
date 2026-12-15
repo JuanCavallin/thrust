@@ -73,10 +73,13 @@ pub fn state_line(views: &[BoardView], s: &StateInfo) -> String {
     )
 }
 
-/// SessionStart in a repo with a board DB but no open board.
+/// SessionStart in a git repo with no open board (the DB may not exist yet).
 pub fn no_board_line(cli: &str, session: &str) -> String {
     format!(
-        "Tide board CLI: {cli} <command> --session {session}. No open board here; modes: show, new, plan."
+        "Tide board CLI: {cli} <command> --session {session}. No open board here; modes: show, new, plan. \
+         For a project-sized request (many files, several steps, or hours of work), invoke the \
+         tide-board:board skill and plan it on the board before writing any code; do not start \
+         building directly."
     )
 }
 

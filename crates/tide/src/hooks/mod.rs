@@ -393,6 +393,11 @@ impl Hook<'_> {
             if event == "PreToolUse" && self.env.headless {
                 return Err("no board database".into());
             }
+            // First run in a git repo: no DB to read or create, but the session still needs to
+            // know the board exists. Commands take any `--session`; `board create` makes the DB.
+            if event == "SessionStart" && root.is_some() {
+                return Ok(context_out(event, &no_board_line(&self.env.cli, &session)));
+            }
             return Ok(Outcome::default());
         };
         let fold = root

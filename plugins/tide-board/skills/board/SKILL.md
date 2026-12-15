@@ -1,9 +1,12 @@
 ---
 name: board
-description: Use for any request about the Tide lite board or work that may belong on it (status, adding or changing tasks, replanning, new boards, run, claim and work a task). Picks one mode and follows it.
+description: Use FIRST for any large or multi-step request (building a project, app, server, library or feature set; work with many files, several steps or hours of effort) and for any request about the Tide board (status, adding or changing tasks, replanning, new boards, run, claim and work a task). Plans the work as a verified task board before any code is written.
+argument-hint: '[show|add|update|rm|replan|new|plan|run|work] [request]'
 ---
 
 # Board router
+
+Invoked as `/tide-board:board <args>`: a leading mode word in the arguments picks that mode explicitly; otherwise infer the mode from the request with the decision table below. With no arguments, use show.
 
 Use the `tide` CLI and the session id injected by the SessionStart hook (`tide ... --session <id>`). Where that hook names a full path to the binary, use that path in place of `tide`.
 

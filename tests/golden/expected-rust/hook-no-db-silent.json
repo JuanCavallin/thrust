@@ -1,0 +1,22 @@
+[
+  {
+    "exit": 0,
+    "stdout": "{\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"additionalContext\":\"Tide board CLI: <cli> <command> --session s0. No open board here; modes: show, new, plan. For a project-sized request (many files, several steps, or hours of work), invoke the tide-board:board skill and plan it on the board before writing any code; do not start building directly.\"}}\n",
+    "stderr": ""
+  },
+  {
+    "exit": 0,
+    "stdout": "",
+    "stderr": ""
+  },
+  {
+    "exit": 0,
+    "stdout": "",
+    "stderr": ""
+  },
+  {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "no database\n"
+  }
+]
