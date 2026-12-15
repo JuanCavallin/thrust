@@ -8,6 +8,7 @@
 pub mod adapter;
 pub mod context;
 pub mod evidence;
+pub mod refusals;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -346,6 +347,34 @@ impl Hook<'_> {
         log_error(&self.env.db, self.event, msg);
     }
 
+    /// Appends a deny or an undecided call to the refusal record (`thrust gate refusals`).
+    fn record_refusal(
+        &self,
+        session: &str,
+        call: &PreToolUse<'_>,
+        decision: &Decision,
+        headless: bool,
+        tasks: Vec<String>,
+    ) {
+        let (kind, why) = match decision {
+            Decision::Deny(why) => (refusals::Kind::Denied, why),
+            Decision::Unsure(why) => (refusals::Kind::Unsure, why),
+            Decision::NoOpinion | Decision::Allow(_) => return,
+        };
+        refusals::record(
+            &self.env.db,
+            &refusals::Refusal::new(
+                session,
+                kind,
+                headless,
+                call.tool_name,
+                call.tool_input,
+                why,
+                tasks,
+            ),
+        );
+    }
+
     fn handle(&self, input: &Value, raw: &str) -> R<Outcome> {
         let event = self.event;
         let session = str_field(input, "session_id")
@@ -513,7 +542,9 @@ impl Hook<'_> {
                 headless,
                 ..GateCtx::default()
             };
-            return Ok(match decide(&call, &ctx) {
+            let decision = decide(&call, &ctx);
+            self.record_refusal(session, &call, &decision, headless, Vec::new());
+            return Ok(match decision {
                 Decision::Deny(why) | Decision::Unsure(why) => deny_headless(&why),
                 Decision::NoOpinion | Decision::Allow(_) => Outcome::default(),
             });
@@ -565,6 +596,7 @@ impl Hook<'_> {
             cwd: cwd_path,
             agent_id,
         };
+        let keys: Vec<String> = tasks.iter().map(|t| t.task.key.clone()).collect();
         let ctx = GateCtx {
             headless,
             held: tasks,
@@ -572,7 +604,9 @@ impl Hook<'_> {
             fold_case,
             agent_task,
         };
-        Ok(match decide(&call, &ctx) {
+        let decision = decide(&call, &ctx);
+        self.record_refusal(session, &call, &decision, headless, keys);
+        Ok(match decision {
             Decision::NoOpinion => Outcome::default(),
             Decision::Allow(why) => Outcome::out(decision_json("allow", &why)),
             Decision::Deny(why) if headless => deny_headless(&why),

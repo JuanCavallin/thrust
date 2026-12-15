@@ -34,6 +34,7 @@ const VALUE_FLAGS: &[&str] = &[
     "kind",
     "body",
     "status",
+    "since",
 ];
 
 const BOOL_FLAGS: &[&str] = &[

@@ -139,7 +139,7 @@ pub(crate) fn enqueue(
         return err(
             Code::Conflict,
             format!(
-                "task done ran in the repository's main checkout; run `thrust task start {}` and work in the printed worktree",
+                "task done ran in the repository's main checkout (or git could not list the worktrees); run `thrust task start {}` and work in the printed worktree",
                 t.id
             ),
         );

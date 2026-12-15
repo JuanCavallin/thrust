@@ -703,3 +703,60 @@ fn v5_db_migrates_to_v6() {
         })
         .unwrap();
 }
+
+fn version_of(path: &Path) -> String {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .query_row("SELECT value FROM meta WHERE key = 'version'", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+}
+
+/// Upgrading an existing file first copies it to `<db>.v<old>.bak`, since from v4 on the Node
+/// plugin refuses the upgraded file and the copy is the only way back.
+#[test]
+fn upgrade_backs_up_the_old_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("board.sqlite");
+    std::fs::copy(fixture(), &path).unwrap();
+
+    let store = Store::open(&path, OpenMode::ReadWrite).unwrap();
+    assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+    drop(store);
+
+    let bak = thrust_store::backup_path(&path, 3);
+    assert_eq!(bak, dir.path().join("board.sqlite.v3.bak"));
+    assert_eq!(version_of(&bak), "3", "the backup is the pre-upgrade file");
+    let c = rusqlite::Connection::open(&bak).unwrap();
+    let tasks: i64 = c
+        .query_row("SELECT count(*) FROM tasks", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(tasks, 5, "the backup holds the board's rows");
+    drop(c);
+
+    // Only the backup is left beside the database: no temp snapshot.
+    let mut names: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| !n.ends_with("-wal") && !n.ends_with("-shm"))
+        .collect();
+    names.sort();
+    assert_eq!(names, ["board.sqlite", "board.sqlite.v3.bak"]);
+}
+
+/// A new file has nothing to keep, and an existing backup is never overwritten.
+#[test]
+fn backup_skips_fresh_files_and_keeps_an_existing_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let fresh = dir.path().join("fresh.sqlite");
+    drop(Store::open(&fresh, OpenMode::ReadWrite).unwrap());
+    assert!(!thrust_store::backup_path(&fresh, 0).exists());
+
+    let path = dir.path().join("board.sqlite");
+    std::fs::copy(fixture(), &path).unwrap();
+    let bak = thrust_store::backup_path(&path, 3);
+    std::fs::write(&bak, b"earlier backup").unwrap();
+    drop(Store::open(&path, OpenMode::ReadWrite).unwrap());
+    assert_eq!(std::fs::read(&bak).unwrap(), b"earlier backup");
+}

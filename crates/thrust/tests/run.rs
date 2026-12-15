@@ -638,6 +638,7 @@ fn second_runner_same_board_refused() {
 fn workers_cap_respected() {
     let env = Env::new(&[("a", "src/a/**"), ("b", "src/b/**"), ("c", "src/c/**")]);
     let dir = env.p("live");
+    // Long enough that two sessions overlap even when spawns are slow under a loaded test run.
     let out = env.run(
         // Wait for the second session instead of sleeping a fixed time: starting a worker
         // (a worktree) can take longer than any sleep when the machine is busy. The dwell keeps

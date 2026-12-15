@@ -62,6 +62,7 @@ pub const USAGE: &str = "usage: thrust <command> [--json] [--session <id>] [--bo
   merge run [--board <id>] [--once] | status [--json] | approve <taskId> | reject <taskId> <reason>
   run --board <id> [--workers N] [--turn-cap N] [--timeout 30m] [--json]   (headless claude sessions)
   db check [--json]                 (exit 1 on errors)
+  gate refusals [--since 7d] [--json]   (what the scope gate refused, grouped)
   doctor [--json]
   mcp                               (MCP over stdio; session from THRUST_SESSION)
 Given --session, a session that holds a task on a board another session created is a worker and
@@ -194,6 +195,63 @@ fn print_err(s: &str) {
     let mut e = std::io::stderr().lock();
     let _ = e.write_all(s.as_bytes());
     let _ = e.flush();
+}
+
+/// `thrust gate refusals`: the refusal record grouped by kind, program and reason, most frequent
+/// first. Inputs and reasons can hold a worker's text, so the text form shows them only inside
+/// the untrusted block.
+fn gate_refusals(e: &Emit, db: &Path, since: Option<&str>) -> Out {
+    use crate::hooks::refusals;
+    let window = since.unwrap_or("7d");
+    let dur = refusals::parse_since(window).ok_or_else(|| {
+        usage(format!(
+            "--since takes 30m, 12h, 7d or seconds, not {window}"
+        ))
+    })?;
+    let cutoff = jiff::SignedDuration::try_from(dur)
+        .ok()
+        .and_then(|d| crate::clock::Clock::now().checked_sub(d).ok());
+    let groups = refusals::group(&refusals::read(db), cutoff);
+    let total: usize = groups.iter().map(|g| g.count).sum();
+    let headless: usize = groups.iter().map(|g| g.headless).sum();
+    let value = json!({
+        "since": window,
+        "total": total,
+        "headless": headless,
+        "file": refusals::path(db).display().to_string(),
+        "groups": groups,
+    });
+    e.ok(&value, || {
+        let head = format!(
+            "gate refusals in the last {window}: {total} ({headless} headless), {} groups",
+            groups.len()
+        );
+        let items: Vec<String> = groups
+            .iter()
+            .map(|g| {
+                let kind = match g.kind {
+                    refusals::Kind::Denied => "denied",
+                    refusals::Kind::Unsure => "unsure",
+                };
+                format!(
+                    "{}x {kind} {} -- {} -- e.g. {}",
+                    g.count, g.program, g.reason, g.example
+                )
+            })
+            .collect();
+        let body = untrusted(
+            &items,
+            Cap {
+                item: 600,
+                max_items: 50,
+            },
+        );
+        if body.is_empty() {
+            head
+        } else {
+            format!("{head}\n{body}")
+        }
+    })
 }
 
 /// `THRUST_BOARD_DB`, else `~/.thrust/board.sqlite`.
@@ -527,6 +585,9 @@ impl Cx {
         }
         if action_name == "doctor." {
             return doctor::cmd(&e, &self.cwd, &db_path());
+        }
+        if action_name == "gate.refusals" {
+            return gate_refusals(&e, &db_path(), self.a.nonempty("since"));
         }
         let Ok(action) = BoardAction::from_str(&action_name) else {
             return Err(usage(if self.a.pos.is_empty() {
