@@ -1106,6 +1106,20 @@ fn runner(words: &[&str]) -> Option<One> {
     let no_operands = |ops: &[&str]| ops.is_empty().then_some(One::ReadOnly);
     let paths = |ops: &[&str]| Some(within(ops));
     match words[0] {
+        // `uv run` of an allowed runner. Only `--frozen`/`--locked`: plain `uv run` may rewrite
+        // uv.lock, outside the task's scope. Every other uv option (project, directory, extra
+        // packages, env files) changes what runs or where, so none is accepted.
+        "uv" if sub == "run" => {
+            let n = rest
+                .iter()
+                .take_while(|w| matches!(**w, "--frozen" | "--locked"))
+                .count();
+            let inner = &rest[n..];
+            if n == 0 || inner.is_empty() || inner[0].starts_with('-') || inner[0] == "uv" {
+                return None;
+            }
+            runner(inner)
+        }
         "cargo" => {
             if !matches!(
                 sub,
@@ -2697,6 +2711,17 @@ mod tests {
             ("pytest -q tests", B, inside(&["tests"])),
             ("go test ./...", B, inside(&["."])),
             ("python -m pytest", B, ReadOnly),
+            ("uv run --frozen pytest -q tests", B, inside(&["tests"])),
+            ("uv run --locked python -m pytest", B, ReadOnly),
+            ("uv run --frozen --locked pytest", B, ReadOnly),
+            ("uv run pytest", B, Unknown),
+            ("uv run --frozen", B, Unknown),
+            ("uv run --frozen --with evil pytest", B, Unknown),
+            ("uv run --frozen --directory ../x pytest", B, Unknown),
+            ("uv run --frozen python script.py", B, Unknown),
+            ("uv run --frozen uv run --frozen pytest", B, Unknown),
+            ("uv run --frozen pytest -p evil", B, Unknown),
+            ("uv sync --frozen", B, Unknown),
             ("echo hi 2>&1", B, ReadOnly),
             ("cargo test 2>/dev/null", B, ReadOnly),
             ("ls > /dev/null", B, ReadOnly),
