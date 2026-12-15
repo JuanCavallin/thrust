@@ -59,6 +59,10 @@ event_types! {
     TaskAmended => "task.amended",
     TaskRelated => "task.related",
     RelatedShown => "related.shown",
+    ProposalCreated => "proposal.created",
+    ProposalAccepted => "proposal.accepted",
+    ProposalDismissed => "proposal.dismissed",
+    ProposalsShown => "proposals.shown",
 }
 
 impl fmt::Display for EventType {

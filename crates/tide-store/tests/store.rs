@@ -61,11 +61,11 @@ const V3_TABLES: &[&str] = &[
 ];
 
 #[test]
-fn fresh_db_reaches_v5() {
+fn fresh_db_reaches_v6() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("nested/dir/board.sqlite");
     let store = Store::open(&path, OpenMode::ReadWrite).unwrap();
-    assert_eq!(SCHEMA_VERSION, 5);
+    assert_eq!(SCHEMA_VERSION, 6);
     assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
     assert_eq!(meta(&store, "claim_seq").as_deref(), Some("0"));
     let (jm, fk, bt, sync): (String, i64, i64, i64) = store
@@ -397,9 +397,18 @@ fn event_row_shape() {
 #[test]
 fn event_type_names_match_node() {
     let names: Vec<&str> = EventType::ALL.iter().map(|e| e.as_str()).collect();
-    assert_eq!(names.len(), 21);
+    assert_eq!(names.len(), 25);
     assert_eq!(names[0], "board.created");
     assert_eq!(names[20], "related.shown");
+    assert_eq!(
+        &names[21..],
+        [
+            "proposal.created",
+            "proposal.accepted",
+            "proposal.dismissed",
+            "proposals.shown"
+        ]
+    );
     for e in EventType::ALL {
         assert_eq!(e.as_str().parse::<EventType>().unwrap(), *e);
     }
@@ -502,7 +511,7 @@ fn v4_db_migrates_to_v5() {
         .unwrap();
     }
     let store = Store::open(&path, OpenMode::ReadWrite).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 5);
+    assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
     store
         .read(|c| {
             assert_eq!(
@@ -578,4 +587,119 @@ fn v4_db_migrates_to_v5() {
         (0, 0),
         "runs and their sessions cascade with the board"
     );
+}
+
+#[test]
+fn v6_tables_exist_and_fts_syncs() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("board.sqlite"), OpenMode::ReadWrite).unwrap();
+    let fts_hits = |c: &rusqlite::Connection, term: &str| -> i64 {
+        c.query_row(
+            "SELECT count(*) FROM memory_fts WHERE memory_fts MATCH ?1",
+            [term],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO memory_items (id, repo_root, origin_board_id, origin_task_id, kind,
+                   title, body, proposed_by, created_at, updated_at)
+                 VALUES ('m1', '/r/.git', 'b1', 't1', 'fact', 'Lexer', 'uses a tokenizer pass',
+                   's1', 'x', 'x')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    store
+        .read(|c| {
+            let rowid: i64 = c.query_row(
+                "SELECT rowid FROM memory_fts WHERE memory_fts MATCH 'tokenizer'",
+                [],
+                |r| r.get(0),
+            )?;
+            let item: i64 =
+                c.query_row("SELECT rowid FROM memory_items WHERE id = 'm1'", [], |r| {
+                    r.get(0)
+                })?;
+            assert_eq!(rowid, item);
+            let status: String =
+                c.query_row("SELECT status FROM memory_items WHERE id = 'm1'", [], |r| {
+                    r.get(0)
+                })?;
+            assert_eq!(status, "quarantined", "default status");
+            Ok(())
+        })
+        .unwrap();
+    store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE memory_items SET body = 'uses a scanner pass' WHERE id = 'm1'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    store
+        .read(|c| {
+            assert_eq!(fts_hits(c, "tokenizer"), 0, "old term gone after update");
+            assert_eq!(fts_hits(c, "scanner"), 1);
+            Ok(())
+        })
+        .unwrap();
+    store
+        .write(|tx| {
+            tx.execute("DELETE FROM memory_items WHERE id = 'm1'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    store
+        .read(|c| {
+            assert_eq!(fts_hits(c, "scanner"), 0, "gone after delete");
+            for t in ["task_proposals", "memory_citations", "memory_exposures"] {
+                c.query_row(&format!("SELECT count(*) FROM {t}"), [], |r| {
+                    r.get::<_, i64>(0)
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn v5_db_migrates_to_v6() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("board.sqlite");
+    {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        for sql in &tide_store::MIGRATIONS[..5] {
+            c.execute_batch(sql).unwrap();
+        }
+        c.execute_batch(
+            "INSERT INTO meta (key, value) VALUES ('version', '5');
+             INSERT INTO boards (id, repo_root, title, status, created_at, updated_at, mode)
+               VALUES ('b1', '/r/.git', 't', 'running', 'x', 'x', 'worktree');
+             INSERT INTO runs (id, board_id, pid, started_at, workers)
+               VALUES ('r1', 'b1', 42, 'x', 2);",
+        )
+        .unwrap();
+    }
+    let store = Store::open(&path, OpenMode::ReadWrite).unwrap();
+    assert_eq!(store.schema_version().unwrap(), 6);
+    store
+        .read(|c| {
+            let runs: i64 = c.query_row("SELECT count(*) FROM runs", [], |r| r.get(0))?;
+            assert_eq!(runs, 1, "v5 rows preserved");
+            let mode: String =
+                c.query_row("SELECT mode FROM boards WHERE id = 'b1'", [], |r| r.get(0))?;
+            assert_eq!(mode, "worktree");
+            assert_eq!(
+                columns(c, "memory_citations"),
+                ["item_id", "path", "blob_sha"]
+            );
+            Ok(())
+        })
+        .unwrap();
 }

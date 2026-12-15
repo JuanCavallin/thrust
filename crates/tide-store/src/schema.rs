@@ -69,6 +69,52 @@ pub const MIGRATIONS: &[&str] = &[
      plan_limit_requeues INTEGER NOT NULL DEFAULT 0);
    CREATE INDEX run_sessions_run ON run_sessions(run_id);
    CREATE INDEX run_sessions_task ON run_sessions(task_id);"#,
+    // v6: memory and proposals. Task proposals wait for the planner's word; repo memory is
+    // quarantined until evidence promotes it, goes stale when its cited files change, and is
+    // searched through the external-content `memory_fts` index kept in sync by triggers.
+    r#"CREATE TABLE task_proposals (
+     id TEXT PRIMARY KEY, board_id TEXT NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+     op TEXT NOT NULL CHECK(op IN ('add','update')), task_id TEXT, title TEXT, acceptance TEXT,
+     write_scope_json TEXT, depends_on_json TEXT NOT NULL DEFAULT '[]', reason TEXT NOT NULL,
+     proposed_by TEXT NOT NULL, proposed_from_task TEXT,
+     status TEXT NOT NULL DEFAULT 'proposed'
+       CHECK(status IN ('proposed','accepted','dismissed','duplicate')),
+     duplicate_of TEXT, possible_duplicate_of TEXT, decided_by TEXT, decided_reason TEXT,
+     decided_at TEXT, created_at TEXT NOT NULL);
+   CREATE INDEX task_proposals_board ON task_proposals(board_id, status);
+   CREATE INDEX task_proposals_session ON task_proposals(proposed_by, status);
+   CREATE TABLE memory_items (
+     id TEXT PRIMARY KEY, repo_root TEXT NOT NULL, origin_board_id TEXT NOT NULL,
+     origin_task_id TEXT NOT NULL,
+     kind TEXT NOT NULL CHECK(kind IN ('fact','convention','interface','gotcha')),
+     title TEXT NOT NULL, body TEXT NOT NULL,
+     status TEXT NOT NULL DEFAULT 'quarantined'
+       CHECK(status IN ('quarantined','active','stale','rejected')),
+     status_reason TEXT, proposed_by TEXT NOT NULL, reinforced INTEGER NOT NULL DEFAULT 0,
+     promoted_at TEXT, stale_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+   CREATE INDEX memory_items_repo ON memory_items(repo_root, status);
+   CREATE INDEX memory_items_task ON memory_items(origin_task_id);
+   CREATE TABLE memory_citations (
+     item_id TEXT NOT NULL REFERENCES memory_items(id) ON DELETE CASCADE,
+     path TEXT NOT NULL, blob_sha TEXT, PRIMARY KEY(item_id, path));
+   CREATE VIRTUAL TABLE memory_fts USING fts5(
+     title, body, content='memory_items', content_rowid='rowid');
+   CREATE TRIGGER memory_items_ai AFTER INSERT ON memory_items BEGIN
+     INSERT INTO memory_fts(rowid, title, body) VALUES (new.rowid, new.title, new.body);
+   END;
+   CREATE TRIGGER memory_items_ad AFTER DELETE ON memory_items BEGIN
+     INSERT INTO memory_fts(memory_fts, rowid, title, body)
+       VALUES ('delete', old.rowid, old.title, old.body);
+   END;
+   CREATE TRIGGER memory_items_au AFTER UPDATE ON memory_items BEGIN
+     INSERT INTO memory_fts(memory_fts, rowid, title, body)
+       VALUES ('delete', old.rowid, old.title, old.body);
+     INSERT INTO memory_fts(rowid, title, body) VALUES (new.rowid, new.title, new.body);
+   END;
+   CREATE TABLE memory_exposures (
+     item_id TEXT NOT NULL REFERENCES memory_items(id) ON DELETE CASCADE,
+     task_id TEXT NOT NULL, at TEXT NOT NULL, landed INTEGER NOT NULL DEFAULT 0,
+     PRIMARY KEY(item_id, task_id));"#,
 ];
 
 /// The schema version this binary writes.
