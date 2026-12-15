@@ -635,7 +635,10 @@ fn workers_cap_respected() {
     let env = Env::new(&[("a", "src/a/**"), ("b", "src/b/**"), ("c", "src/c/**")]);
     let dir = env.p("live");
     let out = env.run(
-        &format!("init\nenter {dir}\nsleep 1500\nleave {dir}\nresult\n"),
+        // Wait for the second session instead of sleeping a fixed time: starting a worker
+        // (a worktree) can take longer than any sleep when the machine is busy. The dwell keeps
+        // the first one in the room until the second has seen it.
+        &format!("init\nenter {dir}\nawait {dir} 2 8000\nsleep 300\nleave {dir}\nresult\n"),
         &["--workers", "2"],
     );
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
@@ -909,9 +912,10 @@ fn closed_output_pipes_do_not_kill_the_runner() {
 fn plan_limit_after_losing_the_task_does_not_pause() {
     let env = Env::new(&[("a", "src/a/**")]);
     let reset = jiff::Timestamp::now().as_second() + 3600;
+    let go = env.p("go");
     let mut child = env
         .command(
-            &format!("init\nsleep 3000\nlimit Claude AI usage limit reached|{reset}\n"),
+            &format!("init\nwaitfile {go} 30000\nlimit Claude AI usage limit reached|{reset}\n"),
             &[],
         )
         .stdout(Stdio::null())
@@ -921,6 +925,7 @@ fn plan_limit_after_losing_the_task_does_not_pause() {
     env.wait_session(30);
     // A person takes the task away mid-session.
     env.svc().block(&env.task("a").id, "by hand").unwrap();
+    std::fs::write(&go, "").unwrap();
     wait_exit(&mut child, 30);
     let s = env.sessions();
     assert_eq!(s[0].2.as_deref(), Some("PLAN_LIMIT"));

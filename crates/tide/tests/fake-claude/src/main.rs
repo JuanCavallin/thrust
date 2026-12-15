@@ -215,6 +215,30 @@ impl Fake {
                     let _ = writeln!(f, "{n}");
                 }
             }
+            "waitfile" => {
+                // `waitfile <path> <ms>`: waits until <path> exists, or <ms> pass: a test's
+                // signal that it has finished setting up, in place of a guessed sleep.
+                let (path, ms) = rest.rsplit_once(' ').unwrap_or((rest, "0"));
+                let end =
+                    std::time::Instant::now() + Duration::from_millis(ms.parse().unwrap_or(0));
+                while std::time::Instant::now() < end && !std::path::Path::new(path).exists() {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            "await" => {
+                // `await <dir> <n> <ms>`: waits until <dir> holds n sessions, or <ms> pass, so
+                // a test does not depend on how long the runner takes to start the others.
+                let mut it = rest.rsplitn(3, ' ');
+                let ms: u64 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                let n: usize = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                let dir = it.next().unwrap_or("");
+                let end = std::time::Instant::now() + Duration::from_millis(ms);
+                while std::time::Instant::now() < end
+                    && std::fs::read_dir(dir).map(|d| d.count()).unwrap_or(0) < n
+                {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
             "leave" => {
                 let _ = std::fs::remove_file(format!("{rest}/{}", std::process::id()));
             }
