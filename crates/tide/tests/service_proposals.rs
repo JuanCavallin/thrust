@@ -366,3 +366,45 @@ fn accept_and_dismiss_are_idempotent() {
     );
     expect_err(svc.accept_proposal(&d.id, None, None), Code::Conflict);
 }
+
+#[test]
+fn propose_ignores_done_tasks_for_duplicates() {
+    let (f, id) = seed();
+    let svc = f.svc();
+    let hooks = task_by_key(&svc, &id, "hooks");
+    force_status(&f.store, &hooks.id, "done");
+    let same = NewProposal {
+        title: Some(hooks.title.clone()),
+        acceptance: Some(hooks.acceptance.clone()),
+        write_scope: Some(hooks.write_scope.clone()),
+        ..add(1)
+    };
+    let p = svc.propose(&id, "w1", None, &same).unwrap();
+    assert_eq!(p.status, ProposalStatus::Proposed);
+    assert_eq!(p.duplicate_of, None);
+}
+
+#[test]
+fn dismiss_clears_a_duplicate_but_accept_refuses_it() {
+    let (f, id) = seed();
+    let svc = f.svc();
+    let hooks = task_by_key(&svc, &id, "hooks");
+    let same = NewProposal {
+        title: Some(hooks.title.clone()),
+        acceptance: Some(hooks.acceptance.clone()),
+        write_scope: Some(hooks.write_scope.clone()),
+        ..add(1)
+    };
+    let d = svc.propose(&id, "w1", None, &same).unwrap();
+    assert_eq!(d.status, ProposalStatus::Duplicate);
+    expect_err(svc.accept_proposal(&d.id, None, None), Code::Conflict);
+    let out = svc.dismiss_proposal(&d.id, None, Some("dup")).unwrap();
+    assert_eq!(out.status, ProposalStatus::Dismissed);
+    assert_eq!(out.decided_by.as_deref(), Some("planner"));
+    assert!(event_types(&f.store, &id).contains(&"proposal.dismissed".to_string()));
+    let inbox = inbox_bodies(&f, "w1", &id);
+    assert!(
+        inbox.iter().any(|b| b.contains("dismissed: dup")),
+        "{inbox:?}"
+    );
+}

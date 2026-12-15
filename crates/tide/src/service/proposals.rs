@@ -18,6 +18,8 @@ use super::{
 };
 
 pub const MAX_OPEN_PER_SESSION: usize = 5;
+/// The sender and `decided_by` when the caller gave no session.
+const PLANNER: &str = "planner";
 pub const MAX_OPEN_PER_BOARD: usize = 40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -214,6 +216,12 @@ impl<'s> Service<'s> {
                             p.acceptance.as_deref().unwrap_or_default()
                         )),
                         paths: p.write_scope.clone().unwrap_or_default(),
+                        // Only open work counts; finished tasks are not duplicates.
+                        exclude_task_ids: list_tasks(tx, board_id)?
+                            .into_iter()
+                            .filter(|t| t.status == TaskStatus::Done)
+                            .map(|t| t.id)
+                            .collect(),
                         ..Default::default()
                     },
                     open_add_proposals(tx, board_id)?,
@@ -345,12 +353,12 @@ impl<'s> Service<'s> {
             tx.execute(
                 "UPDATE task_proposals SET status = 'accepted', decided_by = ?1, decided_at = ?2 \
                  WHERE id = ?3",
-                rusqlite::params![by, at, id],
+                rusqlite::params![by.unwrap_or(PLANNER), at, id],
             )?;
             Self::insert_message(
                 tx,
                 &p.board_id,
-                by.unwrap_or("planner"),
+                by.unwrap_or(PLANNER),
                 Some(&p.proposed_by),
                 &format!("proposal {id} accepted"),
                 &at,
@@ -378,20 +386,20 @@ impl<'s> Service<'s> {
             let p = must_proposal(tx, id)?;
             match p.status {
                 ProposalStatus::Dismissed => return Ok(p),
-                ProposalStatus::Accepted | ProposalStatus::Duplicate => {
+                ProposalStatus::Accepted => {
                     return err(
                         Code::Conflict,
                         format!("proposal {id} is already {}", p.status.as_str()),
                     );
                 }
-                ProposalStatus::Proposed => {}
+                ProposalStatus::Proposed | ProposalStatus::Duplicate => {}
             }
             let reason = reason.filter(|r| !r.trim().is_empty());
             let at = tx.now();
             tx.execute(
                 "UPDATE task_proposals SET status = 'dismissed', decided_by = ?1, \
                  decided_reason = ?2, decided_at = ?3 WHERE id = ?4",
-                rusqlite::params![by, reason, at, id],
+                rusqlite::params![by.unwrap_or(PLANNER), reason, at, id],
             )?;
             let body = match reason {
                 Some(r) => format!("proposal {id} dismissed: {r}"),
@@ -400,7 +408,7 @@ impl<'s> Service<'s> {
             Self::insert_message(
                 tx,
                 &p.board_id,
-                by.unwrap_or("planner"),
+                by.unwrap_or(PLANNER),
                 Some(&p.proposed_by),
                 &body,
                 &at,
