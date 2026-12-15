@@ -1092,9 +1092,8 @@ fn has_event(svc: &Service<'_>, board_id: &str, ev: EventType, session: &str) ->
 /// or `None` when no such run exists. Read-only: recovery is `thrust run`'s job, never a hook's.
 fn dead_run_sessions(svc: &Service<'_>, board_id: &str) -> R<Option<i64>> {
     svc.read(|c| {
-        let mut runs = c.prepare_cached(
-            "SELECT id, pid FROM runs WHERE board_id = ?1 AND ended_at IS NULL",
-        )?;
+        let mut runs =
+            c.prepare_cached("SELECT id, pid FROM runs WHERE board_id = ?1 AND ended_at IS NULL")?;
         let open: Vec<(String, i64)> = runs
             .query_map([board_id], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_, _>>()?;
@@ -1117,8 +1116,7 @@ fn dead_run_sessions(svc: &Service<'_>, board_id: &str) -> R<Option<i64>> {
 
 /// Whether a `runs.pid` is a running process. This hook's own pid (a reused one) is not.
 fn runner_alive(pid: i64) -> bool {
-    u32::try_from(pid)
-        .is_ok_and(|p| p != 0 && p != std::process::id() && crate::proc::pid_alive(p))
+    u32::try_from(pid).is_ok_and(|p| p != 0 && p != std::process::id() && crate::proc::pid_alive(p))
 }
 
 /// Task ids this session was already shown as related work on the board.

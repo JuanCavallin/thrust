@@ -61,11 +61,11 @@ const V3_TABLES: &[&str] = &[
 ];
 
 #[test]
-fn fresh_db_reaches_v6() {
+fn fresh_db_reaches_v7() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("nested/dir/board.sqlite");
     let store = Store::open(&path, OpenMode::ReadWrite).unwrap();
-    assert_eq!(SCHEMA_VERSION, 6);
+    assert_eq!(SCHEMA_VERSION, 7);
     assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
     assert_eq!(meta(&store, "claim_seq").as_deref(), Some("0"));
     let (jm, fk, bt, sync): (String, i64, i64, i64) = store
@@ -397,7 +397,7 @@ fn event_row_shape() {
 #[test]
 fn event_type_names_match_node() {
     let names: Vec<&str> = EventType::ALL.iter().map(|e| e.as_str()).collect();
-    assert_eq!(names.len(), 25);
+    assert_eq!(names.len(), 26);
     assert_eq!(names[0], "board.created");
     assert_eq!(names[20], "related.shown");
     assert_eq!(
@@ -406,7 +406,8 @@ fn event_type_names_match_node() {
             "proposal.created",
             "proposal.accepted",
             "proposal.dismissed",
-            "proposals.shown"
+            "proposals.shown",
+            "task.unblocked"
         ]
     );
     for e in EventType::ALL {
@@ -669,7 +670,7 @@ fn v6_tables_exist_and_fts_syncs() {
 }
 
 #[test]
-fn v5_db_migrates_to_v6() {
+fn v5_db_migrates_to_latest() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("board.sqlite");
     {
@@ -687,7 +688,7 @@ fn v5_db_migrates_to_v6() {
         .unwrap();
     }
     let store = Store::open(&path, OpenMode::ReadWrite).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 6);
+    assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
     store
         .read(|c| {
             let runs: i64 = c.query_row("SELECT count(*) FROM runs", [], |r| r.get(0))?;

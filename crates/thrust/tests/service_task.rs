@@ -524,7 +524,11 @@ fn block_until_refuses_a_bad_condition_and_leaves_the_task() {
 
 #[test]
 fn release_moves_satisfied_blocks_to_ready_with_an_event() {
-    let (f, id) = started(vec![planned("a", &[]), planned("b", &[]), planned("c", &[])]);
+    let (f, id) = started(vec![
+        planned("a", &[]),
+        planned("b", &[]),
+        planned("c", &[]),
+    ]);
     let svc = f.svc();
     let a = task_by_key(&svc, &id, "a");
     let b = task_by_key(&svc, &id, "b");

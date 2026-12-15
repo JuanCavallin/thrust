@@ -138,11 +138,7 @@ impl Service<'_> {
     /// (or pending, by the same readiness rule as `retry`), without counting an attempt, and
     /// records `task.unblocked` with the condition. Returns the released task ids in board order.
     /// A stored condition that no longer parses is left alone: the task stays blocked.
-    pub fn release_satisfied_with(
-        &self,
-        board_id: &str,
-        probe: &dyn Probe,
-    ) -> Result<Vec<String>> {
+    pub fn release_satisfied_with(&self, board_id: &str, probe: &dyn Probe) -> Result<Vec<String>> {
         let conds = self.unblock_conditions(board_id)?;
         if conds.is_empty() {
             return Ok(Vec::new());
@@ -209,7 +205,10 @@ mod tests {
     #[test]
     fn main_worktree_strips_the_git_dir() {
         assert_eq!(main_worktree("/r/x/.git"), Some(PathBuf::from("/r/x")));
-        assert_eq!(main_worktree("c:/repo/.git"), Some(PathBuf::from("c:/repo")));
+        assert_eq!(
+            main_worktree("c:/repo/.git"),
+            Some(PathBuf::from("c:/repo"))
+        );
         assert_eq!(main_worktree("c:/.git"), Some(PathBuf::from("c:/")));
         assert_eq!(main_worktree("/r/x.git"), None);
         assert_eq!(main_worktree("/.git"), None);

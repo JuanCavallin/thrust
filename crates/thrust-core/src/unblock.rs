@@ -474,8 +474,7 @@ mod tests {
         ];
         for r in rows {
             let (input, want) = row(r);
-            let got = Unblock::parse(input, NOW)
-                .unwrap_or_else(|e| panic!("{input}: {e}"));
+            let got = Unblock::parse(input, NOW).unwrap_or_else(|e| panic!("{input}: {e}"));
             assert_eq!(got.to_string(), want, "input {input:?}");
             // The normalized form is a fixed point, whatever `now` is later.
             let again = Unblock::parse(want, NOW + 999_999).unwrap();

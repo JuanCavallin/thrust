@@ -370,6 +370,9 @@ mod tests {
     fn fresh_path_finds_the_shell() {
         let path = fresh_path().expect("a PATH");
         let sh = if cfg!(windows) { "powershell" } else { "sh" };
-        assert!(super::super::resolve_binary(sh, &path).is_some(), "{path:?}");
+        assert!(
+            super::super::resolve_binary(sh, &path).is_some(),
+            "{path:?}"
+        );
     }
 }
