@@ -30,6 +30,7 @@ const VALUE_FLAGS: &[&str] = &[
     "target",
     "width",
     "approval",
+    "since",
 ];
 
 const BOOL_FLAGS: &[&str] = &[

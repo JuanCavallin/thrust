@@ -634,8 +634,9 @@ fn second_runner_same_board_refused() {
 fn workers_cap_respected() {
     let env = Env::new(&[("a", "src/a/**"), ("b", "src/b/**"), ("c", "src/c/**")]);
     let dir = env.p("live");
+    // Long enough that two sessions overlap even when spawns are slow under a loaded test run.
     let out = env.run(
-        &format!("init\nenter {dir}\nsleep 1500\nleave {dir}\nresult\n"),
+        &format!("init\nenter {dir}\nsleep 4000\nleave {dir}\nresult\n"),
         &["--workers", "2"],
     );
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));

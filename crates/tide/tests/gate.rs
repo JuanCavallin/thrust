@@ -1026,3 +1026,52 @@ fn review4_bypasses_denied_headless() {
     );
     assert_eq!(decision(&out).as_deref(), Some("allow"), "{out}");
 }
+
+/// Every deny and every undecided call lands in the refusal record; allows do not.
+/// `tide gate refusals` groups them by program and reason.
+#[test]
+fn refusals_are_recorded_and_grouped() {
+    let env = Env::new(&[("a", &["src/a.ts"])], "planner");
+    env.claim("w1", "a");
+    // Allowed: no record.
+    env.pre("w1", "Edit", edit("src/a.ts"), HEADLESS);
+    // Outside scope, interactive and headless.
+    env.pre("w1", "Edit", edit("src/b.ts"), &[]);
+    env.pre("w1", "Edit", edit("src/b.ts"), HEADLESS);
+    // A directory change: undecided, so denied headless.
+    let (code, _) = env.pre("w1", "Bash", json!({"command": "cd src && ls"}), HEADLESS);
+    assert_eq!(code, 2);
+
+    let file = env.root.join("gate-refusals.jsonl");
+    let lines: Vec<Value> = std::fs::read_to_string(&file)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert_eq!(lines[0]["kind"], "denied");
+    assert_eq!(lines[0]["headless"], false);
+    assert_eq!(lines[0]["tasks"], json!(["a"]));
+    assert_eq!(lines[2]["tool"], "Bash");
+    assert_eq!(lines[2]["input"], "cd src && ls");
+
+    let v: Value = serde_json::from_str(&tide(&env, &["gate", "refusals", "--json"])).unwrap();
+    assert_eq!(
+        (v["total"].as_u64(), v["headless"].as_u64()),
+        (Some(3), Some(2))
+    );
+    let groups = v["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 2, "{v}");
+    assert_eq!(groups[0]["program"], "Edit");
+    assert_eq!(groups[0]["count"], 2);
+    assert_eq!(groups[1]["program"], "cd");
+
+    // The text form keeps inputs inside the untrusted block.
+    let text = tide(&env, &["gate", "refusals"]);
+    let open = text.find("<untrusted-board-content>").expect(&text);
+    assert!(text.find("cd src").unwrap() > open, "{text}");
+    assert!(
+        text.starts_with("gate refusals in the last 7d: 3 (2 headless)"),
+        "{text}"
+    );
+}

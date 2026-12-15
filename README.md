@@ -56,6 +56,11 @@ cargo build --release
   your own Claude plan through your `claude` login and never uses an API key: a session that
   reports API-key billing is killed and its task blocked. Exit 0 when the run ends, 1 when it
   is refused or aborted, 2 on a usage error.
+- **`tide gate refusals [--since 7d] [--json]`** lists what the scope gate denied or could not
+  decide, grouped by program and reason with the latest example. Headless sessions are refused
+  anything the gate does not explicitly allow (`cd src && ls`, for one), so this is where to
+  look when a worker stalls on a refused command. The record is `gate-refusals.jsonl` next to
+  the DB.
 
 ## Plugins
 
