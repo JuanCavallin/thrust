@@ -33,6 +33,12 @@ The `board` and `board-worker` skills teach Claude the plan format and the claim
 verify loop, and on worktree-mode boards the `task start`, `task done` and merge-queue loop
 (`thrust merge run | status | approve | reject`). `thrust run` works a worktree-mode board with
 headless `claude` sessions on your own plan (never an API key); see the repository README.
+`--workers auto[:max]` sizes concurrency from free memory, CPUs and ready tasks, and
+`--reserve <size>` (default 2G) keeps memory free: below it no session starts, and when memory
+gets critically low the newest session is stopped and its task requeued. Free memory with
+`thrust board pause`, never by killing `thrust run`. `thrust task block <id> <reason> --until
+needs:<prog>|mem:<size>|file:<path>|after:<time>` blocks a task until that condition holds; the
+runner and `board show` release it.
 
 In a `thrust run` session (`THRUST_HEADLESS=1`) the plugin's hooks exit at once: the runner
 installs the same hooks itself.
