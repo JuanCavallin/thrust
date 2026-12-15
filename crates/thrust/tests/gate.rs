@@ -578,9 +578,57 @@ fn subagent_calls_judged_against_bound_task() {
     write["tool_input"]["file_path"] = json!(wt.join("src/a.ts").display().to_string());
     let (_, out) = hook_raw(&env.db, &wt, "PreToolUse", &write.to_string(), &[]);
     assert_eq!(decision(&out).as_deref(), Some("deny"), "{out}");
-    // Without the agent id the lead's own call is ambiguous: it holds a and b.
+    // Without the agent id the call is the lead's own: b is its subagent's, so only a counts.
     let (_, out) = env.pre("lead", "Edit", edit("src/a.ts"), &[]);
-    assert!(out.contains("ambiguous task"), "{out}");
+    assert_eq!(out, "", "{out}");
+    let (_, out) = env.pre("lead", "Edit", edit("src/b/x.ts"), &[]);
+    assert_eq!(decision(&out).as_deref(), Some("deny"), "{out}");
+    assert!(out.contains("outside the writeScope"), "{out}");
+}
+
+/// A planner that dispatched tagged subagents holds their tasks (they share its session), but
+/// its own writes, in the repo or outside it, are not work on them.
+#[test]
+fn planner_not_gated_by_its_subagents_tasks() {
+    let env = Env::new(&[("a", &["src/a.ts"]), ("b", &["src/b/**"])], "lead");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/hook-payloads");
+    let load = |name: &str| -> Value {
+        serde_json::from_str(&std::fs::read_to_string(fixtures.join(name)).unwrap()).unwrap()
+    };
+    let repo_s = env.repo.display().to_string();
+    for (key, agent_id) in [("a", "agent-a"), ("b", "agent-b")] {
+        let mut agent = load("pretooluse-agent-worktree.json");
+        agent["session_id"] = json!("lead");
+        agent["cwd"] = json!(repo_s);
+        agent["tool_input"]["prompt"] = json!(format!("Do it. [thrust-task:{}]", env.id(key)));
+        assert_eq!(
+            hook_raw(&env.db, &env.repo, "PreToolUse", &agent.to_string(), &[]).0,
+            0
+        );
+        let mut start = load("subagentstart-worktree.json");
+        start["session_id"] = json!("lead");
+        start["cwd"] = json!(repo_s);
+        start["agent_id"] = json!(agent_id);
+        hook_raw(&env.db, &env.repo, "SubagentStart", &start.to_string(), &[]);
+    }
+    let memory = env.root.join("memory").join("x.md").display().to_string();
+    let (_, out) = env.pre(
+        "lead",
+        "Write",
+        json!({"file_path": memory, "content": "x"}),
+        &[],
+    );
+    assert_eq!(out, "", "{out}");
+    let (_, out) = env.pre("lead", "Edit", edit("README.md"), &[]);
+    assert_eq!(out, "", "{out}");
+    // A subagent is still held to its own task.
+    let mut write = load("pretooluse-write-in-subagent.json");
+    write["session_id"] = json!("lead");
+    write["cwd"] = json!(repo_s);
+    write["agent_id"] = json!("agent-a");
+    write["tool_input"]["file_path"] = json!(env.repo.join("src/b/x.ts").display().to_string());
+    let (_, out) = hook_raw(&env.db, &env.repo, "PreToolUse", &write.to_string(), &[]);
+    assert_eq!(decision(&out).as_deref(), Some("deny"), "{out}");
 }
 
 /// Review round 1 (u10-findings-r1.md): each bypass, end to end, headless.

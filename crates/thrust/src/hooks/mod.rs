@@ -523,9 +523,16 @@ impl Hook<'_> {
             return Ok(failure(self.event, self.env, "no board database"));
         };
         let svc = Service::new(&store, false);
-        let held = svc
+        let mut held = svc
             .read(|c| crate::service::held_by(c, session, None))
             .map_err(be)?;
+        // Subagents share their parent's session, so a planner that dispatched tagged workers
+        // holds their tasks. Its own calls (no agent_id) are not work on a task a subagent is
+        // bound to; without this, two such workers make every write it does "ambiguous".
+        if !headless && str_field(input, "agent_id").is_none() && !held.is_empty() {
+            let bound = subagent_tasks(&svc, session)?;
+            held.retain(|t| !bound.contains(&t.id));
+        }
         if held.is_empty() {
             if !headless {
                 return Ok(Outcome::default());
@@ -1019,6 +1026,23 @@ fn pending_bind(svc: &Service<'_>, session: &str) -> R<Option<String>> {
             [Some(id)] => Some(id.clone()),
             _ => None,
         })
+    })
+    .map_err(be)
+}
+
+/// Every task SubagentStart bound to one of `session`'s subagents.
+fn subagent_tasks(svc: &Service<'_>, session: &str) -> R<Vec<String>> {
+    svc.read(|c| {
+        let mut st = c.prepare_cached(
+            "SELECT DISTINCT json_extract(data_json, '$.taskId') FROM events
+             WHERE type = 'agent.started' AND session_id = ?1
+               AND json_extract(data_json, '$.agent_id') IS NOT NULL
+               AND json_extract(data_json, '$.taskId') IS NOT NULL",
+        )?;
+        let ids = st
+            .query_map([session], |r| r.get::<_, String>(0))?
+            .collect::<Result<_, _>>()?;
+        Ok(ids)
     })
     .map_err(be)
 }
