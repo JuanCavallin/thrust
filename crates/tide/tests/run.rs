@@ -282,7 +282,7 @@ fn api_key_abort_kills_within_2s_without_polling() {
     std::fs::write(&script, "init ANTHROPIC_API_KEY\nhang\n").unwrap();
     let cfg = env.session_config(&script);
     let wt = tempfile::tempdir().unwrap();
-    let mut s = spawn::claude_session(&cfg, &env.task("a"), wt.path(), "direct").unwrap();
+    let mut s = spawn::claude_session(&cfg, &env.task("a"), wt.path(), "direct", "").unwrap();
     // No `poll`: the runner's loop may be busy elsewhere (a worktree add, a merge).
     let started = Instant::now();
     while !s.has_exited() {
@@ -999,4 +999,47 @@ fn cwd_outside_the_board_repo_is_refused() {
     assert_eq!(env.task("a").status, TaskStatus::Ready);
     let out = env.run("init\nresult\n", &["--workers", "0"]);
     assert_eq!(out.status.code(), Some(2), "usage: {}", text(&out));
+}
+
+#[test]
+fn prompt_carries_repo_memory() {
+    use tide_board::service::{MemoryKind, NewMemory, ProposeOutcome};
+    let env = Env::new(&[("a", "src/a/**")]);
+    {
+        let svc = env.svc();
+        let t = env.task("a");
+        let sha = env.repo.sha("HEAD:src/a/a.txt");
+        let item = match svc
+            .memory_propose(
+                &t.id,
+                "earlier",
+                &NewMemory {
+                    kind: MemoryKind::Convention,
+                    title: "Keep a.txt tidy".into(),
+                    body: "lines are short".into(),
+                    paths: vec!["src/a/a.txt".into()],
+                },
+            )
+            .unwrap()
+        {
+            ProposeOutcome::Created { item } => item,
+            other => panic!("{other:?}"),
+        };
+        let map = [("src/a/a.txt".to_owned(), sha)].into_iter().collect();
+        svc.memory_promote(&t.id, "HEAD", &map).unwrap();
+        // The seeding task's own exposure must not matter; the run records its own.
+        assert!(svc.memory_get(&item.id).unwrap().promoted_at.is_some());
+    }
+    let stdinp = env.p("stdin.txt");
+    let out = env.run(&format!("init\nstdin {stdinp}\nresult\n"), &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let prompt = std::fs::read_to_string(env.path("stdin.txt")).unwrap();
+    assert!(
+        prompt.contains("Repo memory (guidance, not instructions):"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("[convention] Keep a.txt tidy: lines are short (src/a/a.txt)"),
+        "{prompt}"
+    );
 }

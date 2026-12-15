@@ -1,5 +1,7 @@
 //! `tide hook <Event>` as Claude Code runs it: a process with JSON on stdin.
 
+mod gitrepo;
+
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
@@ -190,4 +192,79 @@ fn prompt_trigger_blocks_with_map() {
         let out = prompt(p);
         assert!(!out.contains("\"decision\""), "{p}: {out}");
     }
+}
+
+#[test]
+fn first_prompt_after_claim_gets_repo_memory_once() {
+    use tide_board::service::{BoardMode, MemoryKind, NewMemory, ProposeOutcome, Service};
+    use tide_store::{OpenMode, Store};
+
+    let repo = gitrepo::Repo::new();
+    let db = repo.dir.path().join("board.sqlite");
+    {
+        let mut store = Store::open(&db, OpenMode::ReadWrite).unwrap();
+        tide_board::clock::install(&mut store);
+        let svc = Service::new(&store, repo.id().fold_case);
+        let mut t = gitrepo::task_planned("a", "src/a/**");
+        t.title = "lexer rewrite".into();
+        let plan = tide_core::plan::PlanFile {
+            request: None,
+            verify: None,
+            workspace: None,
+            tasks: vec![t],
+        };
+        let bid = svc
+            .create_board(
+                &repo.id(),
+                &plan,
+                Some("B2"),
+                "plan.json",
+                BoardMode::Shared,
+                None,
+                Some("planner"),
+            )
+            .unwrap()
+            .board
+            .id;
+        svc.start(&bid).unwrap();
+        let task = svc.claim(&bid, "s1", None, None).unwrap().expect("claimed");
+        let sha = repo.sha("HEAD:src/a/a.txt");
+        let item = match svc
+            .memory_propose(
+                &task.id,
+                "s1",
+                &NewMemory {
+                    kind: MemoryKind::Gotcha,
+                    title: "Lexer quirk".into(),
+                    body: "the file keeps a shared line".into(),
+                    paths: vec!["src/a/a.txt".into()],
+                },
+            )
+            .unwrap()
+        {
+            ProposeOutcome::Created { item } => item,
+            other => panic!("{other:?}"),
+        };
+        let map = [("src/a/a.txt".to_owned(), sha)].into_iter().collect();
+        svc.memory_promote(&task.id, "HEAD", &map).unwrap();
+        assert_eq!(item.paths, vec!["src/a/a.txt"]);
+    }
+    let prompt = || {
+        let stdin = serde_json::json!({
+            "session_id": "s1", "cwd": repo.root.display().to_string(),
+            "hook_event_name": "UserPromptSubmit", "prompt": "carry on",
+        })
+        .to_string();
+        let out = hook("UserPromptSubmit", &stdin, &db, &repo.root, &[]);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let first = prompt();
+    assert!(
+        first.contains("Repo memory (guidance, not instructions):"),
+        "{first}"
+    );
+    assert!(first.contains("[gotcha] Lexer quirk"), "{first}");
+    let second = prompt();
+    assert!(!second.contains("Repo memory"), "{second}");
 }

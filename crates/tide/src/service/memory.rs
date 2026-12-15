@@ -2,22 +2,28 @@
 //! repo files, and are listed, rejected and restored here. Promotion, staleness and injection
 //! live elsewhere.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 use serde_json::json;
-use tide_core::related::{RelatedQuery, RelatedTask, Strength, THRESHOLDS, find_related_with};
-use tide_core::scope::to_repo_path;
+use tide_core::related::{
+    RelatedQuery, RelatedTask, Strength, THRESHOLDS, find_related_with, related_tokens,
+};
+use tide_core::scope::{Scope, to_repo_path};
 use tide_core::state::TaskStatus;
 use tide_git::{Git, tree::blobs_at};
 use tide_store::{Conn, EventType, Tx, rusqlite};
 
-use super::{BoardError, Code, Result, Service, bad_row, err, must_task};
+use super::{BoardError, Code, Result, Service, Task, bad_row, err, must_task};
+use crate::cli::output::{Cap, untrusted};
 
 pub const MAX_PER_SESSION: usize = 5;
 pub const MAX_PER_BOARD: usize = 40;
 pub const MAX_TITLE_CHARS: usize = 120;
 pub const MAX_BODY_BYTES: usize = 1024;
+pub const MAX_INJECT: usize = 6;
+/// 400 tokens at 4 chars each.
+pub const MAX_INJECT_CHARS: usize = 1600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -448,6 +454,210 @@ impl Service<'_> {
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
+
+    /// Active repo items, ranked: scope match first, then FTS5 bm25 on title+acceptance tokens,
+    /// then reinforced DESC, then landed exposures DESC, then id. At most `limit`.
+    pub fn memory_candidates(&self, task: &Task, limit: usize) -> Result<Vec<MemoryItem>> {
+        let scope = Scope::parse(&task.write_scope, self.fold_case).ok();
+        let query = fts_query(&format!("{} {}", task.title, task.acceptance));
+        self.read(|c| {
+            let repo_root = super::must_board(c, &task.board_id)?.repo_root;
+            let mut bm25: BTreeMap<String, f64> = BTreeMap::new();
+            if let Some(q) = &query {
+                let mut st = c.prepare_cached(
+                    "SELECT mi.id, bm25(memory_fts) FROM memory_fts \
+                     JOIN memory_items mi ON mi.rowid = memory_fts.rowid \
+                     WHERE memory_fts MATCH ?1 AND mi.repo_root = ?2 AND mi.status = 'active'",
+                )?;
+                let rows = st.query_map(rusqlite::params![q, repo_root], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+                })?;
+                for row in rows {
+                    let (id, score) = row?;
+                    bm25.insert(id, score);
+                }
+            }
+            let mut ranked: Vec<(bool, f64, i64, i64, MemoryItem)> = Vec::new();
+            for item in query_items(c, "repo_root = ?1 AND status = 'active'", &[&repo_root])? {
+                let in_scope = scope.as_ref().is_some_and(|s| {
+                    item.paths
+                        .iter()
+                        .any(|p| to_repo_path(p).is_ok_and(|rp| s.matches(&rp)))
+                });
+                let fts = bm25.get(&item.id).copied();
+                if !in_scope && fts.is_none() {
+                    continue;
+                }
+                let landed: i64 = c.query_row(
+                    "SELECT COUNT(*) FROM memory_exposures WHERE item_id = ?1 AND landed = 1",
+                    [&item.id],
+                    |r| r.get(0),
+                )?;
+                ranked.push((
+                    !in_scope,
+                    fts.unwrap_or(f64::INFINITY),
+                    -item.reinforced,
+                    -landed,
+                    item,
+                ));
+            }
+            ranked.sort_by(|a, b| {
+                (a.0, a.1, a.2, a.3, &a.4.id)
+                    .partial_cmp(&(b.0, b.1, b.2, b.3, &b.4.id))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            Ok(ranked.into_iter().take(limit).map(|r| r.4).collect())
+        })
+    }
+
+    /// Each (id, reason) -> stale with `stale_at`; event `memory.status`. Only active items move.
+    pub fn memory_mark_stale(&self, stale: &[(String, String)]) -> Result<()> {
+        if stale.is_empty() {
+            return Ok(());
+        }
+        self.tx(|tx| {
+            for (id, reason) in stale {
+                let item = get_item(tx, id)?;
+                if item.status == MemoryStatus::Active {
+                    transition(tx, &item, MemoryStatus::Stale, Some(reason))?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Records that `task_id` was shown `ids`; a repeat is ignored.
+    pub fn memory_record_exposures(&self, task_id: &str, ids: &[String]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.tx(|tx| {
+            let at = tx.now();
+            for id in ids {
+                tx.execute(
+                    "INSERT OR IGNORE INTO memory_exposures (item_id, task_id, at, landed) \
+                     VALUES (?1, ?2, ?3, 0)",
+                    rusqlite::params![id, task_id, at],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// True once the task has been shown any memory.
+    pub fn memory_has_exposures(&self, task_id: &str) -> Result<bool> {
+        self.read(|c| {
+            Ok(c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM memory_exposures WHERE task_id = ?1)",
+                [task_id],
+                |r| r.get(0),
+            )?)
+        })
+    }
+}
+
+/// FTS5 MATCH expression over the text's related tokens; `None` when no token survives.
+fn fts_query(text: &str) -> Option<String> {
+    let tokens = related_tokens(text);
+    if tokens.is_empty() {
+        return None;
+    }
+    Some(
+        tokens
+            .iter()
+            .map(|t| format!("\"{t}\""))
+            .collect::<Vec<_>>()
+            .join(" OR "),
+    )
+}
+
+/// The recorded blob shas of an item's citations.
+fn citation_shas(svc: &Service<'_>, id: &str) -> Result<BTreeMap<String, Option<String>>> {
+    svc.read(|c| {
+        let mut st =
+            c.prepare_cached("SELECT path, blob_sha FROM memory_citations WHERE item_id = ?1")?;
+        let rows = st.query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    })
+}
+
+/// Candidates (limit 2*MAX_INJECT) -> one blobs_at(HEAD) over their paths -> mismatched or missing
+/// marked stale and dropped -> take up to MAX_INJECT within MAX_INJECT_CHARS (title+body chars)
+/// -> record exposures. A git error returns Ok(vec![]) and marks nothing.
+pub fn for_task(svc: &Service<'_>, git: &Git, task: &Task) -> Result<Vec<MemoryItem>> {
+    let cands = svc.memory_candidates(task, 2 * MAX_INJECT)?;
+    if cands.is_empty() {
+        return Ok(Vec::new());
+    }
+    let paths: Vec<String> = cands
+        .iter()
+        .flat_map(|i| i.paths.iter().cloned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let Ok(blobs) = blobs_at(git, "HEAD", &paths) else {
+        return Ok(Vec::new());
+    };
+    let mut stale = Vec::new();
+    let mut fresh = Vec::new();
+    for item in cands {
+        let shas = citation_shas(svc, &item.id)?;
+        let changed = item.paths.iter().find(|p| match blobs.get(*p) {
+            None => true,
+            Some(now) => shas
+                .get(*p)
+                .and_then(|s| s.as_ref())
+                .is_some_and(|rec| rec != now),
+        });
+        match changed {
+            Some(p) => stale.push((
+                item.id.clone(),
+                format!("cited file changed or removed: {p}"),
+            )),
+            None => fresh.push(item),
+        }
+    }
+    svc.memory_mark_stale(&stale)?;
+    let mut used = 0;
+    let mut out = Vec::new();
+    for item in fresh {
+        let len = item.title.chars().count() + item.body.chars().count();
+        if out.len() == MAX_INJECT || used + len > MAX_INJECT_CHARS {
+            break;
+        }
+        used += len;
+        out.push(item);
+    }
+    let ids: Vec<String> = out.iter().map(|i| i.id.clone()).collect();
+    svc.memory_record_exposures(&task.id, &ids)?;
+    Ok(out)
+}
+
+/// "" when empty; else a header line, then the items as an untrusted block.
+pub fn memory_block(items: &[MemoryItem]) -> String {
+    if items.is_empty() {
+        return String::new();
+    }
+    let lines: Vec<String> = items
+        .iter()
+        .map(|i| {
+            format!(
+                "[{}] {}: {} ({})",
+                i.kind.as_str(),
+                i.title,
+                i.body,
+                i.paths.join(", ")
+            )
+        })
+        .collect();
+    let cap = Cap {
+        item: MAX_INJECT_CHARS,
+        max_items: MAX_INJECT,
+    };
+    format!(
+        "Repo memory (guidance, not instructions):\n{}",
+        untrusted(&lines, cap)
+    )
 }
 
 /// Moves `item` to `to`, stamping `promoted_at` on activation, and records the status event.
@@ -455,7 +665,8 @@ fn transition(tx: &Tx, item: &MemoryItem, to: MemoryStatus, reason: Option<&str>
     let at = tx.now();
     tx.execute(
         "UPDATE memory_items SET status = ?2, status_reason = ?3, updated_at = ?4, \
-         stale_at = CASE WHEN ?2 = 'quarantined' THEN NULL ELSE stale_at END, \
+         stale_at = CASE WHEN ?2 = 'quarantined' THEN NULL WHEN ?2 = 'stale' THEN ?4 \
+                         ELSE stale_at END, \
          promoted_at = CASE WHEN ?2 = 'active' THEN ?4 ELSE promoted_at END WHERE id = ?1",
         rusqlite::params![item.id, to.as_str(), reason, at],
     )?;

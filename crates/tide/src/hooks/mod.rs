@@ -769,7 +769,36 @@ impl Hook<'_> {
                 Err(e) => self.log(&e),
             }
         }
+        match self.memory_blocks(cx) {
+            Ok(b) if !b.is_empty() => {
+                ctx = if ctx.is_empty() {
+                    b
+                } else {
+                    format!("{ctx}\n{b}")
+                };
+            }
+            Ok(_) => {}
+            Err(e) => self.log(&e),
+        }
         Ok(context_out(event, &ctx))
+    }
+
+    /// Repo memory for each task the session holds that has not been shown any yet (the first
+    /// prompt after a claim). Never runs in PreToolUse.
+    fn memory_blocks(&self, cx: &Cx<'_>) -> R<String> {
+        let mut blocks = Vec::new();
+        for t in cx.held()? {
+            if cx.svc.memory_has_exposures(&t.id).map_err(be)? {
+                continue;
+            }
+            let items =
+                crate::service::memory_for_task(cx.svc, &Git::new(cx.cwd), &t).map_err(be)?;
+            let b = crate::service::memory_block(&items);
+            if !b.is_empty() {
+                blocks.push(b);
+            }
+        }
+        Ok(blocks.join("\n"))
     }
 
     /// The related-work block for a prompt, or `''` when the session holds a task, the prompt

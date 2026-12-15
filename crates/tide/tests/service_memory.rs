@@ -1,6 +1,7 @@
 //! Repo memory service: propose, caps, reinforcement, reject and restore, list.
 
 mod common;
+mod gitrepo;
 
 use common::*;
 use serde_json::json;
@@ -449,4 +450,305 @@ fn promote_at_git_failure_leaves_items_quarantined() {
         .read(|c| Ok(c.query_row("SELECT landed FROM memory_exposures", [], |r| r.get(0))?))
         .unwrap();
     assert_eq!(landed, 0);
+}
+
+// ---- retrieval, staleness and injection ----
+
+use tide_board::service::{MemoryItem, Task, memory_block, memory_for_task};
+
+/// A board over `repo` with one task carrying `title`, `acceptance` and `scope`.
+fn scoped_task(f: &Fixture, repo: &str, title: &str, acceptance: &str, scope: &str) -> Task {
+    let svc = f.svc();
+    let mut p = planned("t", &[]);
+    p.title = title.into();
+    p.acceptance = acceptance.into();
+    p.write_scope = vec![scope.into()];
+    let b = create(&svc, repo, "B", vec![p], None).board.id;
+    task_by_key(&svc, &b, "t")
+}
+
+/// Proposes `m` from `task` and activates it with `shas` as the recorded blobs.
+fn active(
+    f: &Fixture,
+    task: &Task,
+    session: &str,
+    m: &NewMemory,
+    shas: &[(&str, &str)],
+) -> MemoryItem {
+    let svc = f.svc();
+    let item = created(propose(&svc, &task.id, session, m));
+    let map = blobs(shas);
+    // Promotion handles a task's items together; only this one is quarantined right now.
+    svc.memory_promote(&task.id, "HEAD", &map).unwrap();
+    let got = svc.memory_get(&item.id).unwrap();
+    assert_eq!(got.status, MemoryStatus::Active, "{got:?}");
+    got
+}
+
+fn ids(items: &[MemoryItem]) -> Vec<&str> {
+    items.iter().map(|i| i.id.as_str()).collect()
+}
+
+#[test]
+fn candidates_rank_scope_then_fts() {
+    let f = setup();
+    let t = scoped_task(&f, "/r", "lexer rewrite", "tokens", "src/a/**");
+    let a = active(
+        &f,
+        &t,
+        "s1",
+        &mem("Ownership notes", "borrow checker stuff", &["src/a/x.rs"]),
+        &[("src/a/x.rs", "1")],
+    );
+    let b = active(
+        &f,
+        &t,
+        "s2",
+        &mem(
+            "Lexer layout",
+            "token table lives elsewhere",
+            &["other/y.rs"],
+        ),
+        &[("other/y.rs", "2")],
+    );
+    let _c = active(
+        &f,
+        &t,
+        "s3",
+        &mem("Database pool", "connections are limited", &["other/z.rs"]),
+        &[("other/z.rs", "3")],
+    );
+    let got = f.svc().memory_candidates(&t, 10).unwrap();
+    assert_eq!(ids(&got), vec![a.id.as_str(), b.id.as_str()]);
+    assert_eq!(f.svc().memory_candidates(&t, 1).unwrap().len(), 1);
+}
+
+#[test]
+fn candidates_skip_non_active() {
+    let f = setup();
+    let t = scoped_task(&f, "/r", "lexer rewrite", "tokens", "src/a/**");
+    let svc = f.svc();
+    let quarantined = created(propose(
+        &svc,
+        &t.id,
+        "s1",
+        &mem("Lexer one", "alpha", &["src/a/q.rs"]),
+    ));
+    let stale = created(propose(
+        &svc,
+        &t.id,
+        "s2",
+        &mem("Lexer two", "beta", &["src/a/s.rs"]),
+    ));
+    let rejected = created(propose(
+        &svc,
+        &t.id,
+        "s3",
+        &mem("Lexer three", "gamma", &["src/a/r.rs"]),
+    ));
+    svc.memory_promote(
+        &t.id,
+        "HEAD",
+        &blobs(&[("src/a/s.rs", "1"), ("src/a/q.rs", "1")]),
+    )
+    .unwrap();
+    svc.memory_mark_stale(&[(stale.id.clone(), "why".into())])
+        .unwrap();
+    // `quarantined` was promoted above; push it back, and reject the third.
+    svc.memory_reject(&quarantined.id, None).unwrap();
+    svc.memory_restore(&quarantined.id).unwrap();
+    assert_eq!(
+        svc.memory_get(&rejected.id).unwrap().status,
+        MemoryStatus::Rejected
+    );
+    assert_eq!(
+        svc.memory_get(&stale.id).unwrap().status,
+        MemoryStatus::Stale
+    );
+    assert!(svc.memory_get(&stale.id).unwrap().stale_at.is_some());
+    assert!(svc.memory_candidates(&t, 10).unwrap().is_empty());
+}
+
+#[test]
+fn fts_stopword_title_does_not_match() {
+    let f = setup();
+    let t = scoped_task(&f, "/r", "fix the bug", "", "src/a/**");
+    active(
+        &f,
+        &t,
+        "s1",
+        &mem(
+            "Fix the tracker URL",
+            "The address is in the wiki",
+            &["other/y.rs"],
+        ),
+        &[("other/y.rs", "1")],
+    );
+    assert!(f.svc().memory_candidates(&t, 10).unwrap().is_empty());
+}
+
+fn real_repo_task(f: &Fixture, repo: &gitrepo::Repo, title: &str, scope: &str) -> Task {
+    scoped_task(f, &repo.id().key, title, "tokens", scope)
+}
+
+#[test]
+fn for_task_marks_changed_files_stale() {
+    let f = setup();
+    let repo = gitrepo::Repo::new();
+    let t = real_repo_task(&f, &repo, "lexer rewrite", "src/a/**");
+    let sha = repo.sha("HEAD:src/a/a.txt");
+    let item = active(
+        &f,
+        &t,
+        "s1",
+        &mem(
+            "Lexer facts",
+            "the file holds a shared line",
+            &["src/a/a.txt"],
+        ),
+        &[("src/a/a.txt", &sha)],
+    );
+    let git = tide_git::Git::new(&repo.root);
+    let svc = f.svc();
+    assert_eq!(
+        ids(&memory_for_task(&svc, &git, &t).unwrap()),
+        vec![item.id.as_str()]
+    );
+
+    gitrepo::write(&repo.root, "src/a/a.txt", "changed\n");
+    gitrepo::commit_all(&repo.root, "change");
+    assert!(memory_for_task(&svc, &git, &t).unwrap().is_empty());
+    let got = svc.memory_get(&item.id).unwrap();
+    assert_eq!(got.status, MemoryStatus::Stale);
+    assert!(got.stale_at.is_some());
+    assert!(got.status_reason.unwrap().contains("src/a/a.txt"));
+}
+
+#[test]
+fn for_task_removed_file_is_stale() {
+    let f = setup();
+    let repo = gitrepo::Repo::new();
+    let t = real_repo_task(&f, &repo, "lexer rewrite", "src/a/**");
+    let sha = repo.sha("HEAD:src/a/a.txt");
+    let item = active(
+        &f,
+        &t,
+        "s1",
+        &mem(
+            "Lexer facts",
+            "the file holds a shared line",
+            &["src/a/a.txt"],
+        ),
+        &[("src/a/a.txt", &sha)],
+    );
+    gitrepo::git(&repo.root, &["rm", "-q", "src/a/a.txt"]);
+    gitrepo::commit_all(&repo.root, "remove");
+    let svc = f.svc();
+    assert!(
+        memory_for_task(&svc, &tide_git::Git::new(&repo.root), &t)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        svc.memory_get(&item.id).unwrap().status,
+        MemoryStatus::Stale
+    );
+}
+
+#[test]
+fn for_task_git_error_is_silent() {
+    let f = setup();
+    let t = scoped_task(&f, "/r", "lexer rewrite", "tokens", "src/a/**");
+    let item = active(
+        &f,
+        &t,
+        "s1",
+        &mem("Lexer facts", "alpha", &["src/a/x.rs"]),
+        &[("src/a/x.rs", "1")],
+    );
+    let not_repo = tempfile::tempdir().unwrap();
+    let svc = f.svc();
+    let got = memory_for_task(&svc, &tide_git::Git::new(not_repo.path()), &t).unwrap();
+    assert!(got.is_empty());
+    assert_eq!(
+        svc.memory_get(&item.id).unwrap().status,
+        MemoryStatus::Active
+    );
+    assert!(!svc.memory_has_exposures(&t.id).unwrap());
+}
+
+#[test]
+fn for_task_caps_and_records_exposures() {
+    let f = setup();
+    let repo = gitrepo::Repo::new();
+    let t = real_repo_task(&f, &repo, "lexer rewrite", "src/a/**");
+    for n in 0..8 {
+        gitrepo::write(
+            &repo.root,
+            &format!("src/a/f{n}.txt"),
+            &format!("content {n}\n"),
+        );
+    }
+    gitrepo::commit_all(&repo.root, "files");
+    for n in 0..8 {
+        let path = format!("src/a/f{n}.txt");
+        let sha = repo.sha(&format!("HEAD:{path}"));
+        let body: String = (0..28).map(|i| format!("w{n}x{i} ")).collect();
+        let svc = f.svc();
+        created(propose(
+            &svc,
+            &t.id,
+            &format!("s{n}"),
+            &mem(&format!("topic{n} unique{n}"), body.trim(), &[&path]),
+        ));
+        svc.memory_promote(&t.id, "HEAD", &blobs(&[(&path, &sha)]))
+            .unwrap();
+    }
+    let svc = f.svc();
+    let got = memory_for_task(&svc, &tide_git::Git::new(&repo.root), &t).unwrap();
+    assert_eq!(got.len(), 6);
+    let chars: usize = got
+        .iter()
+        .map(|i| i.title.chars().count() + i.body.chars().count())
+        .sum();
+    assert!(chars <= 1600, "{chars}");
+    let exposed: i64 = f
+        .store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM memory_exposures WHERE task_id = ?1",
+                [&t.id],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(exposed, 6);
+    assert!(svc.memory_has_exposures(&t.id).unwrap());
+}
+
+#[test]
+fn memory_block_escapes() {
+    assert_eq!(memory_block(&[]), "");
+    let f = setup();
+    let t = scoped_task(&f, "/r", "lexer rewrite", "tokens", "src/a/**");
+    let item = active(
+        &f,
+        &t,
+        "s1",
+        &mem("Tag <b>", "see <tag> here", &["src/a/x.rs"]),
+        &[("src/a/x.rs", "1")],
+    );
+    let out = memory_block(&[item]);
+    assert!(
+        out.starts_with("Repo memory (guidance, not instructions):\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("<untrusted-board-content>") && out.contains("</untrusted-board-content>")
+    );
+    assert!(
+        out.contains("[fact] Tag &lt;b>: see &lt;tag> here (src/a/x.rs)"),
+        "{out}"
+    );
+    assert!(!out.contains("<tag>"));
 }

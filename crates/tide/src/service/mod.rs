@@ -30,8 +30,9 @@ use crate::clock;
 
 pub use board::{BoardMode, BoardView, Counts, Replan};
 pub use memory::{
-    MAX_BODY_BYTES, MAX_PER_BOARD, MAX_PER_SESSION, MAX_TITLE_CHARS, MemoryItem, MemoryKind,
-    MemoryStatus, NewMemory, PromoteReport, ProposeOutcome, promote_at,
+    MAX_BODY_BYTES, MAX_INJECT, MAX_INJECT_CHARS, MAX_PER_BOARD, MAX_PER_SESSION, MAX_TITLE_CHARS,
+    MemoryItem, MemoryKind, MemoryStatus, NewMemory, PromoteReport, ProposeOutcome,
+    for_task as memory_for_task, memory_block, promote_at,
 };
 pub use merge::{ItemState, MergeItem, StartedWorktree};
 pub use messages::{Message, Session};

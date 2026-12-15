@@ -1031,20 +1031,37 @@ impl Cx {
         match &t {
             Some(t) => {
                 // Worktree mode: `task done` from this checkout is refused; work in a task
-                // worktree instead.
+                // worktree instead (`task start` injects the memory there).
                 let worktree = svc
                     .get_board(&t.board_id)?
                     .is_some_and(|b| b.mode == BoardMode::Worktree);
-                e.ok(t, || {
-                    let line = format!("claimed {}", task_line(t));
-                    if worktree {
-                        format!(
-                            "{line}\nthis board runs in worktree mode: run `tide task start {}` and work in the printed worktree",
-                            t.id
-                        )
-                    } else {
-                        line
+                let items = if worktree {
+                    Vec::new()
+                } else {
+                    match self.repo()? {
+                        Some(r) => {
+                            crate::service::memory_for_task(&svc, &Git::new(&r.toplevel), t)?
+                        }
+                        None => Vec::new(),
                     }
+                };
+                let mut json = serde_json::to_value(t).expect("task serializes");
+                if !items.is_empty() {
+                    json["memory"] = serde_json::to_value(&items).expect("memory serializes");
+                }
+                e.ok(&json, || {
+                    let mut text = format!("claimed {}", task_line(t));
+                    if worktree {
+                        text = format!(
+                            "{text}\nthis board runs in worktree mode: run `tide task start {}` and work in the printed worktree",
+                            t.id
+                        );
+                    }
+                    let block = crate::service::memory_block(&items);
+                    if !block.is_empty() {
+                        text = format!("{text}\n{block}");
+                    }
+                    text
                 })
             }
             None => e.with(&Value::Null, || "nothing to claim".to_owned(), 1),
@@ -1091,17 +1108,25 @@ impl Cx {
         let id = self.a.need(2, "task id")?.to_owned();
         let svc = self.svc()?;
         let (t, wt) = svc.start_task(&id, &sid, self.a.nonempty("agent"), &self.cwd)?;
-        e.ok(
-            &json!({ "task": t, "worktree": wt.path, "branch": wt.branch, "created": wt.created }),
-            || {
-                format!(
-                    "started {}\nworktree: {}\nbranch: {}\ncd into the worktree and work there; task done from inside it",
-                    task_line(&t),
-                    wt.path.display(),
-                    wt.branch
-                )
-            },
-        )
+        let items = crate::service::memory_for_task(&svc, &Git::new(&wt.path), &t)?;
+        let mut json =
+            json!({ "task": t, "worktree": wt.path, "branch": wt.branch, "created": wt.created });
+        if !items.is_empty() {
+            json["memory"] = serde_json::to_value(&items).expect("memory serializes");
+        }
+        e.ok(&json, || {
+            let mut text = format!(
+                "started {}\nworktree: {}\nbranch: {}\ncd into the worktree and work there; task done from inside it",
+                task_line(&t),
+                wt.path.display(),
+                wt.branch
+            );
+            let block = crate::service::memory_block(&items);
+            if !block.is_empty() {
+                text = format!("{text}\n{block}");
+            }
+            text
+        })
     }
 
     /// `merge run`: takes the merge lock (a held lock names its holder and exits 0) and drains
