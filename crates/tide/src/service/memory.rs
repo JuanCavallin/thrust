@@ -1,6 +1,7 @@
-//! Repo memory: items a worker proposes about the code. They start quarantined, are cited to
-//! repo files, and are listed, rejected and restored here. Promotion, staleness and injection
-//! live elsewhere.
+//! Repo memory: items a worker proposes about the code. They start quarantined and are cited to
+//! repo files. This module lists, rejects and restores them, promotes them to active against the
+//! blobs of a landed revision, marks them stale when a cited file changes, and ranks and injects
+//! the active ones into a task's context.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -693,4 +694,16 @@ pub fn promote_at(svc: &Service<'_>, git: &Git, task_id: &str, rev: &str) -> Res
     let blobs = blobs_at(git, rev, &paths)
         .map_err(|e| BoardError::new(Code::Unavailable, format!("memory promotion: {e}")))?;
     svc.memory_promote(task_id, rev, &blobs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fts_query;
+
+    #[test]
+    fn fts_query_skips_short_tokens() {
+        // `related_tokens` drops stems under 3 chars; the query must not bring them back.
+        assert_eq!(fts_query("go to db x it"), None);
+        assert_eq!(fts_query("go db cache").as_deref(), Some("\"cache\"*"));
+    }
 }

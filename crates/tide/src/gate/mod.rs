@@ -429,6 +429,9 @@ const BOARD_MCP_TOOLS: &[&str] = &[
     "task_note",
     "task_done",
     "task_related",
+    "memory_propose",
+    "memory_ls",
+    "memory_show",
     "msg_send",
     "msg_inbox",
 ];

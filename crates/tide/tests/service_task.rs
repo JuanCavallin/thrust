@@ -1041,8 +1041,30 @@ fn workers_may_amend_only_their_own_task() {
 }
 
 #[test]
+fn worker_memory_roles() {
+    authorize(&worker(&["t1"]), BoardAction::MemoryPropose, Some("t1")).unwrap();
+    let e = expect_err(
+        authorize(&worker(&["t1"]), BoardAction::MemoryPropose, Some("t2")),
+        Code::Forbidden,
+    );
+    assert_eq!(e.message, "workers may only act on their own task t1");
+    expect_err(
+        authorize(&worker(&["t1"]), BoardAction::MemoryPropose, None),
+        Code::Forbidden,
+    );
+    for a in [BoardAction::MemoryLs, BoardAction::MemoryShow] {
+        authorize(&worker(&["t1"]), a, None).unwrap();
+    }
+    for a in [BoardAction::MemoryReject, BoardAction::MemoryRestore] {
+        let e = expect_err(authorize(&worker(&["t1"]), a, Some("m_1")), Code::Forbidden);
+        assert!(e.message.starts_with("workers may not memory "), "{e}");
+        authorize(&planner(), a, Some("m_1")).unwrap();
+    }
+}
+
+#[test]
 fn board_actions_round_trip() {
-    assert_eq!(BoardAction::ALL.len(), 33);
+    assert_eq!(BoardAction::ALL.len(), 38);
     for a in BoardAction::ALL {
         assert_eq!(a.as_str().parse::<BoardAction>().unwrap(), *a);
     }

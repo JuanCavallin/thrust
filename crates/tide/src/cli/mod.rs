@@ -25,8 +25,9 @@ use tide_store::{OpenMode, Store, StoreError};
 
 use crate::clock;
 use crate::service::{
-    BoardAction, BoardError, BoardMode, BoardView, Code, DEFAULT_VERIFY_TIMEOUT, Message, NewTask,
-    RouteMode, Service, Task, WorktreeInfo, allowed_modes, authorize, mode_state,
+    BoardAction, BoardError, BoardMode, BoardView, Code, DEFAULT_VERIFY_TIMEOUT, MemoryItem,
+    MemoryKind, MemoryStatus, Message, NewMemory, NewTask, ProposeOutcome, RouteMode, Service,
+    Task, WorktreeInfo, allowed_modes, authorize, mode_state,
 };
 use args::{Args, UsageError, list};
 use output::{Cap, JsNum, clean, json_line, summary, task_line, untrusted};
@@ -49,6 +50,9 @@ pub const USAGE: &str = "usage: tide <command> [--json] [--session <id>] [--boar
   task claim [<taskId>] [--agent <label>] | release <id> | note <id> <text> | done <id>
   task start <id> [--agent <label>]  (worktree mode: claims it and prints its worktree)
   task verify <id> [--cwd <dir>] [--timeout <ms>] | retry <id> | cancel <id> | block <id> <reason>
+  memory propose <taskId> --kind fact|convention|interface|gotcha --title <t> --body <b>
+                 --paths <a,b>
+  memory ls [--status <s>] [--board <id>] | show <id> | reject <id> [<reason>] | restore <id>
   msg send [--to <sessionId>] <text> | inbox
   merge run [--board <id>] [--once] | status [--json] | approve <taskId> | reject <taskId> <reason>
   run --board <id> [--workers N] [--turn-cap N] [--timeout 30m] [--json]   (headless claude sessions)
@@ -358,6 +362,11 @@ fn hit_line(h: &RelatedHit, t: &Task) -> String {
     )
 }
 
+/// A memory item as a line; its title is another session's text, so it goes in the block.
+fn memory_line(i: &MemoryItem) -> String {
+    format!("{} ({}, {})", i.id, i.kind.as_str(), i.status.as_str())
+}
+
 fn strength_str(s: tide_core::related::Strength) -> &'static str {
     match s {
         tide_core::related::Strength::Weak => "weak",
@@ -653,6 +662,22 @@ impl Cx {
                 }
                 let it = crate::service::merge::reject(&self.svc()?, &id, &reason)?;
                 e.ok(&it, || format!("{} rejected; its task failed", it.task_id))
+            }
+            A::MemoryPropose => self.memory_propose(&e),
+            A::MemoryLs => self.memory_ls(&e),
+            A::MemoryShow => self.memory_show(&e),
+            A::MemoryReject => {
+                let id = self.a.need(2, "memory id")?.to_owned();
+                let reason = self.a.rest(3);
+                let item = self
+                    .svc()?
+                    .memory_reject(&id, Some(reason.as_str()).filter(|r| !r.is_empty()))?;
+                e.ok(&item, || format!("rejected {}", memory_line(&item)))
+            }
+            A::MemoryRestore => {
+                let id = self.a.need(2, "memory id")?.to_owned();
+                let item = self.svc()?.memory_restore(&id)?;
+                e.ok(&item, || format!("restored {}", memory_line(&item)))
             }
             A::MsgSend => self.msg_send(&e),
             A::MsgInbox => self.msg_inbox(&e),
@@ -1038,12 +1063,9 @@ impl Cx {
                 let items = if worktree {
                     Vec::new()
                 } else {
-                    match self.repo()? {
-                        Some(r) => {
-                            crate::service::memory_for_task(&svc, &Git::new(&r.toplevel), t)?
-                        }
-                        None => Vec::new(),
-                    }
+                    let dir = self.repo().ok().flatten().map(|r| r.toplevel.clone());
+                    dir.map(|d| self.memory_for(&svc, &d, t))
+                        .unwrap_or_default()
                 };
                 let mut json = serde_json::to_value(t).expect("task serializes");
                 if !items.is_empty() {
@@ -1066,6 +1088,125 @@ impl Cx {
             }
             None => e.with(&Value::Null, || "nothing to claim".to_owned(), 1),
         }
+    }
+
+    /// Repo memory for a task that was just claimed or started. The claim has committed, so a
+    /// failure here injects nothing and is logged instead of failing the command.
+    fn memory_for(&self, svc: &Service<'_>, dir: &Path, t: &Task) -> Vec<MemoryItem> {
+        match crate::service::memory_for_task(svc, &Git::new(dir), t) {
+            Ok(items) => items,
+            Err(err) => {
+                crate::hooks::log_error(&db_path(), "memory", &err.to_string());
+                Vec::new()
+            }
+        }
+    }
+
+    fn memory_propose(&self, e: &Emit) -> Out {
+        let sid = self.session()?;
+        let task_id = self.a.need(2, "task id")?.to_owned();
+        let kind = self
+            .a
+            .nonempty("kind")
+            .ok_or_else(|| usage("--kind fact|convention|interface|gotcha is required"))?;
+        let kind = MemoryKind::parse(kind)
+            .ok_or_else(|| usage("--kind must be fact, convention, interface or gotcha"))?;
+        let title = self
+            .a
+            .nonempty("title")
+            .ok_or_else(|| usage("--title is required"))?
+            .to_owned();
+        let body = self
+            .a
+            .nonempty("body")
+            .ok_or_else(|| usage("--body is required"))?
+            .to_owned();
+        let paths = list(self.a.value("paths"));
+        if paths.is_empty() {
+            return Err(usage("--paths a,b is required"));
+        }
+        let outcome = self.svc()?.memory_propose(
+            &task_id,
+            &sid,
+            &NewMemory {
+                kind,
+                title,
+                body,
+                paths,
+            },
+        )?;
+        e.ok(&outcome, || {
+            let (verb, item) = match &outcome {
+                ProposeOutcome::Created { item } => ("proposed", item),
+                ProposeOutcome::Reinforced { item } => ("reinforced", item),
+            };
+            format!("{verb} {}", memory_line(item))
+        })
+    }
+
+    fn memory_ls(&self, e: &Emit) -> Out {
+        let status =
+            match self.a.nonempty("status") {
+                Some(s) => Some(MemoryStatus::parse(s).ok_or_else(|| {
+                    usage("--status must be quarantined, active, stale or rejected")
+                })?),
+                None => None,
+            };
+        let svc = self.svc()?;
+        let board = match self.a.nonempty("board") {
+            Some(id) => Some(svc.resolve_board("", Some(id))?.id),
+            None => None,
+        };
+        let repo = self.need_repo()?.key.clone();
+        let items = svc.memory_list(&repo, status, board.as_deref())?;
+        e.ok(&items, || {
+            if items.is_empty() {
+                return "no memory items".to_owned();
+            }
+            let mut lines: Vec<String> = items
+                .iter()
+                .map(|i| {
+                    format!(
+                        "{}  {}  {}  reinforced {}",
+                        i.id,
+                        i.status.as_str(),
+                        i.kind.as_str(),
+                        i.reinforced
+                    )
+                })
+                .collect();
+            let texts: Vec<String> = items
+                .iter()
+                .map(|i| format!("{}: {} ({})", i.id, i.title, i.paths.join(", ")))
+                .collect();
+            lines.push(untrusted(&texts, Cap::ALL));
+            lines.join("\n")
+        })
+    }
+
+    fn memory_show(&self, e: &Emit) -> Out {
+        let id = self.a.need(2, "memory id")?.to_owned();
+        let item = self.svc()?.memory_get(&id)?;
+        e.ok(&item, || {
+            let mut texts = vec![
+                format!("title: {}", item.title),
+                format!("body: {}", item.body),
+                format!("paths: {}", item.paths.join(", ")),
+                format!("proposed by: {}", item.proposed_by),
+            ];
+            if let Some(r) = &item.status_reason {
+                texts.push(format!("reason: {r}"));
+            }
+            format!(
+                "{} [{}, {}] reinforced {} (task {})\n{}",
+                item.id,
+                item.status.as_str(),
+                item.kind.as_str(),
+                item.reinforced,
+                item.origin_task_id,
+                untrusted(&texts, Cap::ALL)
+            )
+        })
     }
 
     fn task_done(&self, e: &Emit) -> Out {
@@ -1108,7 +1249,7 @@ impl Cx {
         let id = self.a.need(2, "task id")?.to_owned();
         let svc = self.svc()?;
         let (t, wt) = svc.start_task(&id, &sid, self.a.nonempty("agent"), &self.cwd)?;
-        let items = crate::service::memory_for_task(&svc, &Git::new(&wt.path), &t)?;
+        let items = self.memory_for(&svc, &wt.path, &t);
         let mut json =
             json!({ "task": t, "worktree": wt.path, "branch": wt.branch, "created": wt.created });
         if !items.is_empty() {

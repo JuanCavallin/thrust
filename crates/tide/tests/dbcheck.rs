@@ -236,3 +236,56 @@ fn dbcheck_newer_schema_reports_it_and_skips_the_rest() {
     assert_eq!(error_checks(&v), ["schema"]);
     assert_eq!(v["schemaVersion"], 99);
 }
+
+fn insert_memory(db: &Path, id: &str, status: &str, created_at: &str) {
+    let (board, task) = board_and_task(db);
+    let c = Connection::open(db).unwrap();
+    c.execute(
+        "INSERT INTO memory_items (id, repo_root, origin_board_id, origin_task_id, kind, title, \
+         body, status, proposed_by, reinforced, created_at, updated_at) \
+         VALUES (?1, '/r', ?2, ?3, 'fact', 't', 'b', ?4, 's', 0, ?5, ?5)",
+        params![id, board, task, status, created_at],
+    )
+    .unwrap();
+}
+
+#[test]
+fn dbcheck_reports_memory_counts_and_old_quarantine_warning() {
+    let (d, db) = board();
+    let (code, v, err) = check(d.path(), &db);
+    assert_eq!(code, 0, "{v} {err}");
+    assert_eq!(
+        v["memory"],
+        serde_json::json!({"active": 0, "quarantined": 0, "stale": 0, "rejected": 0})
+    );
+    assert_eq!(v["warnings"], serde_json::json!([]));
+
+    insert_memory(&db, "m_1", "active", "2020-01-01T00:00:00.000Z");
+    insert_memory(&db, "m_2", "quarantined", "2020-01-01T00:00:00.000Z");
+    insert_memory(&db, "m_3", "quarantined", "2099-01-01T00:00:00.000Z");
+    insert_memory(&db, "m_4", "stale", "2020-01-01T00:00:00.000Z");
+    insert_memory(&db, "m_5", "rejected", "2020-01-01T00:00:00.000Z");
+    let (code, v, err) = check(d.path(), &db);
+    assert_eq!(code, 0, "a warning leaves the exit code alone: {v} {err}");
+    assert_eq!(
+        v["memory"],
+        serde_json::json!({"active": 1, "quarantined": 2, "stale": 1, "rejected": 1})
+    );
+    let warnings = v["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{v}");
+    assert_eq!(
+        warnings[0]["message"],
+        "1 quarantined memory items older than 30 days"
+    );
+
+    let (code, out, _) = tide(d.path(), &db, &["db", "check"]);
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("memory: 1 active, 2 quarantined, 1 stale, 1 rejected"),
+        "{out}"
+    );
+    assert!(
+        out.contains("warning [memory_quarantine] 1 quarantined memory items older than 30 days"),
+        "{out}"
+    );
+}

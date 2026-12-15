@@ -92,3 +92,19 @@ harness should normalize or skip them; `tide` is not expected to reproduce them 
 - Hook failures injected through test doubles (locked DB, a throwing related lookup, git calls
   counted) and stdin read errors.
 - `recordEvidence` refusing `verify` evidence: no CLI or hook path reaches it.
+
+## Additions (memory and proposals)
+
+New behavior with no TS counterpart; no golden scenario covers it, and the existing scenarios are
+unchanged.
+
+- `memory propose <taskId> --kind --title --body --paths`, `memory ls [--status] [--board]`,
+  `memory show <id>`, `memory reject <id> [<reason>]`, `memory restore <id>`: repo memory a
+  worker records and a planner reviews. MCP tools `memory_propose`, `memory_ls`, `memory_show`.
+  Workers may propose on their own task and list or show; reject and restore are the planner's.
+- `task claim` and `task start` print, and with `--json` carry as `memory`, the repo memory that
+  applies to the task. A failure while retrieving it injects nothing and is logged to
+  `board-hook.log`.
+- `db check` reports `memory: N active, N quarantined, N stale, N rejected` (`memory` in
+  `--json`) and warns about quarantined items older than 30 days. A warning leaves the exit code
+  alone.
