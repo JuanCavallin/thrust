@@ -941,6 +941,28 @@ fn review2_bypasses_denied_headless() {
     }
 }
 
+/// A headless worker may propose tasks and list proposals; deciding them is planner-only.
+#[test]
+fn headless_worker_may_propose_but_not_decide() {
+    let env = Env::new(&[("a", &["src/**"])], "planner");
+    env.claim("w1", "a");
+    for tool in ["mcp__thrust__task_propose", "mcp__thrust__task_proposals"] {
+        assert_eq!(
+            env.pre("w1", tool, json!({}), HEADLESS),
+            (0, String::new()),
+            "{tool}"
+        );
+    }
+    for tool in ["mcp__thrust__task_accept", "mcp__thrust__task_dismiss"] {
+        let (code, out) = env.pre("w1", tool, json!({}), HEADLESS);
+        assert_eq!(
+            (code, decision(&out).as_deref()),
+            (2, Some("deny")),
+            "{tool}: {out}"
+        );
+    }
+}
+
 /// M1: a recorded worktree that no longer exists denies a headless worker.
 #[test]
 fn review2_missing_recorded_worktree_denied_headless() {
