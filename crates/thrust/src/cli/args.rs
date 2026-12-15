@@ -36,6 +36,7 @@ const VALUE_FLAGS: &[&str] = &[
     "status",
     "since",
     "until",
+    "rev",
 ];
 
 const BOOL_FLAGS: &[&str] = &[

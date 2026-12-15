@@ -7,6 +7,9 @@ pub mod dbcheck;
 pub mod doctor;
 pub mod output;
 mod remote;
+mod ui;
+#[cfg(windows)]
+mod viewer;
 
 use std::cell::OnceCell;
 use std::io::Write;
@@ -62,6 +65,10 @@ pub const USAGE: &str = "usage: thrust <command> [--json] [--session <id>] [--bo
   msg send [--to <sessionId>] <text> | inbox
   merge run [--board <id>] [--once] | status [--json] | approve <taskId> | reject <taskId> <reason>
   run --board <id> [--workers N] [--turn-cap N] [--timeout 30m] [--json]   (headless claude sessions)
+  ui snapshot [--board <id>]        (the Claude Code pane's read model; never creates the DB)
+  ui ask --board <id> --body <question>   (a question for the person; any session)
+  ui answer --board <id> --key <questionId> --body <reply> | accept|dismiss --key <proposalId>
+  ui approve|reject|retry --board <id> --key <taskId> --rev <revision> [--body <reason>]
   db check [--json]                 (exit 1 on errors)
   gate refusals [--since 7d] [--json]   (what the scope gate refused, grouped)
   doctor [--json]
@@ -124,6 +131,10 @@ impl Emit {
 /// Runs one command line (without the program name) and returns the exit code. Output goes to
 /// this process's stdout and stderr.
 pub fn run(argv: &[String]) -> i32 {
+    #[cfg(windows)]
+    if argv.first().is_some_and(|s| s == "ui") && argv.get(1).is_some_and(|s| s == "viewer") {
+        return viewer::run(argv);
+    }
     match argv.first().map(String::as_str) {
         // Hooks must exit 0 whatever they are given: a non-zero exit can erase a user prompt.
         Some("hook") => return crate::hooks::run(&argv[1..]),
@@ -578,6 +589,9 @@ impl Cx {
         let group = self.a.pos.first().cloned().unwrap_or_default();
         let cmd = self.a.pos.get(1).cloned().unwrap_or_default();
         let action_name = format!("{group}.{cmd}");
+        if group == "ui" {
+            return self.ui(&cmd);
+        }
         if action_name == "board.map" {
             return self.board_map(&e);
         }
