@@ -12,6 +12,7 @@ mod messages;
 mod proposals;
 mod roles;
 mod task;
+mod unblock;
 mod verify;
 
 use std::fmt;
@@ -45,6 +46,7 @@ pub use roles::{
     mode_state,
 };
 pub use task::{Evidence, NOTE_CAP, NewTask, WorktreeInfo, guard_message, unique_key};
+pub use unblock::SystemProbe;
 pub use verify::{DEFAULT_VERIFY_TIMEOUT, VERIFY_OUTPUT_CAP, VERIFY_OUTPUT_TAIL, VerifyOutcome};
 
 /// The default claim lease.
@@ -423,6 +425,8 @@ pub(crate) struct TaskPatch {
     pub review_branch: Option<Option<String>>,
     pub review_head: Option<Option<String>>,
     pub claim_token: Option<Option<i64>>,
+    /// The `--until` condition; [`Service::set_status`] clears it unless the patch sets it.
+    pub unblock_when: Option<Option<String>>,
 }
 
 impl TaskPatch {
@@ -446,7 +450,8 @@ impl TaskPatch {
             review_worktree,
             review_branch,
             review_head,
-            claim_token
+            claim_token,
+            unblock_when
         );
         self
     }
@@ -594,6 +599,7 @@ impl<'s> Service<'s> {
             ("review_worktree", p.review_worktree),
             ("review_branch", p.review_branch),
             ("review_head", p.review_head),
+            ("unblock_when", p.unblock_when),
         ] {
             if let Some(v) = v {
                 sets.push((col, text(v)));
@@ -631,9 +637,11 @@ impl<'s> Service<'s> {
         if needs_reason(to) && reason.is_none() {
             return err(Code::Invalid, format!("{to} needs a reason"));
         }
+        // Any status change ends a `--until` block; only `block_until` sets one (in `o.patch`).
         let mut patch = TaskPatch {
             status: Some(to),
             reason: Some(reason.map(str::to_owned)),
+            unblock_when: Some(None),
             ..Default::default()
         };
         if o.clear_claim {

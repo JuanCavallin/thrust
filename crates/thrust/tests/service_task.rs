@@ -453,6 +453,186 @@ fn retry_unblocks_ready_when_deps_done_else_pending() {
     assert_eq!(e.message, "cannot retry a pending task");
 }
 
+// ---- block --until
+
+/// A probe with a fixed world: these programs resolve, nothing else does.
+struct FakeProbe {
+    programs: Vec<&'static str>,
+    now: i64,
+}
+
+impl thrust_core::unblock::Probe for FakeProbe {
+    fn resolves(&self, p: &str) -> bool {
+        self.programs.contains(&p)
+    }
+    fn available_memory(&self) -> Option<u64> {
+        None
+    }
+    fn file_exists(&self, _: &str) -> bool {
+        false
+    }
+    fn now(&self) -> i64 {
+        self.now
+    }
+}
+
+/// `T0` in Unix seconds.
+const T0_SECS: i64 = 1_767_225_600;
+
+fn probe(programs: &[&'static str], now: i64) -> FakeProbe {
+    FakeProbe {
+        programs: programs.to_vec(),
+        now,
+    }
+}
+
+#[test]
+fn block_until_stores_the_normalized_condition() {
+    let (f, id) = started(vec![planned("a", &[])]);
+    let svc = f.svc();
+    let a = svc.claim(&id, "s1", None, None).unwrap().unwrap();
+    let t = svc
+        .block_until(&a.id, "no uv", " needs : uv , after:30m")
+        .unwrap();
+    assert_eq!(t.status, TaskStatus::Blocked);
+    assert_eq!(t.reason.as_deref(), Some("no uv"));
+    assert_eq!(t.claimed_by, None);
+    assert_eq!(
+        svc.unblock_when(&a.id).unwrap().as_deref(),
+        Some("needs:uv,after:2026-01-01T00:30:00Z")
+    );
+    let conds = svc.unblock_conditions(&id).unwrap();
+    assert_eq!(conds.len(), 1);
+    assert_eq!(conds[&a.id], "needs:uv,after:2026-01-01T00:30:00Z");
+}
+
+#[test]
+fn block_until_refuses_a_bad_condition_and_leaves_the_task() {
+    let (f, id) = started(vec![planned("a", &[])]);
+    let svc = f.svc();
+    let a = task_by_key(&svc, &id, "a");
+    for bad in ["", "run:rm -rf /", "file:../x", "needs:a/b"] {
+        expect_err(svc.block_until(&a.id, "why", bad), Code::Invalid);
+    }
+    let e = expect_err(svc.block_until(&a.id, "why", "file:/etc/x"), Code::Invalid);
+    assert!(e.message.contains("absolute path"), "{e}");
+    assert_eq!(task_by_key(&svc, &id, "a").status, TaskStatus::Ready);
+    assert_eq!(svc.unblock_when(&a.id).unwrap(), None);
+    expect_err(svc.block_until(&a.id, "", "needs:uv"), Code::Invalid);
+    expect_err(svc.unblock_when("t_nope"), Code::NotFound);
+}
+
+#[test]
+fn release_moves_satisfied_blocks_to_ready_with_an_event() {
+    let (f, id) = started(vec![planned("a", &[]), planned("b", &[]), planned("c", &[])]);
+    let svc = f.svc();
+    let a = task_by_key(&svc, &id, "a");
+    let b = task_by_key(&svc, &id, "b");
+    let c = task_by_key(&svc, &id, "c");
+    svc.block_until(&a.id, "no uv", "needs:uv").unwrap();
+    svc.block_until(&b.id, "later", "after:1h").unwrap();
+    svc.block(&c.id, "by hand").unwrap();
+
+    // Nothing holds yet: nothing moves.
+    let nothing = probe(&[], T0_SECS);
+    let got = svc.release_satisfied_with(&id, &nothing).unwrap();
+    assert!(got.is_empty());
+    assert_eq!(task_by_key(&svc, &id, "a").status, TaskStatus::Blocked);
+
+    let got = svc
+        .release_satisfied_with(&id, &probe(&["uv"], T0_SECS))
+        .unwrap();
+    assert_eq!(got, vec![a.id.clone()]);
+    let a2 = task_by_key(&svc, &id, "a");
+    assert_eq!(a2.status, TaskStatus::Ready);
+    assert_eq!(a2.reason, None);
+    assert_eq!(svc.unblock_when(&a.id).unwrap(), None);
+    let ev = events(&f.store, &id);
+    let (_, ty, task, session, data) = ev.last().unwrap();
+    assert_eq!(ty, "task.unblocked");
+    assert_eq!(task.as_deref(), Some(a.id.as_str()));
+    assert_eq!(*session, None);
+    assert_eq!(*data, json!({ "until": "needs:uv" }));
+
+    // The duration was fixed at block time; an hour later it holds.
+    let got = svc
+        .release_satisfied_with(&id, &probe(&[], T0_SECS + 3600))
+        .unwrap();
+    assert_eq!(got, vec![b.id.clone()]);
+    // A plain block never clears on its own.
+    assert_eq!(task_by_key(&svc, &id, "c").status, TaskStatus::Blocked);
+    assert!(svc.unblock_conditions(&id).unwrap().is_empty());
+
+    // A released task is claimable like any other ready task.
+    let claimed = svc.claim(&id, "s1", Some(&a.id), None).unwrap();
+    assert_eq!(claimed.unwrap().status, TaskStatus::Running);
+}
+
+#[test]
+fn release_follows_the_readiness_rule() {
+    let (f, id) = started(vec![planned("a", &[]), planned("b", &["a"])]);
+    let svc = f.svc();
+    let a = task_by_key(&svc, &id, "a");
+    let b = task_by_key(&svc, &id, "b");
+    svc.block_until(&a.id, "x", "needs:uv").unwrap();
+    force_status(&f.store, &b.id, "blocked");
+    f.store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE tasks SET unblock_when = 'needs:uv' WHERE id = ?1",
+                [&b.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let uv = probe(&["uv"], T0_SECS);
+    // b's dependency is not done: it waits in pending.
+    svc.release_satisfied_with(&id, &uv).unwrap();
+    assert_eq!(task_by_key(&svc, &id, "a").status, TaskStatus::Ready);
+    assert_eq!(task_by_key(&svc, &id, "b").status, TaskStatus::Pending);
+
+    // A paused board releases to pending, like `retry`.
+    svc.block_until(&a.id, "x", "needs:uv").unwrap();
+    svc.pause(&id).unwrap();
+    svc.release_satisfied_with(&id, &uv).unwrap();
+    assert_eq!(task_by_key(&svc, &id, "a").status, TaskStatus::Pending);
+}
+
+#[test]
+fn retry_and_other_status_changes_clear_the_condition() {
+    let (f, id) = started(vec![planned("a", &[]), planned("b", &[])]);
+    let svc = f.svc();
+    let a = task_by_key(&svc, &id, "a");
+    let b = task_by_key(&svc, &id, "b");
+    svc.block_until(&a.id, "x", "needs:uv").unwrap();
+    assert_eq!(svc.retry(&a.id).unwrap().status, TaskStatus::Ready);
+    assert_eq!(svc.unblock_when(&a.id).unwrap(), None);
+    // Re-blocked by hand: the old condition does not come back and nothing releases it.
+    svc.block(&a.id, "by hand").unwrap();
+    assert_eq!(svc.unblock_when(&a.id).unwrap(), None);
+    let got = svc
+        .release_satisfied_with(&id, &probe(&["uv"], T0_SECS))
+        .unwrap();
+    assert!(got.is_empty());
+
+    svc.block_until(&b.id, "x", "needs:uv").unwrap();
+    svc.cancel_task(&b.id).unwrap();
+    assert_eq!(svc.unblock_when(&b.id).unwrap(), None);
+    assert!(
+        !event_types(&f.store, &id).contains(&"task.unblocked".to_owned()),
+        "retry and cancel are not unblock events"
+    );
+}
+
+#[test]
+fn release_satisfied_with_nothing_blocked_is_a_no_op() {
+    let (f, id) = started(vec![planned("a", &[])]);
+    let svc = f.svc();
+    let before = events(&f.store, &id).len();
+    assert!(svc.release_satisfied(&id).unwrap().is_empty());
+    assert_eq!(events(&f.store, &id).len(), before);
+}
+
 #[test]
 fn retry_on_a_done_board_is_conflict() {
     let (f, id) = started(vec![planned("a", &[]), planned("b", &[])]);

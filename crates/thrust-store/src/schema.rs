@@ -115,6 +115,9 @@ pub const MIGRATIONS: &[&str] = &[
      item_id TEXT NOT NULL REFERENCES memory_items(id) ON DELETE CASCADE,
      task_id TEXT NOT NULL, at TEXT NOT NULL, landed INTEGER NOT NULL DEFAULT 0,
      PRIMARY KEY(item_id, task_id));"#,
+    // v7: a machine-checkable condition (`thrust_core::unblock`, normalized) that moves a blocked
+    // task back to ready on its own. NULL unless the task is blocked with `--until`.
+    r#"ALTER TABLE tasks ADD COLUMN unblock_when TEXT;"#,
 ];
 
 /// The schema version this binary writes.
