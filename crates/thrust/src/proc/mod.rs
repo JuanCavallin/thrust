@@ -176,6 +176,11 @@ fn build_env(
     }
 }
 
+/// The full environment a child started under `policy` gets from this process.
+pub fn env_for(policy: &EnvPolicy) -> Vec<(OsString, OsString)> {
+    child_env(policy, std::env::vars_os().collect())
+}
+
 /// The child's full env for `policy`, `base` being the parent's.
 fn child_env(policy: &EnvPolicy, base: Vec<(OsString, OsString)>) -> Vec<(OsString, OsString)> {
     match policy {

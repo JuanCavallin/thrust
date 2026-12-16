@@ -10,6 +10,7 @@ mod map;
 pub mod output;
 mod plan;
 mod remote;
+mod session_window;
 mod ui;
 #[cfg(windows)]
 mod viewer;
@@ -91,6 +92,7 @@ pub const USAGE: &str = "usage: thrust <command> [--json] [--session <id>] [--bo
   ui set --board <id> [--approval auto|manual] [--fix-limit 0..3]   (planner only)
   ui activity --board <id> --task <taskId>   (a task's session: spend, last words, tool steps)
   ui changes --board <id> --task <taskId>    (files changed in the task's worktree; read-only)
+  ui session --board <id> --task <taskId>    (a window on a fork of the task's headless session)
   db check [--json]                 (exit 1 on errors)
   gate refusals [--since 7d] [--json]   (what the scope gate refused, grouped)
   doctor [--json]

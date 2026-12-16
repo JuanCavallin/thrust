@@ -703,3 +703,32 @@ fn stop_needs_a_chain_and_the_revision_the_person_saw() {
             .contains("No active fix chain")
     );
 }
+
+#[test]
+fn session_needs_a_headless_run_with_its_worktree_and_never_creates_the_db() {
+    let (d, db, bid) = board();
+    let (c, db) = (d.path(), db.as_path());
+    let id = task_id(&snapshot(c, db, "p"), "a");
+    let args = ["ui", "session", "--board", &bid, "--task", &id];
+    assert!(refused(c, db, &args).contains("no headless session"));
+
+    // The run's worktree (`wt`, relative to the repo) is not on disk.
+    seed_session(db, &id, &[]);
+    assert!(refused(c, db, &args).contains("worktree is gone"));
+
+    // With the worktree back, a missing Claude binary is reported; no window is opened.
+    std::fs::create_dir(c.join("wt")).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_thrust"))
+        .args(args)
+        .current_dir(c)
+        .env("THRUST_BOARD_DB", db)
+        .env("THRUST_CLAUDE_BIN", "thrust-no-such-claude-xyz")
+        .output()
+        .unwrap();
+    assert_ne!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("thrust-no-such-claude-xyz not found"));
+
+    let none = d.path().join("none.sqlite");
+    refused(c, &none, &args);
+    assert!(!none.exists(), "session created the DB");
+}

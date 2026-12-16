@@ -494,7 +494,10 @@ test('map_page_draws_each_chain_of_tasks_and_opens_a_step', async ($, on) => {
   // root feeds left directly; right and side start their own chains from root.
   expect(shown).toContain('▸ ✓ root')
   expect(shown).toContain('▸ ● w2 · left')
-  expect(shown).toContain('root →')
+  // Each step is a card: its key line, title and status word; arrows join the cards.
+  expect(shown).toContain('Fix expiry handling')
+  expect(shown).toContain('──▶')
+  expect(shown).toContain('into target')
   expect(shown).toContain('Select a step to inspect its status')
   await ui.press({ key: 'node-left' })
   expect(await texts(ui)).toContain('Fix expiry handling')
@@ -629,6 +632,39 @@ test('headless_worker_shows_recorded_steps_changes_and_spend', async ($, on) => 
   shown = await texts(ui)
   expect(shown).toContain('12,000')
   expect(shown).toContain('3,000')
+  await ui.unmount()
+})
+
+test('new_window_on_a_headless_task_opens_its_claude_session', async ($, on) => {
+  const snap = structuredClone(SNAP) as typeof SNAP & Record<string, unknown>
+  snap.ui.windows = true as never
+  Object.assign(snap.ui.rows[3]!, {
+    run: {
+      session: 'run-12345678',
+      started: '2026-12-15T10:00:00.000Z',
+      ended: null,
+      tokens_in: 0,
+      tokens_out: 0,
+      cost: null,
+      text: null,
+      step: null,
+    },
+  })
+  const h = host(on, argv => (argv[2] === 'snapshot' ? { stdout: snap } : undefined))
+  await $.command.run(typed('thrust-board'))
+  const ui = await $.ui.mount(PANE)
+  await ui.press({ key: 'task-side' })
+  await ui.press({ key: 'window' })
+
+  // The task's own session, not the viewer: one `ui session` run and no console process.
+  expect(h.runs.find(r => r[2] === 'session')?.slice(0, 5)).toEqual([
+    'thrust',
+    'ui',
+    'session',
+    '--task',
+    'side',
+  ])
+  expect(await texts(ui)).toContain('a read-only fork, the task keeps running')
   await ui.unmount()
 })
 

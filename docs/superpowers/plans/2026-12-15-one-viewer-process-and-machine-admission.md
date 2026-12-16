@@ -37,7 +37,7 @@ Revisit a daemon only if something needs push notifications across sessions that
 
 - Windows behavior is primary; unix must still compile and pass (`opener`/`AllocConsole` code stays `#[cfg(windows)]`, as `viewer.rs` already is).
 - No new crate dependencies.
-- `thrust ui viewer` stays the only argv the plugin uses (`plugins/thrust-board-ui/hooks/viewer.ts`). Its output protocol (`ready`, `input <line>`) is unchanged.
+- `thrust ui viewer` stays the only viewer argv the plugin uses (`plugins/thrust-board-ui/hooks/viewer.ts`). Its output protocol (`ready`, `input <line>`) is unchanged. A headless task's `↗ Open in new window` uses `thrust ui session` instead (`crates/thrust/src/cli/session_window.rs`): a separate window on a plan-mode fork of the task's Claude session, which this plan does not change.
 - Log lines are once per change, as the existing `Wait` reasons are (`last_wait`).
 - Verify with `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace --no-fail-fast`. Use a worktree with its own `target` dir: the shared `thrust/target` is used by other sessions.
 

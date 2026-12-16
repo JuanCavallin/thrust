@@ -451,6 +451,12 @@ export class Panel {
     if (history.length > 12) history.splice(0, 2)
     return history.at(-1)!
   }
+  /** A headless task's own Claude session, forked into a console window of its own: the person
+   * talks to it there while the run goes on untouched. */
+  private async session(host: Host, task: Task) {
+    await this.run(host, ['ui', 'session', '--task', task.id])
+    this.notice = 'Session opened in a new window · a read-only fork, the task keeps running'
+  }
   private async window(host: Host, t?: Target, d?: Issue, task?: Task) {
     const key = d ? 'fork' + ++this.serial : t?.key || task!.id
     if (this.viewers.has(key)) throw Error('This viewer is already open.')
@@ -960,60 +966,93 @@ export class Panel {
     if (page === 'Map') {
       const crit = new Set(m.critical)
       const all = chains(m)
+      // Cards size to the pane: about four to a row, never narrower than a key and a title.
+      const cardW = Math.max(24, Math.min(36, Math.floor((width - 6) / 4) - 5))
+      const inner = cardW - 4
+      const arrow = (key: string, color = CORAL) => (
+        <Box key={key} alignSelf="center">
+          <Text color={color}> ──▶ </Text>
+        </Box>
+      )
       const node = (t: Task) => {
         const l = lookOf(t)
-        return link(
-          'node-' + t.id,
-          (crit.has(t.key) ? '▸ ' : '') +
-            l.glyph +
-            ' ' +
-            clean(t.label ? t.label + ' · ' + t.key : t.key, 40),
-          () => openRow(t),
-          l.color,
-          crit.has(t.key),
+        const hot = crit.has(t.key)
+        const head =
+          (hot ? '▸ ' : '') + l.glyph + ' ' + clean(t.label ? t.label + ' · ' + t.key : t.key, 40)
+        return (
+          <Button key={'node-' + t.id} label={head} plain onPress={() => this.act(host, () => openRow(t))}>
+            <Box
+              flexDirection="column"
+              borderStyle={hot ? 'bold' : 'round'}
+              borderColor={l.color}
+              paddingX={1}
+              width={cardW}
+            >
+              <Text color={l.color} bold={hot}>
+                {limit(head, inner)}
+              </Text>
+              <Text>{limit(t.title || t.key, inner)}</Text>
+              <Text dimColor>{limit(l.word, inner)}</Text>
+            </Box>
+          </Button>
         )
       }
       const tail = (last: Task) => {
         if (m.ui.mode !== 'worktree') return null
-        if (last.status === 'done') return <Text color="success">✓ Merged</Text>
-        const merge = last.merge ? look('review', { merge: last.merge }).word : 'Merge'
-        return <Text dimColor={!last.merge}>{merge}</Text>
+        const done = last.status === 'done'
+        const word = done ? '✓ Merged' : last.merge ? look('review', { merge: last.merge }).word : 'Merge'
+        return (
+          <Box
+            flexDirection="column"
+            borderStyle="round"
+            borderColor={done ? 'success' : undefined}
+            borderDimColor={!done}
+            paddingX={1}
+          >
+            <Text color={done ? 'success' : undefined} dimColor={!done && !last.merge}>
+              {word}
+            </Text>
+            <Text dimColor>into {clean(m.ui.target || 'target', 20)}</Text>
+          </Box>
+        )
       }
       body = (
         <Box flexDirection="column">
           <Box gap={2}>
             {heading('Dependency map')}
-            <Text dimColor>▸ critical path</Text>
+            <Text dimColor>▸ bold border: critical path · ──▶ feeds the next step</Text>
           </Box>
-          {all.slice(0, 40).map((c, i) => (
-            <Box key={'chain-' + i} flexDirection="row" marginTop={i ? 0 : 1}>
-              <Text color={CORAL}>┃ </Text>
-              <Box flexDirection="row" flexWrap="wrap" gap={1} width={width - 3}>
-                {c.from.length > 0 && <Text dimColor>{clean(c.from.join(' + '), 60)} →</Text>}
+          {all.slice(0, 40).map((c, i) => {
+            const end = tail(c.nodes.at(-1)!)
+            return (
+              <Box key={'chain-' + i} flexDirection="row" flexWrap="wrap" alignItems="center" marginTop={1}>
+                {c.from.length > 0 && (
+                  <Box key={'from-' + i} alignSelf="center">
+                    <Text dimColor>{clean(c.from.join(' + '), 40)}</Text>
+                  </Box>
+                )}
+                {c.from.length > 0 && arrow('from-arrow-' + i, 'subtle')}
                 {c.nodes.flatMap((t, j) => [
-                  ...(j ? [<Text key={'arrow-' + t.id}>→</Text>] : []),
+                  ...(j ? [arrow('arrow-' + t.id)] : []),
                   ...(c.also.has(t.key)
                     ? [
-                        <Text key={'also-' + t.id} dimColor>
-                          (+ {clean(c.also.get(t.key)!.join(', '), 40)})
-                        </Text>,
+                        <Box key={'also-' + t.id} alignSelf="center">
+                          <Text dimColor>(+ {clean(c.also.get(t.key)!.join(', '), 30)}) </Text>
+                        </Box>,
                       ]
                     : []),
                   node(t),
                 ])}
                 {c.joins.length > 0 ? (
-                  <Text dimColor>⤷ {clean(c.joins.join(', '), 60)}</Text>
+                  <Box key={'joins-' + i} alignSelf="center">
+                    <Text dimColor> ⤷ {clean(c.joins.join(', '), 60)}</Text>
+                  </Box>
                 ) : (
-                  tail(c.nodes.at(-1)!) && (
-                    <Box gap={1}>
-                      <Text>→</Text>
-                      {tail(c.nodes.at(-1)!)}
-                    </Box>
-                  )
+                  end && [arrow('tail-arrow-' + i, 'subtle'), <Box key={'tail-' + i}>{end}</Box>]
                 )}
               </Box>
-            </Box>
-          ))}
+            )
+          })}
           {all.length > 40 && <Text dimColor>+ {all.length - 40} more chains</Text>}
           <Text dimColor>Select a step to inspect its status or open the related discussion.</Text>
         </Box>
@@ -1323,7 +1362,8 @@ export class Panel {
               action(
                 'window',
                 '↗ Open in new window',
-                () => this.window(host, recipient, undefined, task),
+                () =>
+                  task?.run && !agent ? this.session(host, task) : this.window(host, recipient, undefined, task),
                 CYAN,
               )}
             {task && action('details', 'Task details', () => go('Task', task.id), 'subtle')}

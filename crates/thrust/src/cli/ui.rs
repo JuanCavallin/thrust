@@ -18,7 +18,7 @@ const CLIP: usize = 400;
 impl Cx {
     pub(super) fn ui(&self, cmd: &str) -> Out {
         let empty = || Ok((r#"{"v":1,"board":null}"#.to_owned(), 0));
-        let read_only = matches!(cmd, "snapshot" | "activity" | "changes");
+        let read_only = matches!(cmd, "snapshot" | "activity" | "changes" | "session");
         let Some(repo) = self.repo_key()? else {
             return if cmd == "snapshot" {
                 empty()
@@ -42,6 +42,21 @@ impl Cx {
             let path = db_path();
             let path = path.to_string_lossy();
             let data = svc.read(|c| snapshot(&svc, c, &repo, board, session, &path))?;
+            return Ok((json_line(&data), 0));
+        }
+        if cmd == "session" {
+            let board = board.ok_or_else(|| usage("--board required"))?;
+            let task = self
+                .a
+                .nonempty("task")
+                .ok_or_else(|| usage("--task required"))?;
+            let target = svc.read(|c| {
+                let (_, t) = resolve(c, &repo, board, task)?;
+                session_window::target(c, &t.id)
+            })?;
+            let command =
+                session_window::open(&target).map_err(|e| BoardError::new(Code::Unavailable, e))?;
+            let data = json!({"ok": true, "session": target.session, "command": command});
             return Ok((json_line(&data), 0));
         }
         if read_only {
