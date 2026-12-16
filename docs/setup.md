@@ -13,9 +13,11 @@ thrust skill lint <path>...
 ```
 
 - `--json`: the report as one JSON line. Without `--write` setup writes no file.
-- `--write`: write `.thrust/settings.json` and `.thrust/architecture.md`. A file that exists and
-  differs from what setup would write (an edited file) is refused unless `--force` is given.
-- `--skills` (with `--write`): also write the generated repo skills (see below).
+- `--write`: write `.thrust/settings.json` and `.thrust/architecture.md`. A file someone edited
+  since setup last wrote it is refused unless `--force` is given (see
+  [Writing and edits](#writing-and-edits)).
+- `--skills` (with `--write`): also write the generated repo skills (see
+  [Generated skills](#generated-skills-d4)).
 - `--no-intake`: leave the intake questions out of the report. Workers and headless runs pass
   it; the answers then take their defaults.
 - `--mode`, `--approval`, `--workers`: the intake answers, written into `settings.json`.
@@ -159,13 +161,61 @@ A missing required key is reported at its entry's `[[plugin]]` line; an empty fi
 with no entries. Recommendations keep catalog order. Each one's `reason` is `always`,
 `stack:<matched name>` or `warn`.
 
+## Writing and edits
+
+`.thrust/setup.lock` records, for each file setup wrote, a hash of its content as written
+(FNV-1a 64 of the text with CRLF read as LF, so a `core.autocrlf` checkout is no edit):
+
+```json
+{"version": 1, "files": {".thrust/settings.json": "fnv1a64:...", ".thrust/architecture.md": "fnv1a64:..."}}
+```
+
+On `--write` each file is, in this order of checks:
+
+| Action | When |
+| --- | --- |
+| `created` | It does not exist. |
+| `unchanged` | It already holds exactly the new content; not touched. |
+| `updated` | It still matches the hash in the lock (setup's own output), and the new content differs; replaced. |
+| `overwritten` | It matches neither (someone edited it, or it has no lock entry), and `--force` was given. |
+| refused | As above without `--force`: CONFLICT naming each such file, exit 1, and nothing is written. |
+
+So a file that merely differs from what setup would write now (new answers, a changed repo) is
+replaced as long as nobody edited it; only an edit since setup's last write, or a file setup
+never wrote, needs `--force`. The lock is rewritten only when a hash changes. A file or a link
+where one of setup's directories should be (`.thrust`, `.claude/skills/<name>`) is refused with
+INVALID before anything is written. `--json` lists each file's `path` and `action` in
+`written`, in the order above (settings, architecture, then the skills with `--skills`).
+
+Known gap: `thrust map arch --write` also writes `.thrust/architecture.md` but records no lock
+entry, so the next `thrust setup --write` sees that file as edited and refuses it until
+`--force` is given.
+
 ## Generated skills (D4)
 
-`thrust setup --write --skills` writes into the target repo:
+`thrust setup --write --skills` writes into the target repo, through the same lock and edit
+rule:
 
-- `.claude/skills/self-test/SKILL.md`: how to run the repo's verify command and read failures.
-- `.claude/skills/repo-architecture/SKILL.md`: the architecture summary and where things live.
+- `.claude/skills/self-test/SKILL.md` (`name: self-test`): what "done" means (the verify command
+  passes and the criteria tests pass, never claimed without running them), the verify argv, each
+  stack's test commands, where the tests live (test directories and test files by naming
+  convention from the listing, with file counts), the packages from the map's manifests with
+  their test scripts, and how to run one test per detected stack.
+- `.claude/skills/repo-architecture/SKILL.md` (`name: repo-architecture`): the map's modules by
+  rank with their dependencies, contract files, hotspots, entry points (`main`, `lib`, `index`,
+  `__main__` files and `src/bin/`, by rank) and how to keep parallel tasks' write scopes
+  disjoint, with one suggested scope per module. Outside git (no map) it lists the detected
+  stacks and says why there is no map.
 
-Both must pass `thrust skill lint`. Repo-derived text in them (paths, module names, commands)
-appears only inside `<untrusted-board-content>`, with `<` escaped as `&lt;`. Like the settings
-file, an edited skill is not overwritten without `--force`.
+The frontmatter (`name`, `description`) and the prose are fixed by thrust; the descriptions say
+when to use each skill. Repo-derived text (paths, package and module names, commands, scripts)
+appears only as list items inside `<untrusted-board-content>` blocks, made single-line with `<`
+escaped as `&lt;` and each backtick as `'` (so no name can close the block, open a fence or end
+a code span); the skills contain no fenced blocks. Each list shows at most 12 items and counts
+the rest, and each name is cut at a fixed length, so any repo stays far under the lint's
+500-line and 32 KiB caps.
+
+Both are checked with `thrust skill lint` before anything is written; a generated skill that
+fails it is a thrust bug and the run stops with INVALID and every problem, writing nothing. A
+skill already in the repo that setup did not write (a hand-written `self-test`) is refused like
+any edited file unless `--force` is given.

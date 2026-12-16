@@ -1,6 +1,8 @@
 //! `thrust setup`'s work (docs/setup.md): list the repo, read the files the detectors want,
 //! probe tool versions, build the architecture map, recommend plugins from the shipped catalog,
-//! render the settings and `.thrust/architecture.md`, and write both with edit detection.
+//! render the settings and `.thrust/architecture.md` (and, for `--skills`, the generated
+//! `self-test` and `repo-architecture` skills, refused if they fail `skill lint`), and write them
+//! with edit detection.
 //!
 //! Never opens or creates the board DB: the architecture map is built through an in-memory
 //! store, so its cache is neither read nor written. No network: tool probes run with fixed argv,
@@ -21,7 +23,7 @@ use serde_json::Value;
 use thrust_core::archmap::{self, ArchMap};
 use thrust_core::setup::{
     self as core, Approval, ArchSummary, CONTENT_CAP, IntakeAnswers, MAX_CONTENT_FILES, Mode,
-    Recommendation, RepoListing, Settings, SetupReport,
+    Recommendation, RepoListing, Settings, SetupReport, skill,
 };
 use thrust_git::Git;
 use thrust_store::{OpenMode, Store};
@@ -35,6 +37,9 @@ pub const SETTINGS_FILE: &str = ".thrust/settings.json";
 pub const ARCH_FILE: &str = ".thrust/architecture.md";
 /// Hashes of the files as setup last wrote them: what "edited" is measured against.
 pub const LOCK_FILE: &str = ".thrust/setup.lock";
+/// Where `--write --skills` puts the generated skills, relative to the repo root.
+pub const SELF_TEST_SKILL: &str = ".claude/skills/self-test/SKILL.md";
+pub const ARCH_SKILL: &str = ".claude/skills/repo-architecture/SKILL.md";
 /// How long one `--version` probe may take.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Characters of map markdown in `.thrust/architecture.md` (the planning brief's default).
@@ -61,6 +66,10 @@ pub struct Gathered {
     pub recommendations: Vec<Recommendation>,
     /// `.thrust/architecture.md` as `--write` would write it.
     pub architecture_md: String,
+    /// Every listed path (what the generated skills read for test locations).
+    pub paths: Vec<String>,
+    /// The architecture map, when one was built.
+    pub map: Option<ArchMap>,
 }
 
 /// Lists the repo at or above `cwd`, detects its stack, probes tool versions, builds the
@@ -114,7 +123,49 @@ pub fn gather(cwd: &Path) -> Result<Gathered> {
         root,
         report,
         recommendations,
+        paths: listing.paths,
+        map,
     })
+}
+
+/// The generated skills as `--write --skills` writes them, each checked with `skill lint`. A
+/// skill that fails lint is a thrust bug, so nothing is written: INVALID with every problem.
+pub fn render_skills(g: &Gathered) -> Result<Vec<(&'static str, String)>> {
+    let input = skill::SkillInput {
+        report: &g.report,
+        paths: &g.paths,
+        map: g.map.as_ref(),
+    };
+    let skills = vec![
+        (SELF_TEST_SKILL, skill::render_self_test(&input)),
+        (ARCH_SKILL, skill::render_repo_architecture(&input)),
+    ];
+    let problems: Vec<String> = skills
+        .iter()
+        .flat_map(|(path, text)| {
+            core::lint_skill(text).into_iter().map(move |p| {
+                format!(
+                    "{path}:{} {}: {}",
+                    p.line,
+                    serde_json::to_value(p.code)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_owned))
+                        .unwrap_or_default(),
+                    p.message
+                )
+            })
+        })
+        .collect();
+    if !problems.is_empty() {
+        return Err(BoardError::new(
+            Code::Invalid,
+            format!(
+                "a generated skill fails skill lint (a thrust bug; nothing written): {}",
+                problems.join("; ")
+            ),
+        ));
+    }
+    Ok(skills)
 }
 
 // ---- listing ----------------------------------------------------------------------------------
@@ -444,12 +495,21 @@ pub fn write_files(
             format!("cannot {what} {}: {e}", p.display()),
         )
     };
+    // Every existing directory on the way (`.thrust`, `.claude/skills/<name>`) must be a real
+    // directory: a file or a link there is refused before anything is written.
     let dir = root.join(".thrust");
-    if std::fs::symlink_metadata(&dir).is_ok_and(|m| !m.is_dir()) {
-        return Err(BoardError::new(
-            Code::Invalid,
-            format!("{} is not a directory", dir.display()),
-        ));
+    for rel in files.iter().map(|(rel, _)| *rel).chain([LOCK_FILE]) {
+        let mut at = root.to_path_buf();
+        let parts: Vec<&str> = rel.split('/').collect();
+        for part in &parts[..parts.len() - 1] {
+            at.push(part);
+            if std::fs::symlink_metadata(&at).is_ok_and(|m| !m.is_dir()) {
+                return Err(BoardError::new(
+                    Code::Invalid,
+                    format!("{} is not a directory", at.display()),
+                ));
+            }
+        }
     }
     let lock = read_lock(root);
     let mut plan = Vec::new();
@@ -489,6 +549,9 @@ pub fn write_files(
     for (rel, new, action) in plan {
         if action != FileAction::Unchanged {
             let path = root.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| io("create", parent, e))?;
+            }
             write_atomic(&path, new).map_err(|e| io("write", &path, e))?;
         }
         next.insert(rel.to_owned(), hash(new));
@@ -635,6 +698,34 @@ mod tests {
             actions(write_files(root, &files("{}\n"), true).unwrap()),
             [Overwritten, Unchanged]
         );
+    }
+
+    #[test]
+    fn write_creates_skill_directories_and_refuses_a_file_in_the_way() {
+        let d = tempfile::tempdir().unwrap();
+        let files = [
+            (SELF_TEST_SKILL, "a\n".to_owned()),
+            (ARCH_SKILL, "b\n".into()),
+        ];
+        let w = write_files(d.path(), &files, false).unwrap();
+        assert!(w.iter().all(|w| w.action == FileAction::Created), "{w:?}");
+        assert_eq!(
+            std::fs::read_to_string(d.path().join(ARCH_SKILL)).unwrap(),
+            "b\n"
+        );
+        let lock = std::fs::read_to_string(d.path().join(LOCK_FILE)).unwrap();
+        assert!(
+            lock.contains(SELF_TEST_SKILL) && lock.contains(ARCH_SKILL),
+            "{lock}"
+        );
+
+        // A file where a directory goes: refused before anything is written.
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join(".claude"), "x").unwrap();
+        let e = write_files(d.path(), &files, false).unwrap_err();
+        assert_eq!(e.code, Code::Invalid);
+        assert!(e.message.contains(".claude"), "{}", e.message);
+        assert!(!d.path().join(".thrust").exists());
     }
 
     #[test]

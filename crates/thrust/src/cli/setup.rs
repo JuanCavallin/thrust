@@ -1,9 +1,9 @@
 //! `thrust setup`: report the repo's stack, verify command, Claude assets, tool versions and
 //! architecture summary with plugin recommendations (`--json` writes nothing); `--write` writes
 //! `.thrust/settings.json` and `.thrust/architecture.md` (`--force` over edited files,
-//! `--skills` also the generated skills). Never opens or creates the board DB; no network.
-//! The work is in [`crate::service::setup`]; `--skills` is task `skill-gen`'s and still
-//! answers NOT_IMPLEMENTED.
+//! `--skills` also `.claude/skills/self-test/SKILL.md` and
+//! `.claude/skills/repo-architecture/SKILL.md`). Never opens or creates the board DB; no
+//! network. The work is in [`crate::service::setup`].
 
 use serde::Serialize;
 use thrust_core::setup::{
@@ -92,21 +92,18 @@ struct SetupOut<'a> {
 impl Cx {
     pub(in crate::cli) fn setup(&self, e: &Emit) -> Out {
         let args = SetupArgs::parse(&self.a)?;
-        if args.skills {
-            // Generated skills belong to task skill-gen; refuse before anything is read.
-            return Err(usage("NOT_IMPLEMENTED: setup --skills (task skill-gen)"));
-        }
         let g = setup::gather(&self.cwd)?;
         let settings = setup::settings(&g.root, &g.report, &args.answers);
         let written = if args.write {
-            Some(setup::write_files(
-                &g.root,
-                &[
-                    (setup::SETTINGS_FILE, setup::render_settings_json(&settings)),
-                    (setup::ARCH_FILE, g.architecture_md.clone()),
-                ],
-                args.force,
-            )?)
+            let mut files = vec![
+                (setup::SETTINGS_FILE, setup::render_settings_json(&settings)),
+                (setup::ARCH_FILE, g.architecture_md.clone()),
+            ];
+            if args.skills {
+                // Rendered and linted before anything is written.
+                files.extend(setup::render_skills(&g)?);
+            }
+            Some(setup::write_files(&g.root, &files, args.force)?)
         } else {
             None
         };
@@ -242,9 +239,11 @@ fn setup_text(o: &SetupOut<'_>) -> String {
     }
     match o.written {
         None => lines.push(format!(
-            "nothing written; --write writes {} and {}",
+            "nothing written; --write writes {} and {} (--skills also {} and {})",
             setup::SETTINGS_FILE,
-            setup::ARCH_FILE
+            setup::ARCH_FILE,
+            setup::SELF_TEST_SKILL,
+            setup::ARCH_SKILL
         )),
         Some(w) => lines.extend(
             w.iter()
@@ -274,40 +273,8 @@ mod tests {
         SetupArgs::parse(&Args::parse(&argv(a)).map_err(CliError::from)?)
     }
 
-    fn usage_text(r: Result<(String, i32), CliError>) -> String {
-        match r {
-            Err(CliError::Usage(m)) => m,
-            other => panic!("expected a usage error, got {other:?}"),
-        }
-    }
-
-    /// The board DB the test must not create: a fresh scratch path, checked after.
-    fn no_db_dir() -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("thrust-setup-stub-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn setup_skills_answers_not_implemented_and_writes_nothing() {
-        let dir = no_db_dir();
-        let m = usage_text(exec(
-            &dir,
-            &argv(&[
-                "setup",
-                "--write",
-                "--force",
-                "--skills",
-                "--no-intake",
-                "--session",
-                "s1",
-            ]),
-        ));
-        assert!(m.starts_with("NOT_IMPLEMENTED: setup --skills"), "{m}");
-        // Nothing written in the repo directory.
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+    // `setup --write --skills` end to end (it probes tools and writes files) is in
+    // tests/cli_setup_skills.rs, which pins THRUST_CLAUDE_BIN for the spawned binary.
 
     #[test]
     fn setup_stub_args_parse() {
