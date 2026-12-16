@@ -41,6 +41,9 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [profile.release]
+# Size over speed: the 6 MiB budget (`cargo xtask size`). At opt-level 3 the binary was 7.1 MiB;
+# "s" is 5.3 MiB and the PreToolUse gate's p95 stays well under 30 ms (startup-bound).
+opt-level = "s"
 lto = "fat"
 codegen-units = 1
 strip = true
