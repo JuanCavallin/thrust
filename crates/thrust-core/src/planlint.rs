@@ -1,6 +1,6 @@
 //! Plan lint (spec 2026-12-15 planner, section 4): the planner's rules beyond `plan check`
 //! (criteria with tests, contracts first, hot files, coupled scopes, budget, coverage,
-//! interfaces, task size).
+//! interfaces, task size, estimates far from the repo's history).
 //!
 //! Dependencies resolve to the first task with the key (as `plan check` does); unknown keys are
 //! ignored. Two tasks are concurrent when neither transitively depends on the other. Scopes are
@@ -32,6 +32,7 @@ pub enum LintCode {
     InterfaceMismatch,
     TooSmall,
     TooLarge,
+    EstimateGap,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -56,7 +57,15 @@ pub struct LintContext<'a> {
     pub contracts: &'a [String],
     pub hot_files: &'a [String],
     pub churn: Option<&'a crate::coupling::ChurnStats>,
+    /// The estimate each task is judged by; it wins over the task's own `estimate` (a planner
+    /// estimate blended toward history arrives here).
     pub estimates: Option<&'a BTreeMap<String, crate::sim::Estimate>>,
+    /// History-calibrated estimates by key, given once the repo has enough history: a task's
+    /// own `estimate` this far from its prior is `EstimateGap`.
+    pub priors: Option<&'a BTreeMap<String, crate::sim::Estimate>>,
+    /// A session's spin-up in minutes: a task estimated below it (or below
+    /// `TOO_SMALL_MINUTES`) is `TooSmall`. 0 when unknown.
+    pub spinup_min: f64,
     pub max_tasks: usize,
 }
 
@@ -70,6 +79,9 @@ pub const COUPLING_WARN: u32 = 40;
 pub const TOO_SMALL_MINUTES: f64 = 5.0;
 /// Estimate modes above this are `TooLarge`.
 pub const TOO_LARGE_MINUTES: f64 = 120.0;
+/// A planner's estimate mode more than this factor away from its calibrated prior (either way)
+/// is `EstimateGap`.
+pub const ESTIMATE_GAP_FACTOR: f64 = 2.0;
 
 /// Every lint of spec 4, in plan order: a lint sits at its first key's task; plan-wide lints
 /// (no task key) come last.
@@ -79,6 +91,7 @@ pub fn lint_plan(plan: &crate::plan::PlanFile, ctx: &LintContext<'_>) -> Vec<Lin
     for (i, t) in plan.tasks.iter().enumerate() {
         lint_criteria(i, t, &mut out);
         lint_size(i, t, ctx, &mut out);
+        lint_estimate_gap(i, t, ctx, &mut out);
     }
     lint_contracts(&a, ctx, &mut out);
     lint_hot_files(&a, ctx, &mut out);
@@ -240,10 +253,36 @@ fn norm_sig(s: &str) -> String {
 }
 
 fn estimate_of(t: &PlannedTask, ctx: &LintContext<'_>) -> Option<f64> {
-    let e = t
-        .estimate()
-        .or_else(|| ctx.estimates.and_then(|m| m.get(&t.key).copied()))?;
+    let e = ctx
+        .estimates
+        .and_then(|m| m.get(&t.key).copied())
+        .or_else(|| t.estimate())?;
     e.mode.is_finite().then_some(e.mode)
+}
+
+fn lint_estimate_gap(i: usize, t: &PlannedTask, ctx: &LintContext<'_>, out: &mut Out) {
+    let (Some(own), Some(prior)) = (
+        t.estimate(),
+        ctx.priors.and_then(|m| m.get(&t.key).copied()),
+    ) else {
+        return;
+    };
+    let (a, b) = (own.mode, prior.mode);
+    if !(a.is_finite() && b.is_finite() && a > 0.0 && b > 0.0) {
+        return;
+    }
+    if a.max(b) > ESTIMATE_GAP_FACTOR * a.min(b) {
+        out.push(
+            i,
+            LintCode::EstimateGap,
+            Severity::Warn,
+            vec![t.key.clone()],
+            format!(
+                "task {} is planned at {a:.0} min but this repo's history suggests {b:.0} min (over {ESTIMATE_GAP_FACTOR}x apart): revisit the estimate or the task's size",
+                t.key
+            ),
+        );
+    }
 }
 
 fn lint_criteria(i: usize, t: &PlannedTask, out: &mut Out) {
@@ -278,14 +317,25 @@ fn lint_size(i: usize, t: &PlannedTask, ctx: &LintContext<'_>, out: &mut Out) {
     let Some(mode) = estimate_of(t, ctx) else {
         return;
     };
-    if mode < TOO_SMALL_MINUTES {
+    let spinup = if ctx.spinup_min.is_finite() {
+        ctx.spinup_min
+    } else {
+        0.0
+    };
+    let floor = TOO_SMALL_MINUTES.max(spinup);
+    if mode < floor {
+        let why = if floor > TOO_SMALL_MINUTES {
+            format!("under the {floor:.1} min a session takes to start")
+        } else {
+            format!("under {TOO_SMALL_MINUTES}")
+        };
         out.push(
             i,
             LintCode::TooSmall,
             Severity::Warn,
             vec![t.key.clone()],
             format!(
-                "task {} is estimated at {mode} min (under {TOO_SMALL_MINUTES}): merge it into a neighbour",
+                "task {} is estimated at {mode} min ({why}): merge it into a neighbour",
                 t.key
             ),
         );
@@ -1021,6 +1071,87 @@ mod tests {
                 .map(|l| &l.keys)
                 .collect::<Vec<_>>(),
             vec![&strs(&["l"])]
+        );
+
+        // A calibrated spin-up above the constant raises the floor; context estimates win.
+        let ctx = LintContext {
+            spinup_min: 8.0,
+            ..LintContext::default()
+        };
+        let l = lint_plan(&p, &ctx);
+        let small = of(&l, LintCode::TooSmall);
+        assert_eq!(
+            small.iter().map(|l| &l.keys).collect::<Vec<_>>(),
+            vec![&strs(&["s"]), &strs(&["ok"])]
+        );
+        assert!(
+            small[1]
+                .message
+                .contains("8.0 min a session takes to start")
+        );
+        let ests = BTreeMap::from([(
+            "s".to_string(),
+            Estimate {
+                low: 10.0,
+                mode: 20.0,
+                high: 40.0,
+            },
+        )]);
+        let ctx = LintContext {
+            estimates: Some(&ests),
+            ..LintContext::default()
+        };
+        assert!(of(&lint_plan(&p, &ctx), LintCode::TooSmall).is_empty());
+    }
+
+    #[test]
+    fn estimate_gap_compares_the_planner_with_the_prior() {
+        let est = |m: f64| json!({"low": m / 2.0, "mode": m, "high": m * 2.0});
+        let prior = |m: f64| Estimate {
+            low: m / 2.0,
+            mode: m,
+            high: m * 2.0,
+        };
+        let p = plan(vec![
+            with(task("low", &["src/a.rs"], &[]), "estimate", est(10.0)),
+            with(task("high", &["src/b.rs"], &[]), "estimate", est(90.0)),
+            with(task("near", &["src/c.rs"], &[]), "estimate", est(20.0)),
+            with(task("edge", &["src/d.rs"], &[]), "estimate", est(60.0)),
+            task("own", &["src/e.rs"], &[]),
+        ]);
+        let priors: BTreeMap<String, Estimate> = [
+            ("low", 30.0),
+            ("high", 30.0),
+            ("near", 30.0),
+            ("edge", 30.0),
+            ("own", 300.0),
+        ]
+        .into_iter()
+        .map(|(k, m)| (k.to_string(), prior(m)))
+        .collect();
+        assert!(of(&lint(&p), LintCode::EstimateGap).is_empty(), "no priors");
+        let ctx = LintContext {
+            priors: Some(&priors),
+            ..LintContext::default()
+        };
+        let l = lint_plan(&p, &ctx);
+        let gap = of(&l, LintCode::EstimateGap);
+        // 10 vs 30 and 90 vs 30 are over 2x; 20 vs 30 and exactly 2x are not; a task without
+        // its own estimate has nothing to compare.
+        assert_eq!(
+            gap.iter().map(|l| &l.keys).collect::<Vec<_>>(),
+            vec![&strs(&["low"]), &strs(&["high"])]
+        );
+        assert_eq!(gap[0].severity, Severity::Warn);
+        assert!(
+            gap[0].message.contains("planned at 10 min"),
+            "{}",
+            gap[0].message
+        );
+        assert!(
+            gap[0].message.contains("suggests 30 min"),
+            "{}",
+            gap[0].message
         );
     }
 

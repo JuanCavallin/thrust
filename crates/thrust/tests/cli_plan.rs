@@ -510,4 +510,121 @@ fn route_calibrates_estimates_from_the_repo_history() {
         too_large["message"].as_str().unwrap().contains("160"),
         "{lint}"
     );
+    // Two samples: the spin-up is still the cost model's constant and nothing is blended.
+    assert_eq!(v["priors"]["spinup_min"], 4.0, "{}", v["priors"]);
+    assert_eq!(v["priors"]["spinup_tokens"], 80_000);
+    assert_eq!(v["priors"]["spinup_samples"], 0);
+    assert!(!codes(&lint).contains(&"ESTIMATE_GAP".to_owned()), "{lint}");
+}
+
+#[test]
+fn route_takes_the_spinup_from_single_session_tasks_and_blends_plan_estimates() {
+    let d = repo();
+    let r = d.path();
+    let db = r.join("board.sqlite");
+    let one = json!({"criteria": [{"id": "c1", "text": "works", "test": "cargo test"}]});
+    let keys = ["a", "b", "c", "d", "e", "f", "g"];
+    let board_plan = write_plan(
+        r,
+        "board.json",
+        keys.iter()
+            .map(|k| task(k, &[&format!("src/{k}.rs")], &[], one.clone()))
+            .collect(),
+    );
+    let (code, _, err) = thrust(r, &db, &["board", "create", &board_plan]);
+    assert_eq!(code, 0, "{err}");
+
+    // a..f each ran in one 40 minute session whose first tool step came after 2 minutes, on
+    // 400k tokens; g ran in two 20 minute sessions (a history sample, not a spin-up sample).
+    let conn = Connection::open(&db).unwrap();
+    let board: String = conn
+        .query_row("SELECT board_id FROM tasks LIMIT 1", [], |row| row.get(0))
+        .unwrap();
+    conn.execute(
+        "INSERT INTO runs (id, board_id, pid, started_at, workers) VALUES ('r1', ?1, 1, ?2, 1)",
+        params![board, "2026-02-01T00:00:00.000Z"],
+    )
+    .unwrap();
+    let session = |sid: &str, key: &str, hour: usize, len: u32, step: u32, tokens: (i64, i64)| {
+        let task: String = conn
+            .query_row("SELECT id FROM tasks WHERE key = ?1", params![key], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let at = |min: u32| format!("2026-02-01T{hour:02}:{min:02}:00.000Z");
+        conn.execute(
+            "INSERT INTO run_sessions (id, run_id, task_id, worktree, started_at, ended_at, outcome,
+                                       tokens_in, tokens_out)
+             VALUES (?1, 'r1', ?2, 'w', ?3, ?4, 'done', ?5, ?6)",
+            params![sid, task, at(0), at(len), tokens.0, tokens.1],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO run_steps (session_id, at, tool, summary) VALUES (?1, ?2, 'Read', 'x')",
+            params![sid, at(step)],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO run_steps (session_id, at, tool, summary) VALUES (?1, ?2, 'Edit', 'y')",
+            params![sid, at(step + 5)],
+        )
+        .unwrap();
+    };
+    for (i, k) in keys[..6].iter().enumerate() {
+        session(&format!("s{i}"), k, i, 40, 2, (300_000, 100_000));
+    }
+    session("g1", "g", 7, 20, 10, (900_000, 100_000));
+    session("g2", "g", 8, 20, 10, (900_000, 100_000));
+    conn.execute("UPDATE tasks SET status = 'done'", [])
+        .unwrap();
+    drop(conn);
+
+    let plan = write_plan(
+        r,
+        "next.json",
+        vec![
+            task("z", &["src/z.rs"], &[], one.clone()),
+            task("w", &["src/w.rs"], &["z"], est(12.0)),
+        ],
+    );
+    let v = json_of(r, &db, &["plan", "route", &plan], 0);
+    let p = &v["priors"];
+    assert_eq!(p["samples"], 7, "{p}");
+    assert_eq!(p["median_by_criteria"], json!({"1": 40.0}));
+    assert_eq!(p["spinup_samples"], 6, "{p}");
+    assert_eq!(p["spinup_min"], 2.0);
+    assert_eq!(
+        p["spinup_tokens"], 20_000,
+        "400k tokens x 2/40 of the session"
+    );
+    let floor = v["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|s| s.starts_with("Total work"))
+        .unwrap_or_else(|| panic!("{v}"));
+    assert!(
+        floor.contains("3 x 2.0 min spin-up x 2 tasks = 12 min"),
+        "{floor}"
+    );
+
+    // 7 samples weigh the prior 7/17 against the planner's 12 min: (10 x 12 + 7 x 40) / 17.
+    assert_eq!(v["estimates"]["w"]["source"], "blended");
+    let mode = v["estimates"]["w"]["mode"].as_f64().unwrap();
+    assert!((mode - 400.0 / 17.0).abs() < 1e-9, "{mode}");
+    assert_eq!(v["estimates"]["z"]["source"], "history");
+    assert_eq!(v["estimates"]["z"]["mode"], 40.0);
+
+    // Lint warns that the planner's 12 min is over 2x from the history's 40 min.
+    let lint = json_of(r, &db, &["plan", "lint", &plan], 0);
+    let gap: Vec<&Value> = lint["lints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| l["code"] == "ESTIMATE_GAP")
+        .collect();
+    assert_eq!(gap.len(), 1, "{lint}");
+    assert_eq!(gap[0]["keys"], json!(["w"]));
+    assert_eq!(gap[0]["severity"], "warn");
 }

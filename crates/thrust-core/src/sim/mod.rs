@@ -625,11 +625,11 @@ pub fn route(input: &RouteInput<'_>) -> Result<RouteReport, SimError> {
         if total < floor {
             single_wins = true;
             reasons.push(format!(
-                "Total work is {total:.0} min, under 3 x {spinup:.0} min spin-up x {n} tasks = {floor:.0} min: spin-up would dominate."
+                "Total work is {total:.0} min, under 3 x {spinup:.1} min spin-up x {n} tasks = {floor:.0} min: spin-up would dominate."
             ));
         } else {
             reasons.push(format!(
-                "Total work is {total:.0} min, at least 3 x {spinup:.0} min spin-up x {n} tasks = {floor:.0} min."
+                "Total work is {total:.0} min, at least 3 x {spinup:.1} min spin-up x {n} tasks = {floor:.0} min."
             ));
         }
         if input.max_coupling >= COUPLING_SINGLE {

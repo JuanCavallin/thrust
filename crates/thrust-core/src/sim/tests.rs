@@ -349,6 +349,48 @@ fn route_tiny_work_and_empty_plans_are_single() {
 }
 
 #[test]
+fn route_startup_floor_follows_the_calibrated_spinup() {
+    // 6 x 12 min = 72 min of work: above 3 x 4 x 6 = 72 with the constants, under it once
+    // history says a session takes 5 min to start.
+    let tasks: Vec<SimTask> = (0..6).map(|i| task(&format!("t{i}"), &[], 12.0)).collect();
+    let floor_reason = |cost: CostModel| {
+        let r = route(&RouteInput {
+            tasks: &tasks,
+            deferred: &[],
+            max_workers: 4,
+            max_coupling: 0,
+            cost,
+            runs: 50,
+            seed: 3,
+        })
+        .unwrap();
+        r.reasons
+            .into_iter()
+            .find(|s| s.starts_with("Total work"))
+            .unwrap()
+    };
+    let constant = floor_reason(CostModel::default());
+    assert!(
+        constant.contains("at least 3 x 4.0 min spin-up x 6 tasks = 72 min"),
+        "{constant}"
+    );
+    let calibrated = crate::sim::estimate::Priors::default()
+        .with_spinup(
+            &[crate::sim::estimate::SessionSample {
+                minutes: 30.0,
+                startup_min: Some(5.0),
+                tokens: 0,
+            }; 3],
+        )
+        .cost_model();
+    let slow = floor_reason(calibrated);
+    assert!(
+        slow.contains("under 3 x 5.0 min spin-up x 6 tasks = 90 min: spin-up would dominate"),
+        "{slow}"
+    );
+}
+
+#[test]
 fn route_serializes_with_a_kind_tag() {
     let v = serde_json::to_value(Route::Board { workers: 3 }).unwrap();
     assert_eq!(v, serde_json::json!({"kind": "board", "workers": 3}));

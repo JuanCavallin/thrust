@@ -11,6 +11,12 @@
 //! `run_sessions` when it has any (headless agent time, retries included), else the minutes it
 //! spent running per its events (from a claim or a move to `running` until its next status
 //! change, summed over retries). The task's criterion count keys the sample.
+//!
+//! The session spin-up the cost model charges per task (the route's startup floor, the
+//! optimizer's merge savings, lint's smallest task) comes from the done tasks that ran in exactly
+//! one finished headless session: the time to the session's first tool step and its tokens'
+//! spin-up share (`Priors::with_spinup`). Once the repo has `MIN_BLEND_SAMPLES` history samples
+//! a planner's own estimate is blended toward the calibrated prior, and lint compares the two.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,8 +28,8 @@ use thrust_core::optimize::{self, Suggestion};
 use thrust_core::plan::{PlanFile, PlanReport, PlannedTask, check_plan, check_scope};
 use thrust_core::planlint::{self, Lint, LintContext, Severity};
 use thrust_core::repair::{self, Fix};
-use thrust_core::sim::estimate::{self, Priors, TaskFacts};
-use thrust_core::sim::{self, CostModel, Estimate, Route, RouteInput, RouteReport, SimTask};
+use thrust_core::sim::estimate::{self, Priors, SessionSample, TaskFacts};
+use thrust_core::sim::{self, Estimate, Route, RouteInput, RouteReport, SimTask};
 use thrust_store::rusqlite;
 
 use super::{BoardError, Code, Result, Service};
@@ -44,9 +50,48 @@ pub const MAX_RUNS: u32 = 100_000;
 pub const DEFAULT_SEED: u64 = optimize::SEED;
 
 impl Service<'_> {
-    /// Priors from the finished tasks of the repo keyed `repo_key`; empty priors without history.
+    /// Priors from the finished tasks of the repo keyed `repo_key`, the spin-up from its
+    /// single-session tasks; empty priors and the cost model's spin-up without history.
     pub fn calibrate_priors(&self, repo_key: &str) -> Result<Priors> {
-        Ok(estimate::calibrate(&self.task_history(repo_key)?))
+        Ok(estimate::calibrate(&self.task_history(repo_key)?)
+            .with_spinup(&self.single_sessions(repo_key)?))
+    }
+
+    /// The finished session of every done task of the repo that ran in exactly one session.
+    pub fn single_sessions(&self, repo_key: &str) -> Result<Vec<SessionSample>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT rs.started_at, rs.ended_at, rs.tokens_in + rs.tokens_out,
+                        (SELECT MIN(st.at) FROM run_steps st WHERE st.session_id = rs.id)
+                 FROM run_sessions rs
+                 JOIN runs r ON r.id = rs.run_id JOIN boards b ON b.id = r.board_id
+                 JOIN tasks t ON t.id = rs.task_id
+                 WHERE b.repo_root = ?1 AND t.status = 'done' AND rs.ended_at IS NOT NULL
+                   AND (SELECT COUNT(*) FROM run_sessions o WHERE o.task_id = rs.task_id) = 1
+                 ORDER BY rs.id",
+            )?;
+            let rows = st.query_map(rusqlite::params![repo_key], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (start, end, tokens, first_step) = row?;
+                let Some(minutes) = minutes_between(&start, &end) else {
+                    continue;
+                };
+                out.push(SessionSample {
+                    minutes,
+                    startup_min: first_step.and_then(|s| minutes_between(&start, &s)),
+                    tokens: u64::try_from(tokens).unwrap_or(0),
+                });
+            }
+            Ok(out)
+        })
     }
 
     /// (facts, minutes) of every done task of the repo with a measurable duration, by task id.
@@ -204,6 +249,8 @@ pub fn task_facts(t: &PlannedTask) -> TaskFacts {
 pub enum EstimateSource {
     /// The task's own `estimate`.
     Plan,
+    /// The task's own `estimate` moved toward the history prior (`Priors::blend_weight`).
+    Blended,
     /// `sim::estimate` with priors from this repo's finished tasks.
     History,
     /// `sim::estimate` without history: minutes per criterion.
@@ -217,20 +264,26 @@ pub struct TaskEstimate {
     pub source: EstimateSource,
 }
 
-/// The one estimate map of a plan: each key's first task's `estimate`, else `sim::estimate` of
-/// its facts with `priors`.
+/// The one estimate map of a plan: each key's first task's `estimate` (blended toward
+/// `sim::estimate` of its facts once the priors have enough samples), else `sim::estimate` of its
+/// facts with `priors`.
 pub fn plan_estimates(plan: &PlanFile, priors: &Priors) -> BTreeMap<String, TaskEstimate> {
     let fallback = if priors.samples > 0 {
         EstimateSource::History
     } else {
         EstimateSource::Default
     };
+    let w = priors.blend_weight();
     let mut out = BTreeMap::new();
     for t in &plan.tasks {
         if out.contains_key(&t.key) {
             continue;
         }
         let e = match t.estimate() {
+            Some(est) if w > 0.0 => TaskEstimate {
+                est: estimate::blend(&est, &estimate::estimate(&task_facts(t), priors), w),
+                source: EstimateSource::Blended,
+            },
             Some(est) => TaskEstimate {
                 est,
                 source: EstimateSource::Plan,
@@ -243,6 +296,20 @@ pub fn plan_estimates(plan: &PlanFile, priors: &Priors) -> BTreeMap<String, Task
         out.insert(t.key.clone(), e);
     }
     out
+}
+
+/// The history prior of each key's first task, once the priors have enough samples to blend
+/// (else `None`): what `plan lint` compares a planner's estimate with.
+fn calibrated_priors(plan: &PlanFile, priors: &Priors) -> Option<BTreeMap<String, Estimate>> {
+    if priors.blend_weight() <= 0.0 {
+        return None;
+    }
+    let mut out = BTreeMap::new();
+    for t in &plan.tasks {
+        out.entry(t.key.clone())
+            .or_insert_with(|| estimate::estimate(&task_facts(t), priors));
+    }
+    Some(out)
 }
 
 fn bare(est: &BTreeMap<String, TaskEstimate>) -> BTreeMap<String, Estimate> {
@@ -315,11 +382,14 @@ pub struct LintOut {
 
 pub fn lint_out(plan: &PlanFile, repo: &RepoFacts, priors: &Priors) -> LintOut {
     let est = bare(&plan_estimates(plan, priors));
+    let calibrated = calibrated_priors(plan, priors);
     let ctx = LintContext {
         contracts: &repo.contracts,
         hot_files: &repo.hot_files,
         churn: repo.map.then_some(&repo.churn),
         estimates: Some(&est),
+        priors: calibrated.as_ref(),
+        spinup_min: priors.spinup_min,
         max_tasks: 0,
     };
     let lints = planlint::lint_plan(plan, &ctx);
@@ -481,7 +551,7 @@ pub fn route_out(
         .filter(|t| t.deferred())
         .map(|t| t.key.clone())
         .collect();
-    let cost = CostModel::default();
+    let cost = priors.cost_model();
     let (cap, source) = if opts.max_workers == WORKERS_FROM_ADMISSION {
         (admission_workers(), WorkersCapSource::Admission)
     } else {
@@ -631,14 +701,69 @@ mod tests {
         assert_eq!(e["b"].source, EstimateSource::Default);
         assert_eq!(e["b"].est.mode, estimate::DEFAULT_MIN_PER_CRITERION);
 
-        let priors = Priors {
+        // Thin history: the plan's estimate stands, unblended.
+        let thin = Priors {
             median_by_criteria: BTreeMap::from([(1, 42.0)]),
-            samples: 7,
+            samples: estimate::MIN_BLEND_SAMPLES - 1,
+            ..Priors::default()
         };
-        let e = plan_estimates(&p, &priors);
+        let e = plan_estimates(&p, &thin);
+        assert_eq!(e["a"].source, EstimateSource::Plan);
         assert_eq!(e["a"].est.mode, 2.0);
         assert_eq!(e["b"].source, EstimateSource::History);
         assert_eq!(e["b"].est.mode, 42.0);
+        assert!(calibrated_priors(&p, &thin).is_none());
+
+        // 10 samples: weight 1/2 toward the prior (a has no criteria: the 1-criterion median).
+        let priors = Priors {
+            samples: 10,
+            ..thin
+        };
+        let e = plan_estimates(&p, &priors);
+        assert_eq!(e["a"].source, EstimateSource::Blended);
+        assert_eq!(e["a"].est.mode, 22.0);
+        assert_eq!(e["b"].source, EstimateSource::History);
+        assert_eq!(e["b"].est.mode, 42.0);
+        let cal = calibrated_priors(&p, &priors).unwrap();
+        assert_eq!((cal["a"].mode, cal["b"].mode), (42.0, 42.0));
+
+        // Lint judges a by the blend and warns that 2 min is far from 42.
+        let out = lint_out(&p, &RepoFacts::default(), &priors);
+        let gap: Vec<&Lint> = out
+            .lints
+            .iter()
+            .filter(|l| l.code == planlint::LintCode::EstimateGap)
+            .collect();
+        assert_eq!(gap.len(), 1, "{:?}", out.lints);
+        assert_eq!(gap[0].keys, vec!["a".to_string()]);
+    }
+
+    #[test]
+    fn route_charges_the_calibrated_spinup() {
+        let p = plan(
+            r#"[{"key":"a","title":"A","acceptance":"x","writeScope":["a.rs"],"dependsOnKeys":[],"workflowId":"default",
+                 "estimate":{"low":10,"mode":10,"high":10}}]"#,
+        );
+        let opts = RouteOpts {
+            max_workers: 1,
+            runs: 10,
+            ..RouteOpts::default()
+        };
+        let base = route_out(&p, &RepoFacts::default(), &Priors::default(), opts, false).unwrap();
+        let slow = Priors {
+            spinup_min: 9.0,
+            spinup_tokens: 1,
+            spinup_samples: 3,
+            ..Priors::default()
+        };
+        let out = route_out(&p, &RepoFacts::default(), &slow, opts, false).unwrap();
+        // One task, one worker: P50 = spin-up + 10 + merge gate.
+        assert_eq!(out.report.single.p50 - base.report.single.p50, 9.0 - 4.0);
+        assert_eq!(
+            base.report.single.tokens - out.report.single.tokens,
+            80_000 - 1
+        );
+        assert_eq!(out.priors.spinup_min, 9.0);
     }
 
     #[test]
