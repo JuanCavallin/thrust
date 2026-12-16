@@ -1,0 +1,15 @@
+{
+  "stacks": [
+    { "name": "rust", "root": "", "manager": "cargo", "frameworks": ["axum"] }
+  ],
+  "verify": ["cargo", "xtask", "ci"],
+  "claude": {
+    "agents": ["reviewer"],
+    "skills": ["release"],
+    "mcpServers": ["db", "github"],
+    "claudeMd": true
+  },
+  "tools": {},
+  "architecture": null,
+  "warnings": []
+}

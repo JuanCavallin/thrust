@@ -13,6 +13,7 @@ pub mod reeval;
 pub mod related;
 pub mod repair;
 pub mod scope;
+pub mod setup;
 pub mod sim;
 pub mod state;
 pub mod subplan;

@@ -6,6 +6,10 @@
 //! (the gate fails closed) and `THRUST_SESSION`. stdout is read with [`read_line_capped`], so a
 //! session cannot grow the runner's memory with one huge line.
 //!
+//! A plan's per-task `effort` and `agent` become `--effort` / `--agent` when `claude --help`
+//! lists them ([`cli_support`]); each option the session starts without (`skills` always, as
+//! claude has no flag for them) is a warning on the [`Session`] and an event on the board.
+//!
 //! The settings file decides which commands run as hooks, so it lives in a directory only the
 //! user can write: `<db dir>/run/<boardId>/<sessionId>/`, created `0700` on unix, refused when
 //! another user owns it (a shared temp dir would let them swap it).
@@ -15,22 +19,27 @@ use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use jiff::tz::TimeZone;
 use serde_json::{Value, json};
+use thrust_store::{EventType, OpenMode, Store};
 
 use super::claude::{
-    API_KEY_BILLING, Abort, MAX_LINE_BYTES, Outcome, ReadLine, Stream, StreamEvent, line_abort,
-    read_line_capped,
+    API_KEY_BILLING, Abort, CliSupport, MAX_LINE_BYTES, OptionWarning, Outcome, ReadLine, Stream,
+    StreamEvent, TaskOptions, line_abort, read_line_capped,
 };
 use super::limits::PlanLimit;
 use crate::clock::Clock;
-use crate::proc::{EnvPolicy, TreeChild, TreeKiller, spawn_tree};
+use crate::proc::{EnvPolicy, RunSpec, TreeChild, TreeKiller, run_bounded, spawn_tree};
 use crate::service::{Activity, Task};
 
 /// Bytes kept of one stderr line.
 const STDERR_LINE_BYTES: usize = 64 * 1024;
+/// How long `claude --help` may take, and how much of it is read.
+const HELP_TIMEOUT: Duration = Duration::from_secs(30);
+const HELP_CAP: usize = 256 * 1024;
 /// How long the pipes may stay open after the root exits (a grandchild holding them).
 const PIPE_GRACE: Duration = Duration::from_secs(2);
 /// How often a running session's tree memory is sampled for its peak.
@@ -106,6 +115,8 @@ pub struct Session {
     limit: Option<PlanLimit>,
     exited: Option<(ExitStatus, Instant)>,
     settings_dir: PathBuf,
+    /// The plan's per-task options the session started without (also recorded on the board).
+    pub warnings: Vec<OptionWarning>,
     /// The largest tree memory seen so far, and when it was last sampled.
     peak_mem: Option<u64>,
     mem_sampled: Option<Instant>,
@@ -219,6 +230,15 @@ pub fn claude_session(
     if let Some(n) = cfg.turn_cap {
         argv.extend(["--max-turns".into(), n.to_string().into()]);
     }
+    let (options, mut warnings) = match &task.plan {
+        Some(p) => TaskOptions::from_plan(&p.extra),
+        None => Default::default(),
+    };
+    if !options.is_empty() {
+        let (args, skipped) = options.args(&cli_support(cfg, worktree));
+        argv.extend(args.into_iter().map(OsString::from));
+        warnings.extend(skipped);
+    }
     let mut extra: Vec<(OsString, OsString)> = cfg.env.clone();
     extra.extend([
         ("THRUST_HEADLESS".into(), "1".into()),
@@ -233,6 +253,7 @@ pub fn claude_session(
         }
     };
     let pid = child.child.id();
+    record_warnings(&cfg.db, task, session_id, &warnings);
 
     let prompt = prompt(task, worktree, session_id, &cfg.thrust, memory);
     if let Some(mut stdin) = child.child.stdin.take() {
@@ -278,7 +299,69 @@ pub fn claude_session(
         settings_dir,
         peak_mem: None,
         mem_sampled: None,
+        warnings,
     })
+}
+
+/// What `claude --help` lists, keyed by program and session env.
+type SupportCache = Vec<((OsString, Vec<(OsString, OsString)>), CliSupport)>;
+static SUPPORT: Mutex<SupportCache> = Mutex::new(Vec::new());
+
+/// What the installed `claude` supports, read from `claude --help` (run in `cwd`) the first time
+/// a session of this process needs it: once per run, as the CLI runs one run per process.
+/// Keyed by the program and the session env, so tests with different fakes do not share it.
+pub fn cli_support(cfg: &SessionConfig, cwd: &Path) -> CliSupport {
+    let key = (cfg.claude.clone(), cfg.env.clone());
+    // Held while probing: sessions start one at a time, and a second caller waits for the read.
+    let mut cache = SUPPORT.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, s)) = cache.iter().find(|(k, _)| *k == key) {
+        return s.clone();
+    }
+    let r = run_bounded(RunSpec {
+        argv: vec![cfg.claude.clone(), "--help".into()],
+        cwd: cwd.to_path_buf(),
+        env: EnvPolicy::StripBilling.with_overrides(cfg.env.clone(), Vec::new()),
+        stdin: None,
+        timeout: HELP_TIMEOUT,
+        output_cap: HELP_CAP,
+    });
+    let support = if r.timed_out {
+        CliSupport::unreadable(format!("timed out after {}s", HELP_TIMEOUT.as_secs()))
+    } else if r.exit != 0 {
+        CliSupport::unreadable(format!("exited with {}", r.exit))
+    } else {
+        CliSupport::from_help(&r.output_tail)
+    };
+    cache.push((key, support.clone()));
+    support
+}
+
+/// Records each skipped option as an `observed` event `{action: "run-warning", option,
+/// warning}` on the task's board. Best effort: a failure goes to the hook log, never stops the
+/// session (the runner's own connection is outside any transaction while sessions start).
+fn record_warnings(db: &Path, task: &Task, session_id: &str, warnings: &[OptionWarning]) {
+    if warnings.is_empty() {
+        return;
+    }
+    let res = Store::open(db, OpenMode::NoCreate).and_then(|mut store| {
+        crate::clock::install(&mut store);
+        store.write(|tx| {
+            for w in warnings {
+                tx.append_event(
+                    &task.board_id,
+                    EventType::Observed,
+                    Some(&task.id),
+                    Some(session_id),
+                    json!({"action": "run-warning", "option": w.option,
+                        "warning": w.to_string()}),
+                )?;
+            }
+            Ok(())
+        })
+    });
+    if let Err(e) = res {
+        crate::hooks::log_error(db, "run", &format!("could not record run warnings: {e}"));
+    }
 }
 
 /// Forwards `pipe` line by line. With `abort_kill` (stdout), an init that reports API-key

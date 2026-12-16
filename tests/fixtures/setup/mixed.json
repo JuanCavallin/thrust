@@ -1,0 +1,24 @@
+{
+  "stacks": [
+    { "name": "rust", "root": "", "manager": "cargo", "frameworks": ["tauri"] },
+    { "name": "python", "root": "scripts", "manager": "pip", "frameworks": ["flask"] },
+    { "name": "go", "root": "svc", "manager": "go", "frameworks": [] },
+    { "name": "node", "root": "tools/broken", "manager": null, "frameworks": [] },
+    { "name": "node", "root": "web", "manager": "yarn", "frameworks": ["express", "react"] }
+  ],
+  "verify": ["cargo", "test", "--workspace"],
+  "claude": {
+    "agents": [],
+    "skills": [],
+    "mcpServers": [],
+    "claudeMd": false
+  },
+  "tools": {},
+  "architecture": null,
+  "warnings": [
+    "tools/broken/package.json: could not parse (invalid JSON at line 4)",
+    "web: lockfiles of several package managers (yarn, npm); using yarn",
+    ".mcp.json: could not parse (invalid JSON at line 4)",
+    "several verify commands: using `cargo test --workspace`; also `yarn --cwd web test`, `pytest scripts`, `go -C svc test ./...`"
+  ]
+}
