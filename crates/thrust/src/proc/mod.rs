@@ -59,12 +59,34 @@ pub enum EnvPolicy {
     Allowlist(Vec<&'static str>),
     /// The parent's environment minus [`strip_billing_env`]'s list.
     StripBilling,
+    /// `base`'s environment with `remove` taken out, then `set` put on top (names matched as
+    /// the OS does: case-insensitively on Windows). The caller chose these, so they are not
+    /// filtered; the program is resolved with the PATH they leave. See
+    /// [`EnvPolicy::with_overrides`].
+    Override {
+        base: Box<EnvPolicy>,
+        set: Vec<(OsString, OsString)>,
+        remove: Vec<OsString>,
+    },
+}
+
+impl EnvPolicy {
+    /// This policy with `set` added and `remove` taken out of the child's environment.
+    pub fn with_overrides(self, set: Vec<(OsString, OsString)>, remove: Vec<OsString>) -> Self {
+        EnvPolicy::Override {
+            base: Box::new(self),
+            set,
+            remove,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct RunSpec {
     pub argv: Vec<OsString>,
     pub cwd: PathBuf,
+    /// The child's environment; variables to set or remove on top of a policy go in
+    /// [`EnvPolicy::Override`] (none by default).
     pub env: EnvPolicy,
     pub stdin: Option<Vec<u8>>,
     pub timeout: Duration,
@@ -150,13 +172,44 @@ fn build_env(
 ) -> Option<Vec<(OsString, OsString)>> {
     match policy {
         EnvPolicy::Inherit => None,
-        EnvPolicy::StripBilling => Some(strip_billing_env(base)),
-        EnvPolicy::Allowlist(allow) => {
-            Some(strip_billing_env(base.into_iter().filter(|(k, _)| {
-                let k = k.to_string_lossy();
-                allow.iter().any(|a| a.eq_ignore_ascii_case(&k))
-            })))
+        _ => Some(child_env(policy, base)),
+    }
+}
+
+/// The child's full env for `policy`, `base` being the parent's.
+fn child_env(policy: &EnvPolicy, base: Vec<(OsString, OsString)>) -> Vec<(OsString, OsString)> {
+    match policy {
+        EnvPolicy::Inherit => base,
+        EnvPolicy::StripBilling => strip_billing_env(base),
+        EnvPolicy::Allowlist(allow) => strip_billing_env(base.into_iter().filter(|(k, _)| {
+            let k = k.to_string_lossy();
+            allow.iter().any(|a| a.eq_ignore_ascii_case(&k))
+        })),
+        EnvPolicy::Override {
+            base: under,
+            set,
+            remove,
+        } => {
+            let mut vars = child_env(under, base);
+            vars.retain(|(k, _)| {
+                !remove
+                    .iter()
+                    .chain(set.iter().map(|(s, _)| s))
+                    .any(|r| same_key(k, r))
+            });
+            vars.extend(set.iter().cloned());
+            vars
         }
+    }
+}
+
+/// Whether two variable names are the same variable: case-insensitively on Windows.
+fn same_key(a: &OsStr, b: &OsStr) -> bool {
+    if cfg!(windows) {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    } else {
+        a == b
     }
 }
 
@@ -936,7 +989,50 @@ mod tests {
         );
         // An allowlist is case-insensitive and can never let a billing key through.
         let allow = EnvPolicy::Allowlist(vec!["PATH", "anthropic_api_key"]);
-        assert_eq!(keys(&build_env(&allow, base).unwrap()), ["Path"]);
+        assert_eq!(keys(&build_env(&allow, base.clone()).unwrap()), ["Path"]);
+        // Overrides remove, then set (replacing a variable of the same name), and are not
+        // filtered; over `Inherit` they still give an explicit env.
+        let over = EnvPolicy::StripBilling.with_overrides(
+            pairs(&[("X", "2"), ("NEW", "n")]),
+            vec![OsString::from("HOME")],
+        );
+        assert_eq!(
+            build_env(&over, base.clone()).unwrap(),
+            pairs(&[("Path", "/bin"), ("X", "2"), ("NEW", "n")])
+        );
+        let over = EnvPolicy::Inherit.with_overrides(Vec::new(), vec![OsString::from("X")]);
+        assert_eq!(
+            keys(&build_env(&over, base).unwrap()),
+            ["HOME", "Path", "ANTHROPIC_API_KEY"]
+        );
+    }
+
+    #[test]
+    fn env_overrides_reach_the_child() {
+        let argv = if cfg!(windows) {
+            os(&["cmd", "/c", "echo", "[%THRUST_T_SET%][%THRUST_T_GONE%]"])
+        } else {
+            os(&[
+                "sh",
+                "-c",
+                "echo \"[$THRUST_T_SET][${THRUST_T_GONE-unset}]\"",
+            ])
+        };
+        // The variable to remove is set by an inner override, so no test touches the
+        // process env.
+        let env = EnvPolicy::StripBilling
+            .with_overrides(pairs(&[("THRUST_T_GONE", "gone-marker")]), Vec::new())
+            .with_overrides(
+                pairs(&[("THRUST_T_SET", "set-marker")]),
+                vec![OsString::from("THRUST_T_GONE")],
+            );
+        let r = run_bounded(RunSpec {
+            env,
+            ..spec(argv, Duration::from_secs(30))
+        });
+        assert_eq!(r.exit, 0, "{r:?}");
+        assert!(r.output_tail.contains("[set-marker]"), "{r:?}");
+        assert!(!r.output_tail.contains("gone-marker"), "{r:?}");
     }
 
     #[test]

@@ -6,11 +6,10 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::json;
@@ -31,10 +30,7 @@ use super::{
     ensure_excluded, git_err, is_thrust_branch, main_worktree, paused_at, run_ident, set_paused,
     unmerged_paths,
 };
-use crate::proc::{
-    EXIT_CANCELLED, EXIT_SIGNAL, EXIT_SPAWN, EXIT_TIMEOUT, EnvPolicy, RunResult, RunSpec,
-    run_bounded_until, spawn_tree,
-};
+use crate::proc::{EXIT_CANCELLED, EnvPolicy, RunResult, RunSpec, run_bounded_until};
 use crate::service::{
     Board, BoardMode, DEFAULT_VERIFY_TIMEOUT, Result, Service, StatusOpts, Task, TaskPatch,
     VERIFY_OUTPUT_CAP, list_tasks, must_board, must_task,
@@ -121,11 +117,43 @@ pub fn real_verify_until(
     timeout: Duration,
     cancel: &AtomicBool,
 ) -> RunResult {
+    verify_with(argv, cwd, EnvPolicy::StripBilling, timeout, cancel)
+}
+
+/// [`real_verify_until`] with `env` set on top of the stripped env: the infra retry's executor.
+/// Already cancelled, nothing runs.
+pub fn real_verify_env(
+    argv: &[String],
+    cwd: &Path,
+    env: &[(OsString, OsString)],
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> RunResult {
+    if cancel.load(Ordering::SeqCst) {
+        return RunResult {
+            exit: EXIT_CANCELLED,
+            output_tail: String::new(),
+            timed_out: false,
+        };
+    }
+    let policy = EnvPolicy::StripBilling.with_overrides(env.to_vec(), Vec::new());
+    verify_with(argv, cwd, policy, timeout, cancel)
+}
+
+/// One bounded verify run: no shell, its own process tree, `timeout`, `cancel`, and the last
+/// `VERIFY_OUTPUT_CAP` bytes.
+fn verify_with(
+    argv: &[String],
+    cwd: &Path,
+    env: EnvPolicy,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> RunResult {
     let mut r = run_bounded_until(
         RunSpec {
             argv: argv.iter().map(OsString::from).collect(),
             cwd: cwd.to_path_buf(),
-            env: EnvPolicy::StripBilling,
+            env,
             stdin: None,
             timeout,
             output_cap: VERIFY_OUTPUT_CAP,
@@ -137,114 +165,6 @@ pub fn real_verify_until(
             .push_str(&format!("\ntimed out after {}ms", timeout.as_millis()));
     }
     r
-}
-
-/// [`real_verify_until`] with `env` set on top of the stripped env: the infra retry's executor.
-/// `RunSpec` takes no extra variables, so this drives [`spawn_tree`] with the same bounds: no
-/// shell, its own process tree, `timeout`, `cancel`, and the last `VERIFY_OUTPUT_CAP` bytes.
-pub fn real_verify_env(
-    argv: &[String],
-    cwd: &Path,
-    env: &[(OsString, OsString)],
-    timeout: Duration,
-    cancel: &AtomicBool,
-) -> RunResult {
-    let result = |exit, output_tail, timed_out| RunResult {
-        exit,
-        output_tail,
-        timed_out,
-    };
-    if cancel.load(Ordering::SeqCst) {
-        return result(EXIT_CANCELLED, String::new(), false);
-    }
-    let args: Vec<OsString> = argv.iter().map(OsString::from).collect();
-    let mut tree = match spawn_tree(&args, cwd, &EnvPolicy::StripBilling, env) {
-        Ok(t) => t,
-        Err(e) => return result(EXIT_SPAWN, e.to_string(), false),
-    };
-    // Nothing to send: the child reads EOF.
-    drop(tree.child.stdin.take());
-    let tail = Arc::new(Mutex::new(Vec::<u8>::new()));
-    let (done_tx, done_rx) = mpsc::channel::<()>();
-    let mut readers = 0;
-    if let Some(out) = tree.child.stdout.take() {
-        pump(out, Arc::clone(&tail), done_tx.clone());
-        readers += 1;
-    }
-    if let Some(err) = tree.child.stderr.take() {
-        pump(err, Arc::clone(&tail), done_tx.clone());
-        readers += 1;
-    }
-    drop(done_tx);
-    let deadline = Instant::now() + timeout;
-    let (mut timed_out, mut cancelled) = (false, false);
-    let status = loop {
-        match tree.child.try_wait() {
-            Ok(Some(s)) => break Some(s),
-            Ok(None) => {}
-            Err(_) => break None,
-        }
-        if cancel.load(Ordering::SeqCst) {
-            cancelled = true;
-            tree.kill_tree();
-            break tree.child.wait().ok();
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            timed_out = true;
-            tree.kill_tree();
-            break tree.child.wait().ok();
-        }
-        std::thread::sleep(Duration::from_millis(50).min(deadline - now));
-    };
-    // A short grace for the last bytes, then whatever still holds the pipes is killed.
-    let mut closed = 0;
-    for grace in [Duration::from_secs(2), Duration::from_millis(250)] {
-        let until = Instant::now() + grace;
-        while closed < readers
-            && done_rx
-                .recv_timeout(until.saturating_duration_since(Instant::now()))
-                .is_ok()
-        {
-            closed += 1;
-        }
-        tree.kill_tree();
-    }
-    let exit = if cancelled {
-        EXIT_CANCELLED
-    } else if timed_out {
-        EXIT_TIMEOUT
-    } else {
-        match status {
-            Some(s) => s.code().unwrap_or(EXIT_SIGNAL),
-            None => 1,
-        }
-    };
-    let bytes = std::mem::take(&mut *tail.lock().unwrap_or_else(PoisonError::into_inner));
-    let mut out = String::from_utf8_lossy(&bytes).into_owned();
-    if timed_out {
-        out.push_str(&format!("\ntimed out after {}ms", timeout.as_millis()));
-    }
-    result(exit, out, timed_out)
-}
-
-/// Copies `r` into `tail`, keeping its last `VERIFY_OUTPUT_CAP` bytes, then signals `done`.
-fn pump<R: Read + Send + 'static>(mut r: R, tail: Arc<Mutex<Vec<u8>>>, done: mpsc::Sender<()>) {
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 8192];
-        while let Ok(n) = r.read(&mut buf) {
-            if n == 0 {
-                break;
-            }
-            let mut t = tail.lock().unwrap_or_else(PoisonError::into_inner);
-            t.extend_from_slice(&buf[..n]);
-            if t.len() > VERIFY_OUTPUT_CAP {
-                let cut = t.len() - VERIFY_OUTPUT_CAP;
-                t.drain(..cut);
-            }
-        }
-        let _ = done.send(());
-    });
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
