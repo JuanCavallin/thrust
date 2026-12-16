@@ -744,7 +744,11 @@ fn v7_and_v8_dbs_migrate_to_the_planner_schema() {
             .unwrap();
         }
         let store = Store::open(&path, OpenMode::ReadWrite).unwrap();
-        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION, "from v{from}");
+        assert_eq!(
+            store.schema_version().unwrap(),
+            SCHEMA_VERSION,
+            "from v{from}"
+        );
         store
             .write(|tx| {
                 let (parent, depth, generation): (Option<String>, i64, i64) = tx.query_row(
@@ -869,7 +873,9 @@ fn v9_db_migrates_to_outcomes_and_gate_steps() {
             );
             assert_eq!(
                 columns(tx, "gate_steps"),
-                ["id", "item_id", "step", "ok", "ms", "cached", "detail", "at"]
+                [
+                    "id", "item_id", "step", "ok", "ms", "cached", "detail", "at"
+                ]
             );
             tx.execute(
                 "INSERT INTO task_outcomes (task_id, board_id, key, outcome, at)

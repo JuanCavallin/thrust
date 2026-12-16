@@ -25,6 +25,14 @@ fn thrust(cwd: &Path, db: &Path, args: &[&str]) -> (i32, String, String) {
         .env_remove("THRUST_ASCII")
         .env_remove("THRUST_SESSION")
         .env_remove("THRUST_HEADLESS")
+        // `plan route` caps workers at the runner's memory admission; pin a roomy machine
+        // (64 GiB free, 16 CPUs) so route fixtures do not depend on the host's free memory.
+        .env(
+            "THRUST_TEST_MEM",
+            format!("{},{}", 64u64 << 30, 64u64 << 30),
+        )
+        .env("THRUST_TEST_CPUS", "16")
+        .env_remove("THRUST_RUN_RESERVE")
         .output()
         .unwrap();
     (
