@@ -263,9 +263,10 @@ pub fn render_repo_architecture(input: &SkillInput<'_>) -> String {
             .iter()
             .map(|h| {
                 format!(
-                    "{} ({} revisions, complexity {})",
+                    "{} ({} revision{}, complexity {})",
                     code(&h.path, FIELD),
                     h.revisions,
+                    plural(h.revisions as usize),
                     h.complexity
                 )
             })
