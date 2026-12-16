@@ -300,11 +300,15 @@ fn write_refuses_edits() {
         serde_json::from_str(&std::fs::read_to_string(root.join(SETTINGS)).unwrap()).unwrap();
     assert_eq!(s["rails"]["timeout"], "30m");
 
-    // --skills is skill-gen's: still a usage error, and nothing changes.
+    // --skills over the fixture's hand-written self-test skill: refused like any edited file,
+    // and nothing changes (tests/cli_setup_skills.rs covers the skills themselves).
     let before = snapshot(root);
     let (code, _, err) = f.setup(&["--write", "--skills"]);
-    assert_eq!(code, 2, "{err}");
-    assert!(err.contains("NOT_IMPLEMENTED"), "{err}");
+    assert_eq!(code, 1, "{err}");
+    assert!(
+        err.contains("CONFLICT") && err.contains(".claude/skills/self-test/SKILL.md"),
+        "{err}"
+    );
     assert_eq!(snapshot(root), before);
     assert!(!f.db().exists());
 }
