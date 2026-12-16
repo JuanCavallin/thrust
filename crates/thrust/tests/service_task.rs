@@ -1262,6 +1262,7 @@ fn planner_command_roles() {
         BoardAction::PlanRoute,
         BoardAction::PlanPrompt,
         BoardAction::PlanSubplan,
+        BoardAction::PlanApply,
         BoardAction::DecisionRaise,
     ] {
         authorize(&worker(&["t1"]), a, None).unwrap();
@@ -1269,7 +1270,6 @@ fn planner_command_roles() {
     }
     for a in [
         BoardAction::PlanRepair,
-        BoardAction::PlanApply,
         BoardAction::PlanReeval,
         BoardAction::DecisionAnswer,
         BoardAction::DecisionLs,
