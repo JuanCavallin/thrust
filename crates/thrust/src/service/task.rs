@@ -122,6 +122,26 @@ fn utf16_len(s: &str) -> usize {
     s.encode_utf16().count()
 }
 
+const NOTE_TRUNCATED: &str = "[older notes truncated]\n";
+
+/// Keeps the newest text of `note` within [`NOTE_CAP`], behind a marker when it drops any.
+fn cap_note(note: String) -> String {
+    if utf16_len(&note) <= NOTE_CAP {
+        return note;
+    }
+    let budget = NOTE_CAP - utf16_len(NOTE_TRUNCATED);
+    let mut used = 0;
+    let mut start = note.len();
+    for (i, c) in note.char_indices().rev() {
+        used += c.len_utf16();
+        if used > budget {
+            break;
+        }
+        start = i;
+    }
+    format!("{NOTE_TRUNCATED}{}", &note[start..])
+}
+
 impl<'s> Service<'s> {
     // ---- claims
 
@@ -468,15 +488,24 @@ impl<'s> Service<'s> {
 
     // ---- notes and evidence
 
-    /// Replaces the task's note.
+    /// Records a note. The first note on a task is stored as is; later ones are appended under a
+    /// `[note by <session> <time>]` header so earlier text (a planner's amendment, a worker's
+    /// ruling) survives. Past [`NOTE_CAP`] the oldest text is dropped behind a marker.
     pub fn note(&self, task_id: &str, session: &str, text: &str) -> Result<Task> {
         self.tx(|tx| {
             let t = must_task(tx, task_id)?;
+            let note = match t.note.as_deref().filter(|n| !n.is_empty()) {
+                Some(old) => {
+                    let at = tx.now();
+                    cap_note(format!("{old}\n[note by {session} {at}] {text}"))
+                }
+                None => text.to_owned(),
+            };
             let next = Self::patch(
                 tx,
                 &t.id,
                 TaskPatch {
-                    note: Some(Some(text.to_owned())),
+                    note: Some(Some(note)),
                     ..Default::default()
                 },
             )?;
