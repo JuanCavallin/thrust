@@ -235,21 +235,21 @@ fn untrusted(lines: &[&str], from: usize, out: &mut Vec<SkillProblem>) {
         let line = lines[i];
         let at = i + 1;
         i += 1;
-        if open.is_none() {
-            if let Some(fence) = fence(line) {
-                problem(
-                    out,
-                    at,
-                    SkillCode::Untrusted,
-                    "a fenced excerpt outside `<untrusted-board-content>`: quote repo text only inside the block",
-                );
-                // Skip to the closing fence: its content is code, not tags.
-                while i < lines.len() && !closes_fence(lines[i], fence) {
-                    i += 1;
-                }
+        if open.is_none()
+            && let Some(fence) = fence(line)
+        {
+            problem(
+                out,
+                at,
+                SkillCode::Untrusted,
+                "a fenced excerpt outside `<untrusted-board-content>`: quote repo text only inside the block",
+            );
+            // Skip to the closing fence: its content is code, not tags.
+            while i < lines.len() && !closes_fence(lines[i], fence) {
                 i += 1;
-                continue;
             }
+            i += 1;
+            continue;
         }
         scan_line(line, at, &mut open, out);
     }
