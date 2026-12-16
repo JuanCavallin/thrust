@@ -5,6 +5,9 @@ use std::path::PathBuf;
 
 use thrust_core::setup::lint_skill;
 
+/// `thrust_core::setup::lint::MAX_LINES`; the `lint` module is private to the crate.
+const MAX_LINES: usize = 500;
+
 const SKILLS: [&str; 5] = [
     "design-ui",
     "design-api-contract",
@@ -35,6 +38,39 @@ fn each_design_skill_passes_lint_and_the_line_limit() {
             "{name}: frontmatter name differs from its directory"
         );
     }
+}
+
+/// `/thrust-board:setup`: passes the lint, well under its line cap, LF endings, and never
+/// installs a plugin without the person's confirmation.
+#[test]
+fn setup_skill_passes_lint_and_the_line_cap() {
+    let text = read("setup");
+    assert!(!text.contains('\r'), "setup: CRLF line endings");
+    let problems = lint_skill(&text);
+    assert!(problems.is_empty(), "setup: {problems:?}");
+    let lines = text.lines().count();
+    assert!(
+        lines <= MAX_LINES,
+        "setup: {lines} lines, lint cap is {MAX_LINES}"
+    );
+    assert!(lines < 120, "setup: {lines} lines, aim is under 120");
+    assert!(text.lines().any(|l| l == "name: setup"));
+    for needle in [
+        "--no-intake",
+        "THRUST_HEADLESS=1",
+        "AskUserQuestion",
+        "thrust setup --json",
+        "thrust setup --write",
+        "--force",
+        "<untrusted-board-content>",
+    ] {
+        assert!(text.contains(needle), "setup: does not mention {needle}");
+    }
+    assert!(
+        text.lines()
+            .any(|l| l.contains("claude plugin install") && l.contains("confirm")),
+        "setup: installs must follow the person's confirmation"
+    );
 }
 
 #[test]
