@@ -9,8 +9,9 @@
 //! the plan value with `parse_plan_file` and call the shared service functions
 //! (`service::calibrate`, `Service::submit_subplan`) after the CLI's role gate. `plan_apply`
 //! writes the plan under `<THRUST_BOARD_DB dir>/plans/` and runs `plan apply` on that file: its
-//! target choice and its commands are the CLI's, and the commands it prints read files it writes
-//! next to the plan, so they run as printed.
+//! target choice and its commands are the CLI's. The plan and the files `plan apply` writes next
+//! to it are removed once the command finishes, so without `yes` the result is a preview: the
+//! printed commands name files that are gone, and running them is `plan_apply` with `yes`.
 //!
 //! Sessions, as in the CLI: `plan_subplan`, `decision_raise`, `decision_answer` and
 //! `plan_reeval` with `apply` need one; the rest run without one and pass the role gate when
@@ -71,9 +72,6 @@ fn command(cwd: &Path, session: Option<&str>, name: &str, args: &Map<String, Val
         Ok(None) => return tools::error_result("INVALID: unknown tool", &[name.to_owned()]),
         Err(e) => return tools::error_result("INVALID: the arguments were refused", &[e.0]),
     };
-    if name == "decision_raise" {
-        argv = repeat_flags(argv, &["--option", "--touch"]);
-    }
     let needs_session = match name {
         "decision_raise" | "decision_answer" => true,
         "plan_reeval" => args.get("apply") == Some(&Value::Bool(true)),
@@ -85,26 +83,6 @@ fn command(cwd: &Path, session: Option<&str>, name: &str, args: &Map<String, Val
         None => {}
     }
     super::run_command(cwd, &argv)
-}
-
-/// `tools::argv` passes a list as one comma-joined value, but `decision raise` reads `--option`
-/// and `--touch` once per item: each such value becomes one flag per item. `tools::argv`
-/// refuses items with a comma, so the split gives the items back.
-fn repeat_flags(argv: Vec<String>, flags: &[&str]) -> Vec<String> {
-    let mut out = Vec::with_capacity(argv.len());
-    let mut it = argv.into_iter();
-    while let Some(a) = it.next() {
-        if flags.contains(&a.as_str())
-            && let Some(v) = it.next()
-        {
-            for item in v.split(',') {
-                out.extend([a.clone(), item.to_owned()]);
-            }
-        } else {
-            out.push(a);
-        }
-    }
-    out
 }
 
 /// The arguments against the tool's input schema: no unknown names, the required ones present
@@ -354,15 +332,16 @@ impl<'a> Cx<'a> {
 
     /// `plan apply` on the plan written to a file, so the target choice, the derived files and
     /// the commands (run with `yes` through the CLI's command table and role gate) are the CLI's.
+    /// Every file is removed when `files` drops, after the command, whatever its outcome.
     fn apply(&self, args: &Map<String, Value>) -> Value {
-        let file = match plan_arg(args).and_then(|_| write_plan(&args["plan"])) {
+        let files = match plan_arg(args).and_then(|_| PlanFiles::write(&args["plan"])) {
             Ok(f) => f,
             Err(e) => return refused(e),
         };
         let mut argv = vec![
             "plan".to_owned(),
             "apply".to_owned(),
-            file.display().to_string(),
+            files.plan.display().to_string(),
         ];
         if args.get("yes") == Some(&Value::Bool(true)) {
             argv.push("--yes".to_owned());
@@ -385,26 +364,59 @@ fn plans_dir() -> PathBuf {
         .map_or_else(|| PathBuf::from("plans"), |p| p.join("plans"))
 }
 
-/// Writes `plan` as `plans/mcp-<ms>-<pid>-<n>.json` (pretty, LF) and returns its path.
-fn write_plan(plan: &Value) -> Result<PathBuf, CliError> {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let dir = plans_dir();
-    let unavailable = |what: &Path, e: std::io::Error| {
-        board_err(
-            Code::Unavailable,
-            format!("cannot write {}: {}", what.display(), e.kind()),
-        )
-    };
-    std::fs::create_dir_all(&dir).map_err(|e| unavailable(&dir, e))?;
-    let ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis());
-    let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let path = dir.join(format!("mcp-{ms}-{}-{n}.json", std::process::id()));
-    let mut text = serde_json::to_string_pretty(plan).expect("a JSON value serializes");
-    text.push('\n');
-    std::fs::write(&path, text).map_err(|e| unavailable(&path, e))?;
-    Ok(path)
+/// The plan `plan_apply` wrote, `plans/<stem>.json`, and the files `plan apply` may write next
+/// to it (`<stem>.single.json`, `<stem>.apply.json`). Dropping it removes all of them.
+struct PlanFiles {
+    plan: PathBuf,
+    stem: String,
+}
+
+impl PlanFiles {
+    /// Writes `plan` as `plans/mcp-<ms>-<pid>-<n>.json` (pretty, LF).
+    fn write(plan: &Value) -> Result<PlanFiles, CliError> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = plans_dir();
+        let unavailable = |what: &Path, e: std::io::Error| {
+            board_err(
+                Code::Unavailable,
+                format!("cannot write {}: {}", what.display(), e.kind()),
+            )
+        };
+        std::fs::create_dir_all(&dir).map_err(|e| unavailable(&dir, e))?;
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let stem = format!("mcp-{ms}-{}-{n}", std::process::id());
+        let files = PlanFiles {
+            plan: dir.join(format!("{stem}.json")),
+            stem,
+        };
+        let mut text = serde_json::to_string_pretty(plan).expect("a JSON value serializes");
+        text.push('\n');
+        // On a failed write `files` drops and removes whatever part of the plan was written.
+        std::fs::write(&files.plan, text).map_err(|e| unavailable(&files.plan, e))?;
+        Ok(files)
+    }
+
+    /// The plan and the files `plan apply` derives from it (its `derived`).
+    fn paths(&self) -> [PathBuf; 3] {
+        let beside = |what: &str| {
+            self.plan
+                .with_file_name(format!("{}.{what}.json", self.stem))
+        };
+        [self.plan.clone(), beside("single"), beside("apply")]
+    }
+}
+
+impl Drop for PlanFiles {
+    fn drop(&mut self) {
+        for p in self.paths() {
+            // A derived file exists only for some targets, so a missing one is expected; any
+            // other failure leaves a stray file and there is no caller left to tell.
+            let _ = std::fs::remove_file(p);
+        }
+    }
 }
 
 /// `plan subplan --json` (the CLI's `SubplanOut`).
@@ -482,30 +494,23 @@ mod tests {
     }
 
     #[test]
-    fn list_flags_repeat_per_item() {
-        let raise = json!({"task": "t_1", "question": "q", "options": ["a", "b"],
-                           "touches": ["x.rs"]});
-        let args = obj(raise);
-        let argv = tools::argv("decision_raise", &args).unwrap().unwrap();
-        let argv = repeat_flags(argv, &["--option", "--touch"]);
-        assert_eq!(
-            argv,
-            [
-                "decision",
-                "raise",
-                "--task",
-                "t_1",
-                "--question",
-                "q",
-                "--option",
-                "a",
-                "--option",
-                "b",
-                "--touch",
-                "x.rs",
-                "--json"
-            ]
-        );
+    fn plan_files_remove_the_plan_and_its_derived_files() {
+        let d = tempfile::tempdir().unwrap();
+        let files = PlanFiles {
+            plan: d.path().join("mcp-1-2-3.json"),
+            stem: "mcp-1-2-3".to_owned(),
+        };
+        for p in files.paths() {
+            std::fs::write(p, "{}\n").unwrap();
+        }
+        let keep = d.path().join("mcp-1-2-4.json");
+        std::fs::write(&keep, "{}\n").unwrap();
+        drop(files);
+        let left: Vec<_> = std::fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(left, [keep]);
     }
 
     #[test]

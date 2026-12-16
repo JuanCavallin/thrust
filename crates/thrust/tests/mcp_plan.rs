@@ -332,7 +332,7 @@ fn plan_apply_lists_the_commands_then_runs_them_with_yes() {
     let file = PathBuf::from(plain(&v["file"]));
     let plans = db.parent().unwrap().join("plans");
     assert!(file.starts_with(&plans), "{}", file.display());
-    assert!(file.exists());
+    assert!(!file.exists(), "removed once the command finished");
     let argv = &v["argv"][0];
     assert_eq!(plain(&argv[0]), "board");
     assert_eq!(plain(&argv[1]), "create");
@@ -358,6 +358,91 @@ fn plan_apply_lists_the_commands_then_runs_them_with_yes() {
     let r = tool(d.path(), &db, Some("p"), "plan_apply", args);
     assert!(is_error(&r));
     assert_eq!(std::fs::read_dir(&plans).unwrap().count(), before);
+}
+
+#[test]
+fn plan_apply_cleans_up_its_files() {
+    let (d, db) = repo();
+    let plans = db.parent().unwrap().join("plans");
+    let left = || -> Vec<PathBuf> {
+        std::fs::read_dir(&plans)
+            .map(|r| r.map(|e| e.unwrap().path()).collect())
+            .unwrap_or_default()
+    };
+    let b = board(d.path(), &db, vec![task("a", "src/a/**")]);
+    let id = b["board"]["id"].as_str().unwrap().to_owned();
+    let add = json!({"request": "more", "tasks": [task("c", "src/c/**")]});
+
+    // A preview: `plan apply` writes the add op next to the plan; both are gone afterwards.
+    let r = tool(
+        d.path(),
+        &db,
+        Some("p"),
+        "plan_apply",
+        json!({"plan": add, "board": id}),
+    );
+    assert!(!is_error(&r), "{r}");
+    let v = payload(&r);
+    assert_eq!(plain(&v["target"]), "add");
+    let file = PathBuf::from(plain(&v["file"]));
+    assert!(file.to_string_lossy().ends_with(".apply.json"), "{v}");
+    assert!(file.starts_with(&plans), "{}", file.display());
+    assert!(!file.exists());
+    assert_eq!(left(), Vec::<PathBuf>::new());
+
+    // Applied: the same, and the task is on the board.
+    let r = tool(
+        d.path(),
+        &db,
+        Some("p"),
+        "plan_apply",
+        json!({"plan": add, "board": id, "yes": true}),
+    );
+    assert!(!is_error(&r), "{r}");
+    assert_eq!(payload(&r)["applied"], true);
+    assert_eq!(left(), Vec::<PathBuf>::new());
+    let shown = thrust_json(d.path(), &db, &["board", "show", "--board", &id]);
+    assert_eq!(shown["tasks"].as_array().unwrap().len(), 2, "{shown}");
+
+    // A command that fails after the plan was written removes it too.
+    let r = tool(
+        d.path(),
+        &db,
+        Some("p"),
+        "plan_apply",
+        json!({"plan": add, "board": "b_nope", "yes": true}),
+    );
+    assert!(is_error(&r), "{r}");
+    assert_eq!(left(), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn decision_raise_list_args_pass_each_item() {
+    let (d, db) = repo();
+    let b = board(d.path(), &db, vec![task("a", "src/a/**")]);
+    let a = task_id(&b, "a");
+    // An option may hold a comma: it is one flag value, not a list to split.
+    let raise = json!({"task": a, "question": "Where do sessions live?",
+                       "options": ["sqlite", "files, one per session"],
+                       "touches": ["src/a/store.rs", "Cargo.toml"]});
+    let r = tool(d.path(), &db, Some("p"), "decision_raise", raise);
+    assert!(!is_error(&r), "{r}");
+    let v = payload(&r);
+    let options: Vec<String> = v["decision"]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(plain)
+        .collect();
+    assert_eq!(options, ["sqlite", "files, one per session"], "{v}");
+
+    let all = thrust_json(d.path(), &db, &["decision", "ls", "--status", "all"]);
+    let recorded = &all.as_array().unwrap()[0]["options"];
+    assert_eq!(
+        recorded,
+        &json!(["sqlite", "files, one per session"]),
+        "{all}"
+    );
 }
 
 #[test]

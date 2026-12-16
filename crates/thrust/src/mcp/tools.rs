@@ -8,7 +8,8 @@ use crate::cli::output::{Cap, INTRO, untrusted};
 #[derive(Clone, Copy)]
 enum Kind {
     Str,
-    /// A list of strings, passed to the CLI comma-joined.
+    /// A list of strings: one comma-joined value for an [`Arg::Flag`], one flag per item for an
+    /// [`Arg::Each`].
     List,
     /// An integer, passed as its decimal text.
     Int,
@@ -23,8 +24,11 @@ enum Kind {
 enum Arg {
     /// A positional word, in table order.
     Pos,
-    /// `--<flag> <value>`.
+    /// `--<flag> <value>`. A list is one comma-joined value, for a flag the CLI splits on commas.
     Flag(&'static str),
+    /// `--<flag> <item>` once per item of a list, for a flag the CLI reads once per item
+    /// (`Args::values`, as `decision raise --option a --option b`). Items may hold commas.
+    Each(&'static str),
 }
 
 struct Param {
@@ -547,7 +551,7 @@ const PLAN_TOOLS: &[Tool] = &[
                 name: "options",
                 kind: Kind::List,
                 required: true,
-                arg: Arg::Flag("option"),
+                arg: Arg::Each("option"),
                 description: "The options.",
             },
             Param {
@@ -561,7 +565,7 @@ const PLAN_TOOLS: &[Tool] = &[
                 name: "touches",
                 kind: Kind::List,
                 required: false,
-                arg: Arg::Flag("touch"),
+                arg: Arg::Each("touch"),
                 description: "Repository paths the choice affects.",
             },
             Param {
@@ -702,13 +706,20 @@ pub fn argv(name: &str, args: &Map<String, Value>) -> Result<Option<Vec<String>>
                 let mut out = Vec::new();
                 for i in items {
                     match i.as_str() {
-                        Some(s) if s.contains(',') => {
-                            return bad(format!("{} items must not contain a comma", p.name));
-                        }
-                        Some(s) if !s.is_empty() => out.push(s.to_owned()),
-                        Some(_) => {}
+                        Some("") => {}
+                        Some(s) => out.push(s.to_owned()),
                         None => return bad(format!("{} must be a list of strings", p.name)),
                     }
+                }
+                if let Arg::Each(f) = p.arg {
+                    for item in out {
+                        flags.extend([format!("--{f}"), item]);
+                    }
+                    continue;
+                }
+                // The CLI splits the joined value on commas, so an item with one would become two.
+                if out.iter().any(|s| s.contains(',')) {
+                    return bad(format!("{} items must not contain a comma", p.name));
                 }
                 if out.is_empty() {
                     continue;
@@ -717,7 +728,7 @@ pub fn argv(name: &str, args: &Map<String, Value>) -> Result<Option<Vec<String>>
             }
             (Some(Value::Number(n)), Kind::Int) if n.is_i64() || n.is_u64() => n.to_string(),
             (Some(Value::Bool(b)), Kind::Bool) => {
-                if let (true, Arg::Flag(f)) = (*b, p.arg) {
+                if let (true, Arg::Flag(f) | Arg::Each(f)) = (*b, p.arg) {
                     flags.push(format!("--{f}"));
                 }
                 continue;
@@ -737,7 +748,7 @@ pub fn argv(name: &str, args: &Map<String, Value>) -> Result<Option<Vec<String>>
                 return bad(format!("{} must not start with --", p.name));
             }
             Arg::Pos => pos.push(value),
-            Arg::Flag(f) => {
+            Arg::Flag(f) | Arg::Each(f) => {
                 flags.push(format!("--{f}"));
                 flags.push(value);
             }
@@ -882,6 +893,36 @@ mod tests {
             .unwrap();
         assert_eq!(a, ["task", "related", "--paths", "a.ts,b.ts", "--json"]);
         assert!(argv("nope", &Map::new()).unwrap().is_none());
+    }
+
+    #[test]
+    fn repeatable_flags_take_one_flag_per_item() {
+        let args = json!({"task": "t_1", "question": "q", "options": ["a", "b, c", ""],
+                          "touches": ["x.rs"]});
+        let a = argv("decision_raise", args.as_object().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            a,
+            [
+                "decision",
+                "raise",
+                "--task",
+                "t_1",
+                "--question",
+                "q",
+                "--option",
+                "a",
+                "--option",
+                "b, c",
+                "--touch",
+                "x.rs",
+                "--json"
+            ]
+        );
+        // A comma list keeps refusing an item the CLI's split would cut in two.
+        let args = json!({"paths": ["a,b.ts"]});
+        assert!(argv("task_related", args.as_object().unwrap()).is_err());
     }
 
     #[test]
