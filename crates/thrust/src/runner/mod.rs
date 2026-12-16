@@ -8,8 +8,12 @@
 //! is claimable and no merge is in flight.
 //!
 //! Admission (runner resilience spec §3): each tick decides from live free memory (sampled at
-//! most once a second), the CPUs, the ready tasks and the sessions running. A `Wait` reason is
-//! logged once per change. A `StepDown` (memory critically low) stops the newest session like a
+//! most once a second), the CPUs, the ready tasks and the sessions running. It is machine-wide:
+//! every runner shares one DB, so a tick also counts the open sessions of the other live runs
+//! (any board; a run whose pid is dead counts for nothing) and charges memory for sessions
+//! younger than [`admit::WARMUP`]. Ticks are serialized by [`AdmitLock`] (`admit.lock` next to
+//! the DB): a runner that finds it taken skips its tick. A `Wait` reason is logged once per
+//! change. A `StepDown` (memory critically low) stops this run's newest session like a
 //! signalled stop of that one session: kill, stash-reset, task back to ready without counting
 //! an attempt; claiming then waits [`STEP_DOWN_WAIT`]. Each ended session's tree memory feeds
 //! the [`SessionMem`] estimate kept in `meta`. Blocked tasks whose `--until` condition holds are
@@ -38,7 +42,7 @@ mod pattern;
 pub mod recover;
 pub mod spawn;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -324,6 +328,43 @@ impl Drop for RunnerLock {
     }
 }
 
+/// `admit.lock` next to the DB: one admission tick at a time on the machine, whatever the board.
+pub fn admit_lock_path(db: &Path) -> PathBuf {
+    db.parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("admit.lock")
+}
+
+/// Held for one admission tick, from reading the machine's load until the tick's sessions are
+/// recorded, so two runners never admit on the same reading. The OS releases it when the
+/// process dies.
+pub struct AdmitLock {
+    file: File,
+}
+
+impl AdmitLock {
+    /// Takes the lock without waiting; `None` when another runner is admitting.
+    pub fn try_acquire(db: &Path) -> Result<Option<AdmitLock>, RunError> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(admit_lock_path(db))
+            .map_err(failed)?;
+        if !file.try_lock_exclusive().map_err(failed)? {
+            return Ok(None);
+        }
+        Ok(Some(AdmitLock { file }))
+    }
+}
+
+impl Drop for AdmitLock {
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&self.file);
+    }
+}
+
 // ---- the loop
 
 /// Where a task stands once its session has ended.
@@ -509,6 +550,14 @@ fn park_if_stopped(stop: &AtomicBool) {
     }
 }
 
+/// What other runs put on the machine, as admission counts it ([`Inputs::others`],
+/// [`Inputs::warming`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Load {
+    pub others: usize,
+    pub warming: usize,
+}
+
 struct Runner<'s> {
     svc: Service<'s>,
     store: &'s Store,
@@ -529,6 +578,8 @@ struct Runner<'s> {
     mem_at: Option<Instant>,
     /// The `Wait` reason last logged, so a reason is logged once per change.
     last_wait: Option<String>,
+    /// The last machine-load (or admit lock) failure logged, so it is logged once per change.
+    last_load_error: Option<String>,
     /// No claims before this (set by a step-down).
     claim_after: Option<Instant>,
     /// The repo's estimate priors, read once per run, for [`task_budget`].
@@ -630,6 +681,7 @@ pub fn run(
         mem: None,
         mem_at: None,
         last_wait: None,
+        last_load_error: None,
         claim_after: None,
         priors,
     };
@@ -826,6 +878,28 @@ impl Runner<'_> {
         if !claiming && self.active.len() < 2 {
             return Ok(());
         }
+        // One tick at a time on the machine: another runner admitting now would read the same
+        // load. Its tick is short, so this one is skipped, not waited for. The guard is held
+        // until the sessions this tick starts are recorded.
+        let _admitting = match AdmitLock::try_acquire(&self.opts.session.db) {
+            Ok(Some(lock)) => lock,
+            Ok(None) => return Ok(()),
+            Err(e) => {
+                self.log_load_error(&format!("could not take the admit lock: {e}"), log);
+                return Ok(());
+            }
+        };
+        let load = match self.machine_load() {
+            Ok(load) => {
+                self.last_load_error = None;
+                load
+            }
+            Err(e) => {
+                // A DB hiccup must not stall the board: admit as if the machine were ours.
+                self.log_load_error(&format!("could not read other boards' sessions: {e}"), log);
+                Load::default()
+            }
+        };
         let ready = if claiming {
             self.ready_tasks()?
         } else {
@@ -838,6 +912,8 @@ impl Runner<'_> {
             cpus: self.opts.machine.cpus,
             ready: ready.len(),
             active: self.active.len(),
+            others: load.others,
+            warming: load.warming,
         };
         match admit::decide(self.opts.workers, &inputs) {
             Decision::StepDown(reason) => self.step_down(&reason, inputs.mem, log),
@@ -865,6 +941,53 @@ impl Runner<'_> {
             Decision::Wait(_) | Decision::Claim(_) => {}
         }
         Ok(())
+    }
+
+    fn log_load_error(&mut self, msg: &str, log: &mut dyn FnMut(&str)) {
+        if self.last_load_error.as_deref() != Some(msg) {
+            log(msg);
+            self.last_load_error = Some(msg.to_owned());
+        }
+    }
+
+    /// The sessions on the machine that admission must count besides this run's own: one read
+    /// of the open sessions of open runs, then a liveness check per run (a crashed runner
+    /// leaves its run open with a dead pid; its sessions count for nothing).
+    fn machine_load(&self) -> Result<Load, RunError> {
+        let rows: Vec<(String, i64, String)> = self
+            .store
+            .read(|c| {
+                let mut st = c.prepare(
+                    "SELECT r.id, r.pid, s.started_at
+                       FROM run_sessions s JOIN runs r ON r.id = s.run_id
+                      WHERE s.ended_at IS NULL AND s.pid IS NOT NULL AND r.ended_at IS NULL",
+                )?;
+                let rows = st
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<Result<_, _>>()?;
+                Ok(rows)
+            })
+            .map_err(failed)?;
+        let warm_after = Clock::now() - SignedDuration::try_from(admit::WARMUP).unwrap_or_default();
+        let mut alive: HashMap<String, bool> = HashMap::new();
+        let mut load = Load::default();
+        for (run_id, pid, started_at) in rows {
+            let ours = run_id == self.run_id;
+            let live = *alive
+                .entry(run_id)
+                .or_insert_with(|| ours || u32::try_from(pid).is_ok_and(crate::proc::pid_alive));
+            if !live {
+                continue;
+            }
+            if !ours {
+                load.others += 1;
+            }
+            // An unreadable start time is charged: better to under-admit than to overcommit.
+            if clock::parse_iso(&started_at).is_none_or(|t| t > warm_after) {
+                load.warming += 1;
+            }
+        }
+        Ok(load)
     }
 
     /// Stops the newest session because memory is critically low: its task goes back to ready
