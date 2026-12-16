@@ -29,8 +29,11 @@ use thrust_store::rusqlite;
 use super::{BoardError, Code, Result, Service};
 use crate::clock;
 
-/// `plan route`'s worker counts when `--workers-max` is not given (spec 4).
+/// `plan route`'s worker counts when `--workers-max` is not given (spec 4): at most this many,
+/// and no more than the runner's memory admission allows on this machine.
 pub const DEFAULT_MAX_WORKERS: u32 = 4;
+/// `RouteOpts::max_workers` when `--workers-max` was not given: `route_out` asks the admission.
+pub const WORKERS_FROM_ADMISSION: u32 = 0;
 /// The highest `--workers-max` accepted.
 pub const MAX_WORKERS: u32 = 32;
 /// Monte Carlo runs when `--runs` is not given.
@@ -357,6 +360,7 @@ pub fn repair_out(mut plan: PlanFile, fold_case: bool) -> RepairOut {
 /// `plan route` options.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RouteOpts {
+    /// The `--workers-max` cap; [`WORKERS_FROM_ADMISSION`] (the default) means "not given".
     pub max_workers: u32,
     pub runs: u32,
     pub seed: u64,
@@ -365,7 +369,7 @@ pub struct RouteOpts {
 impl Default for RouteOpts {
     fn default() -> Self {
         RouteOpts {
-            max_workers: DEFAULT_MAX_WORKERS,
+            max_workers: WORKERS_FROM_ADMISSION,
             runs: DEFAULT_RUNS,
             seed: DEFAULT_SEED,
         }
@@ -384,6 +388,52 @@ pub struct RouteOut {
     pub arch_map: bool,
     pub priors: Priors,
     pub estimates: BTreeMap<String, TaskEstimate>,
+    /// The largest worker count the route considered.
+    pub workers_cap: u32,
+    /// Where `workers_cap` came from.
+    pub workers_cap_source: WorkersCapSource,
+}
+
+/// Where `plan route`'s worker cap came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkersCapSource {
+    /// The runner's memory admission on this machine.
+    Admission,
+    /// `--workers-max`.
+    Flag,
+}
+
+/// The workers `thrust run --workers auto` would admit on an idle machine: the runner's own
+/// `decide` over the live memory probe and CPU count, capped at [`DEFAULT_MAX_WORKERS`].
+/// Honors `THRUST_RUN_RESERVE`; session memory is the seed (no board is involved). Debug builds
+/// honor `THRUST_TEST_MEM` and `THRUST_TEST_CPUS` like the runner.
+pub fn admission_workers() -> u32 {
+    use crate::runner::Machine;
+    use crate::runner::admit::{
+        DEFAULT_RESERVE, Decision, Inputs, SESSION_MEM_SEED, Workers, decide, parse_size,
+    };
+    let machine = Machine::live();
+    let reserve = std::env::var(crate::runner::RESERVE_ENV)
+        .ok()
+        .and_then(|v| parse_size(&v).ok())
+        .unwrap_or(DEFAULT_RESERVE);
+    let inputs = Inputs {
+        mem: (machine.memory)(),
+        reserve,
+        per_session: SESSION_MEM_SEED,
+        cpus: machine.cpus,
+        // Plenty of work, so the cap does not depend on the plan.
+        ready: usize::MAX / 2,
+        active: 0,
+    };
+    let max = DEFAULT_MAX_WORKERS as usize;
+    let n = match decide(Workers::Auto { max }, &inputs) {
+        Decision::Claim(k) => k,
+        // With nothing active the first session is always allowed.
+        _ => 1,
+    };
+    n.clamp(1, max) as u32
 }
 
 /// Routes a plan that passes `check_plan` (else an invalid-plan error with its problems). A
@@ -432,10 +482,15 @@ pub fn route_out(
         .map(|t| t.key.clone())
         .collect();
     let cost = CostModel::default();
-    let report = sim::route(&RouteInput {
+    let (cap, source) = if opts.max_workers == WORKERS_FROM_ADMISSION {
+        (admission_workers(), WorkersCapSource::Admission)
+    } else {
+        (opts.max_workers, WorkersCapSource::Flag)
+    };
+    let mut report = sim::route(&RouteInput {
         tasks: &tasks,
         deferred: &deferred,
-        max_workers: opts.max_workers.max(1),
+        max_workers: cap,
         max_coupling,
         cost,
         runs: opts.runs,
@@ -443,9 +498,15 @@ pub fn route_out(
     })
     .map_err(|e| BoardError::new(Code::Invalid, format!("cannot simulate the plan: {e}")))?;
     let workers = match &report.route {
-        Route::Single => opts.max_workers.max(1),
+        Route::Single => cap,
         Route::Board { workers } | Route::Skeleton { workers, .. } => *workers,
     };
+    report.reasons.push(match source {
+        WorkersCapSource::Admission => {
+            format!("workers capped at {cap} by this machine's memory admission")
+        }
+        WorkersCapSource::Flag => format!("workers capped at {cap} by --workers-max"),
+    });
     let suggestions = optimize::improve(
         &plan.tasks,
         &est,
@@ -461,6 +522,8 @@ pub fn route_out(
         arch_map: repo.map,
         priors: priors.clone(),
         estimates,
+        workers_cap: cap,
+        workers_cap_source: source,
     })
 }
 
