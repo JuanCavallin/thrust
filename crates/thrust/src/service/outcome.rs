@@ -1,10 +1,23 @@
 //! Task outcomes (`task_outcomes`, schema v10). [`record`] runs inside the transaction that
 //! lands a merge item or fails it for good; [`list`] reads a board's records for `board report`.
+//!
+//! Each record also gets a [`Ledger`]: the task's fingerprint and what its sessions, steps,
+//! evidence, proposals, events and merge items add up to, built from those tables when the
+//! outcome is recorded. `task_outcomes` has no column for it, so it is stored as JSON in `meta`
+//! under [`LEDGER_KEY`]`<task id>`, written in the same statement batch as the row; [`load`]
+//! returns the rows with their ledgers.
 
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
 use thrust_core::outcome::{Outcome, OutcomeRecord};
 use thrust_store::{Conn, Tx, rusqlite};
 
+use super::activity::{self, OutputByKind};
 use super::{MergeItem, Result, Service, Task};
+
+/// The `meta` key prefix of a task's [`Ledger`] JSON.
+pub const LEDGER_KEY: &str = "outcome.ledger:";
 
 /// A task's headless spend over its sessions: tokens in, tokens out, cost, first start.
 type Spend = (i64, i64, Option<f64>, Option<String>);
@@ -13,15 +26,159 @@ const SPEND: &str = "SELECT COALESCE(SUM(tokens_in), 0), COALESCE(SUM(tokens_out
        SUM(cost_usd), MIN(started_at)
      FROM run_sessions WHERE task_id = ?1";
 
-const COLS: &str = "task_id, board_id, key, outcome, attempts, fix_of, gate_sha, reason, \
-     tokens_in, tokens_out, cost_usd, started_at, at";
+const COLS: &str = "o.task_id, o.board_id, o.key, o.outcome, o.attempts, o.fix_of, o.gate_sha, \
+     o.reason, o.tokens_in, o.tokens_out, o.cost_usd, o.started_at, o.at";
 
 fn spend_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<Spend> {
     Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
 }
 
-/// Writes (or replaces) `task`'s outcome from its merge item `it`. `reason` is why it failed,
-/// or the landing's note.
+/// Ok and failed evidence of one kind.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Tally {
+    pub ok: u32,
+    pub failed: u32,
+}
+
+/// What a task's outcome adds up to beyond the `task_outcomes` row.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Ledger {
+    /// [`fingerprint`] of the task's write scope: tasks over the same files share it across
+    /// boards and re-plans.
+    pub fingerprint: String,
+    /// Headless sessions on the task, and the interruptions they were requeued for.
+    pub sessions: u32,
+    pub interruptions: u32,
+    /// First-turn cache write and read, summed over the sessions: the cost of each spin-up.
+    pub first_turn_cache_write: u64,
+    pub first_turn_cache_read: u64,
+    /// Output tokens by kind, summed over the sessions (an estimate, see `activity`).
+    pub output: OutputByKind,
+    pub compactions: u32,
+    /// Tool calls by tool, from the steps kept (the newest 40 per session).
+    pub tool_calls: BTreeMap<String, u32>,
+    /// Kept steps that ended in an error or a non-zero exit.
+    pub failed_tool_calls: u32,
+    /// Evidence by kind (commit, test, verify, ...).
+    pub evidence: BTreeMap<String, Tally>,
+    /// Task and memory proposals made from the task.
+    pub task_proposals: u32,
+    pub memory_proposals: u32,
+    /// The task's board events by type.
+    pub events: BTreeMap<String, u32>,
+    /// Merge items of the task, and fix tasks whose chain starts at it.
+    pub merge_items: u32,
+    pub fix_tasks: u32,
+}
+
+/// One `task_outcomes` row with its [`Ledger`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutcomeEntry {
+    #[serde(flatten)]
+    pub record: OutcomeRecord,
+    /// Default (an empty fingerprint) for a row recorded before the ledger existed.
+    pub ledger: Ledger,
+}
+
+/// A stable 16-hex-digit FNV-1a hash of `scope`: separators unified to `/`, a leading `./`
+/// dropped, sorted and deduplicated, so order and spelling do not change it.
+pub fn fingerprint(scope: &[String]) -> String {
+    let mut paths: Vec<String> = scope
+        .iter()
+        .map(|p| {
+            let p = p.trim().replace('\\', "/");
+            p.strip_prefix("./").unwrap_or(&p).to_owned()
+        })
+        .filter(|p| !p.is_empty())
+        .collect();
+    paths.sort();
+    paths.dedup();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in paths.join("\n").bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+fn count(n: i64) -> u32 {
+    u32::try_from(n.max(0)).unwrap_or(u32::MAX)
+}
+
+/// Builds `task`'s ledger from `run_sessions` (with the activity usage), `run_steps`,
+/// `evidence`, `task_proposals`, `memory_items`, `events` and `merge_items`.
+pub(crate) fn ledger(c: &Conn, task: &Task) -> Result<Ledger> {
+    let mut l = Ledger {
+        fingerprint: fingerprint(&task.write_scope),
+        ..Ledger::default()
+    };
+    // Counts and token sums stay far below their types' limits: plain addition.
+    for s in activity::load(c, &task.id)? {
+        let u = s.usage;
+        l.sessions += 1;
+        l.interruptions += s.interruptions;
+        l.first_turn_cache_write += u.first_turn_cache_write;
+        l.first_turn_cache_read += u.first_turn_cache_read;
+        l.output.add(&u.output);
+        l.compactions += u.compactions;
+    }
+
+    let mut st = c.prepare(
+        "SELECT st.tool, count(*),
+           sum(st.result IS NOT NULL AND (st.result LIKE 'exit %' OR st.result LIKE 'error%'))
+         FROM run_steps st JOIN run_sessions s ON s.id = st.session_id
+         WHERE s.task_id = ?1 GROUP BY st.tool",
+    )?;
+    let rows = st.query_map([&task.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    for row in rows {
+        let (tool, n, failed): (String, i64, i64) = row?;
+        l.tool_calls.insert(tool, count(n));
+        l.failed_tool_calls += count(failed);
+    }
+
+    let mut st = c.prepare(
+        "SELECT kind, ok <> 0, count(*) FROM evidence WHERE task_id = ?1 GROUP BY kind, ok <> 0",
+    )?;
+    let rows = st.query_map([&task.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    for row in rows {
+        let (kind, ok, n): (String, bool, i64) = row?;
+        let t = l.evidence.entry(kind).or_default();
+        if ok {
+            t.ok += count(n);
+        } else {
+            t.failed += count(n);
+        }
+    }
+
+    let mut st = c.prepare(
+        "SELECT type, count(*) FROM events WHERE board_id = ?1 AND task_id = ?2 GROUP BY type",
+    )?;
+    let rows = st.query_map([&task.board_id, &task.id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    for row in rows {
+        let (ty, n): (String, i64) = row?;
+        l.events.insert(ty, count(n));
+    }
+
+    let one = |sql: &str| -> Result<u32> {
+        Ok(count(c.query_row(sql, [&task.id], |r| r.get(0))?))
+    };
+    l.task_proposals = one("SELECT count(*) FROM task_proposals WHERE proposed_from_task = ?1")?;
+    l.memory_proposals = one("SELECT count(*) FROM memory_items WHERE origin_task_id = ?1")?;
+    l.merge_items = one("SELECT count(*) FROM merge_items WHERE task_id = ?1")?;
+    l.fix_tasks = one(
+        "SELECT count(DISTINCT task_id) FROM merge_items
+         WHERE fix_of = ?1 AND task_id <> ?1",
+    )?;
+    Ok(l)
+}
+
+/// Writes `task`'s outcome from its merge item `it`, with its [`Ledger`]. `reason` is why it
+/// failed, or the landing's note. Recording the same outcome after the same gate attempts again
+/// is a no-op, so the row and its ledger are written once; a different outcome (a failed merge a
+/// person approved and that then landed) replaces both.
 pub(crate) fn record(
     tx: &Tx,
     it: &MergeItem,
@@ -29,23 +186,33 @@ pub(crate) fn record(
     outcome: Outcome,
     reason: Option<&str>,
 ) -> Result<()> {
+    let attempts = it.attempt.max(1);
+    let same: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM task_outcomes
+           WHERE task_id = ?1 AND outcome = ?2 AND attempts = ?3)",
+        rusqlite::params![task.id, outcome.as_str(), attempts],
+        |r| r.get(0),
+    )?;
+    if same {
+        return Ok(());
+    }
     let (t_in, t_out, cost, started) = tx.query_row(SPEND, [&task.id], spend_from)?;
+    let ledger = ledger(tx, task)?;
     tx.execute(
-        &format!(
-            "INSERT INTO task_outcomes ({COLS})
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
-             ON CONFLICT(task_id) DO UPDATE SET board_id = excluded.board_id,
-               key = excluded.key, outcome = excluded.outcome, attempts = excluded.attempts,
-               fix_of = excluded.fix_of, gate_sha = excluded.gate_sha, reason = excluded.reason,
-               tokens_in = excluded.tokens_in, tokens_out = excluded.tokens_out,
-               cost_usd = excluded.cost_usd, started_at = excluded.started_at, at = excluded.at"
-        ),
+        "INSERT INTO task_outcomes (task_id, board_id, key, outcome, attempts, fix_of, gate_sha,
+           reason, tokens_in, tokens_out, cost_usd, started_at, at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+         ON CONFLICT(task_id) DO UPDATE SET board_id = excluded.board_id,
+           key = excluded.key, outcome = excluded.outcome, attempts = excluded.attempts,
+           fix_of = excluded.fix_of, gate_sha = excluded.gate_sha, reason = excluded.reason,
+           tokens_in = excluded.tokens_in, tokens_out = excluded.tokens_out,
+           cost_usd = excluded.cost_usd, started_at = excluded.started_at, at = excluded.at",
         rusqlite::params![
             task.id,
             task.board_id,
             task.key,
             outcome.as_str(),
-            it.attempt.max(1),
+            attempts,
             it.fix_of,
             it.gate_sha,
             reason,
@@ -54,6 +221,14 @@ pub(crate) fn record(
             cost,
             started,
             tx.now()
+        ],
+    )?;
+    tx.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        rusqlite::params![
+            format!("{LEDGER_KEY}{}", task.id),
+            serde_json::to_string(&ledger).unwrap_or_default()
         ],
     )?;
     Ok(())
@@ -87,9 +262,29 @@ fn outcome_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<OutcomeRecord> {
 /// The board's outcome records, oldest first.
 pub(crate) fn list(c: &Conn, board_id: &str) -> Result<Vec<OutcomeRecord>> {
     let mut st = c.prepare(&format!(
-        "SELECT {COLS} FROM task_outcomes WHERE board_id = ?1 ORDER BY at, rowid"
+        "SELECT {COLS} FROM task_outcomes o WHERE o.board_id = ?1 ORDER BY o.at, o.rowid"
     ))?;
     let rows = st.query_map([board_id], outcome_from)?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+/// The board's outcome records with their ledgers, oldest first. A missing or unreadable
+/// ledger reads as the default.
+pub fn load(c: &Conn, board_id: &str) -> Result<Vec<OutcomeEntry>> {
+    let mut st = c.prepare(&format!(
+        "SELECT {COLS}, m.value FROM task_outcomes o
+           LEFT JOIN meta m ON m.key = ?2 || o.task_id
+         WHERE o.board_id = ?1 ORDER BY o.at, o.rowid"
+    ))?;
+    let rows = st.query_map(rusqlite::params![board_id, LEDGER_KEY], |r| {
+        let ledger: Option<String> = r.get(13)?;
+        Ok(OutcomeEntry {
+            record: outcome_from(r)?,
+            ledger: ledger
+                .and_then(|l| serde_json::from_str(&l).ok())
+                .unwrap_or_default(),
+        })
+    })?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
@@ -97,5 +292,116 @@ impl Service<'_> {
     /// The board's outcome records, oldest first.
     pub fn outcomes(&self, board_id: &str) -> Result<Vec<OutcomeRecord>> {
         self.read(|c| list(c, board_id))
+    }
+
+    /// The board's outcome records with their ledgers, oldest first.
+    pub fn outcome_ledger(&self, board_id: &str) -> Result<Vec<OutcomeEntry>> {
+        self.read(|c| load(c, board_id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scope(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn fingerprint_ignores_order_spelling_and_duplicates() {
+        let a = fingerprint(&scope(&["src/a.rs", "src/b.rs"]));
+        assert_eq!(a.len(), 16);
+        let b = fingerprint(&scope(&["./src/b.rs", "src\\a.rs", "src/a.rs "]));
+        assert_eq!(a, b);
+        assert_ne!(a, fingerprint(&scope(&["src/a.rs"])));
+        // Pinned: the hash must not drift between releases.
+        assert_eq!(fingerprint(&[]), "cbf29ce484222325");
+    }
+
+    #[test]
+    fn record_writes_once_and_a_new_outcome_replaces_it() {
+        use crate::service::ItemState;
+        use thrust_core::state::TaskStatus;
+        use thrust_store::{OpenMode, Store};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Store::open(&dir.path().join("b.sqlite"), OpenMode::ReadWrite).unwrap();
+        crate::clock::install(&mut db);
+        db.write(|tx| {
+            tx.execute(
+                "INSERT INTO boards (id, repo_root, title, status, created_at, updated_at)
+                 VALUES ('b', 'r', 't', 'running', 'x', 'x')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let task = Task {
+            id: "t".into(),
+            board_id: "b".into(),
+            key: "k".into(),
+            title: "T".into(),
+            acceptance: "a".into(),
+            write_scope: scope(&["src/k.rs"]),
+            depends_on: vec![],
+            status: TaskStatus::Review,
+            reason: None,
+            claimed_by: None,
+            agent_label: None,
+            lease_expires_at: None,
+            note: None,
+            plan: None,
+            review_worktree: None,
+            review_branch: None,
+            review_head: None,
+            created_at: "x".into(),
+            updated_at: "x".into(),
+            claim_token: None,
+        };
+        let item = MergeItem {
+            id: "m".into(),
+            board_id: "b".into(),
+            task_id: "t".into(),
+            claim_token: 1,
+            branch: "br".into(),
+            head_sha: "h".into(),
+            gate_sha: None,
+            state: ItemState::Held,
+            attempt: 2,
+            fix_of: None,
+            reason: None,
+            runner_pid: None,
+            started_at: None,
+            updated_at: "x".into(),
+        };
+        let svc = Service::new(&db, false);
+        let rec = |o: Outcome, why: &str| svc.tx(|tx| record(tx, &item, &task, o, Some(why)));
+        let one = |q: &str| -> String {
+            let v = db.read(|c| Ok(c.query_row(q, [], |r| r.get(0))?));
+            v.unwrap()
+        };
+        rec(Outcome::Failed, "red").unwrap();
+        db.write(|tx| {
+            tx.execute("UPDATE task_outcomes SET at = 'then'", [])?;
+            Ok(())
+        })
+        .unwrap();
+        // The same outcome after the same attempts again: nothing is rewritten.
+        rec(Outcome::Failed, "red again").unwrap();
+        assert_eq!(one("SELECT outcome FROM task_outcomes"), "failed");
+        assert_eq!(one("SELECT reason FROM task_outcomes"), "red");
+        assert_eq!(one("SELECT at FROM task_outcomes"), "then");
+        let ledger = one("SELECT value FROM meta WHERE key = 'outcome.ledger:t'");
+        let l: Ledger = serde_json::from_str(&ledger).unwrap();
+        assert_eq!(l.fingerprint, fingerprint(&task.write_scope));
+        // Approved and landed: the new outcome replaces the row.
+        rec(Outcome::Landed, "ok").unwrap();
+        assert_eq!(one("SELECT outcome FROM task_outcomes"), "landed");
+        assert_eq!(one("SELECT reason FROM task_outcomes"), "ok");
+        assert_ne!(one("SELECT at FROM task_outcomes"), "then");
+        assert_eq!(one("SELECT group_concat(task_id) FROM task_outcomes"), "t");
+        let all = svc.outcome_ledger("b").unwrap();
+        assert_eq!((all.len(), all[0].record.attempts), (1, 2));
     }
 }

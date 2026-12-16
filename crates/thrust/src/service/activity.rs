@@ -13,12 +13,22 @@
 //!
 //! Everything is bounded: [`MAX_STEPS`] steps, [`TEXT_CAP`] chars of text, [`SUMMARY_CAP`] chars
 //! per summary, and [`RECENT_MESSAGES`] message ids for usage dedupe.
+//!
+//! For the outcome ledger it also keeps a [`SessionUsage`]: the first turn's cache write and
+//! read, output tokens by kind and context compactions. The stream reports output per message,
+//! not per block, so the split by kind is an estimate: a message's output is shared among its
+//! visible blocks by their size (chars / 4), and output its visible blocks do not explain goes
+//! to thinking when the message had a block the parser drops (a `thinking` line). The parser
+//! also drops `system/compact_boundary` lines, so compactions are counted only from raw lines
+//! passed to [`Activity::observe_line`]. [`record_activity`] stores the usage in `meta` under
+//! [`USAGE_KEY`]`<run session id>`; [`load`] reads a task's sessions back.
 
 use std::collections::VecDeque;
 
 use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use thrust_store::rusqlite;
+use thrust_store::{Conn, rusqlite};
 
 use super::{Result, Service};
 use crate::clock;
@@ -32,6 +42,62 @@ pub const TEXT_CAP: usize = 400;
 pub const SUMMARY_CAP: usize = 120;
 /// Message ids remembered for usage dedupe; older ones are folded into the settled total.
 pub const RECENT_MESSAGES: usize = 64;
+/// The `meta` key prefix of a run session's [`SessionUsage`] JSON.
+pub const USAGE_KEY: &str = "activity.usage:";
+/// Tools whose input is content the agent wrote: their output counts as `toolInput`.
+const WRITE_TOOLS: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
+
+/// A session's output tokens by kind (an estimate, see the module docs). The kinds sum to the
+/// summed per-message output.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OutputByKind {
+    /// Text of messages other than the final one.
+    pub text: u64,
+    /// Thinking, and output no visible block explains.
+    pub thinking: u64,
+    /// Input of file-writing tool calls (Edit, Write, MultiEdit, NotebookEdit).
+    pub tool_input: u64,
+    /// Input of every other tool call.
+    pub other_tools: u64,
+    /// Text of the last message before the `result` line.
+    pub final_message: u64,
+}
+
+impl OutputByKind {
+    pub fn total(&self) -> u64 {
+        [
+            self.text,
+            self.thinking,
+            self.tool_input,
+            self.other_tools,
+            self.final_message,
+        ]
+        .into_iter()
+        .fold(0, u64::saturating_add)
+    }
+
+    pub fn add(&mut self, o: &OutputByKind) {
+        self.text = self.text.saturating_add(o.text);
+        self.thinking = self.thinking.saturating_add(o.thinking);
+        self.tool_input = self.tool_input.saturating_add(o.tool_input);
+        self.other_tools = self.other_tools.saturating_add(o.other_tools);
+        self.final_message = self.final_message.saturating_add(o.final_message);
+    }
+}
+
+/// What the outcome ledger keeps of one session beyond its token totals.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SessionUsage {
+    /// `cache_creation_input_tokens` of the session's first message.
+    pub first_turn_cache_write: u64,
+    /// `cache_read_input_tokens` of the session's first message.
+    pub first_turn_cache_read: u64,
+    pub output: OutputByKind,
+    /// `system/compact_boundary` lines seen.
+    pub compactions: u32,
+}
 
 /// One tool call of a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +121,7 @@ pub struct Delta {
     pub tokens_out: u64,
     pub text: Option<String>,
     pub cost_usd: Option<f64>,
+    pub usage: SessionUsage,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,18 +138,95 @@ struct Slot {
     dirty: Dirty,
 }
 
+/// Estimated output tokens of a message's visible blocks, by kind.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Shape {
+    text: u64,
+    tool_input: u64,
+    other_tools: u64,
+    /// A line of the message had usage but no block the parser keeps (thinking).
+    hidden: bool,
+}
+
+impl Shape {
+    fn merge(&mut self, o: Shape) {
+        self.text = self.text.saturating_add(o.text);
+        self.tool_input = self.tool_input.saturating_add(o.tool_input);
+        self.other_tools = self.other_tools.saturating_add(o.other_tools);
+        self.hidden |= o.hidden;
+    }
+}
+
+/// One assistant message: the last usage of its id and the blocks seen on its lines.
+#[derive(Debug)]
+struct Msg {
+    id: Option<String>,
+    usage: Usage,
+    shape: Shape,
+    /// The last message when the `result` line came: its text is the final message.
+    last: bool,
+}
+
 /// The collector for one session.
 #[derive(Debug, Default)]
 pub struct Activity {
     root: Option<String>,
     slots: VecDeque<Slot>,
     settled: Usage,
-    recent: VecDeque<(String, Usage)>,
+    settled_output: OutputByKind,
+    recent: VecDeque<Msg>,
+    /// The session's first message: its id and last usage.
+    first: Option<(Option<String>, Usage)>,
+    compactions: u32,
     /// The `result` line's totals; they replace the summed usage.
     total: Option<Usage>,
     cost: Option<f64>,
     text: Option<String>,
     changed: bool,
+}
+
+/// Tokens of `chars` chars of output, at four chars a token.
+fn est(chars: usize) -> u64 {
+    u64::try_from(chars.div_ceil(4)).unwrap_or(u64::MAX)
+}
+
+/// `total` shared among `weights` in proportion; the rounding remainder goes to the heaviest.
+fn split(total: u64, weights: [u64; 3]) -> [u64; 3] {
+    let sum: u128 = weights.iter().map(|&w| u128::from(w)).sum();
+    if sum == 0 {
+        return [0; 3];
+    }
+    let share = |w: u64| u128::from(total) * u128::from(w) / sum;
+    let mut out = weights.map(|w| u64::try_from(share(w)).unwrap_or(u64::MAX));
+    // Each share is rounded down, so they sum to at most `total`.
+    let given: u64 = out.iter().sum();
+    if let Some(i) = (0..3).max_by_key(|&i| weights[i]) {
+        out[i] += total - given;
+    }
+    out
+}
+
+/// `m`'s output by kind. Output its visible blocks do not explain is thinking when the message
+/// had a hidden block or no visible size; otherwise the blocks share all of it.
+fn attribute(m: &Msg) -> OutputByKind {
+    let s = m.shape;
+    let out = m.usage.output;
+    let weights = [s.text, s.tool_input, s.other_tools];
+    let visible = weights.iter().fold(0u64, |a, &w| a.saturating_add(w));
+    let shown = if s.hidden || visible == 0 {
+        visible.min(out)
+    } else {
+        out
+    };
+    let [text, tool_input, other_tools] = split(shown, weights);
+    let (text, final_message) = if m.last { (0, text) } else { (text, 0) };
+    OutputByKind {
+        text,
+        thinking: out - shown,
+        tool_input,
+        other_tools,
+        final_message,
+    }
 }
 
 impl Activity {
@@ -97,20 +241,38 @@ impl Activity {
     pub fn observe(&mut self, ev: &StreamEvent, now: Timestamp) {
         match ev {
             StreamEvent::Assistant(blocks) => {
+                // `Usage` comes last, so the line's shape is complete when it arrives.
+                let mut shape = Shape::default();
+                let mut visible = false;
                 for b in blocks {
                     match b {
-                        Block::Text(t) => {
-                            let t = t.trim();
+                        Block::Text(raw) => {
+                            visible = true;
+                            shape.text = shape.text.saturating_add(est(raw.chars().count()));
+                            let t = raw.trim();
                             if !t.is_empty() {
                                 self.text = Some(clip(t, TEXT_CAP));
                                 self.changed = true;
                             }
                         }
                         Block::ToolUse { id, name, input } => {
+                            visible = true;
+                            let n = est(match input {
+                                Value::String(s) => s.chars().count(),
+                                v => v.to_string().chars().count(),
+                            });
+                            if WRITE_TOOLS.contains(&name.as_str()) {
+                                shape.tool_input = shape.tool_input.saturating_add(n);
+                            } else {
+                                shape.other_tools = shape.other_tools.saturating_add(n);
+                            }
                             let summary = self.summarize(name, input);
                             self.push(id.clone(), name, summary, now);
                         }
-                        Block::Usage { id, usage } => self.add_usage(id.as_deref(), *usage),
+                        Block::Usage { id, usage } => {
+                            shape.hidden = !visible;
+                            self.add_usage(id.as_deref(), *usage, shape);
+                        }
                     }
                 }
             }
@@ -125,8 +287,13 @@ impl Activity {
                 if usage.is_some() || cost_usd.is_some() {
                     self.total = *usage;
                     self.cost = *cost_usd;
-                    self.changed = true;
                 }
+                // The last message is the final one when it said something and called nothing.
+                if let Some(m) = self.recent.back_mut() {
+                    let s = m.shape;
+                    m.last = s.text > 0 && s.tool_input == 0 && s.other_tools == 0;
+                }
+                self.changed = true;
             }
             StreamEvent::Init { .. } | StreamEvent::PlanLimit(_) => {}
         }
@@ -155,7 +322,25 @@ impl Activity {
             tokens_out: u.output,
             text: self.text.clone(),
             cost_usd: self.cost,
+            usage: self.session_usage(),
         })
+    }
+
+    /// Counts a context compaction from a raw stdout line. The stream parser drops
+    /// `system/compact_boundary` lines, so the runner passes each raw line here as well.
+    pub fn observe_line(&mut self, line: &str) {
+        if !line.contains("compact_boundary") {
+            return;
+        }
+        let line = line.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        let field = |k: &str| v.get(k).and_then(Value::as_str);
+        if field("type") == Some("system") && field("subtype") == Some("compact_boundary") {
+            self.compactions = self.compactions.saturating_add(1);
+            self.changed = true;
+        }
     }
 
     /// The summed usage, or the final totals once the `result` line came.
@@ -164,28 +349,57 @@ impl Activity {
             return t;
         }
         let mut u = self.settled;
-        for (_, m) in &self.recent {
-            add(&mut u, m);
+        for m in &self.recent {
+            add(&mut u, &m.usage);
         }
         u
     }
 
-    fn add_usage(&mut self, id: Option<&str>, usage: Usage) {
-        self.changed = true;
-        // Stream-json repeats a message's id and usage on each of its lines: keep the last.
-        if let Some(id) = id {
-            if let Some(slot) = self.recent.iter_mut().find(|(i, _)| i == id) {
-                slot.1 = usage;
-                return;
-            }
-            self.recent.push_back((id.to_owned(), usage));
-        } else {
-            // No id to dedupe on: count it once, now.
-            add(&mut self.settled, &usage);
+    /// First-turn cache, output by kind and compactions so far. Output by kind sums the
+    /// per-message usage even after the `result` line's totals replace [`Activity::usage`].
+    pub fn session_usage(&self) -> SessionUsage {
+        let mut output = self.settled_output;
+        for m in &self.recent {
+            output.add(&attribute(m));
         }
+        let first = self.first.as_ref().map(|(_, u)| *u).unwrap_or_default();
+        SessionUsage {
+            first_turn_cache_write: first.cache_creation,
+            first_turn_cache_read: first.cache_read,
+            output,
+            compactions: self.compactions,
+        }
+    }
+
+    fn add_usage(&mut self, id: Option<&str>, usage: Usage, shape: Shape) {
+        self.changed = true;
+        match &mut self.first {
+            None => self.first = Some((id.map(str::to_owned), usage)),
+            Some((Some(first), u)) if Some(first.as_str()) == id => *u = usage,
+            Some(_) => {}
+        }
+        // Stream-json repeats a message's id and usage on each of its lines: keep the last.
+        let known = if id.is_some() {
+            self.recent.iter_mut().find(|m| m.id.as_deref() == id)
+        } else {
+            None
+        };
+        if let Some(m) = known {
+            m.usage = usage;
+            m.shape.merge(shape);
+            return;
+        }
+        // A line without an id cannot be deduped: it is a message of its own.
+        self.recent.push_back(Msg {
+            id: id.map(str::to_owned),
+            usage,
+            shape,
+            last: false,
+        });
         while self.recent.len() > RECENT_MESSAGES {
-            if let Some((_, old)) = self.recent.pop_front() {
-                add(&mut self.settled, &old);
+            if let Some(old) = self.recent.pop_front() {
+                add(&mut self.settled, &old.usage);
+                self.settled_output.add(&attribute(&old));
             }
         }
     }
@@ -304,6 +518,14 @@ pub fn record_activity(svc: &Service<'_>, run_session_id: &str, d: &Delta) -> Re
         if n == 0 {
             return Ok(());
         }
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![
+                format!("{USAGE_KEY}{run_session_id}"),
+                serde_json::to_string(&d.usage).unwrap_or_default()
+            ],
+        )?;
         for s in &d.steps {
             if s.fresh {
                 tx.execute(
@@ -327,6 +549,59 @@ pub fn record_activity(svc: &Service<'_>, run_session_id: &str, d: &Delta) -> Re
         )?;
         Ok(())
     })
+}
+
+/// One headless session of a task, as [`load`] reads it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRow {
+    pub run_session_id: String,
+    pub started_at: String,
+    pub ended_at: Option<String>,
+    /// How the session ended (`run_sessions.outcome`), once it has.
+    pub outcome: Option<String>,
+    pub interruptions: u32,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    pub cost_usd: Option<f64>,
+    /// Default (zeros) for a session that never recorded activity or whose stored usage does
+    /// not parse.
+    pub usage: SessionUsage,
+}
+
+/// `task_id`'s headless sessions with their usage, oldest first.
+pub fn load(c: &Conn, task_id: &str) -> Result<Vec<SessionRow>> {
+    let mut st = c.prepare(
+        "SELECT s.id, s.started_at, s.ended_at, s.outcome, s.interruptions, s.tokens_in,
+           s.tokens_out, s.cost_usd, m.value
+         FROM run_sessions s LEFT JOIN meta m ON m.key = ?2 || s.id
+         WHERE s.task_id = ?1 ORDER BY s.started_at, s.rowid",
+    )?;
+    let count = |n: i64| u64::try_from(n).unwrap_or(0);
+    let rows = st.query_map(rusqlite::params![task_id, USAGE_KEY], |r| {
+        let usage: Option<String> = r.get(8)?;
+        Ok(SessionRow {
+            run_session_id: r.get(0)?,
+            started_at: r.get(1)?,
+            ended_at: r.get(2)?,
+            outcome: r.get(3)?,
+            interruptions: u32::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
+            tokens_in: count(r.get(5)?),
+            tokens_out: count(r.get(6)?),
+            cost_usd: r.get(7)?,
+            usage: usage
+                .and_then(|u| serde_json::from_str(&u).ok())
+                .unwrap_or_default(),
+        })
+    })?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+impl Service<'_> {
+    /// `task_id`'s headless sessions with their usage, oldest first.
+    pub fn task_sessions(&self, task_id: &str) -> Result<Vec<SessionRow>> {
+        self.read(|c| load(c, task_id))
+    }
 }
 
 #[cfg(test)]
@@ -579,6 +854,7 @@ mod tests {
                 tokens_out: 1,
                 text: None,
                 cost_usd: None,
+                usage: SessionUsage::default(),
             },
         )
         .unwrap();
@@ -603,5 +879,141 @@ mod tests {
             .unwrap();
         assert_eq!((n, oldest.as_str()), (40, "f20"));
         assert_eq!(ti, (3 + 11) + 60 * 12);
+
+        // The usage went to `meta` and `load` reads it back with the session's totals; the
+        // vanished session left no usage behind.
+        let rows = svc.task_sessions("t").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].run_session_id, "s");
+        assert_eq!(rows[0].tokens_in, ti as u64);
+        assert_eq!(rows[0].usage, a.session_usage());
+        assert_eq!(rows[0].usage.first_turn_cache_write, 1);
+        let gone: i64 = db
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT count(*) FROM meta WHERE key LIKE 'activity.usage:%'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(gone, 1);
+        assert!(svc.task_sessions("other").unwrap().is_empty());
+    }
+
+    fn thinking(id: &str, output: u64) -> StreamEvent {
+        let content = json!([{"type": "thinking", "thinking": "hm"}]);
+        assistant(id, content, 1, output)
+    }
+
+    fn said(id: &str, text: &str, output: u64) -> StreamEvent {
+        let content = json!([{"type": "text", "text": text}]);
+        assistant(id, content, 1, output)
+    }
+
+    /// A message `id` without content, with the given cache read and write.
+    fn cached(id: &str, read: u64, write: u64) -> StreamEvent {
+        let mut usage = json!({"input_tokens": 1, "output_tokens": 1});
+        usage["cache_read_input_tokens"] = read.into();
+        usage["cache_creation_input_tokens"] = write.into();
+        ev(json!({"type": "assistant", "message": {"id": id, "content": [], "usage": usage}}))
+    }
+
+    #[test]
+    fn first_turn_cache_is_the_first_messages_last_usage() {
+        let mut a = Activity::new(None);
+        let now = t("2026-01-01T00:00:00Z");
+        a.observe(&cached("m1", 0, 500), now);
+        a.observe(&cached("m1", 7, 900), now);
+        a.observe(&cached("m2", 900, 30), now);
+        let u = a.drain().unwrap().usage;
+        assert_eq!(u.first_turn_cache_write, 900);
+        assert_eq!(u.first_turn_cache_read, 7);
+        let empty = Activity::new(None).session_usage();
+        assert_eq!(empty, SessionUsage::default());
+    }
+
+    #[test]
+    fn output_is_split_by_kind_and_the_last_text_is_final() {
+        let mut a = Activity::new(None);
+        let now = t("2026-01-01T00:00:00Z");
+        // m1: a thinking line, then 40 chars of text (10 tokens) on the same message: the
+        // output the text does not explain is thinking.
+        a.observe(&thinking("m1", 100), now);
+        a.observe(&said("m1", &"x".repeat(40), 100), now);
+        // m2: an Edit and a Bash call share 60 output tokens by input size.
+        let edit = json!({"file_path": "a", "new_string": "y".repeat(200)});
+        let bash = json!({"command": "ls"});
+        let edit_n = est(edit.to_string().len());
+        let bash_n = est(bash.to_string().len());
+        a.observe(&assistant("m2", tool("1", "Edit", edit), 1, 60), now);
+        a.observe(&assistant("m2", tool("2", "Bash", bash), 1, 60), now);
+        // m3: text and no tool call; m4 likewise, then the result line: the final message.
+        a.observe(&said("m3", "done", 8), now);
+        a.observe(&thinking("m4", 0), now);
+        a.observe(&said("m4", "all done", 12), now);
+        a.observe(
+            &ev(json!({"type": "result", "subtype": "success", "result": "ok"})),
+            now,
+        );
+        let o = a.drain().unwrap().usage.output;
+        assert_eq!(o.thinking, 90 + 10, "m1's rest and m4's rest");
+        let tool_share = 60 * edit_n / (edit_n + bash_n);
+        assert_eq!(o.tool_input + o.other_tools, 60);
+        assert!(o.tool_input >= tool_share && o.tool_input > o.other_tools);
+        assert_eq!(o.text, 10 + 8);
+        assert_eq!(o.final_message, 2);
+        assert_eq!(o.total(), 100 + 60 + 8 + 12);
+    }
+
+    #[test]
+    fn a_session_ending_on_a_tool_call_has_no_final_message() {
+        let mut a = Activity::new(None);
+        let now = t("2026-01-01T00:00:00Z");
+        a.observe(
+            &assistant("m", tool("1", "Write", json!({"file_path": "f"})), 1, 9),
+            now,
+        );
+        a.observe(
+            &ev(json!({"type": "result", "subtype": "error_max_turns"})),
+            now,
+        );
+        let o = a.drain().unwrap().usage.output;
+        assert_eq!((o.tool_input, o.final_message, o.total()), (9, 0, 9));
+    }
+
+    #[test]
+    fn folded_messages_keep_their_kinds() {
+        let mut a = Activity::new(None);
+        let now = t("2026-01-01T00:00:00Z");
+        for i in 0..(RECENT_MESSAGES + 10) {
+            a.observe(&thinking(&format!("m{i}"), 3), now);
+        }
+        let o = a.session_usage().output;
+        assert_eq!(o.thinking, 3 * (RECENT_MESSAGES as u64 + 10));
+        assert_eq!(o.total(), o.thinking);
+    }
+
+    #[test]
+    fn compactions_count_from_raw_lines_only() {
+        let mut a = Activity::new(None);
+        let boundary = r#"{"type":"system","subtype":"compact_boundary","compact_metadata":{}}"#;
+        a.observe_line(boundary);
+        a.observe_line(&format!("\u{feff} {boundary}"));
+        a.observe_line(r#"{"type":"assistant","note":"compact_boundary"}"#);
+        a.observe_line("compact_boundary but not json");
+        a.observe_line(r#"{"type":"system","subtype":"init"}"#);
+        let d = a.drain().unwrap();
+        assert_eq!(d.usage.compactions, 2);
+        assert!(a.drain().is_none());
+    }
+
+    #[test]
+    fn split_hands_the_remainder_to_the_heaviest() {
+        assert_eq!(split(10, [1, 1, 1]), [3, 3, 4]);
+        assert_eq!(split(10, [0, 5, 0]), [0, 10, 0]);
+        assert_eq!(split(7, [0, 0, 0]), [0, 0, 0]);
+        let big = split(u64::MAX, [u64::MAX, 1, 0]);
+        assert_eq!(big.iter().sum::<u64>(), u64::MAX);
     }
 }
