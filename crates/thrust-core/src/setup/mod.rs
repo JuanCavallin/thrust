@@ -3,15 +3,24 @@
 //! render `.thrust/settings.json`, and lint skill files. Pure: the service lists and reads the
 //! files, probes tool versions and builds the architecture map.
 //!
-//! Contract: the types are final; the bodies of [`detect`], [`parse_catalog`], [`recommend`]
-//! and [`lint_skill`] are stubs that their owning tasks move into `detect.rs` (`setup-detect`),
-//! `catalog.rs` (`setup-catalog`) and `lint.rs` (`skill-lint`), adding the `mod` line here.
-//! [`render_settings`] and [`intake_questions`] are complete. `docs/setup.md` documents the
-//! settings file and the catalog format.
+//! Contract: the types here are final. Each function lives in its own file, owned by one task:
+//! [`detect`] in `detect.rs` (`setup-detect`), [`parse_catalog`] and [`recommend`] in
+//! `catalog.rs` (`setup-catalog`), [`lint_skill`] in `lint.rs` (`skill-lint`), and skill
+//! generation in `skill.rs` (`skill-gen`). [`render_settings`] and [`intake_questions`] are
+//! complete. `docs/setup.md` documents the settings file and the catalog format.
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+
+mod catalog;
+mod detect;
+mod lint;
+pub mod skill;
+
+pub use catalog::{parse_catalog, recommend};
+pub use detect::detect;
+pub use lint::lint_skill;
 
 /// The most bytes of one file's content a listing carries; a larger file is listed by path only.
 pub const CONTENT_CAP: usize = 64 * 1024;
@@ -138,13 +147,6 @@ pub struct SetupReport {
     pub warnings: Vec<String>,
 }
 
-/// Detect the stacks, verify command and Claude assets of a listing.
-/// Stub: filled by `setup-detect` (in `detect.rs`); returns an empty report.
-pub fn detect(listing: &RepoListing) -> SetupReport {
-    let _ = listing;
-    SetupReport::default()
-}
-
 /// When a catalog entry is recommended.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -181,16 +183,6 @@ pub struct CatalogError {
     pub message: String,
 }
 
-/// Parse the catalog text (format: `docs/setup.md`).
-/// Stub: filled by `setup-catalog` (in `catalog.rs`); refuses every catalog.
-pub fn parse_catalog(text: &str) -> Result<Catalog, CatalogError> {
-    let _ = text;
-    Err(CatalogError {
-        line: 0,
-        message: "NOT_IMPLEMENTED: parse_catalog (task setup-catalog)".to_owned(),
-    })
-}
-
 /// A plugin to offer, with the argv the setup skill runs after the person confirms it (D1:
 /// thrust never runs it).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -201,14 +193,6 @@ pub struct Recommendation {
     /// `always`, `stack:<matched name>` or `warn`.
     pub reason: String,
     pub warning: Option<String>,
-}
-
-/// The entries for this report, in catalog order: every `always` and `warn` entry, and each
-/// `stack` entry whose list names a detected stack or framework.
-/// Stub: filled by `setup-catalog` (in `catalog.rs`); recommends nothing.
-pub fn recommend(report: &SetupReport, catalog: &Catalog) -> Vec<Recommendation> {
-    let _ = (report, catalog);
-    Vec::new()
 }
 
 /// How a board runs its tasks: one checkout, or a worktree per task with a merge queue.
@@ -361,17 +345,6 @@ pub struct SkillProblem {
     pub line: usize,
     pub code: SkillCode,
     pub message: String,
-}
-
-/// Lint a skill file's text; empty when it passes.
-/// Stub: filled by `skill-lint` (in `lint.rs`); fails every skill.
-pub fn lint_skill(text: &str) -> Vec<SkillProblem> {
-    let _ = text;
-    vec![SkillProblem {
-        line: 0,
-        code: SkillCode::NotImplemented,
-        message: "NOT_IMPLEMENTED: lint_skill (task skill-lint)".to_owned(),
-    }]
 }
 
 #[cfg(test)]
