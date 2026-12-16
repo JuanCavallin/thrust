@@ -2,12 +2,17 @@
 //! architecture summary with plugin recommendations (`--json` writes nothing); `--write` writes
 //! `.thrust/settings.json` and `.thrust/architecture.md` (`--force` over edited files,
 //! `--skills` also the generated skills). Never opens or creates the board DB; no network.
-//!
-//! Contract stub: the arguments parse here; the command is filled by task `setup-cli`.
+//! The work is in [`crate::service::setup`]; `--skills` is task `skill-gen`'s and still
+//! answers NOT_IMPLEMENTED.
 
-use thrust_core::setup::{Approval, IntakeAnswers, Mode};
+use serde::Serialize;
+use thrust_core::setup::{
+    Approval, IntakeAnswers, IntakeQuestion, Mode, Recommendation, Settings, SetupReport,
+    intake_questions,
+};
 
 use crate::cli::*;
+use crate::service::setup::{self, Written, workers_ok};
 
 /// `thrust setup`'s parsed command line.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -71,18 +76,190 @@ impl SetupArgs {
     }
 }
 
-/// `auto`, `auto:N` or `N` with N a positive integer.
-fn workers_ok(w: &str) -> bool {
-    let positive = |n: &str| n.parse::<u32>().is_ok_and(|n| n > 0);
-    w == "auto" || w.strip_prefix("auto:").is_some_and(positive) || positive(w)
+/// What `thrust setup --json` prints: the report, the recommendations, the intake questions
+/// (none with `--no-intake`), the settings as `--write` writes them and, with `--write`, what
+/// happened to each file.
+#[derive(Serialize)]
+struct SetupOut<'a> {
+    report: &'a SetupReport,
+    recommendations: &'a [Recommendation],
+    intake: Vec<IntakeQuestion>,
+    settings: &'a Settings,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    written: Option<&'a [Written]>,
 }
 
 impl Cx {
     pub(in crate::cli) fn setup(&self, e: &Emit) -> Out {
         let args = SetupArgs::parse(&self.a)?;
-        let _ = (e, args);
-        Err(usage("NOT_IMPLEMENTED: setup (task setup-cli)"))
+        if args.skills {
+            // Generated skills belong to task skill-gen; refuse before anything is read.
+            return Err(usage("NOT_IMPLEMENTED: setup --skills (task skill-gen)"));
+        }
+        let g = setup::gather(&self.cwd)?;
+        let settings = setup::settings(&g.root, &g.report, &args.answers);
+        let written = if args.write {
+            Some(setup::write_files(
+                &g.root,
+                &[
+                    (setup::SETTINGS_FILE, setup::render_settings_json(&settings)),
+                    (setup::ARCH_FILE, g.architecture_md.clone()),
+                ],
+                args.force,
+            )?)
+        } else {
+            None
+        };
+        let intake = if args.no_intake {
+            Vec::new()
+        } else {
+            intake_questions()
+        };
+        let out = SetupOut {
+            report: &g.report,
+            recommendations: &g.recommendations,
+            intake,
+            settings: &settings,
+            written: written.as_deref(),
+        };
+        e.ok(&out, || setup_text(&out))
     }
+}
+
+/// The text form. Our own words, the catalog (shipped with thrust) and the intake print as
+/// they are; everything read from the repo or from a program's output goes in the untrusted
+/// block.
+fn setup_text(o: &SetupOut<'_>) -> String {
+    let r = o.report;
+    let yes = |b: bool| if b { "yes" } else { "no" };
+    let mut lines = vec![
+        format!(
+            "setup: {} stack(s), verify command {}, {} plugin recommendation(s)",
+            r.stacks.len(),
+            if r.verify.is_some() {
+                "found"
+            } else {
+                "not found"
+            },
+            o.recommendations.len()
+        ),
+        format!(
+            "claude: {} agent(s), {} skill(s), {} MCP server(s), CLAUDE.md {}",
+            r.claude.agents.len(),
+            r.claude.skills.len(),
+            r.claude.mcp_servers.len(),
+            yes(r.claude.claude_md)
+        ),
+        match &r.architecture {
+            Some(a) => format!(
+                "architecture: {} files, {} module(s), {} contract(s), {} hotspot(s)",
+                a.files,
+                a.modules.len(),
+                a.contracts.len(),
+                a.hotspots.len()
+            ),
+            None => "architecture: no map".to_owned(),
+        },
+        format!(
+            "tools: {}",
+            if r.tools.is_empty() {
+                "none found".to_owned()
+            } else {
+                r.tools.keys().cloned().collect::<Vec<_>>().join(", ")
+            }
+        ),
+        format!(
+            "settings: mode {}, approval {}",
+            json_word(&o.settings.mode),
+            json_word(&o.settings.approval)
+        ),
+    ];
+
+    let mut items = Vec::new();
+    for s in &r.stacks {
+        let root = if s.root.is_empty() { "." } else { &s.root };
+        let mut item = format!("stack {} at {root}", s.name);
+        if let Some(m) = &s.manager {
+            item.push_str(&format!(" ({m})"));
+        }
+        if !s.frameworks.is_empty() {
+            item.push_str(&format!(", frameworks: {}", s.frameworks.join(", ")));
+        }
+        items.push(item);
+    }
+    if let Some(v) = &r.verify {
+        items.push(format!("verify: {}", v.join(" ")));
+    }
+    items.extend(r.claude.agents.iter().map(|a| format!("agent: {a}")));
+    items.extend(r.claude.skills.iter().map(|s| format!("skill: {s}")));
+    items.extend(
+        r.claude
+            .mcp_servers
+            .iter()
+            .map(|m| format!("MCP server: {m}")),
+    );
+    items.extend(r.tools.iter().map(|(k, v)| format!("tool {k}: {v}")));
+    if let Some(a) = &r.architecture {
+        items.extend(
+            a.modules
+                .iter()
+                .map(|m| format!("module: {}", if m.is_empty() { "." } else { m.as_str() })),
+        );
+        items.extend(a.contracts.iter().map(|c| format!("contract: {c}")));
+        items.extend(a.hotspots.iter().map(|h| format!("hotspot: {h}")));
+    }
+    items.push(format!("settings workers: {}", o.settings.workers));
+    items.extend(r.warnings.iter().map(|w| format!("warning: {w}")));
+    lines.push(untrusted(&items, Cap::ALL));
+
+    if !o.recommendations.is_empty() {
+        lines.push(
+            "recommended plugins (thrust installs nothing; run one after you confirm it):"
+                .to_owned(),
+        );
+        for rec in o.recommendations {
+            lines.push(format!(
+                "  {} ({}): {}",
+                rec.name, rec.reason, rec.description
+            ));
+            lines.push(format!("    {}", rec.install.join(" ")));
+            if let Some(w) = &rec.warning {
+                lines.push(format!("    warning: {w}"));
+            }
+        }
+    }
+    if !o.intake.is_empty() {
+        lines.push("intake (answer with --mode, --approval, --workers):".to_owned());
+        for q in &o.intake {
+            lines.push(format!(
+                "  {}: {} [{}] default {}",
+                q.id,
+                q.question,
+                q.options.join("|"),
+                q.default
+            ));
+        }
+    }
+    match o.written {
+        None => lines.push(format!(
+            "nothing written; --write writes {} and {}",
+            setup::SETTINGS_FILE,
+            setup::ARCH_FILE
+        )),
+        Some(w) => lines.extend(
+            w.iter()
+                .map(|f| format!("{}: {}", f.path, json_word(&f.action))),
+        ),
+    }
+    lines.join("\n")
+}
+
+/// A unit enum's JSON name (`worktree`, `created`).
+fn json_word(v: &impl Serialize) -> String {
+    serde_json::to_value(v)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -112,10 +289,8 @@ mod tests {
     }
 
     #[test]
-    fn setup_json_stub_parses_and_answers_not_implemented() {
+    fn setup_skills_answers_not_implemented_and_writes_nothing() {
         let dir = no_db_dir();
-        let m = usage_text(exec(&dir, &argv(&["setup", "--json"])));
-        assert!(m.starts_with("NOT_IMPLEMENTED: setup"), "{m}");
         let m = usage_text(exec(
             &dir,
             &argv(&[
@@ -128,7 +303,7 @@ mod tests {
                 "s1",
             ]),
         ));
-        assert!(m.starts_with("NOT_IMPLEMENTED: setup"), "{m}");
+        assert!(m.starts_with("NOT_IMPLEMENTED: setup --skills"), "{m}");
         // Nothing written in the repo directory.
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&dir);

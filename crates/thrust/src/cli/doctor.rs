@@ -15,7 +15,7 @@ use thrust_store::SCHEMA_VERSION;
 use thrust_store::rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension};
 
 use super::{Emit, Out};
-use crate::proc::{EnvPolicy, RunSpec, run_bounded};
+use crate::service::setup::{claude_bin, probe};
 
 /// `git worktree` and `rebase` behaviour the merge queue relies on (plan: git >= 2.31).
 const GIT_MIN: (u64, u64, u64) = (2, 31, 0);
@@ -24,7 +24,6 @@ const GIT_MIN: (u64, u64, u64) = (2, 31, 0);
 const MODS_MIN: (u64, u64, u64) = (2, 1, 346);
 /// The Node plugin's id in `enabledPlugins`.
 const NODE_PLUGIN: &str = "thrust-board@thrust-local";
-const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -306,19 +305,6 @@ pub fn parse_version(s: &str) -> Option<(u64, u64, u64)> {
     None
 }
 
-/// Runs `argv` with no shell, the billing variables stripped, and a short timeout.
-fn probe(cwd: &Path, argv: Vec<OsString>) -> Option<String> {
-    let r = run_bounded(RunSpec {
-        argv,
-        cwd: cwd.to_path_buf(),
-        env: EnvPolicy::StripBilling,
-        stdin: None,
-        timeout: PROBE_TIMEOUT,
-        output_cap: 4096,
-    });
-    (r.exit == 0).then_some(r.output_tail)
-}
-
 fn probe_git(cwd: &Path) -> Tool {
     let out = probe(cwd, vec!["git".into(), "--version".into()]);
     let version = out.as_deref().and_then(parse_version);
@@ -338,14 +324,7 @@ fn show_full(v: (u64, u64, u64)) -> String {
 /// `THRUST_CLAUDE_BIN` when set, else `claude` on PATH. Only `--version` is run: nothing here
 /// reads, prints or checks the CLI's login.
 fn probe_claude(cwd: &Path) -> Tool {
-    let path: Option<PathBuf> =
-        match std::env::var_os("THRUST_CLAUDE_BIN").filter(|v| !v.is_empty()) {
-            Some(p) => Some(PathBuf::from(p)).filter(|p| p.is_file()),
-            None => {
-                crate::proc::resolve_binary("claude", &std::env::var_os("PATH").unwrap_or_default())
-            }
-        };
-    let Some(path) = path else {
+    let Some(path) = claude_bin() else {
         return Tool {
             found: false,
             path: None,

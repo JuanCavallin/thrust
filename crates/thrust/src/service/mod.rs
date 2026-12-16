@@ -17,6 +17,7 @@ pub mod nest;
 mod proposals;
 pub mod reeval;
 mod roles;
+pub mod setup;
 mod task;
 mod unblock;
 mod verify;
