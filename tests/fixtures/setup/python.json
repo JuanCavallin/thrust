@@ -1,0 +1,15 @@
+{
+  "stacks": [
+    { "name": "python", "root": "", "manager": "uv", "frameworks": ["fastapi"] }
+  ],
+  "verify": ["uv", "run", "pytest"],
+  "claude": {
+    "agents": [],
+    "skills": ["migrate"],
+    "mcpServers": ["postgres"],
+    "claudeMd": true
+  },
+  "tools": {},
+  "architecture": null,
+  "warnings": []
+}

@@ -1,0 +1,17 @@
+[package]
+name = "api"
+version.workspace = true
+edition.workspace = true
+description = """
+The HTTP API. # not a comment [not an array
+"""
+
+[dependencies]
+axum = "0.7"
+serde.workspace = true
+
+[dependencies.tokio]
+workspace = true
+
+[dev-dependencies]
+tower = "0.4"

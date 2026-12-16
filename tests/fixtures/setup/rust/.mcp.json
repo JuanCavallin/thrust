@@ -1,0 +1,6 @@
+{
+  "mcpServers": {
+    "github": { "command": "fixture-github" },
+    "db": { "command": "fixture-db", "args": ["--read-only"] }
+  }
+}

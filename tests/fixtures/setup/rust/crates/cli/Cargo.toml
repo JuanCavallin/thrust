@@ -1,0 +1,14 @@
+[package]
+name = "cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "shop"
+path = "src/main.rs"
+
+[dependencies]
+api = { path = "../api" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = "0.59"

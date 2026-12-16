@@ -1,0 +1,28 @@
+[project]
+name = "inventory"
+version = "0.3.0"
+description = """
+Inventory service. [not an array # nor a comment
+"""
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.110",  # web
+    "SQLAlchemy[asyncio]~=2.0",
+    'pydantic_settings',
+]
+
+[project.optional-dependencies]
+cli = ["typer"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    { include-group = "lint" },
+]
+lint = ["ruff"]
+
+[tool.uv]
+package = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
