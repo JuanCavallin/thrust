@@ -27,7 +27,7 @@ use super::claude::{
 use super::limits::PlanLimit;
 use crate::clock::Clock;
 use crate::proc::{EnvPolicy, TreeChild, TreeKiller, spawn_tree};
-use crate::service::Task;
+use crate::service::{Activity, Task};
 
 /// Bytes kept of one stderr line.
 const STDERR_LINE_BYTES: usize = 64 * 1024;
@@ -96,6 +96,8 @@ pub struct Session {
     rx: Receiver<Msg>,
     open_pipes: usize,
     pub stream: Stream,
+    /// Tool steps, tokens and cost for the board; the runner drains it each tick.
+    pub activity: Activity,
     deadline: Instant,
     timeout: Duration,
     abort: Option<Abort>,
@@ -265,6 +267,7 @@ pub fn claude_session(
         rx,
         open_pipes,
         stream: Stream::default(),
+        activity: Activity::new(Some(&worktree.to_string_lossy())),
         deadline: Instant::now() + cfg.timeout,
         timeout: cfg.timeout,
         abort: None,
@@ -403,6 +406,7 @@ impl Session {
     }
 
     fn observe(&mut self, ev: StreamEvent) {
+        self.activity.observe(&ev, Clock::now());
         if self.abort.is_none()
             && let Some(a) = ev.abort()
         {

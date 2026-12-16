@@ -1263,6 +1263,95 @@ fn cwd_outside_the_board_repo_is_refused() {
     assert_eq!(out.status.code(), Some(2), "usage: {}", text(&out));
 }
 
+/// `thrust ui <args>` in the board's repo, parsed.
+fn ui(env: &Env, args: &[&str]) -> serde_json::Value {
+    let out = Command::new(env!("CARGO_BIN_EXE_thrust"))
+        .arg("ui")
+        .args(args)
+        .current_dir(&env.repo.root)
+        .env("THRUST_BOARD_DB", &env.db)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "ui {args:?}: {}", text(&out));
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+fn session_activity_and_spend_reach_the_board() {
+    let env = Env::new(&[("a", "src/a/**"), ("b", "src/b/**")]);
+    // A blocked task keeps the board open after `a` merges, so the snapshot still shows it.
+    env.svc().block(&env.task("b").id, "held").unwrap();
+    let wt = slash(&env.repo.root.join(".thrust").join("worktrees").join("a"));
+    let go = env.p("go");
+    let script = format!(
+        "init\n\
+         tool Read {{\"file_path\":\"{wt}/src/a/a.txt\"}}\n\
+         tool Write {{\"file_path\":\"{wt}/src/a/new.txt\",\"content\":\"x\"}}\n\
+         text Writing the file\n\
+         waitfile {go} 30000\n\
+         result\n"
+    );
+    let mut child = env.command(&script, &[]).spawn().unwrap();
+    let id = env.task("a").id;
+    let activity = || ui(&env, &["activity", "--board", &env.board, "--task", &id]);
+
+    // While the session runs: both steps with their results, the summed usage, no cost yet.
+    let mut live = serde_json::Value::Null;
+    wait_until(
+        Instant::now() + Duration::from_secs(30),
+        "live steps",
+        || {
+            live = activity();
+            live["steps"].as_array().is_some_and(|s| {
+                s.len() == 2
+                    && s.iter().all(|x| x["result"].is_string())
+                    && live["run"]["text"].is_string()
+            })
+        },
+    );
+    let steps = live["steps"].as_array().unwrap();
+    assert_eq!(steps[0]["tool"], "Read", "{live}");
+    let summary = steps[0]["summary"].as_str().unwrap();
+    assert!(summary.ends_with("src/a/a.txt"), "{live}");
+    assert_eq!(steps[0]["result"], "ok", "{live}");
+    assert_eq!(steps[1]["tool"], "Write", "{live}");
+    let run = &live["run"];
+    assert_eq!(run["ended"], serde_json::Value::Null, "{live}");
+    assert_eq!(
+        (run["tokens_in"].as_u64(), run["tokens_out"].as_u64()),
+        (Some(20), Some(10)),
+        "{live}"
+    );
+    assert_eq!(run["cost"], serde_json::Value::Null, "{live}");
+    assert_eq!(run["text"], "Writing the file", "{live}");
+
+    std::fs::write(env.path("go"), "").unwrap();
+    let st = wait_exit(&mut child, 60);
+    assert!(st.success(), "thrust run exited with {st:?}");
+
+    // The result line's totals and cost replace the running sum.
+    let done = activity();
+    assert_eq!(done["steps"].as_array().unwrap().len(), 2, "{done}");
+    let snap = ui(&env, &["snapshot", "--board", &env.board, "--session", "p"]);
+    let row = snap["ui"]["rows"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no rows: {snap}"))
+        .iter()
+        .find(|r| r["id"] == id.as_str())
+        .unwrap_or_else(|| panic!("no row for a: {snap}"))
+        .clone();
+    let run = &row["run"];
+    assert_eq!(
+        (run["tokens_in"].as_u64(), run["tokens_out"].as_u64()),
+        (Some(100), Some(20)),
+        "{row}"
+    );
+    assert_eq!(run["cost"].as_f64(), Some(0.0125), "{row}");
+    assert!(run["ended"].is_string(), "{row}");
+    assert_eq!(run["step"]["tool"], "Write", "{row}");
+}
+
 #[test]
 fn prompt_carries_repo_memory() {
     use thrust_board::service::{MemoryKind, NewMemory, ProposeOutcome};
