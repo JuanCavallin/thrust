@@ -4,8 +4,11 @@
 
 pub mod args;
 pub mod dbcheck;
+mod decision;
 pub mod doctor;
+mod map;
 pub mod output;
+mod plan;
 mod remote;
 mod ui;
 #[cfg(windows)]
@@ -38,6 +41,13 @@ use output::{Cap, JsNum, clean, json_line, summary, summary_until, task_line, un
 
 pub const USAGE: &str = "usage: thrust <command> [--json] [--session <id>] [--board <id>]
   plan check <file>
+  plan lint <file> | repair <file> [--write] | route <file> [--workers-max N] [--runs N] [--seed N]
+  plan prompt [--request <t>] [--budget N] [--no-intake] | apply <file> [--yes]
+  plan reeval [--trigger landed:<task>|red:<task>|...] [--apply] | subplan <taskId> <file>
+  map arch [--write] [--budget N] [--refresh]
+  decision raise --task <id> --question <q> --option <a> [--option <b>...] [--default <a>]
+                 [--touch <path>...] [--reversible yes|no]
+  decision answer <id> <choice> [--why <t>] | ls [--status open|answered|all]
   board create <file> [--title <t>] [--mode shared|worktree] [--target <branch>]
                [--approval auto|manual]
   board start | pause | resume | cancel | show | list [--all] | edit <ops.json>
@@ -751,6 +761,17 @@ impl Cx {
             }
             A::MsgSend => self.msg_send(&e),
             A::MsgInbox => self.msg_inbox(&e),
+            A::MapArch => self.map_arch(&e),
+            A::PlanLint => self.plan_lint(&e),
+            A::PlanRepair => self.plan_repair(&e),
+            A::PlanRoute => self.plan_route(&e),
+            A::PlanPrompt => self.plan_prompt(&e),
+            A::PlanApply => self.plan_apply(&e),
+            A::PlanReeval => self.plan_reeval(&e),
+            A::PlanSubplan => self.plan_subplan(&e),
+            A::DecisionRaise => self.decision_raise(&e),
+            A::DecisionAnswer => self.decision_answer(&e),
+            A::DecisionLs => self.decision_ls(&e),
         }
     }
 

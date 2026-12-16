@@ -10,8 +10,9 @@ use serde_json::{Map, Value};
 
 use crate::scope::{Scope, overlaps, split_repo, to_repo_path};
 
-/// Task fields the plan carries verbatim for `board push` (checked, never interpreted here).
-pub const EXTRA_FIELDS: [&str; 7] = [
+/// Task fields the plan carries verbatim for `board push` (checked, never interpreted here,
+/// except by the [`PlannedTask`] helpers that read the planner's fields).
+pub const EXTRA_FIELDS: [&str; 11] = [
     "tier",
     "effort",
     "skills",
@@ -19,6 +20,10 @@ pub const EXTRA_FIELDS: [&str; 7] = [
     "agent",
     "subagents",
     "treatment",
+    "covers",
+    "interfaces",
+    "estimate",
+    "expand",
 ];
 
 /// One acceptance criterion of a planned task.
@@ -49,6 +54,75 @@ pub struct PlannedTask {
     pub extra: Map<String, Value>,
 }
 
+impl PlannedTask {
+    /// The requirement ids the task covers (`covers`); empty when absent.
+    pub fn covers(&self) -> Vec<String> {
+        str_list(self.extra.get("covers"))
+    }
+
+    /// The task's three-point estimate in minutes (`estimate`), when it has one.
+    pub fn estimate(&self) -> Option<crate::sim::Estimate> {
+        serde_json::from_value(self.extra.get("estimate")?.clone()).ok()
+    }
+
+    /// The exact signatures the task consumes and produces (`interfaces`): `(consumes, produces)`.
+    pub fn interfaces(&self) -> (Vec<String>, Vec<String>) {
+        let i = self.extra.get("interfaces");
+        (
+            str_list(i.and_then(|i| i.get("consumes"))),
+            str_list(i.and_then(|i| i.get("produces"))),
+        )
+    }
+
+    /// Whether the task is a deferred node (`expand.mode == "deferred"`): it starts with a
+    /// sub-plan.
+    pub fn deferred(&self) -> bool {
+        self.extra
+            .get("expand")
+            .and_then(|e| e.get("mode"))
+            .and_then(Value::as_str)
+            == Some("deferred")
+    }
+}
+
+/// The strings of a JSON string array; anything else reads as empty.
+fn str_list(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A requirement the plan must meet (`requirements`), ideally in EARS form; tasks name the ids
+/// they meet in `covers`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Requirement {
+    pub id: String,
+    pub text: String,
+}
+
+/// An open choice the plan records with its default (`decisions`); see `crate::clarify`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PlanDecision {
+    pub id: String,
+    pub question: String,
+    pub options: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+    /// Repo paths the choice touches.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub touches: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reversible: Option<bool>,
+    /// Task keys that wait on the choice.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub blocks: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PlanFile {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -59,6 +133,12 @@ pub struct PlanFile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<Value>,
     pub tasks: Vec<PlannedTask>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requirements: Option<Vec<Requirement>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub constraints: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decisions: Option<Vec<PlanDecision>>,
 }
 
 /// A schema issue: the dotted path to the field and zod's message.
@@ -92,6 +172,12 @@ pub enum PlanError {
     Verify,
     #[error("\"workspace\" must be {{\"name\", \"repos\": {{name: path}}}}.")]
     Workspace,
+    #[error("\"requirements\" is invalid: {0}")]
+    Requirements(Issue),
+    #[error("\"constraints\" is invalid: {0}")]
+    Constraints(Issue),
+    #[error("\"decisions\" is invalid: {0}")]
+    Decisions(Issue),
 }
 
 impl PlanError {
@@ -170,6 +256,9 @@ pub fn parse_plan_file(json: &str) -> Result<PlanFile, PlanError> {
         verify: None,
         workspace: None,
         tasks,
+        requirements: None,
+        constraints: None,
+        decisions: None,
     };
     let Some(o) = obj else { return Ok(out) };
     if let Some(Value::String(r)) = o.get("request") {
@@ -199,7 +288,74 @@ pub fn parse_plan_file(json: &str) -> Result<PlanFile, PlanError> {
             _ => return Err(PlanError::Workspace),
         }
     }
+    if let Some(r) = o.get("requirements") {
+        out.requirements = Some(check_requirements(r).map_err(PlanError::Requirements)?);
+    }
+    if let Some(c) = o.get("constraints") {
+        let c = check_str_array("", Some(c), (0, 50), (1, 500)).map_err(PlanError::Constraints)?;
+        out.constraints = Some(c);
+    }
+    if let Some(d) = o.get("decisions") {
+        out.decisions = Some(check_decisions(d).map_err(PlanError::Decisions)?);
+    }
     Ok(out)
+}
+
+/// `requirements`: `[{"id", "text"}]`; unknown keys are dropped.
+fn check_requirements(v: &Value) -> Result<Vec<Requirement>, Issue> {
+    check_array("", Some(v), 0, 100)?
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let path = i.to_string();
+            let o = check_object(&path, Some(r))?;
+            Ok(Requirement {
+                id: check_str(&join(&path, "id"), o.get("id"), 1, 40)?,
+                text: check_str(&join(&path, "text"), o.get("text"), 1, 2000)?,
+            })
+        })
+        .collect()
+}
+
+/// `decisions`: `[{"id", "question", "options", "default"?, "touches"?, "reversible"?,
+/// "blocks"?}]`; unknown keys are dropped, `null` reads as absent.
+fn check_decisions(v: &Value) -> Result<Vec<PlanDecision>, Issue> {
+    check_array("", Some(v), 0, 50)?
+        .iter()
+        .enumerate()
+        .map(|(i, d)| {
+            let path = i.to_string();
+            let o = check_object(&path, Some(d))?;
+            let field = |k: &str| o.get(k).filter(|x| !x.is_null());
+            let default = match field("default") {
+                None => None,
+                x => Some(check_str(&join(&path, "default"), x, 1, 500)?),
+            };
+            let reversible = match field("reversible") {
+                None => None,
+                Some(Value::Bool(b)) => Some(*b),
+                x => return Err(expected(&join(&path, "reversible"), "boolean", x)),
+            };
+            let list = |k: &str| match field(k) {
+                None => Ok(Vec::new()),
+                x => check_str_array(&join(&path, k), x, (0, 50), (1, 500)),
+            };
+            Ok(PlanDecision {
+                id: check_str(&join(&path, "id"), o.get("id"), 1, 40)?,
+                question: check_str(&join(&path, "question"), o.get("question"), 1, 2000)?,
+                options: check_str_array(
+                    &join(&path, "options"),
+                    o.get("options"),
+                    (1, 20),
+                    (1, 500),
+                )?,
+                default,
+                touches: list("touches")?,
+                reversible,
+                blocks: list("blocks")?,
+            })
+        })
+        .collect()
 }
 
 // ---- zod-compatible checks -------------------------------------------------------------------
@@ -383,7 +539,59 @@ fn check_extra(name: &str, v: &Value) -> Result<(), Issue> {
                 s => Err(expected(&join(name, "seed"), "number", s)),
             }
         }
+        "covers" => check_str_array(name, some, (0, 50), (1, 40)).map(drop),
+        "interfaces" => {
+            let o = check_object(name, some)?;
+            only_keys(name, o, &["consumes", "produces"])?;
+            for k in ["consumes", "produces"] {
+                if let Some(x) = o.get(k) {
+                    check_str_array(&join(name, k), Some(x), (0, 50), (1, 2000))?;
+                }
+            }
+            Ok(())
+        }
+        "estimate" => {
+            let o = check_object(name, some)?;
+            only_keys(name, o, &["low", "mode", "high"])?;
+            let mut n = [0.0; 3];
+            for (i, k) in ["low", "mode", "high"].into_iter().enumerate() {
+                n[i] = match o.get(k) {
+                    Some(Value::Number(x)) => x.as_f64().unwrap_or(-1.0),
+                    x => return Err(expected(&join(name, k), "number", x)),
+                };
+            }
+            if n[0] < 0.0 || n[0] > n[1] || n[1] > n[2] {
+                return Err(issue(
+                    name,
+                    "Invalid input: expected 0 <= low <= mode <= high (minutes)".into(),
+                ));
+            }
+            Ok(())
+        }
+        "expand" => {
+            let o = check_object(name, some)?;
+            only_keys(name, o, &["mode", "reason"])?;
+            check_enum(&join(name, "mode"), o.get("mode"), &["deferred"])?;
+            check_str(&join(name, "reason"), o.get("reason"), 1, 500).map(drop)
+        }
         _ => unreachable!("not an extra field: {name}"),
+    }
+}
+
+/// zod's strict-object refusal of keys outside `known`.
+fn only_keys(path: &str, o: &Map<String, Value>, known: &[&str]) -> Result<(), Issue> {
+    let unknown: Vec<String> = o
+        .keys()
+        .filter(|k| !known.contains(&k.as_str()))
+        .map(|k| format!("\"{k}\""))
+        .collect();
+    match unknown.len() {
+        0 => Ok(()),
+        1 => Err(issue(path, format!("Unrecognized key: {}", unknown[0]))),
+        _ => Err(issue(
+            path,
+            format!("Unrecognized keys: {}", unknown.join(", ")),
+        )),
     }
 }
 
@@ -400,7 +608,8 @@ pub fn parse_planned_task(v: &Value) -> Result<PlannedTask, Issue> {
     let workflow_id = check_str("workflowId", o.get("workflowId"), 1, 64)?;
     let mut extra = Map::new();
     let mut criteria = None;
-    // Schema order: tier, effort, skills, criteria, designRefs, agent, subagents, treatment.
+    // Schema order: tier, effort, skills, criteria, designRefs, agent, subagents, treatment;
+    // then the planner's fields, which the TS schema lacks.
     for name in [
         "tier",
         "effort",
@@ -410,6 +619,10 @@ pub fn parse_planned_task(v: &Value) -> Result<PlannedTask, Issue> {
         "agent",
         "subagents",
         "treatment",
+        "covers",
+        "interfaces",
+        "estimate",
+        "expand",
     ] {
         let Some(x) = o.get(name) else { continue };
         if name == "criteria" {
@@ -1108,6 +1321,165 @@ mod tests {
         let file = parse_plan_file(&serde_json::to_string(&json!({"tasks": [t.clone()]})).unwrap())
             .unwrap();
         assert_eq!(serde_json::to_value(&file.tasks[0]).unwrap(), t);
+    }
+
+    fn planner_task() -> Value {
+        let mut t = base();
+        let o = t.as_object_mut().unwrap();
+        o.insert("covers".into(), json!(["R1", "R2"]));
+        o.insert(
+            "interfaces".into(),
+            json!({"consumes": ["fn a() -> u32"], "produces": ["pub struct B"]}),
+        );
+        o.insert(
+            "estimate".into(),
+            json!({"low": 10, "mode": 20.5, "high": 60}),
+        );
+        o.insert(
+            "expand".into(),
+            json!({"mode": "deferred", "reason": "too big to plan now"}),
+        );
+        t
+    }
+
+    #[test]
+    fn planner_fields_parse_and_round_trip() {
+        let t = planner_task();
+        let p = parse_planned_task(&t).unwrap();
+        assert_eq!(p.extra.len(), 4);
+        assert_eq!(serde_json::to_value(&p).unwrap(), t);
+        assert_eq!(p.covers(), ["R1", "R2"]);
+        assert_eq!(
+            p.interfaces(),
+            (
+                vec!["fn a() -> u32".to_owned()],
+                vec!["pub struct B".to_owned()]
+            )
+        );
+        assert_eq!(
+            p.estimate(),
+            Some(crate::sim::Estimate {
+                low: 10.0,
+                mode: 20.5,
+                high: 60.0
+            })
+        );
+        assert!(p.deferred());
+
+        let file = json!({
+            "request": "r",
+            "tasks": [t],
+            "requirements": [{"id": "R1", "text": "WHEN x THE SYSTEM SHALL y"}],
+            "constraints": ["no new crates"],
+            "decisions": [{"id": "D1", "question": "which?", "options": ["a", "b"],
+                           "default": "a", "touches": ["crates/x/src/api.rs"],
+                           "reversible": false, "blocks": ["k"]}]
+        });
+        let parsed = parse_plan_file(&file.to_string()).unwrap();
+        assert_eq!(
+            parsed.requirements.as_deref(),
+            Some(
+                &[Requirement {
+                    id: "R1".into(),
+                    text: "WHEN x THE SYSTEM SHALL y".into()
+                }][..]
+            )
+        );
+        assert_eq!(
+            parsed.constraints.as_deref(),
+            Some(&["no new crates".to_owned()][..])
+        );
+        let d = &parsed.decisions.as_ref().unwrap()[0];
+        assert_eq!(d.default.as_deref(), Some("a"));
+        assert_eq!(d.reversible, Some(false));
+        assert_eq!(d.blocks, ["k"]);
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), file);
+        // A decision with only the required fields serializes without the optional ones.
+        let min = json!({"tasks": [base()], "decisions": [{"id": "D2", "question": "q",
+                         "options": ["x"], "default": null}]});
+        let parsed = parse_plan_file(&min.to_string()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&parsed).unwrap()["decisions"],
+            json!([{"id": "D2", "question": "q", "options": ["x"]}])
+        );
+    }
+
+    #[test]
+    fn old_plans_are_unchanged() {
+        let t = base();
+        let p = parse_planned_task(&t).unwrap();
+        assert!(p.covers().is_empty());
+        assert_eq!(p.estimate(), None);
+        assert_eq!(p.interfaces(), (vec![], vec![]));
+        assert!(!p.deferred());
+        let file = json!({"request": "r", "verify": ["cargo test"], "tasks": [t]});
+        let parsed = parse_plan_file(&file.to_string()).unwrap();
+        assert_eq!(parsed.requirements, None);
+        assert_eq!(parsed.constraints, None);
+        assert_eq!(parsed.decisions, None);
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), file);
+        let bare = json!([base()]);
+        let parsed = parse_plan_file(&bare.to_string()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&parsed).unwrap(),
+            json!({"tasks": [base()]})
+        );
+    }
+
+    #[test]
+    fn planner_fields_are_checked() {
+        let bad = |field: &str, v: Value| issue(with(field, v)).unwrap();
+        assert_eq!(
+            bad("covers", json!("R1")),
+            "covers Invalid input: expected array, received string"
+        );
+        assert_eq!(
+            bad("interfaces", json!({"consume": []})),
+            "interfaces Unrecognized key: \"consume\""
+        );
+        assert_eq!(
+            bad("interfaces", json!({"produces": [1]})),
+            "interfaces.produces.0 Invalid input: expected string, received number"
+        );
+        assert_eq!(
+            bad("estimate", json!({"low": 1, "mode": "2", "high": 3})),
+            "estimate.mode Invalid input: expected number, received string"
+        );
+        assert_eq!(
+            bad("estimate", json!({"low": 5, "mode": 2, "high": 3})),
+            "estimate Invalid input: expected 0 <= low <= mode <= high (minutes)"
+        );
+        assert_eq!(
+            bad("expand", json!({"mode": "now", "reason": "r"})),
+            "expand.mode Invalid option: expected one of \"deferred\""
+        );
+        let file = |extra: Value| {
+            let mut f = json!({"tasks": [base()]});
+            f.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            parse_plan_file(&f.to_string()).map_err(|e| e.to_string())
+        };
+        assert_eq!(
+            file(json!({"requirements": [{"id": "R1"}]})).unwrap_err(),
+            "\"requirements\" is invalid: 0.text Invalid input: expected string, received undefined"
+        );
+        assert_eq!(
+            file(json!({"constraints": "none"})).unwrap_err(),
+            "\"constraints\" is invalid: Invalid input: expected array, received string"
+        );
+        assert_eq!(
+            file(json!({"decisions": [{"id": "D1", "question": "q", "options": []}]})).unwrap_err(),
+            "\"decisions\" is invalid: 0.options Too small: expected array to have >=1 items"
+        );
+        assert_eq!(
+            file(
+                json!({"decisions": [{"id": "D1", "question": "q", "options": ["a"],
+                         "reversible": "no"}]})
+            )
+            .unwrap_err(),
+            "\"decisions\" is invalid: 0.reversible Invalid input: expected boolean, received string"
+        );
     }
 }
 

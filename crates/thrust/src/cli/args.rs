@@ -1,8 +1,9 @@
 //! The board-lite argv grammar, kept exactly: flags may appear anywhere, a value flag takes the
 //! next word whatever it looks like (`--title --json` sets the title to `--json`), a repeated
-//! flag keeps its last value, and every other word is a positional (`-x` included). The golden
-//! scenarios pin this grammar, which clap's (subcommand-scoped flags, `--` as a terminator,
-//! single-dash short flags, duplicate-flag errors) cannot reproduce.
+//! flag keeps its last value (all of them through [`Args::values`]), and every other word is a
+//! positional (`-x` included). The golden scenarios pin this grammar, which clap's
+//! (subcommand-scoped flags, `--` as a terminator, single-dash short flags, duplicate-flag
+//! errors) cannot reproduce.
 
 use std::collections::HashMap;
 
@@ -39,6 +40,20 @@ const VALUE_FLAGS: &[&str] = &[
     "rev",
     "task",
     "fix-limit",
+    // the planner (spec 2026-12-15)
+    "budget",
+    "workers-max",
+    "runs",
+    "seed",
+    "request",
+    "trigger",
+    "parent",
+    "question",
+    "option",
+    "default",
+    "touch",
+    "reversible",
+    "why",
 ];
 
 const BOOL_FLAGS: &[&str] = &[
@@ -51,6 +66,12 @@ const BOOL_FLAGS: &[&str] = &[
     // thrust
     "ascii",
     "once",
+    // the planner
+    "write",
+    "refresh",
+    "no-intake",
+    "yes",
+    "apply",
 ];
 
 /// A usage error: printed with the usage text, exit 2.
@@ -67,6 +88,8 @@ impl UsageError {
 pub struct Args {
     pub pos: Vec<String>,
     values: HashMap<String, String>,
+    /// Every value of every value flag, in argv order (`--option a --option b`).
+    all: Vec<(String, String)>,
     bools: Vec<String>,
 }
 
@@ -88,6 +111,7 @@ impl Args {
                     .next()
                     .ok_or_else(|| UsageError::new(format!("--{name} needs a value")))?;
                 a.values.insert(name.to_owned(), v.clone());
+                a.all.push((name.to_owned(), v.clone()));
             } else {
                 return Err(UsageError::new(format!("unknown flag --{name}")));
             }
@@ -98,6 +122,15 @@ impl Args {
     /// The flag's value, even an empty one.
     pub fn value(&self, name: &str) -> Option<&str> {
         self.values.get(name).map(String::as_str)
+    }
+
+    /// Every value given for a repeatable flag, in order; empty when absent.
+    pub fn values(&self, name: &str) -> Vec<&str> {
+        self.all
+            .iter()
+            .filter(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+            .collect()
     }
 
     /// The flag's value when it is non-empty (TS treats `''` as absent in these places).
@@ -155,6 +188,28 @@ mod tests {
         let a = p(&["task", "note", "t1", "-5", "--to", "a", "--to", "b"]).unwrap();
         assert_eq!(a.rest(3), "-5");
         assert_eq!(a.value("to"), Some("b"));
+        assert_eq!(a.values("to"), ["a", "b"]);
+        assert!(a.values("option").is_empty());
+    }
+
+    #[test]
+    fn planner_flags_parse() {
+        let a = p(&[
+            "decision",
+            "raise",
+            "--option",
+            "a",
+            "--option",
+            "b",
+            "--touch",
+            "x.rs",
+            "--yes",
+            "--no-intake",
+        ])
+        .unwrap();
+        assert_eq!(a.values("option"), ["a", "b"]);
+        assert_eq!(a.values("touch"), ["x.rs"]);
+        assert!(a.has("yes") && a.has("no-intake"));
     }
 
     #[test]

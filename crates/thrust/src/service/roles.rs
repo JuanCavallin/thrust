@@ -82,6 +82,18 @@ actions! {
     MergeStatus => "merge.status",
     MergeApprove => "merge.approve",
     MergeReject => "merge.reject",
+    // The planner (spec 2026-12-15).
+    MapArch => "map.arch",
+    PlanLint => "plan.lint",
+    PlanRepair => "plan.repair",
+    PlanRoute => "plan.route",
+    PlanPrompt => "plan.prompt",
+    PlanApply => "plan.apply",
+    PlanReeval => "plan.reeval",
+    PlanSubplan => "plan.subplan",
+    DecisionRaise => "decision.raise",
+    DecisionAnswer => "decision.answer",
+    DecisionLs => "decision.ls",
 }
 
 impl std::fmt::Display for BoardAction {
@@ -106,8 +118,9 @@ pub struct SessionRole {
     pub own_tasks: Vec<String>,
 }
 
-/// Worker commands that need no task.
-const WORKER_FREE: [BoardAction; 13] = [
+/// Worker commands that need no task. `decision raise` and `plan subplan` name a task, but
+/// their services check that the caller holds it (spec 2026-12-15 sections 5 and 6).
+const WORKER_FREE: [BoardAction; 19] = [
     BoardAction::BoardShow,
     BoardAction::BoardList,
     BoardAction::BoardContext,
@@ -121,6 +134,12 @@ const WORKER_FREE: [BoardAction; 13] = [
     BoardAction::MergeStatus,
     BoardAction::MemoryLs,
     BoardAction::MemoryShow,
+    BoardAction::MapArch,
+    BoardAction::PlanLint,
+    BoardAction::PlanRoute,
+    BoardAction::PlanPrompt,
+    BoardAction::PlanSubplan,
+    BoardAction::DecisionRaise,
 ];
 /// Worker commands that act on one of the worker's own tasks.
 const WORKER_OWN: [BoardAction; 7] = [

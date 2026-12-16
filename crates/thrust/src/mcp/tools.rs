@@ -10,6 +10,13 @@ enum Kind {
     Str,
     /// A list of strings, passed to the CLI comma-joined.
     List,
+    /// An integer, passed as its decimal text.
+    Int,
+    /// A switch: `true` passes the bare flag, `false` nothing.
+    Bool,
+    /// A plan as a JSON value (a task array or a plan object). No argv form: the plan tools
+    /// (`super::plan`) take it.
+    Json,
 }
 
 #[derive(Clone, Copy)]
@@ -355,16 +362,282 @@ const TOOLS: &[Tool] = &[
     },
 ];
 
+const PLAN: Param = Param {
+    name: "plan",
+    kind: Kind::Json,
+    required: true,
+    arg: Arg::Pos,
+    description: "The plan as JSON: a task array or {\"request\", \"tasks\", ...} (docs/plan-format.md).",
+};
+
+/// The planner's tools (spec 2026-12-15 planner, section 7), served by `super::plan`: each takes
+/// a plan as a JSON value where the CLI takes a file, and returns the CLI's `--json` shape.
+const PLAN_TOOLS: &[Tool] = &[
+    Tool {
+        name: "map_arch",
+        description: "The repository's architecture map: modules by rank, contracts, hotspots, coupling and tests per source.",
+        cmd: ["map", "arch"],
+        params: &[
+            Param {
+                name: "budget",
+                kind: Kind::Int,
+                required: false,
+                arg: Arg::Flag("budget"),
+                description: "Characters of the markdown rendering.",
+            },
+            Param {
+                name: "refresh",
+                kind: Kind::Bool,
+                required: false,
+                arg: Arg::Flag("refresh"),
+                description: "Rebuild instead of reading the cache.",
+            },
+            Param {
+                name: "write",
+                kind: Kind::Bool,
+                required: false,
+                arg: Arg::Flag("write"),
+                description: "Also write .thrust/architecture.md.",
+            },
+        ],
+    },
+    Tool {
+        name: "plan_prompt",
+        description: "The planning brief to fill in: format rules, required sections, triage, the architecture map, board state and intake questions.",
+        cmd: ["plan", "prompt"],
+        params: &[
+            Param {
+                name: "request",
+                kind: Kind::Str,
+                required: false,
+                arg: Arg::Flag("request"),
+                description: "What the person asked for.",
+            },
+            Param {
+                name: "budget",
+                kind: Kind::Int,
+                required: false,
+                arg: Arg::Flag("budget"),
+                description: "Characters of the architecture map in the brief.",
+            },
+            Param {
+                name: "noIntake",
+                kind: Kind::Bool,
+                required: false,
+                arg: Arg::Flag("no-intake"),
+                description: "Leave out the intake questions.",
+            },
+            BOARD,
+        ],
+    },
+    Tool {
+        name: "plan_lint",
+        description: "Lint a plan: criteria with tests, contracts first, hot files, coupled scopes, budget, coverage, interfaces, task size.",
+        cmd: ["plan", "lint"],
+        params: &[PLAN],
+    },
+    Tool {
+        name: "plan_repair",
+        description: "Mechanical fixes for a plan (keys, dependencies, scope paths, conflict order) and the repaired plan's check.",
+        cmd: ["plan", "repair"],
+        params: &[PLAN],
+    },
+    Tool {
+        name: "plan_route",
+        description: "Simulate a plan: one agent or a board and how many workers, P50/P80, the critical path and optimizer suggestions.",
+        cmd: ["plan", "route"],
+        params: &[
+            PLAN,
+            Param {
+                name: "workersMax",
+                kind: Kind::Int,
+                required: false,
+                arg: Arg::Flag("workers-max"),
+                description: "Most workers to consider (default 4).",
+            },
+            Param {
+                name: "runs",
+                kind: Kind::Int,
+                required: false,
+                arg: Arg::Flag("runs"),
+                description: "Monte Carlo runs.",
+            },
+            Param {
+                name: "seed",
+                kind: Kind::Int,
+                required: false,
+                arg: Arg::Flag("seed"),
+                description: "Random seed, for a repeatable forecast.",
+            },
+        ],
+    },
+    Tool {
+        name: "plan_apply",
+        description: "Where a plan goes (add to a board, replan, child board or new board) and, with yes, do it.",
+        cmd: ["plan", "apply"],
+        params: &[
+            PLAN,
+            Param {
+                name: "yes",
+                kind: Kind::Bool,
+                required: false,
+                arg: Arg::Flag("yes"),
+                description: "Run the commands instead of only listing them.",
+            },
+            BOARD,
+        ],
+    },
+    Tool {
+        name: "plan_reeval",
+        description: "Re-evaluate the board after an event: expand, re-split, degrade or escalate; apply is the planner's.",
+        cmd: ["plan", "reeval"],
+        params: &[
+            Param {
+                name: "trigger",
+                kind: Kind::Str,
+                required: false,
+                arg: Arg::Flag("trigger"),
+                description: "landed:<task>, red:<task>, blocked:<task>, stalled:<task>:<minutes> or proposalAccepted:<task>.",
+            },
+            Param {
+                name: "apply",
+                kind: Kind::Bool,
+                required: false,
+                arg: Arg::Flag("apply"),
+                description: "Record and apply the actions (planner only).",
+            },
+            BOARD,
+        ],
+    },
+    Tool {
+        name: "plan_subplan",
+        description: "Submit the sub-plan of a deferred task you hold; it becomes a child board when it passes the gate.",
+        cmd: ["plan", "subplan"],
+        params: &[
+            Param {
+                name: "taskId",
+                kind: Kind::Str,
+                required: true,
+                arg: Arg::Pos,
+                description: "The deferred task.",
+            },
+            PLAN,
+        ],
+    },
+    Tool {
+        name: "decision_raise",
+        description: "Raise an open choice on a task: code decides whether to ask, flag or proceed with the default.",
+        cmd: ["decision", "raise"],
+        params: &[
+            Param {
+                name: "task",
+                kind: Kind::Str,
+                required: true,
+                arg: Arg::Flag("task"),
+                description: "The task the choice belongs to.",
+            },
+            Param {
+                name: "question",
+                kind: Kind::Str,
+                required: true,
+                arg: Arg::Flag("question"),
+                description: "The choice, as a question.",
+            },
+            Param {
+                name: "options",
+                kind: Kind::List,
+                required: true,
+                arg: Arg::Flag("option"),
+                description: "The options.",
+            },
+            Param {
+                name: "default",
+                kind: Kind::Str,
+                required: false,
+                arg: Arg::Flag("default"),
+                description: "The option to proceed with unless someone decides otherwise.",
+            },
+            Param {
+                name: "touches",
+                kind: Kind::List,
+                required: false,
+                arg: Arg::Flag("touch"),
+                description: "Repository paths the choice affects.",
+            },
+            Param {
+                name: "reversible",
+                kind: Kind::Str,
+                required: false,
+                arg: Arg::Flag("reversible"),
+                description: "yes or no: whether the choice is cheap to undo later.",
+            },
+        ],
+    },
+    Tool {
+        name: "decision_answer",
+        description: "Answer a flagged decision (planner only); the task it blocks is released.",
+        cmd: ["decision", "answer"],
+        params: &[
+            Param {
+                name: "id",
+                kind: Kind::Str,
+                required: true,
+                arg: Arg::Pos,
+                description: "The decision.",
+            },
+            Param {
+                name: "choice",
+                kind: Kind::Str,
+                required: true,
+                arg: Arg::Pos,
+                description: "The chosen option.",
+            },
+            Param {
+                name: "why",
+                kind: Kind::Str,
+                required: false,
+                arg: Arg::Flag("why"),
+                description: "The reason, recorded with the answer.",
+            },
+        ],
+    },
+    Tool {
+        name: "decision_ls",
+        description: "The board's decisions.",
+        cmd: ["decision", "ls"],
+        params: &[
+            Param {
+                name: "status",
+                kind: Kind::Str,
+                required: false,
+                arg: Arg::Flag("status"),
+                description: "open (default), answered or all.",
+            },
+            BOARD,
+        ],
+    },
+];
+
+/// Whether `name` is one of the planner's tools, which `super::plan` serves.
+pub fn is_plan_tool(name: &str) -> bool {
+    PLAN_TOOLS.iter().any(|t| t.name == name)
+}
+
 /// `tools/list`'s `tools`.
 pub fn list() -> Vec<Value> {
     TOOLS
         .iter()
+        .chain(PLAN_TOOLS)
         .map(|t| {
             let mut props = Map::new();
             for p in t.params {
                 let schema = match p.kind {
                     Kind::Str => json!({"type": "string", "description": p.description}),
                     Kind::List => json!({"type": "array", "items": {"type": "string"},
+                                         "description": p.description}),
+                    Kind::Int => json!({"type": "integer", "description": p.description}),
+                    Kind::Bool => json!({"type": "boolean", "description": p.description}),
+                    Kind::Json => json!({"type": ["array", "object"],
                                          "description": p.description}),
                 };
                 props.insert(p.name.to_owned(), schema);
@@ -393,9 +666,10 @@ pub fn list() -> Vec<Value> {
 #[derive(Debug)]
 pub struct InvalidParams(pub String);
 
-/// The `thrust` argv for a call, without `--session`. `Ok(None)` for an unknown tool.
+/// The `thrust` argv for a call, without `--session`. `Ok(None)` for an unknown tool. A plan tool
+/// has one too, unless it takes a plan (a JSON argument has no argv form).
 pub fn argv(name: &str, args: &Map<String, Value>) -> Result<Option<Vec<String>>, InvalidParams> {
-    let Some(tool) = TOOLS.iter().find(|t| t.name == name) else {
+    let Some(tool) = TOOLS.iter().chain(PLAN_TOOLS).find(|t| t.name == name) else {
         return Ok(None);
     };
     let bad = |m: String| Err(InvalidParams(format!("{name}: {m}")));
@@ -441,8 +715,20 @@ pub fn argv(name: &str, args: &Map<String, Value>) -> Result<Option<Vec<String>>
                 }
                 out.join(",")
             }
+            (Some(Value::Number(n)), Kind::Int) if n.is_i64() || n.is_u64() => n.to_string(),
+            (Some(Value::Bool(b)), Kind::Bool) => {
+                if let (true, Arg::Flag(f)) = (*b, p.arg) {
+                    flags.push(format!("--{f}"));
+                }
+                continue;
+            }
             (Some(_), Kind::Str) => return bad(format!("{} must be a string", p.name)),
             (Some(_), Kind::List) => return bad(format!("{} must be a list of strings", p.name)),
+            (Some(_), Kind::Int) => return bad(format!("{} must be an integer", p.name)),
+            (Some(_), Kind::Bool) => return bad(format!("{} must be a boolean", p.name)),
+            (Some(_), Kind::Json) => {
+                return bad(format!("{} has no command-line form", p.name));
+            }
         };
         match p.arg {
             // The CLI reads a word starting with `--` as a flag, so it could not be passed as
@@ -596,6 +882,31 @@ mod tests {
             .unwrap();
         assert_eq!(a, ["task", "related", "--paths", "a.ts,b.ts", "--json"]);
         assert!(argv("nope", &Map::new()).unwrap().is_none());
+    }
+
+    #[test]
+    fn plan_tools_are_listed_with_typed_params() {
+        let tools = list();
+        let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        for t in PLAN_TOOLS {
+            assert!(is_plan_tool(t.name));
+            assert!(names.contains(&t.name), "{}", t.name);
+        }
+        assert!(!is_plan_tool("board_show"));
+        let route = tools.iter().find(|t| t["name"] == "plan_route").unwrap();
+        let props = &route["inputSchema"]["properties"];
+        assert_eq!(props["plan"]["type"], json!(["array", "object"]));
+        assert_eq!(props["runs"]["type"], "integer");
+        assert_eq!(route["inputSchema"]["required"], json!(["plan"]));
+        let args = json!({"budget": 500, "refresh": true, "write": false});
+        let a = argv("map_arch", args.as_object().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(a, ["map", "arch", "--budget", "500", "--refresh", "--json"]);
+        let args = json!({"plan": []});
+        assert!(argv("plan_lint", args.as_object().unwrap()).is_err());
+        let args = json!({"budget": "5"});
+        assert!(argv("map_arch", args.as_object().unwrap()).is_err());
     }
 
     #[test]

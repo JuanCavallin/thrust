@@ -1191,6 +1191,9 @@ fn chained_board(svc: &Service<'_>, repo: &Repo) -> String {
         request: None,
         verify: Some(vec!["check".into()]),
         workspace: None,
+        requirements: None,
+        constraints: None,
+        decisions: None,
         tasks: vec![task_planned("a", "src/a/**"), bt],
     };
     let id = svc

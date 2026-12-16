@@ -422,6 +422,9 @@ fn first_prompt_after_claim_gets_repo_memory_once() {
             request: None,
             verify: None,
             workspace: None,
+            requirements: None,
+            constraints: None,
+            decisions: None,
             tasks: vec![t],
         };
         let bid = svc

@@ -6,6 +6,7 @@
 //! the end of stdin. Tools run as `thrust` commands with the session from `THRUST_SESSION`, so they
 //! pass the same role gate as the CLI.
 
+pub mod plan;
 pub mod tools;
 
 use std::io::{BufRead, Write};
@@ -223,6 +224,9 @@ impl Server {
             Some(Value::Object(m)) => m,
             Some(_) => return Err("arguments must be an object".to_owned()),
         };
+        if tools::is_plan_tool(name) {
+            return Ok(plan::call(&self.cwd, self.session.as_deref(), name, args));
+        }
         let mut argv = match tools::argv(name, args) {
             Ok(Some(a)) => a,
             Ok(None) => return Err(format!("Unknown tool: {name}")),

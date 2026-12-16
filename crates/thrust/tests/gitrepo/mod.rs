@@ -115,6 +115,9 @@ pub fn board(
         request: None,
         verify: verify.map(|v| v.iter().map(|s| s.to_string()).collect()),
         workspace: None,
+        requirements: None,
+        constraints: None,
+        decisions: None,
         tasks: tasks.iter().map(|(k, s)| task_planned(k, s)).collect(),
     };
     let id = svc

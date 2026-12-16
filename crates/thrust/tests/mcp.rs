@@ -116,7 +116,7 @@ fn task_id(cwd: &Path, db: &Path, key: &str) -> String {
         .to_owned()
 }
 
-const TOOLS: [&str; 15] = [
+const TOOLS: [&str; 26] = [
     "board_show",
     "board_map",
     "task_claim",
@@ -132,6 +132,17 @@ const TOOLS: [&str; 15] = [
     "memory_show",
     "msg_send",
     "msg_inbox",
+    "map_arch",
+    "plan_prompt",
+    "plan_lint",
+    "plan_repair",
+    "plan_route",
+    "plan_apply",
+    "plan_reeval",
+    "plan_subplan",
+    "decision_raise",
+    "decision_answer",
+    "decision_ls",
 ];
 
 #[test]

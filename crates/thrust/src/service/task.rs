@@ -883,6 +883,9 @@ mod tests {
             request: None,
             verify: None,
             workspace: None,
+            requirements: None,
+            constraints: None,
+            decisions: None,
             tasks: vec![PlannedTask {
                 key: "a".into(),
                 title: "A".into(),

@@ -64,6 +64,13 @@ event_types! {
     ProposalDismissed => "proposal.dismissed",
     ProposalsShown => "proposals.shown",
     TaskUnblocked => "task.unblocked",
+    // The planner (spec 2026-12-15): decisions, sub-plans and the re-evaluation loop.
+    DecisionRaised => "decision.raised",
+    DecisionAnswered => "decision.answered",
+    SubplanRejected => "subplan.rejected",
+    ExpansionDegraded => "expansion.degraded",
+    ReevalApplied => "reeval.applied",
+    ReevalError => "reeval.error",
 }
 
 impl fmt::Display for EventType {

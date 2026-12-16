@@ -53,6 +53,18 @@ impl Probe for SystemProbe {
     fn now(&self) -> i64 {
         self.now
     }
+
+    /// Stub: filled by task `decisions` (the `decisions` row is answered).
+    fn decision_answered(&self, id: &str) -> bool {
+        let _ = id;
+        false
+    }
+
+    /// Stub: filled by task `decisions` (the board is done or cancelled).
+    fn board_settled(&self, id: &str) -> bool {
+        let _ = id;
+        false
+    }
 }
 
 /// The main worktree of a board's repo: its key is the git common dir, `<main>/.git` for an
