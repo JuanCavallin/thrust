@@ -3,13 +3,12 @@
 mod golden;
 mod sync_skills;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("xtask sits in the workspace root");
+    let root = workspace_root();
+    let root = root.as_path();
     match args.first().map(String::as_str) {
         Some("sync-skills") => sync_skills::run(root, &args[1..]).map_err(anyhow::Error::msg),
         Some("ci") => ci(root),
@@ -44,4 +43,49 @@ fn ci(root: &Path) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// The workspace root, found from the current directory so a cached xtask binary built in another
+/// (since deleted) worktree still works; falls back to the compile-time manifest dir's parent.
+fn workspace_root() -> PathBuf {
+    std::env::current_dir()
+        .ok()
+        .and_then(|cwd| find_root(&cwd))
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .expect("xtask sits in the workspace root")
+                .to_path_buf()
+        })
+}
+
+/// The first directory at or above `start` whose Cargo.toml has a line starting with `[workspace]`.
+fn find_root(start: &Path) -> Option<PathBuf> {
+    start.ancestors().find_map(|dir| {
+        let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).ok()?;
+        manifest
+            .lines()
+            .any(|l| l.starts_with("[workspace]"))
+            .then(|| dir.to_path_buf())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::find_root;
+
+    #[test]
+    fn finds_nearest_workspace_manifest_upwards() {
+        let base = std::env::temp_dir().join(format!("xtask-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let member = base.join("crates").join("member");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(base.join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
+        std::fs::write(member.join("Cargo.toml"), "[package]\nname = \"m\"\n").unwrap();
+        let found = find_root(&member);
+        let none = find_root(&base.join("crates")).map(|p| p == base);
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(found, Some(base));
+        assert_eq!(none, Some(true));
+    }
 }
