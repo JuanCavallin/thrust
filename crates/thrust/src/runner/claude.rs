@@ -521,6 +521,241 @@ impl Stream {
     }
 }
 
+/// The effort levels a plan may set (thrust-core's plan check allows exactly these).
+pub const EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+/// Chars allowed in an agent or skill name.
+pub const NAME_MAX: usize = 64;
+/// Skills read from one plan; the plan check allows no more.
+pub const SKILLS_MAX: usize = 20;
+
+/// What the installed `claude` lists in its `--help`: a plan's per-task options are passed only
+/// as flags it lists.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CliSupport {
+    flags: Vec<String>,
+    /// The levels `--effort`'s description lists, when it lists them.
+    effort_levels: Option<Vec<String>>,
+    /// Why `--help` could not be read; nothing is then passed.
+    error: Option<String>,
+}
+
+impl CliSupport {
+    pub fn from_help(help: &str) -> CliSupport {
+        let lines: Vec<&str> = help.lines().collect();
+        let mut flags = Vec::new();
+        let mut effort_levels = None;
+        for (i, line) in lines.iter().enumerate() {
+            let names = option_names(line);
+            if names.iter().any(|n| n == "--effort") {
+                // The description wraps onto the lines up to the next option.
+                let mut desc = (*line).to_owned();
+                for l in &lines[i + 1..] {
+                    if l.trim().is_empty() || !option_names(l).is_empty() {
+                        break;
+                    }
+                    desc.push(' ');
+                    desc.push_str(l.trim());
+                }
+                effort_levels = listed_values(&desc);
+            }
+            flags.extend(names);
+        }
+        CliSupport {
+            flags,
+            effort_levels,
+            error: None,
+        }
+    }
+
+    /// `--help` could not be read (`why`): no option is passed.
+    pub fn unreadable(why: impl Into<String>) -> CliSupport {
+        CliSupport {
+            error: Some(why.into()),
+            ..CliSupport::default()
+        }
+    }
+
+    pub fn has(&self, flag: &str) -> bool {
+        self.flags.iter().any(|f| f == flag)
+    }
+
+    /// Why an option that needs `flag` is skipped, or `None` when the flag is listed.
+    fn missing(&self, flag: &str) -> Option<String> {
+        match &self.error {
+            Some(e) => Some(format!("could not read `claude --help` ({e})")),
+            None if !self.has(flag) => Some(format!("the installed claude has no {flag} flag")),
+            None => None,
+        }
+    }
+}
+
+/// The option names an option line of `--help` starts with: `  -c, --continue  Continue…`
+/// gives `-c` and `--continue`. Wrapped description lines give none.
+fn option_names(line: &str) -> Vec<String> {
+    let t = line.trim_start();
+    if !t.starts_with('-') {
+        return Vec::new();
+    }
+    t.split_whitespace()
+        .map(|w| w.trim_end_matches(','))
+        .map_while(|w| {
+            let body = w.strip_prefix("--").or_else(|| w.strip_prefix('-'))?;
+            let ok = body
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+                && body.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+            ok.then(|| w.to_owned())
+        })
+        .collect()
+}
+
+/// The words of a description's last parenthesized list: `(low, medium, high)` or
+/// `(choices: "a", "b")`. `None` when it has no such list.
+fn listed_values(desc: &str) -> Option<Vec<String>> {
+    let open = desc.rfind('(')?;
+    let inner = &desc[open + 1..];
+    let inner = &inner[..inner.find(')')?];
+    let inner = inner.trim().strip_prefix("choices:").unwrap_or(inner);
+    let words: Vec<String> = inner
+        .split(',')
+        .map(|w| w.trim().trim_matches('"').to_owned())
+        .collect();
+    words
+        .iter()
+        .all(|w| !w.is_empty() && w.chars().all(|c| c.is_ascii_alphanumeric()))
+        .then_some(words)
+}
+
+/// A per-task option the session starts without, and why. Names the option, never the plan's
+/// value (plan text is untrusted), except an effort level, which is one of [`EFFORT_LEVELS`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OptionWarning {
+    /// `effort`, `agent` or `skills`.
+    pub option: &'static str,
+    pub detail: String,
+}
+
+impl std::fmt::Display for OptionWarning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "task option {} skipped: {}", self.option, self.detail)
+    }
+}
+
+/// The plan's per-task options for the headless session: `effort`, `agent` and `skills` (see
+/// `thrust_core::plan::EXTRA_FIELDS`), validated.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskOptions {
+    pub effort: Option<String>,
+    pub agent: Option<String>,
+    pub skills: Vec<String>,
+}
+
+/// An agent or skill name safe to pass as one argv element: 1..=[`NAME_MAX`] chars of
+/// `[A-Za-z0-9._:-]`, starting with a letter or digit (so never read as a flag).
+pub fn safe_name(s: &str) -> bool {
+    s.len() <= NAME_MAX
+        && s.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
+}
+
+impl TaskOptions {
+    /// Reads the options from a plan's extra fields. An absent, null or empty field is unset;
+    /// a value that does not validate is dropped with a warning.
+    pub fn from_plan(extra: &serde_json::Map<String, Value>) -> (TaskOptions, Vec<OptionWarning>) {
+        let mut opts = TaskOptions::default();
+        let mut warnings = Vec::new();
+        let mut warn = |option, detail: &str| {
+            warnings.push(OptionWarning {
+                option,
+                detail: detail.to_owned(),
+            })
+        };
+        match extra.get("effort") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(s)) if s.is_empty() => {}
+            Some(Value::String(s)) if EFFORT_LEVELS.contains(&s.as_str()) => {
+                opts.effort = Some(s.clone())
+            }
+            Some(_) => warn(
+                "effort",
+                "the plan's value is not one of low, medium, high, xhigh, max",
+            ),
+        }
+        match extra.get("agent") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(s)) if s.is_empty() => {}
+            Some(Value::String(s)) if safe_name(s) => opts.agent = Some(s.clone()),
+            Some(_) => warn("agent", "the plan's value is not a valid agent name"),
+        }
+        match extra.get("skills") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(list)) => {
+                let names: Vec<&str> = list.iter().filter_map(Value::as_str).collect();
+                let bad = list.len() - names.iter().filter(|n| safe_name(n)).count();
+                opts.skills = names
+                    .into_iter()
+                    .filter(|n| safe_name(n))
+                    .take(SKILLS_MAX)
+                    .map(str::to_owned)
+                    .collect();
+                if bad > 0 {
+                    warn(
+                        "skills",
+                        &format!("{bad} of the plan's names are not valid skill names"),
+                    );
+                }
+            }
+            Some(_) => warn("skills", "the plan's value is not a list of names"),
+        }
+        (opts, warnings)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.effort.is_none() && self.agent.is_none() && self.skills.is_empty()
+    }
+
+    /// The argv for each option `support` lists, and a warning for each one it does not.
+    pub fn args(&self, support: &CliSupport) -> (Vec<String>, Vec<OptionWarning>) {
+        let mut args = Vec::new();
+        let mut warnings = Vec::new();
+        if let Some(agent) = &self.agent {
+            match support.missing("--agent") {
+                Some(detail) => warnings.push(OptionWarning {
+                    option: "agent",
+                    detail,
+                }),
+                None => args.extend(["--agent".to_owned(), agent.clone()]),
+            }
+        }
+        if let Some(level) = &self.effort {
+            let detail = support.missing("--effort").or_else(|| {
+                support
+                    .effort_levels
+                    .as_ref()
+                    .filter(|l| !l.contains(level))
+                    .map(|_| format!("the installed claude's --effort does not take {level}"))
+            });
+            match detail {
+                Some(detail) => warnings.push(OptionWarning {
+                    option: "effort",
+                    detail,
+                }),
+                None => args.extend(["--effort".to_owned(), level.clone()]),
+            }
+        }
+        if !self.skills.is_empty() {
+            // `claude --help` has no flag that loads skills, and no settings key does either.
+            warnings.push(OptionWarning {
+                option: "skills",
+                detail: "claude has no flag that loads skills".to_owned(),
+            });
+        }
+        (args, warnings)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -978,5 +1213,131 @@ mod tests {
             truncated: false,
         };
         assert!(s.stdout_read_line(&ok, now(), &TimeZone::UTC).is_some());
+    }
+
+    /// Excerpts of `claude --help` (2.1.349), wrapping as the CLI wraps.
+    const HELP: &str = "Usage: claude [options] [command] [prompt]
+
+Options:
+  --agent <agent>                       Agent for the current session. Overrides
+                                        the 'agent' setting.
+  --agents <json-or-file>               JSON object defining custom agents
+  --allowedTools, --allowed-tools <tools...>
+      Comma or space-separated list of tool names to allow
+  -d, --debug [filter]                  Enable debug mode with optional category
+                                        filtering (e.g., --debug=hooks,mcp or
+                                        --debug='!hooks,!mcp')
+  --effort <level>                      Effort level for the current session
+                                        (low, medium, high, xhigh, max)
+  --output-format <format>              Output format (choices: \"text\", \"json\")
+";
+
+    #[test]
+    fn help_lists_flags_and_effort_levels() {
+        let s = CliSupport::from_help(HELP);
+        for f in [
+            "--agent",
+            "--agents",
+            "--allowedTools",
+            "--allowed-tools",
+            "-d",
+            "--debug",
+            "--effort",
+            "--output-format",
+        ] {
+            assert!(s.has(f), "{f}");
+        }
+        assert!(!s.has("--skills"));
+        assert!(!s.has("--debug=hooks,mcp"), "wrapped description lines");
+        assert_eq!(
+            s.effort_levels.as_deref(),
+            Some(&EFFORT_LEVELS.map(str::to_owned)[..])
+        );
+        assert_eq!(
+            listed_values("Output format (choices: \"text\", \"json\")"),
+            Some(vec!["text".to_owned(), "json".to_owned()])
+        );
+        assert_eq!(listed_values("Effort (default: high)"), None);
+        assert_eq!(listed_values("no list"), None);
+    }
+
+    fn plan(v: Value) -> (TaskOptions, Vec<OptionWarning>) {
+        TaskOptions::from_plan(v.as_object().unwrap())
+    }
+
+    #[test]
+    fn plan_values_are_validated_and_never_echoed() {
+        let (o, w) = plan(json!({"effort": "high", "agent": "plugin:impl-1", "skills": ["tdd"]}));
+        assert_eq!(
+            o,
+            TaskOptions {
+                effort: Some("high".into()),
+                agent: Some("plugin:impl-1".into()),
+                skills: vec!["tdd".into()],
+            }
+        );
+        assert!(w.is_empty());
+        let (o, w) = plan(json!({"effort": "", "agent": null}));
+        assert!(o.is_empty() && w.is_empty(), "empty and null are unset");
+
+        let evil = "--dangerously-skip-permissions";
+        let (o, w) = plan(json!({"effort": "turbo", "agent": evil,
+            "skills": ["ok", "a b", 5, "<x>", "x".repeat(NAME_MAX + 1)]}));
+        assert_eq!(o.effort, None);
+        assert_eq!(o.agent, None);
+        assert_eq!(o.skills, ["ok"]);
+        let opts: Vec<_> = w.iter().map(|w| w.option).collect();
+        assert_eq!(opts, ["effort", "agent", "skills"]);
+        assert!(w[2].detail.starts_with("4 of"), "{}", w[2].detail);
+        for w in &w {
+            let text = w.to_string();
+            assert!(!text.contains("turbo") && !text.contains(evil), "{text}");
+        }
+        assert!(safe_name(&"a".repeat(NAME_MAX)));
+        for bad in ["", "-x", ".x", "a/b", "a\\b", "a\"b", "é"] {
+            assert!(!safe_name(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn options_become_flags_the_help_lists_and_warnings_otherwise() {
+        let all = TaskOptions {
+            effort: Some("xhigh".into()),
+            agent: Some("impl".into()),
+            skills: vec!["tdd".into()],
+        };
+        let (args, w) = all.args(&CliSupport::from_help(HELP));
+        assert_eq!(args, ["--agent", "impl", "--effort", "xhigh"]);
+        assert_eq!(w.len(), 1);
+        assert_eq!(
+            w[0].to_string(),
+            "task option skills skipped: claude has no flag that loads skills"
+        );
+
+        let old =
+            CliSupport::from_help("  --agent <agent>  Agent\n  --effort <level>  (low, high)\n");
+        let (args, w) = all.args(&old);
+        assert_eq!(args, ["--agent", "impl"]);
+        assert_eq!(w[0].option, "effort");
+        assert!(
+            w[0].detail.contains("does not take xhigh"),
+            "{}",
+            w[0].detail
+        );
+
+        let (args, w) = all.args(&CliSupport::from_help("  -p, --print  Print\n"));
+        assert!(args.is_empty());
+        assert_eq!(
+            w.iter().map(|w| w.option).collect::<Vec<_>>(),
+            ["agent", "effort", "skills"]
+        );
+        assert!(w[0].detail.contains("no --agent flag"));
+
+        let (args, w) = all.args(&CliSupport::unreadable("exited with 1"));
+        assert!(args.is_empty());
+        assert!(
+            w[0].detail
+                .contains("could not read `claude --help` (exited with 1)")
+        );
     }
 }

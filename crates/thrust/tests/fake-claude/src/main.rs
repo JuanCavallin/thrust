@@ -32,6 +32,13 @@
 //! as a JSON line to that file.
 //!
 //! The prompt is read from stdin to EOF before the first step, as `claude -p` does.
+//!
+//! `--help` prints a help in the real CLI's layout and exits 0 without reading stdin or the
+//! script. It lists `--agent` and `--effort <level> (low, medium, high, xhigh, max)` unless
+//! `FAKE_CLAUDE_HELP_OMIT` names them (comma-separated, e.g. `--effort`); with
+//! `FAKE_CLAUDE_HELP_EXIT` set it prints nothing and exits with that code instead. With
+//! `FAKE_CLAUDE_ARGV_LOG` set, every invocation (`--help` included) appends its argv as a JSON
+//! line to that file.
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -42,6 +49,12 @@ use serde_json::{Value, json};
 
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(log) = std::env::var_os("FAKE_CLAUDE_ARGV_LOG") {
+        append_line(&PathBuf::from(log), &json!(argv).to_string());
+    }
+    if argv.iter().any(|a| a == "--help" || a == "-h") {
+        return help();
+    }
     match argv.first().map(String::as_str) {
         Some("--fake-hang") => hang(),
         // A hook command for tests of this fake: prints a PreToolUse deny with the reason.
@@ -75,6 +88,67 @@ fn main() -> ExitCode {
         None => "init\nresult".to_owned(),
     };
     fake.run(&script)
+}
+
+/// The options the fake's `--help` lists, as the real CLI lays them out.
+const HELP_OPTIONS: &[(&str, &str)] = &[
+    (
+        "--agent <agent>",
+        "Agent for the current session. Overrides\nthe 'agent' setting.",
+    ),
+    (
+        "--effort <level>",
+        "Effort level for the current session\n(low, medium, high, xhigh, max)",
+    ),
+    ("--max-turns <turns>", "Maximum number of agentic turns"),
+    (
+        "--output-format <format>",
+        "Output format (only works with --print)",
+    ),
+    ("-p, --print", "Print response and exit"),
+    ("--session-id <uuid>", "Use a specific session ID"),
+    ("--settings <file-or-json>", "Settings file or JSON string"),
+    ("--verbose", "Override the verbose setting"),
+];
+
+fn help() -> ExitCode {
+    if let Some(code) = std::env::var("FAKE_CLAUDE_HELP_EXIT")
+        .ok()
+        .and_then(|c| c.parse::<u8>().ok())
+    {
+        return ExitCode::from(code);
+    }
+    let omit = std::env::var("FAKE_CLAUDE_HELP_OMIT").unwrap_or_default();
+    let omitted: Vec<&str> = omit.split(',').map(str::trim).collect();
+    let mut out = String::from("Usage: claude [options] [command] [prompt]\n\nOptions:\n");
+    for (names, desc) in HELP_OPTIONS {
+        // `-p, --print` is omitted as `--print`, `--agent <agent>` as `--agent`.
+        let flag = names
+            .split_whitespace()
+            .map(|w| w.trim_end_matches(','))
+            .rfind(|w| w.starts_with('-'))
+            .unwrap_or("");
+        if omitted.contains(&flag) {
+            continue;
+        }
+        for (i, line) in desc.lines().enumerate() {
+            let head = if i == 0 { *names } else { "" };
+            out.push_str(&format!("  {head:<36}  {line}\n"));
+        }
+    }
+    print!("{out}");
+    flush();
+    ExitCode::SUCCESS
+}
+
+fn append_line(path: &std::path::Path, line: &str) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "{line}");
+    }
 }
 
 fn hang() -> ! {
