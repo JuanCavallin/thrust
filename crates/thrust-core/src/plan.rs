@@ -227,6 +227,16 @@ fn waves_or_empty<S: Serializer>(w: &Option<Vec<Vec<String>>>, s: S) -> Result<S
 
 /// Parse plan file text: a task array or `{request, verify, workspace, tasks}`.
 pub fn parse_plan_file(json: &str) -> Result<PlanFile, PlanError> {
+    parse_plan_file_with(json, 1)
+}
+
+/// `parse_plan_file` for `plan repair`: an empty `workflowId` parses (repair defaults it);
+/// every other rule is the same.
+pub fn parse_plan_file_lenient(json: &str) -> Result<PlanFile, PlanError> {
+    parse_plan_file_with(json, 0)
+}
+
+fn parse_plan_file_with(json: &str, min_workflow: usize) -> Result<PlanFile, PlanError> {
     let v: Value = serde_json::from_str(json).map_err(|e| PlanError::Json(e.to_string()))?;
     let obj = match &v {
         Value::Array(_) => None,
@@ -245,7 +255,7 @@ pub fn parse_plan_file(json: &str) -> Result<PlanFile, PlanError> {
         .iter()
         .enumerate()
         .map(|(i, t)| {
-            parse_planned_task(t).map_err(|issue| PlanError::Task {
+            parse_planned_task_with(t, min_workflow).map_err(|issue| PlanError::Task {
                 index: i + 1,
                 issue,
             })
@@ -598,6 +608,10 @@ fn only_keys(path: &str, o: &Map<String, Value>, known: &[&str]) -> Result<(), I
 /// Validate one planned task given as JSON, reporting the first issue as zod would: fields in
 /// schema order, then unknown keys.
 pub fn parse_planned_task(v: &Value) -> Result<PlannedTask, Issue> {
+    parse_planned_task_with(v, 1)
+}
+
+fn parse_planned_task_with(v: &Value, min_workflow: usize) -> Result<PlannedTask, Issue> {
     let o = check_object("", Some(v))?;
     let key = check_str("key", o.get("key"), 1, 150)?;
     let title = check_str("title", o.get("title"), 1, 200)?;
@@ -605,7 +619,7 @@ pub fn parse_planned_task(v: &Value) -> Result<PlannedTask, Issue> {
     let write_scope = check_str_array("writeScope", o.get("writeScope"), (1, 50), (1, 500))?;
     let depends_on_keys =
         check_str_array("dependsOnKeys", o.get("dependsOnKeys"), (0, 32), (1, 150))?;
-    let workflow_id = check_str("workflowId", o.get("workflowId"), 1, 64)?;
+    let workflow_id = check_str("workflowId", o.get("workflowId"), min_workflow, 64)?;
     let mut extra = Map::new();
     let mut criteria = None;
     // Schema order: tier, effort, skills, criteria, designRefs, agent, subagents, treatment;

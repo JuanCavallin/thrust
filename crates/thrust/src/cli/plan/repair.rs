@@ -9,10 +9,24 @@
 use crate::cli::*;
 use crate::service::calibrate::repair_out;
 
+/// `load_plan`, except an empty `workflowId` parses so repair can default it. `plan check`
+/// keeps refusing it.
+fn load_plan_for_repair(path: &std::path::Path) -> Result<thrust_core::plan::PlanFile, CliError> {
+    let label = path.display().to_string();
+    let text = std::fs::read_to_string(path).map_err(|e| {
+        board_err(
+            Code::Invalid,
+            format!("Cannot read {label}: {}", io_text(&e)),
+        )
+    })?;
+    thrust_core::plan::parse_plan_file_lenient(&text)
+        .map_err(|e| board_err(Code::Invalid, e.message_for(&label)))
+}
+
 impl Cx {
     pub(in crate::cli) fn plan_repair(&self, e: &Emit) -> Out {
         let file = resolve(&self.cwd, self.a.need(2, "plan file")?);
-        let plan = load_plan(&file)?;
+        let plan = load_plan_for_repair(&file)?;
         let mut r = repair_out(plan, self.fold_case());
         if self.a.has("write") && !r.fixes.is_empty() {
             let mut text = serde_json::to_string_pretty(&r.plan).expect("a plan serializes");

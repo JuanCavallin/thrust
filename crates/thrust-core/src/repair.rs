@@ -542,6 +542,17 @@ mod tests {
     }
 
     #[test]
+    fn lenient_parse_accepts_empty_workflow_id_and_repair_defaults_it() {
+        let text = r#"{"tasks":[{"key":"a","title":"A","acceptance":"ok","writeScope":["src/a.rs"],
+            "dependsOnKeys":[],"workflowId":""}]}"#;
+        assert!(crate::plan::parse_plan_file(text).is_err());
+        let mut p = crate::plan::parse_plan_file_lenient(text).unwrap();
+        let fixes = assert_idempotent(&mut p);
+        assert_eq!(p.tasks[0].workflow_id, DEFAULT_WORKFLOW);
+        assert_eq!(fixes[0].what, "set workflowId to default");
+    }
+
+    #[test]
     fn orders_scope_conflicts_in_plan_order() {
         let mut p = plan(vec![
             task("a", &["src/**"], &[]),
