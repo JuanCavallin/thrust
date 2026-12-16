@@ -2,37 +2,55 @@
 //! stores a normalized [`Unblock`] condition, and [`Service::release_satisfied`] moves blocked
 //! tasks whose condition holds back to ready. Hooks never call it: it probes the machine.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::PathBuf;
 
 use serde_json::json;
 use thrust_core::state::{BoardStatus, TaskStatus};
-use thrust_core::unblock::{Probe, Unblock};
+use thrust_core::unblock::{Cond, Probe, Unblock};
 use thrust_store::{EventType, rusqlite};
 
+use super::decision::decision_answered_in;
 use super::{
-    BoardError, Code, Result, Service, StatusOpts, Task, TaskPatch, list_tasks, must_board,
-    must_task,
+    BoardError, Code, Result, Service, StatusOpts, Task, TaskPatch, get_board, list_tasks,
+    must_board, must_task,
 };
 use crate::clock;
 
 const UNBLOCK_WHEN_SQL: &str = "SELECT unblock_when FROM tasks WHERE id = ?1";
 
-/// The live machine: PATH lookups on a fresh PATH, available memory, files under the repo root.
+/// The live machine: PATH lookups on a fresh PATH, available memory, files under the repo root;
+/// plus the board facts (answered decisions, settled boards) read from the store beforehand.
 pub struct SystemProbe {
     root: PathBuf,
     path: OsString,
     now: i64,
+    answered: HashSet<String>,
+    settled: HashSet<String>,
 }
 
 impl SystemProbe {
-    /// `root` is the repository's main worktree; `now` is Unix seconds.
+    /// `root` is the repository's main worktree; `now` is Unix seconds. No decision is answered
+    /// and no board settled until [`SystemProbe::with_facts`] says so.
     pub fn new(root: PathBuf, now: i64) -> SystemProbe {
         let path = crate::proc::fresh_path()
             .or_else(|| std::env::var_os("PATH"))
             .unwrap_or_default();
-        SystemProbe { root, path, now }
+        SystemProbe {
+            root,
+            path,
+            now,
+            answered: HashSet::new(),
+            settled: HashSet::new(),
+        }
+    }
+
+    /// The decision ids that are answered and the board ids that are done or cancelled.
+    pub fn with_facts(mut self, answered: HashSet<String>, settled: HashSet<String>) -> Self {
+        self.answered = answered;
+        self.settled = settled;
+        self
     }
 }
 
@@ -54,16 +72,12 @@ impl Probe for SystemProbe {
         self.now
     }
 
-    /// Stub: filled by task `decisions` (the `decisions` row is answered).
     fn decision_answered(&self, id: &str) -> bool {
-        let _ = id;
-        false
+        self.answered.contains(id)
     }
 
-    /// Stub: filled by task `decisions` (the board is done or cancelled).
     fn board_settled(&self, id: &str) -> bool {
-        let _ = id;
-        false
+        self.settled.contains(id)
     }
 }
 
@@ -142,8 +156,53 @@ impl Service<'_> {
         }
         let board = self.read(|c| must_board(c, board_id))?;
         let root = main_worktree(&board.repo_root).unwrap_or_default();
-        let probe = SystemProbe::new(root, self.unix_now()?);
+        let now = self.unix_now()?;
+        let (answered, settled) = self.board_facts(board_id, now)?;
+        let probe = SystemProbe::new(root, now).with_facts(answered, settled);
         self.release_satisfied_with(board_id, &probe)
+    }
+
+    /// Of the decisions and boards the board's `--until` conditions name, the answered and the
+    /// settled (done or cancelled) ones.
+    fn board_facts(&self, board_id: &str, now: i64) -> Result<(HashSet<String>, HashSet<String>)> {
+        let mut decisions = HashSet::new();
+        let mut boards = HashSet::new();
+        for c in self.unblock_conditions(board_id)?.values() {
+            let Ok(u) = Unblock::parse(c, now) else {
+                continue;
+            };
+            for cond in u.conds() {
+                match cond {
+                    Cond::Decision(id) => {
+                        decisions.insert(id.clone());
+                    }
+                    Cond::Board(id) => {
+                        boards.insert(id.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if decisions.is_empty() && boards.is_empty() {
+            return Ok((HashSet::new(), HashSet::new()));
+        }
+        self.read(|c| {
+            let mut answered = HashSet::new();
+            for id in decisions {
+                if decision_answered_in(c, &id)? {
+                    answered.insert(id);
+                }
+            }
+            let mut settled = HashSet::new();
+            for id in boards {
+                if get_board(c, &id)?
+                    .is_some_and(|b| matches!(b.status, BoardStatus::Done | BoardStatus::Cancelled))
+                {
+                    settled.insert(id);
+                }
+            }
+            Ok((answered, settled))
+        })
     }
 
     /// Moves every blocked task of an open board whose condition holds on `probe` back to ready
