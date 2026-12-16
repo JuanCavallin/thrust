@@ -12,6 +12,7 @@ use std::time::Duration;
 use serde::Serialize;
 use serde_json::json;
 use thrust_core::plan::PlannedTask;
+use thrust_core::reeval::Trigger;
 use thrust_core::state::TaskStatus;
 use thrust_git::{Git, worktree};
 use thrust_store::{Conn, EventType, Tx};
@@ -543,6 +544,14 @@ impl Run<'_, '_, '_> {
                 let note = (!note.is_empty()).then(|| note.join("; "));
                 let after = record_landed(self.svc, it, note)?;
                 promote_landed(self.svc, &Git::new(&self.board.repo_root), &after);
+                // Outside the landing's transaction, and never changing it: an error is a
+                // `reeval.error` event.
+                self.svc.reeval_after(
+                    &self.board.id,
+                    &Trigger::Landed {
+                        task: it.task_id.clone(),
+                    },
+                );
                 (Step::Next, after)
             }
             End::Stale(why) => {
