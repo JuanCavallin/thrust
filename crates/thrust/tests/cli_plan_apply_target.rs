@@ -133,7 +133,7 @@ fn a_related_board_on_an_other_branch_is_skipped_for_a_new_board() {
 
     let v = json_of(&repo, &["plan", "apply", &file]);
     assert_eq!(v["target"], "new", "{v}");
-    assert_eq!(skipped_ids(&v), [other.clone()]);
+    assert_eq!(skipped_ids(&v), [other.as_str()]);
     let reason = v["skipped"][0]["reason"].as_str().unwrap();
     assert!(
         reason.contains("other") && reason.contains("HEAD"),
@@ -157,7 +157,7 @@ fn a_related_board_on_an_other_branch_is_skipped_for_a_new_board() {
     let v = json_of(&repo, &["plan", "apply", &file]);
     assert_eq!(v["target"], "add", "{v}");
     assert_eq!(v["boardId"], json!(here));
-    assert_eq!(skipped_ids(&v), [other.clone()]);
+    assert_eq!(skipped_ids(&v), [other.as_str()]);
     let v = json_of(&repo, &["plan", "apply", &file, "--board", &here]);
     assert_eq!(v["target"], "add", "{v}");
     assert!(v.get("skipped").is_none(), "{v}");
@@ -188,7 +188,7 @@ fn a_done_board_is_skipped_and_a_shared_board_keeps_its_place() {
 
     let v = json_of(&repo, &["plan", "apply", &file]);
     assert_eq!(v["target"], "new", "{v}");
-    assert_eq!(skipped_ids(&v), [done.clone()]);
+    assert_eq!(skipped_ids(&v), [done.as_str()]);
     assert_eq!(
         v["skipped"][0]["reason"], "every task is done or cancelled",
         "{v}"
