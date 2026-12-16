@@ -1,0 +1,103 @@
+# Plugins `thrust setup` recommends. Format and rules: docs/setup.md (a strict TOML subset).
+#
+# Every entry is a real Claude Code plugin. Its source marketplace is the comment above it and
+# the part after `@` in its install argument. thrust never runs these commands: the setup skill
+# shows each one and runs it only after the person confirms that plugin.
+#
+# when = "always": every repo. when = "stack:a,b": when a detected stack name or framework is
+# listed. when = "warn": every repo, shown with the warning (heavy, or overlaps thrust's own
+# planning and dispatch).
+
+# source: thrust-board (this repo's marketplace, .claude-plugin/marketplace.json)
+[[plugin]]
+name = "thrust-board-ui"
+description = "Board pane, /board and a counts band drawn from thrust board map, with no tokens spent (thrust-board)"
+install = ["claude", "plugin", "install", "thrust-board-ui@thrust-board"]
+when = "always"
+
+# source: claude-plugins-official
+[[plugin]]
+name = "superpowers"
+description = "Brainstorming, plan writing, TDD and systematic debugging skills (claude-plugins-official)"
+install = ["claude", "plugin", "install", "superpowers@claude-plugins-official"]
+when = "always"
+
+# source: claude-plugins-official
+[[plugin]]
+name = "pr-review-toolkit"
+description = "Review agents for comments, tests, error handling, type design and code quality (claude-plugins-official)"
+install = ["claude", "plugin", "install", "pr-review-toolkit@claude-plugins-official"]
+when = "always"
+
+# source: claude-plugins-official
+[[plugin]]
+name = "code-simplifier"
+description = "Agent that simplifies recently changed code without changing behavior (claude-plugins-official)"
+install = ["claude", "plugin", "install", "code-simplifier@claude-plugins-official"]
+when = "always"
+
+# source: claude-plugins-official
+[[plugin]]
+name = "claude-md-management"
+description = "Audit and maintain CLAUDE.md files and capture session learnings (claude-plugins-official)"
+install = ["claude", "plugin", "install", "claude-md-management@claude-plugins-official"]
+when = "always"
+
+# source: claude-plugins-official
+[[plugin]]
+name = "frontend-design"
+description = "Distinctive, production-grade frontend interfaces (claude-plugins-official)"
+install = ["claude", "plugin", "install", "frontend-design@claude-plugins-official"]
+when = "stack:react,next,vite,vue,svelte"
+
+# source: claude-plugins-official
+[[plugin]]
+name = "rust-analyzer-lsp"
+description = "Rust language server for go-to-definition and diagnostics (claude-plugins-official)"
+install = ["claude", "plugin", "install", "rust-analyzer-lsp@claude-plugins-official"]
+when = "stack:rust"
+
+# source: claude-plugins-official
+[[plugin]]
+name = "typescript-lsp"
+description = "TypeScript and JavaScript language server (claude-plugins-official)"
+install = ["claude", "plugin", "install", "typescript-lsp@claude-plugins-official"]
+when = "stack:node"
+
+# source: claude-plugins-official
+[[plugin]]
+name = "pyright-lsp"
+description = "Python language server (Pyright) for type checking and code intelligence (claude-plugins-official)"
+install = ["claude", "plugin", "install", "pyright-lsp@claude-plugins-official"]
+when = "stack:python"
+
+# source: claude-plugins-official
+[[plugin]]
+name = "gopls-lsp"
+description = "Go language server for code intelligence and refactoring (claude-plugins-official)"
+install = ["claude", "plugin", "install", "gopls-lsp@claude-plugins-official"]
+when = "stack:go"
+
+# source: claude-plugins-official
+[[plugin]]
+name = "security-guidance"
+description = "Security warnings on edits and a diff review when a session stops (claude-plugins-official)"
+install = ["claude", "plugin", "install", "security-guidance@claude-plugins-official"]
+when = "warn"
+warn = "Heavy: runs an LLM review of the diff at every Stop, adding time and tokens to each worker turn."
+
+# source: claude-plugins-official
+[[plugin]]
+name = "feature-dev"
+description = "Feature workflow with exploration, architecture and review agents (claude-plugins-official)"
+install = ["claude", "plugin", "install", "feature-dev@claude-plugins-official"]
+when = "warn"
+warn = "Overlaps thrust: its own multi-agent plan-and-build workflow competes with the board's tasks."
+
+# source: claude-plugins-official
+[[plugin]]
+name = "ralph-loop"
+description = "Self-referential loop that re-feeds Claude the same prompt until done (claude-plugins-official)"
+install = ["claude", "plugin", "install", "ralph-loop@claude-plugins-official"]
+when = "warn"
+warn = "Overlaps thrust: its Stop hook keeps a session looping, which fights thrust run's turn cap and timeout."
