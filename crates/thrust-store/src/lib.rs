@@ -41,12 +41,34 @@ pub enum StoreError {
     Busy,
     #[error("board database was opened read-only")]
     ReadOnly,
+    /// A debug build reached the default database and it would have to create or migrate it:
+    /// a newer schema there breaks the installed release binary ("newer than this binary").
+    #[error("{}", debug_refusal(.path, .file, .binary))]
+    DebugMigrateRefused {
+        path: PathBuf,
+        file: i64,
+        binary: i64,
+    },
     #[error("{0}")]
     Invalid(String),
     #[error("sqlite: {0}")]
     Sqlite(rusqlite::Error),
     #[error("{0}")]
     Io(#[from] std::io::Error),
+}
+
+fn debug_refusal(path: &Path, file: &i64, binary: &i64) -> String {
+    let (verb, from) = if *file == 0 {
+        ("create", "no board schema yet".to_owned())
+    } else {
+        ("migrate", format!("at schema v{file}"))
+    };
+    format!(
+        "refusing to {verb} the default board database {} ({from}; this debug build is v{binary}): \
+         a dev build must not change the installed thrust's database. Set {DB_ENV} to a scratch \
+         path, or {ALLOW_MIGRATE_ENV}=1 to {verb} it anyway",
+        path.display()
+    )
 }
 
 impl From<rusqlite::Error> for StoreError {
@@ -60,7 +82,8 @@ impl From<rusqlite::Error> for StoreError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenMode {
-    /// Creates the file (and its directory) if missing; migrates.
+    /// Creates the file (and its directory) if missing; migrates. A debug build does neither to
+    /// the default database ([`StoreError::DebugMigrateRefused`]); see [`ALLOW_MIGRATE_ENV`].
     ReadWrite,
     /// Like `ReadWrite` but a missing file, or one with no board schema (empty, or no
     /// `meta('version')`), is [`StoreError::NotFound`]. Hooks use this:
@@ -81,6 +104,48 @@ pub struct Store {
 
 const BUSY_TIMEOUT_MS: u32 = 5000;
 
+/// Names the board file explicitly; unset or empty means [`default_db_path`].
+pub const DB_ENV: &str = "THRUST_BOARD_DB";
+
+/// `1` lets a debug build create or migrate the default database.
+pub const ALLOW_MIGRATE_ENV: &str = "THRUST_ALLOW_MIGRATE";
+
+/// The user's home: `USERPROFILE` then `HOME` on Windows, `HOME` elsewhere, else `.`.
+pub fn home_dir() -> PathBuf {
+    let keys: &[&str] = if cfg!(windows) {
+        &["USERPROFILE", "HOME"]
+    } else {
+        &["HOME"]
+    };
+    keys.iter()
+        .find_map(|k| std::env::var_os(k).filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// `~/.thrust/board.sqlite`: the installed binary's database.
+pub fn default_db_path() -> PathBuf {
+    home_dir().join(".thrust").join("board.sqlite")
+}
+
+/// `THRUST_BOARD_DB`, else [`default_db_path`].
+pub fn db_path() -> PathBuf {
+    match std::env::var_os(DB_ENV).filter(|p| !p.is_empty()) {
+        Some(p) => PathBuf::from(p),
+        None => default_db_path(),
+    }
+}
+
+/// Whether opening `path` must not create or migrate it: a debug build (a worktree's
+/// `target/debug/thrust`, a test binary) reaching the default database with no
+/// `THRUST_BOARD_DB` and no `THRUST_ALLOW_MIGRATE=1`. Release builds and explicit paths migrate.
+fn migrate_guarded(path: &Path) -> bool {
+    cfg!(debug_assertions)
+        && std::env::var_os(DB_ENV).is_none_or(|p| p.is_empty())
+        && std::env::var_os(ALLOW_MIGRATE_ENV).is_none_or(|v| v != "1")
+        && path == default_db_path()
+}
+
 /// The current time shaped like JS `Date.prototype.toISOString()`, as the Node plugin writes it.
 fn iso_now() -> String {
     jiff::Timestamp::now()
@@ -91,8 +156,17 @@ fn iso_now() -> String {
 impl Store {
     pub fn open(path: &Path, mode: OpenMode) -> Result<Store> {
         let base = OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let guarded = mode != OpenMode::ReadOnly && migrate_guarded(path);
+        let refuse = |file: i64| StoreError::DebugMigrateRefused {
+            path: path.to_path_buf(),
+            file,
+            binary: SCHEMA_VERSION,
+        };
         let flags = match mode {
             OpenMode::ReadWrite => {
+                if guarded && !path.exists() {
+                    return Err(refuse(0));
+                }
                 if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
                     std::fs::create_dir_all(dir)?;
                 }
@@ -116,6 +190,14 @@ impl Store {
         // Checked before journal_mode, which would write to the file.
         if mode == OpenMode::NoCreate && read_version(&conn)? == 0 {
             return Err(StoreError::NotFound(path.to_path_buf()));
+        }
+        // Before journal_mode and the migration, both of which write. A newer file still fails
+        // as `Newer` in the migration.
+        if guarded {
+            let v = read_version(&conn)?;
+            if v < SCHEMA_VERSION {
+                return Err(refuse(v));
+            }
         }
         if mode != OpenMode::ReadOnly {
             // A read-only connection cannot change the journal mode; the writer that made the

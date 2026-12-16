@@ -157,6 +157,31 @@ impl Args {
     }
 }
 
+/// Whether the command line asks for usage, and about which command group (`""` for all):
+/// `help [<group>]`, `--help` anywhere it is not a value flag's value, or `-h` as one of the
+/// first three positionals (later ones are free text, e.g. `task note <id> -h`). Unknown flags
+/// are skipped, not refused: `run` has its own flags, and `x --bogus --help` still wants help.
+pub fn help_topic(argv: &[String]) -> Option<String> {
+    if argv.first().is_some_and(|w| w == "help") {
+        return Some(argv.get(1).cloned().unwrap_or_default());
+    }
+    let mut pos: Vec<&str> = Vec::new();
+    let mut help = false;
+    let mut it = argv.iter();
+    while let Some(w) = it.next() {
+        if w == "--help" || (w == "-h" && pos.len() < 3) {
+            help = true;
+        } else if let Some(name) = w.strip_prefix("--") {
+            if VALUE_FLAGS.contains(&name) {
+                it.next();
+            }
+        } else {
+            pos.push(w);
+        }
+    }
+    help.then(|| pos.first().map(|s| (*s).to_owned()).unwrap_or_default())
+}
+
 /// `a, b,,c` -> `["a", "b", "c"]`.
 pub fn list(v: Option<&str>) -> Vec<String> {
     v.unwrap_or("")
@@ -217,6 +242,38 @@ mod tests {
         assert_eq!(p(&["--bogus"]).unwrap_err().0, "unknown flag --bogus");
         assert_eq!(p(&["x", "--title"]).unwrap_err().0, "--title needs a value");
         assert_eq!(p(&["--"]).unwrap_err().0, "unknown flag --");
+    }
+
+    #[test]
+    fn help_topic_finds_usage_requests() {
+        let h = |a: &[&str]| help_topic(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(h(&["--help"]).as_deref(), Some(""));
+        assert_eq!(h(&["-h"]).as_deref(), Some(""));
+        assert_eq!(h(&["help"]).as_deref(), Some(""));
+        assert_eq!(h(&["help", "plan"]).as_deref(), Some("plan"));
+        assert_eq!(h(&["plan", "prompt", "--help"]).as_deref(), Some("plan"));
+        assert_eq!(
+            h(&["--json", "plan", "apply", "-h"]).as_deref(),
+            Some("plan")
+        );
+        assert_eq!(
+            h(&["run", "--workers", "2", "--help"]).as_deref(),
+            Some("run")
+        );
+        // A value flag's value and free text are not requests.
+        assert_eq!(h(&["task", "note", "t1", "-h"]), None);
+        assert_eq!(h(&["task", "add", "--title", "--help"]), None);
+        assert_eq!(h(&["board", "show"]), None);
+    }
+
+    #[test]
+    fn usage_names_every_flag() {
+        for f in VALUE_FLAGS.iter().chain(BOOL_FLAGS) {
+            assert!(
+                crate::cli::USAGE.contains(&format!("--{f}")),
+                "USAGE does not mention --{f}"
+            );
+        }
     }
 
     #[test]

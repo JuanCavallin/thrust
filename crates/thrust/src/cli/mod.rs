@@ -43,8 +43,12 @@ use output::{Cap, JsNum, clean, json_line, summary, summary_until, task_line, un
 pub const USAGE: &str = "usage: thrust <command> [--json] [--session <id>] [--board <id>]
   plan check <file>
   plan lint <file> | repair <file> [--write] | route <file> [--workers-max N] [--runs N] [--seed N]
-  plan prompt [--request <t>] [--budget N] [--no-intake] | apply <file> [--yes]
-  plan reeval [--trigger landed:<task>|red:<task>|...] [--apply] | subplan <taskId> <file>
+  plan prompt [<draft>] [--request <t>] [--board <id>] [--budget N] [--no-intake]
+  plan apply <file> [--yes] [--parent <taskId> | --board <id>]
+             [--mode shared|worktree] [--target <branch>] [--approval auto|manual]  (a new board)
+  plan reeval [--board <id>] [--trigger landed:<task>|red:<task>|...] [--apply]
+              (--apply needs --session: the board's planner)
+  plan subplan <taskId> <file>
   map arch [--write] [--budget N] [--refresh]
   decision raise --task <id> --question <q> --option <a> [--option <b>...] [--default <a>]
                  [--touch <path>...] [--reversible yes|no]
@@ -66,7 +70,8 @@ pub const USAGE: &str = "usage: thrust <command> [--json] [--session <id>] [--bo
   task propose --title <t> --acceptance <a> --scope <a,b> [--after <k1,k2>] --reason <why>
   task propose --update <taskId> [--title <t>] [--acceptance <a>] [--scope <a,b>] --reason <why>
   task proposals [--status proposed|accepted|dismissed|duplicate|all]
-  task accept <proposalId> [--related <taskId> --reason <why>] | dismiss <proposalId> [<reason>]
+  task accept <proposalId> [--related <taskId> --reason <why>]
+  task dismiss <proposalId> [<reason> | --reason <why>]
   task claim [<taskId>] [--agent <label>] | release <id> | note <id> <text> | done <id>
   task start <id> [--agent <label>]  (worktree mode: claims it and prints its worktree)
   task verify <id> [--cwd <dir>] [--timeout <ms>] | retry <id> | cancel <id>
@@ -90,6 +95,7 @@ pub const USAGE: &str = "usage: thrust <command> [--json] [--session <id>] [--bo
   gate refusals [--since 7d] [--json]   (what the scope gate refused, grouped)
   doctor [--json]
   mcp                               (MCP over stdio; session from THRUST_SESSION)
+  help [<command>]                  (also <command> --help or -h; never opens the DB)
 Given --session, a session that holds a task on a board another session created is a worker and
 may only act on its own task; editing and replanning are the planner's.";
 
@@ -148,21 +154,25 @@ impl Emit {
 /// Runs one command line (without the program name) and returns the exit code. Output goes to
 /// this process's stdout and stderr.
 pub fn run(argv: &[String]) -> i32 {
+    // Hooks must exit 0 whatever they are given: a non-zero exit can erase a user prompt. Their
+    // stdout is the hook's answer, so `--help` there is not a usage request.
+    if argv.first().is_some_and(|s| s == "hook") {
+        return crate::hooks::run(&argv[1..]);
+    }
+    // Before anything opens the DB: a usage request must never create or migrate it.
+    if let Some(topic) = args::help_topic(argv) {
+        print_out(&usage_for(&topic));
+        return 0;
+    }
     #[cfg(windows)]
     if argv.first().is_some_and(|s| s == "ui") && argv.get(1).is_some_and(|s| s == "viewer") {
         return viewer::run(argv);
     }
     match argv.first().map(String::as_str) {
-        // Hooks must exit 0 whatever they are given: a non-zero exit can erase a user prompt.
-        Some("hook") => return crate::hooks::run(&argv[1..]),
         Some("mcp") => return crate::mcp::run(&argv[1..]),
         Some("run") => return crate::runner::cli(&argv[1..]),
         Some("--version" | "-V") if argv.len() == 1 => {
             print_out(&format!("thrust {}", env!("CARGO_PKG_VERSION")));
-            return 0;
-        }
-        Some("--help" | "-h" | "help") if argv.len() == 1 => {
-            print_out(USAGE);
             return 0;
         }
         _ => {}
@@ -197,6 +207,33 @@ pub fn run(argv: &[String]) -> i32 {
             }
             1
         }
+    }
+}
+
+/// The usage header and the [`USAGE`] entries for `topic` (a command group such as `plan`), with
+/// their continuation lines; the whole text for no topic or one with no entry.
+fn usage_for(topic: &str) -> String {
+    let mut lines = USAGE.lines();
+    let mut out: Vec<&str> = lines.next().into_iter().collect();
+    let mut keep = false;
+    let mut found = false;
+    for line in lines {
+        if line.starts_with("   ") {
+            // A continuation of the entry above.
+        } else if let Some(entry) = line.strip_prefix("  ") {
+            keep = entry.split_whitespace().next() == Some(topic);
+            found |= keep;
+        } else {
+            keep = false;
+        }
+        if keep {
+            out.push(line);
+        }
+    }
+    if topic.is_empty() || !found {
+        USAGE.to_owned()
+    } else {
+        out.join("\n")
     }
 }
 
@@ -283,24 +320,14 @@ fn gate_refusals(e: &Emit, db: &Path, since: Option<&str>) -> Out {
     })
 }
 
-/// `THRUST_BOARD_DB`, else `~/.thrust/board.sqlite`.
+/// `THRUST_BOARD_DB`, else `~/.thrust/board.sqlite`. The store owns the rule, since it guards
+/// the default file against a debug build's migration.
 pub fn db_path() -> PathBuf {
-    if let Some(p) = std::env::var_os("THRUST_BOARD_DB").filter(|p| !p.is_empty()) {
-        return PathBuf::from(p);
-    }
-    home_dir().join(".thrust").join("board.sqlite")
+    thrust_store::db_path()
 }
 
 fn home_dir() -> PathBuf {
-    let keys: &[&str] = if cfg!(windows) {
-        &["USERPROFILE", "HOME"]
-    } else {
-        &["HOME"]
-    };
-    keys.iter()
-        .find_map(|k| std::env::var_os(k).filter(|v| !v.is_empty()))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
+    thrust_store::home_dir()
 }
 
 /// `path.resolve(cwd, p)`: absolute, with `.` and `..` folded lexically.
