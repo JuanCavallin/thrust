@@ -518,17 +518,4 @@ mod tests {
             assert!(!RepoListing::wants(p), "{p}");
         }
     }
-
-    #[test]
-    fn stubs_answer_not_implemented() {
-        assert_eq!(detect(&RepoListing::default()), SetupReport::default());
-        assert!(
-            parse_catalog("")
-                .unwrap_err()
-                .message
-                .starts_with("NOT_IMPLEMENTED")
-        );
-        assert!(recommend(&SetupReport::default(), &Catalog::default()).is_empty());
-        assert_eq!(lint_skill("")[0].code, SkillCode::NotImplemented);
-    }
 }
