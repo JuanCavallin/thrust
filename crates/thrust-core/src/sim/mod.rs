@@ -1,14 +1,18 @@
 //! The roadmap simulator (spec 2026-12-15 planner, section 3): critical path, list scheduling on
 //! N workers with a serial merge queue, three-point Monte Carlo and the single-vs-board route.
 //!
-//! Contract stubs: the bodies are filled by task `sim-core`.
+//! Input conventions shared by every entry point: a duplicate key keeps its first task; a
+//! duration missing from `dur` falls back to `est.mode`; negative or non-finite durations and
+//! cost terms count as 0; `workers == 0` and `runs == 0` count as 1.
 
 pub mod estimate;
 pub mod rng;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
+
+use rng::Rng;
 
 /// A three-point estimate in minutes.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -75,29 +79,294 @@ pub struct Schedule {
     pub makespan: f64,
 }
 
-/// The longest dependency chain by `dur` and its length. Stub: filled by `sim-core`.
+/// Route picks `Single` when the highest observed pairwise scope coupling
+/// (`RouteInput::max_coupling`) is at or above this.
+pub const COUPLING_SINGLE: u32 = 60;
+
+/// Route picks `Single` when the critical path carries more than this share of the work.
+const CP_SHARE_SINGLE: f64 = 0.7;
+
+/// The best board must beat one session's P50 by at least this share, after the token penalty.
+const MIN_GAIN: f64 = 0.15;
+
+/// `x` when it is a positive finite number, else 0.
+fn nonneg(x: f64) -> f64 {
+    if x.is_finite() && x > 0.0 { x } else { 0.0 }
+}
+
+/// The cost model with every minute term made non-negative and finite.
+#[derive(Clone, Copy)]
+struct Cost {
+    spinup: f64,
+    gate: f64,
+    rework_frac: f64,
+}
+
+impl Cost {
+    fn new(c: &CostModel) -> Self {
+        Cost {
+            spinup: nonneg(c.spinup_min),
+            gate: nonneg(c.merge_gate_min),
+            rework_frac: nonneg(c.rework_frac),
+        }
+    }
+}
+
+/// The validated task graph: unique tasks in input order and a stable topological order.
+struct Graph {
+    keys: Vec<String>,
+    deps: Vec<Vec<usize>>,
+    children: Vec<Vec<usize>>,
+    /// Topological order; among ready tasks the earliest in input order goes first.
+    order: Vec<usize>,
+    est: Vec<Estimate>,
+    conflict: Vec<f64>,
+}
+
+impl Graph {
+    fn new(tasks: &[SimTask]) -> Result<Graph, SimError> {
+        let mut index: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut picked: Vec<&SimTask> = Vec::new();
+        for t in tasks {
+            if !index.contains_key(t.key.as_str()) {
+                index.insert(t.key.as_str(), picked.len());
+                picked.push(t);
+            }
+        }
+        let n = picked.len();
+        let mut deps = Vec::with_capacity(n);
+        let mut children = vec![Vec::new(); n];
+        for (i, t) in picked.iter().enumerate() {
+            let mut d: Vec<usize> = Vec::new();
+            for k in &t.deps {
+                let j = *index
+                    .get(k.as_str())
+                    .ok_or_else(|| SimError::UnknownDep(k.clone()))?;
+                if !d.contains(&j) {
+                    d.push(j);
+                    children[j].push(i);
+                }
+            }
+            deps.push(d);
+        }
+        let mut indeg: Vec<usize> = deps.iter().map(Vec::len).collect();
+        let mut ready: BTreeSet<usize> = (0..n).filter(|&i| indeg[i] == 0).collect();
+        let mut order = Vec::with_capacity(n);
+        while let Some(v) = ready.pop_first() {
+            order.push(v);
+            for &c in &children[v] {
+                indeg[c] -= 1;
+                if indeg[c] == 0 {
+                    ready.insert(c);
+                }
+            }
+        }
+        if order.len() < n {
+            // Every unordered task has an unordered dependency: walk them until one repeats.
+            let mut seen = vec![false; n];
+            let mut v = (0..n).find(|&i| indeg[i] > 0).unwrap_or(0);
+            while !seen[v] {
+                seen[v] = true;
+                v = deps[v].iter().copied().find(|&d| indeg[d] > 0).unwrap_or(v);
+            }
+            return Err(SimError::Cycle(picked[v].key.clone()));
+        }
+        Ok(Graph {
+            keys: picked.iter().map(|t| t.key.clone()).collect(),
+            deps,
+            children,
+            order,
+            est: picked.iter().map(|t| t.est).collect(),
+            conflict: picked
+                .iter()
+                .map(|t| nonneg(t.conflict_p).min(1.0))
+                .collect(),
+        })
+    }
+
+    fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// Durations from `dur`, falling back to the mode.
+    fn durations(&self, dur: &BTreeMap<String, f64>) -> Vec<f64> {
+        self.keys
+            .iter()
+            .zip(&self.est)
+            .map(|(k, e)| nonneg(dur.get(k).copied().unwrap_or(e.mode)))
+            .collect()
+    }
+
+    /// The heaviest dependency chain by node weight `w`: indices from first to last, and length.
+    /// Ties keep the chain found first in topological order.
+    fn longest(&self, w: &[f64]) -> (Vec<usize>, f64) {
+        let n = self.len();
+        let mut dist = vec![0.0; n];
+        let mut pred: Vec<Option<usize>> = vec![None; n];
+        let mut best: Option<usize> = None;
+        for &v in &self.order {
+            let mut base = 0.0;
+            for &d in &self.deps[v] {
+                if pred[v].is_none() || dist[d] > base {
+                    base = dist[d];
+                    pred[v] = Some(d);
+                }
+            }
+            dist[v] = base + w[v];
+            if best.is_none_or(|b| dist[v] > dist[b]) {
+                best = Some(v);
+            }
+        }
+        let Some(end) = best else {
+            return (Vec::new(), 0.0);
+        };
+        let mut path = vec![end];
+        let mut v = end;
+        while let Some(p) = pred[v] {
+            path.push(p);
+            v = p;
+        }
+        path.reverse();
+        (path, dist[end])
+    }
+}
+
+/// One simulated board run.
+struct Run {
+    /// (task, worker, start, end, merged) in start order.
+    slots: Vec<(usize, u32, f64, f64, f64)>,
+    makespan: f64,
+    busy: f64,
+}
+
+/// Worker time of a task: spin-up, the work and its expected conflict rework.
+fn work(d: f64, conflict: f64, cost: &Cost) -> f64 {
+    cost.spinup + d + d * conflict * cost.rework_frac
+}
+
+/// Event-driven list scheduling. A free worker takes the ready task with the highest upward
+/// rank (ties: topological order). A finished task frees its worker and joins the merge queue,
+/// FIFO by finish time (ties: rank); dependents become ready when the merge completes.
+fn simulate(g: &Graph, d: &[f64], workers: u32, cost: &Cost) -> Run {
+    let n = g.len();
+    let w: Vec<f64> = (0..n).map(|v| work(d[v], g.conflict[v], cost)).collect();
+    let mut rank = vec![0.0; n];
+    for &v in g.order.iter().rev() {
+        let tail = g.children[v].iter().map(|&c| rank[c]).fold(0.0, f64::max);
+        rank[v] = w[v] + cost.gate + tail;
+    }
+    let mut topo_pos = vec![0; n];
+    for (p, &v) in g.order.iter().enumerate() {
+        topo_pos[v] = p;
+    }
+    let mut by_prio: Vec<usize> = (0..n).collect();
+    by_prio.sort_by(|&a, &b| {
+        rank[b]
+            .total_cmp(&rank[a])
+            .then(topo_pos[a].cmp(&topo_pos[b]))
+    });
+    let mut prio = vec![0; n];
+    for (p, &v) in by_prio.iter().enumerate() {
+        prio[v] = p;
+    }
+
+    let mut waiting: Vec<usize> = g.deps.iter().map(Vec::len).collect();
+    let mut ready: BTreeSet<usize> = (0..n)
+        .filter(|&v| waiting[v] == 0)
+        .map(|v| prio[v])
+        .collect();
+    let mut free: BTreeSet<u32> = (0..workers.max(1)).collect();
+    // (end, task, worker)
+    let mut running: Vec<(f64, usize, u32)> = Vec::new();
+    // (merged, task)
+    let mut merging: Vec<(f64, usize)> = Vec::new();
+    let mut slot_of = vec![usize::MAX; n];
+    let mut slots: Vec<(usize, u32, f64, f64, f64)> = Vec::with_capacity(n);
+    let mut queue_free = 0.0f64;
+    let mut now = 0.0f64;
+    let mut makespan = 0.0f64;
+    loop {
+        while !free.is_empty() && !ready.is_empty() {
+            let (Some(p), Some(wk)) = (ready.pop_first(), free.pop_first()) else {
+                break;
+            };
+            let v = by_prio[p];
+            let end = now + w[v];
+            slot_of[v] = slots.len();
+            slots.push((v, wk, now, end, end));
+            running.push((end, v, wk));
+        }
+        let next = running
+            .iter()
+            .map(|r| r.0)
+            .chain(merging.iter().map(|m| m.0))
+            .reduce(f64::min);
+        let Some(t) = next else {
+            break;
+        };
+        now = t;
+        let mut ending: Vec<(f64, usize, u32)> = running.extract_if(.., |r| r.0 <= t).collect();
+        ending.sort_by_key(|r| prio[r.1]);
+        for (end, v, wk) in ending {
+            free.insert(wk);
+            let merged = end.max(queue_free) + cost.gate;
+            queue_free = merged;
+            slots[slot_of[v]].4 = merged;
+            merging.push((merged, v));
+        }
+        for (merged, v) in merging.extract_if(.., |m| m.0 <= t) {
+            makespan = makespan.max(merged);
+            for &c in &g.children[v] {
+                waiting[c] -= 1;
+                if waiting[c] == 0 {
+                    ready.insert(prio[c]);
+                }
+            }
+        }
+    }
+    debug_assert_eq!(slots.len(), n, "a validated DAG schedules every task");
+    Run {
+        slots,
+        makespan,
+        busy: w.iter().sum(),
+    }
+}
+
+/// The longest dependency chain by `dur` and its length.
 pub fn critical_path(
     tasks: &[SimTask],
     dur: &BTreeMap<String, f64>,
 ) -> Result<(Vec<String>, f64), SimError> {
-    let _ = (tasks, dur);
-    Ok((Vec::new(), 0.0))
+    let g = Graph::new(tasks)?;
+    let (path, len) = g.longest(&g.durations(dur));
+    Ok((path.into_iter().map(|v| g.keys[v].clone()).collect(), len))
 }
 
 /// Upward-rank list scheduling on `workers` identical workers. Each task occupies a worker for
 /// spinup + duration; its merge then holds the single merge queue for merge_gate_min; dependents
-/// start after the dependency's merge. Expected rework: duration * conflict_p * rework_frac.
-/// Stub: filled by `sim-core`.
+/// start after the dependency's merge. Expected rework: duration * conflict_p * rework_frac,
+/// added to the worker's time. Slots are in start order; workers are numbered from 0.
 pub fn list_schedule(
     tasks: &[SimTask],
     dur: &BTreeMap<String, f64>,
     workers: u32,
     cost: &CostModel,
 ) -> Result<Schedule, SimError> {
-    let _ = (tasks, dur, workers, cost);
+    let g = Graph::new(tasks)?;
+    let run = simulate(&g, &g.durations(dur), workers, &Cost::new(cost));
     Ok(Schedule {
-        slots: Vec::new(),
-        makespan: 0.0,
+        slots: run
+            .slots
+            .into_iter()
+            .map(|(v, worker, start, end, merged)| Slot {
+                key: g.keys[v].clone(),
+                worker,
+                start,
+                end,
+                merged,
+            })
+            .collect(),
+        makespan: run.makespan,
     })
 }
 
@@ -112,8 +381,130 @@ pub struct Forecast {
     pub criticality: BTreeMap<String, f64>,
 }
 
-/// PERT-beta samples (alpha/beta from low/mode/high), `runs` iterations, seeded.
-/// Stub: filled by `sim-core`.
+/// One PERT-beta draw: alpha = 1 + 4 (mode - low) / (high - low), beta = 1 + 4 (high - mode) /
+/// (high - low). A degenerate range gives `low`.
+fn pert(rng: &mut Rng, e: &Estimate) -> f64 {
+    let low = nonneg(e.low);
+    let high = if e.high.is_finite() {
+        e.high.max(low)
+    } else {
+        low
+    };
+    let mode = if e.mode.is_finite() {
+        e.mode.clamp(low, high)
+    } else {
+        (low + high) / 2.0
+    };
+    let span = high - low;
+    if span <= 0.0 {
+        return low;
+    }
+    let a = 1.0 + 4.0 * (mode - low) / span;
+    let b = 1.0 + 4.0 * (high - mode) / span;
+    low + span * rng.beta(a, b)
+}
+
+/// The draws of one run, one per task in input order. Every forecast of one seed sees the same
+/// draws (common random numbers), so forecasts for different worker counts compare run by run.
+fn draw(g: &Graph, rng: &mut Rng) -> Vec<f64> {
+    g.est.iter().map(|e| pert(rng, e)).collect()
+}
+
+/// Nearest-rank quantile of sorted samples.
+fn quantile(sorted: &[f64], q: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let i = ((q * sorted.len() as f64).ceil() as usize)
+        .saturating_sub(1)
+        .min(sorted.len() - 1);
+    sorted[i]
+}
+
+fn tokens_for(minutes: f64, cost: &CostModel) -> f64 {
+    minutes * cost.tokens_per_min as f64
+}
+
+/// Board semantics for every worker count, 1 included: each task spins up its own session and
+/// merges through the queue.
+fn board_forecast(g: &Graph, workers: u32, model: &CostModel, runs: u32, seed: u64) -> Forecast {
+    let workers = workers.max(1);
+    let runs = runs.max(1);
+    let cost = Cost::new(model);
+    let mut rng = Rng::new(seed);
+    let mut spans = Vec::with_capacity(runs as usize);
+    let mut busy = 0.0;
+    let mut capacity = 0.0;
+    let mut tokens = 0.0;
+    let mut on_path = vec![0u32; g.len()];
+    for _ in 0..runs {
+        let d = draw(g, &mut rng);
+        let run = simulate(g, &d, workers, &cost);
+        spans.push(run.makespan);
+        busy += run.busy;
+        capacity += f64::from(workers) * run.makespan;
+        let mut weight = Vec::with_capacity(g.len());
+        for (v, &dv) in d.iter().enumerate() {
+            let rework = dv * g.conflict[v] * cost.rework_frac;
+            tokens += model.spinup_tokens as f64 + tokens_for(dv + rework, model);
+            weight.push(work(dv, g.conflict[v], &cost) + cost.gate);
+        }
+        for v in g.longest(&weight).0 {
+            on_path[v] += 1;
+        }
+    }
+    spans.sort_by(f64::total_cmp);
+    Forecast {
+        workers,
+        p50: quantile(&spans, 0.5),
+        p80: quantile(&spans, 0.8),
+        tokens: (tokens / f64::from(runs)).round() as u64,
+        utilization: if capacity > 0.0 { busy / capacity } else { 0.0 },
+        criticality: g
+            .keys
+            .iter()
+            .zip(&on_path)
+            .map(|(k, &c)| (k.clone(), f64::from(c) / f64::from(runs)))
+            .collect(),
+    }
+}
+
+/// One session doing everything: one spin-up, the durations summed with no rework, one final
+/// merge. Every task is on its one chain.
+fn single_forecast(g: &Graph, model: &CostModel, runs: u32, seed: u64) -> Forecast {
+    let runs = runs.max(1);
+    let cost = Cost::new(model);
+    let mut rng = Rng::new(seed);
+    let mut spans = Vec::with_capacity(runs as usize);
+    let mut busy = 0.0;
+    let mut capacity = 0.0;
+    let mut tokens = 0.0;
+    for _ in 0..runs {
+        let total: f64 = draw(g, &mut rng).iter().sum();
+        if g.len() == 0 {
+            spans.push(0.0);
+            continue;
+        }
+        let span = cost.spinup + total + cost.gate;
+        spans.push(span);
+        busy += cost.spinup + total;
+        capacity += span;
+        tokens += model.spinup_tokens as f64 + tokens_for(total, model);
+    }
+    spans.sort_by(f64::total_cmp);
+    Forecast {
+        workers: 1,
+        p50: quantile(&spans, 0.5),
+        p80: quantile(&spans, 0.8),
+        tokens: (tokens / f64::from(runs)).round() as u64,
+        utilization: if capacity > 0.0 { busy / capacity } else { 0.0 },
+        criticality: g.keys.iter().map(|k| (k.clone(), 1.0)).collect(),
+    }
+}
+
+/// PERT-beta samples (alpha/beta from low/mode/high), `runs` iterations, seeded. Board
+/// semantics for every worker count. `criticality` is the share of runs a task lies on the
+/// longest chain weighted by spin-up + duration + rework + merge gate.
 pub fn monte_carlo(
     tasks: &[SimTask],
     workers: u32,
@@ -121,15 +512,8 @@ pub fn monte_carlo(
     runs: u32,
     seed: u64,
 ) -> Result<Forecast, SimError> {
-    let _ = (tasks, cost, runs, seed);
-    Ok(Forecast {
-        workers,
-        p50: 0.0,
-        p80: 0.0,
-        tokens: 0,
-        utilization: 0.0,
-        criticality: BTreeMap::new(),
-    })
+    let g = Graph::new(tasks)?;
+    Ok(board_forecast(&g, workers, cost, runs, seed))
 }
 
 /// How to run a plan.
@@ -151,6 +535,8 @@ pub struct RouteReport {
     pub reasons: Vec<String>,
 }
 
+/// `max_coupling` is the highest observed pairwise scope coupling between the plan's tasks
+/// (`crate::coupling::scope_coupling`), compared with `COUPLING_SINGLE`.
 pub struct RouteInput<'a> {
     pub tasks: &'a [SimTask],
     pub deferred: &'a [String],
@@ -162,15 +548,145 @@ pub struct RouteInput<'a> {
 }
 
 /// Evaluates N = 1..=max_workers and picks Single, Board or Skeleton (spec 3); each decision
-/// appends a sentence to `reasons`. Stub: filled by `sim-core`.
+/// appends a sentence to `reasons`. Work and critical path are measured on the modes; P50s come
+/// from the Monte Carlo. `speedup` is single P50 / best board P50. Reasons carry numbers only,
+/// never task keys.
 pub fn route(input: &RouteInput<'_>) -> Result<RouteReport, SimError> {
-    let single = monte_carlo(input.tasks, 1, &input.cost, input.runs, input.seed)?;
+    let g = Graph::new(input.tasks)?;
+    let cost = &input.cost;
+    let single = single_forecast(&g, cost, input.runs, input.seed);
+    let boards: Vec<Forecast> = (1..=input.max_workers.max(1))
+        .map(|n| board_forecast(&g, n, cost, input.runs, input.seed))
+        .collect();
+    let modes: Vec<f64> = g.est.iter().map(|e| nonneg(e.mode)).collect();
+    let (path, cp_len) = g.longest(&modes);
+    let critical_path: Vec<String> = path.iter().map(|&v| g.keys[v].clone()).collect();
+
+    let lambda = nonneg(cost.lambda_min_per_mtok);
+    let score = |f: &Forecast| f.p50 + lambda * f.tokens as f64 / 1e6;
+    let mut best = &boards[0];
+    for f in &boards[1..] {
+        if score(f) < score(best) {
+            best = f;
+        }
+    }
+    let speedup = if best.p50 > 0.0 {
+        single.p50 / best.p50
+    } else {
+        1.0
+    };
+
+    let mut reasons = Vec::new();
+    let mut single_wins = false;
+    let n = g.len();
+    if n == 0 {
+        reasons.push("The plan has no tasks.".to_string());
+        single_wins = true;
+    } else {
+        let total: f64 = modes.iter().sum();
+        let share = if total > 0.0 { cp_len / total } else { 1.0 };
+        if share > CP_SHARE_SINGLE {
+            single_wins = true;
+            reasons.push(format!(
+                "The critical path carries {:.0}% of the work, above {:.0}%: workers would mostly wait on one chain.",
+                share * 100.0,
+                CP_SHARE_SINGLE * 100.0
+            ));
+        } else {
+            reasons.push(format!(
+                "The critical path carries {:.0}% of the work, at most {:.0}%: there is work to overlap.",
+                share * 100.0,
+                CP_SHARE_SINGLE * 100.0
+            ));
+        }
+        let spinup = nonneg(cost.spinup_min);
+        let floor = 3.0 * spinup * n as f64;
+        if total < floor {
+            single_wins = true;
+            reasons.push(format!(
+                "Total work is {total:.0} min, under 3 x {spinup:.0} min spin-up x {n} tasks = {floor:.0} min: spin-up would dominate."
+            ));
+        } else {
+            reasons.push(format!(
+                "Total work is {total:.0} min, at least 3 x {spinup:.0} min spin-up x {n} tasks = {floor:.0} min."
+            ));
+        }
+        if input.max_coupling >= COUPLING_SINGLE {
+            single_wins = true;
+            reasons.push(format!(
+                "The highest scope coupling between tasks is {}, at or above {COUPLING_SINGLE}: concurrent tasks would collide.",
+                input.max_coupling
+            ));
+        } else {
+            reasons.push(format!(
+                "The highest scope coupling between tasks is {}, below {COUPLING_SINGLE}.",
+                input.max_coupling
+            ));
+        }
+        let extra_mtok = best.tokens.saturating_sub(single.tokens) as f64 / 1e6;
+        let adjusted = best.p50 + lambda * extra_mtok;
+        let gain = if single.p50 > 0.0 {
+            1.0 - adjusted / single.p50
+        } else {
+            0.0
+        };
+        let verdict = if gain >= MIN_GAIN {
+            "enough"
+        } else {
+            single_wins = true;
+            "not enough"
+        };
+        reasons.push(format!(
+            "The best board ({} workers) has P50 {:.0} min plus {:.1} min for {:.2}M extra tokens, against {:.0} min for one session: {:.0}% less time, {verdict} (needs {:.0}%).",
+            best.workers,
+            best.p50,
+            lambda * extra_mtok,
+            extra_mtok,
+            single.p50,
+            gain * 100.0,
+            MIN_GAIN * 100.0
+        ));
+    }
+
+    let mut deferred: Vec<String> = input
+        .deferred
+        .iter()
+        .filter(|k| g.keys.contains(k))
+        .cloned()
+        .collect();
+    deferred.sort();
+    deferred.dedup();
+    let route = if single_wins {
+        reasons.push("Route: one session.".to_string());
+        Route::Single
+    } else if !deferred.is_empty() {
+        reasons.push(format!(
+            "Route: a skeleton board with {} workers; {} deferred task(s) expand into sub-plans when they start.",
+            best.workers,
+            deferred.len()
+        ));
+        Route::Skeleton {
+            workers: best.workers,
+            deferred,
+        }
+    } else {
+        reasons.push(format!(
+            "Route: a board with {} workers, the count minimizing P50 + {lambda:.0} min per million tokens.",
+            best.workers
+        ));
+        Route::Board {
+            workers: best.workers,
+        }
+    };
     Ok(RouteReport {
-        route: Route::Single,
+        route,
         single,
-        boards: Vec::new(),
-        critical_path: Vec::new(),
-        speedup: 1.0,
-        reasons: Vec::new(),
+        boards,
+        critical_path,
+        speedup,
+        reasons,
     })
 }
+
+#[cfg(test)]
+mod tests;
