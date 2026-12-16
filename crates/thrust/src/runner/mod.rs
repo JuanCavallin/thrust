@@ -568,7 +568,10 @@ impl Runner<'_> {
             }
             let mut i = 0;
             while i < self.active.len() {
-                match self.active[i].poll() {
+                let end = self.active[i].poll();
+                // Before `finish`, so an ended session's final tokens and cost land too.
+                self.record_activity(i);
+                match end {
                     Some(end) => {
                         let s = self.active.remove(i);
                         self.finish(s, end, log)?;
@@ -631,6 +634,18 @@ impl Runner<'_> {
             } else {
                 Duration::from_millis(50)
             });
+        }
+    }
+
+    /// Writes what active session `i` did since the last tick to `run_sessions`/`run_steps`.
+    /// Best effort: the board UI's view must never stop the run.
+    fn record_activity(&mut self, i: usize) {
+        let s = &mut self.active[i];
+        let Some(delta) = s.activity.drain() else {
+            return;
+        };
+        if let Err(e) = crate::service::record_activity(&self.svc, &s.id, &delta) {
+            crate::hooks::log_error(self.svc.store().path(), "activity", &e.to_string());
         }
     }
 

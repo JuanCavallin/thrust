@@ -6,17 +6,17 @@
 //!
 //! - `init [apiKeySource]`: the `system/init` line (`none` by default).
 //! - `text <words>`: an assistant text message.
-//! - `tool <Name> <json input>`: an assistant `tool_use`, then the `PreToolUse` hooks from
-//!   `--settings` run with Claude's hook stdin. A deny (exit 2, or `permissionDecision: deny`)
-//!   becomes an error `tool_result` carrying the reason; otherwise `PostToolUse` hooks run and
-//!   the result is `ok`.
+//! - `tool <Name> <json input>`: an assistant `tool_use` (usage 10 in, 5 out), then the
+//!   `PreToolUse` hooks from `--settings` run with Claude's hook stdin. A deny (exit 2, or
+//!   `permissionDecision: deny`) becomes an error `tool_result` carrying the reason; otherwise
+//!   `PostToolUse` hooks run and the result is `ok`.
 //! - `raw <text>` / `stderr <text>`: a non-JSON line on stdout / a line on stderr (the CLI's own
 //!   output, where plan-limit text appears).
 //! - `ratelimit <resetsAt>`: a rejected `rate_limit_event`.
 //! - `limit <text>`: an error result with subtype `success` and that text (how the CLI reports
 //!   an API-level limit), then exit 1.
-//! - `result [subtype] [text]`: the final result (`success` by default); exits 0 on success,
-//!   1 otherwise.
+//! - `result [subtype] [text]`: the final result (`success` by default, usage 100 in, 20 out,
+//!   cost $0.0125); exits 0 on success, 1 otherwise.
 //! - `sleep <ms>` / `hang`: wait (forever for `hang`).
 //! - `child <pidfile>`: start a grandchild that hangs and write its pid (process-tree kills).
 //! - `env <path>` / `args <path>` / `stdin <path>`: dump the environment, argv or the prompt
@@ -286,7 +286,7 @@ impl Fake {
     fn result(&self, subtype: &str, is_error: bool, text: &str) {
         self.out(json!({
             "type": "result", "subtype": subtype, "is_error": is_error, "num_turns": 2,
-            "session_id": self.session, "result": text, "total_cost_usd": 0.0,
+            "session_id": self.session, "result": text, "total_cost_usd": 0.0125,
             "usage": {"input_tokens": 100, "output_tokens": 20},
         }));
     }
@@ -299,7 +299,8 @@ impl Fake {
         self.out(json!({
             "type": "assistant", "session_id": self.session,
             "message": {"id": format!("msg_tool_{}", self.tool_seq), "role": "assistant",
-                "content": [{"type": "tool_use", "id": id, "name": name, "input": input}]},
+                "content": [{"type": "tool_use", "id": id, "name": name, "input": input}],
+                "usage": {"input_tokens": 10, "output_tokens": 5}},
         }));
         let hook_input = |event: &str| {
             let mut v = json!({
