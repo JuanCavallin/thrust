@@ -1394,3 +1394,79 @@ fn prompt_carries_repo_memory() {
         "{prompt}"
     );
 }
+
+#[test]
+fn skipped_task_options_reach_the_run_log_and_json() {
+    let env = Env::new(&[("a", "src/a/**"), ("b", "src/b/**")]);
+    // Task a's plan asks for an effort the fake's --help does not list, skills (no claude flag)
+    // and an agent name that does not validate; b sets nothing.
+    let id = env.task("a").id;
+    env.store
+        .write(|tx| {
+            let plan: String =
+                tx.query_row("SELECT plan_json FROM tasks WHERE id = ?1", [&id], |r| {
+                    r.get(0)
+                })?;
+            let mut plan: serde_json::Value = serde_json::from_str(&plan).unwrap();
+            plan["effort"] = "max".into();
+            plan["skills"] = serde_json::json!(["tdd"]);
+            plan["agent"] = "<evil> agent".into();
+            tx.execute(
+                "UPDATE tasks SET plan_json = ?2 WHERE id = ?1",
+                params![id, plan.to_string()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let out = env
+        .command("init\nresult\n", &["--json"])
+        .env("FAKE_CLAUDE_HELP_OMIT", "--effort")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+
+    let err = String::from_utf8_lossy(&out.stderr);
+    // In the order the session found them: the plan's own checks, then `claude --help`.
+    let expected = [
+        (
+            "agent",
+            "task option agent skipped: the plan's value is not a valid agent name",
+        ),
+        (
+            "effort",
+            "task option effort skipped: the installed claude has no --effort flag",
+        ),
+        (
+            "skills",
+            "task option skills skipped: claude has no flag that loads skills",
+        ),
+    ];
+    for (_, w) in expected {
+        let line = format!("thrust run: a: {w}");
+        assert_eq!(
+            err.lines().filter(|l| *l == line).count(),
+            1,
+            "{line}\n{err}"
+        );
+    }
+    assert_eq!(err.matches("task option").count(), 3, "{err}");
+    assert!(!err.contains("evil") && !err.contains("tdd"), "{err}");
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let rep: serde_json::Value =
+        serde_json::from_str(stdout.lines().last().unwrap_or_default()).unwrap();
+    let sessions = rep["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 2, "{rep}");
+    for s in sessions {
+        let want: Vec<serde_json::Value> = match s["taskKey"].as_str() {
+            Some("a") => expected
+                .iter()
+                .map(|(o, w)| serde_json::json!({"option": o, "warning": w}))
+                .collect(),
+            Some("b") => Vec::new(),
+            other => panic!("{other:?}: {rep}"),
+        };
+        // Always present: `[]` when the session skipped nothing, like `stepDowns`.
+        assert_eq!(s["warnings"], serde_json::json!(want), "{rep}");
+    }
+}

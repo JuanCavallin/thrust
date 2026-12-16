@@ -5,12 +5,20 @@
 mod fake_claude;
 
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
+use serde_json::{Value, json};
 use thrust_board::runner::claude::{API_KEY_BILLING, Block, Outcome, Stream, StreamEvent};
 use thrust_board::runner::limits::LimitScope;
+use thrust_board::runner::spawn::{self, End, SessionConfig};
+use thrust_board::service::Task;
+use thrust_core::plan::PlannedTask;
+use thrust_core::state::TaskStatus;
+use thrust_store::{OpenMode, Store};
 
 struct Run {
     events: Vec<StreamEvent>,
@@ -175,4 +183,262 @@ fn limits_and_max_turns() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+/// A board DB, the fake's script and argv log, for sessions started with `spawn::claude_session`.
+struct Sessions {
+    dir: tempfile::TempDir,
+    db: PathBuf,
+    store: Store,
+}
+
+impl Sessions {
+    fn new() -> Sessions {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("board.sqlite");
+        let store = Store::open(&db, OpenMode::ReadWrite).unwrap();
+        std::fs::write(dir.path().join("script.txt"), "init\nresult\n").unwrap();
+        Sessions { dir, db, store }
+    }
+
+    /// The session config; `help_env` sets the fake's `--help` variables.
+    fn config(&self, help_env: &[(&str, &str)]) -> SessionConfig {
+        let mut env: Vec<(std::ffi::OsString, std::ffi::OsString)> = vec![
+            ("FAKE_CLAUDE_SCRIPT".into(), self.path("script.txt").into()),
+            (
+                "FAKE_CLAUDE_ARGV_LOG".into(),
+                self.path("argv.jsonl").into(),
+            ),
+        ];
+        env.extend(help_env.iter().map(|(k, v)| ((*k).into(), (*v).into())));
+        SessionConfig {
+            claude: fake_claude::fake_claude().into(),
+            thrust: PathBuf::from(env!("CARGO_BIN_EXE_thrust")),
+            db: self.db.clone(),
+            turn_cap: None,
+            timeout: Duration::from_secs(60),
+            env,
+        }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    /// Starts a session on a task whose plan carries `extra`, runs it to its end, and returns
+    /// the end and the warnings it started with.
+    fn session(&self, cfg: &SessionConfig, sid: &str, extra: Value) -> (End, Vec<String>) {
+        let mut s = spawn::claude_session(cfg, &task(extra), self.dir.path(), sid, "").unwrap();
+        let warnings = s.warnings.iter().map(|w| w.option.to_owned()).collect();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(end) = s.poll() {
+                return (end, warnings);
+            }
+            assert!(Instant::now() < deadline, "session {sid} never ended");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Every argv the fake received, in order.
+    fn argvs(&self) -> Vec<Vec<String>> {
+        std::fs::read_to_string(self.path("argv.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    /// The argv of the session `sid`.
+    fn session_argv(&self, sid: &str) -> Vec<String> {
+        self.argvs()
+            .into_iter()
+            .find(|a| a.iter().any(|x| x == sid))
+            .unwrap_or_else(|| panic!("no session {sid} in {:?}", self.argvs()))
+    }
+
+    fn help_probes(&self) -> usize {
+        self.argvs()
+            .iter()
+            .filter(|a| a.iter().any(|x| x == "--help"))
+            .count()
+    }
+
+    /// `(type, task, session, data)` of the board's events.
+    fn events(&self) -> Vec<(String, Option<String>, Option<String>, Value)> {
+        self.store
+            .read(|c| {
+                let mut st = c.prepare(
+                    "SELECT type, task_id, session_id, data_json FROM events ORDER BY seq",
+                )?;
+                let rows = st
+                    .query_map([], |r| {
+                        let data: String = r.get(3)?;
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            serde_json::from_str(&data).unwrap(),
+                        ))
+                    })?
+                    .collect::<Result<_, _>>()?;
+                Ok(rows)
+            })
+            .unwrap()
+    }
+}
+
+fn task(extra: Value) -> Task {
+    let plan = PlannedTask {
+        key: "opts".into(),
+        title: "Task opts".into(),
+        acceptance: "do opts".into(),
+        write_scope: vec!["src/**".into()],
+        depends_on_keys: vec![],
+        workflow_id: "default".into(),
+        criteria: None,
+        extra: extra.as_object().unwrap().clone(),
+    };
+    Task {
+        id: "t_opts".into(),
+        board_id: "b_opts".into(),
+        key: plan.key.clone(),
+        title: plan.title.clone(),
+        acceptance: plan.acceptance.clone(),
+        write_scope: plan.write_scope.clone(),
+        depends_on: vec![],
+        status: TaskStatus::Running,
+        reason: None,
+        claimed_by: None,
+        agent_label: None,
+        lease_expires_at: None,
+        note: None,
+        plan: Some(plan),
+        review_worktree: None,
+        review_branch: None,
+        review_head: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+        claim_token: None,
+    }
+}
+
+/// `flag value` appear next to each other in `argv`.
+fn has_pair(argv: &[String], flag: &str, value: &str) -> bool {
+    argv.windows(2).any(|w| w[0] == flag && w[1] == value)
+}
+
+/// C1: the plan's agent and effort reach the fake as `--agent` / `--effort`, its `--help` read
+/// once for both sessions; a task without options never probes it.
+#[test]
+fn task_options_reach_the_fake_claude() {
+    let s = Sessions::new();
+    let cfg = s.config(&[]);
+    let (end, warnings) = s.session(&cfg, "s-none", json!({}));
+    assert_eq!(end, End::Done);
+    assert!(warnings.is_empty());
+    assert_eq!(s.help_probes(), 0, "no options, no probe");
+    let argv = s.session_argv("s-none");
+    assert!(!argv.iter().any(|a| a == "--agent" || a == "--effort"));
+
+    let opts = json!({"effort": "high", "agent": "impl", "skills": []});
+    for sid in ["s-1", "s-2"] {
+        let (end, warnings) = s.session(&cfg, sid, opts.clone());
+        assert_eq!(end, End::Done);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let argv = s.session_argv(sid);
+        assert!(has_pair(&argv, "--agent", "impl"), "{argv:?}");
+        assert!(has_pair(&argv, "--effort", "high"), "{argv:?}");
+        assert_eq!(argv[0], "-p", "options follow the fixed flags: {argv:?}");
+    }
+    assert_eq!(s.help_probes(), 1, "help is read once per run");
+    assert!(s.events().is_empty(), "nothing skipped, nothing recorded");
+}
+
+/// C2: an option the installed claude does not list is skipped with a run warning (on the
+/// session and as a board event) and the session still starts; so is every option when
+/// `--help` cannot be read.
+#[test]
+fn unsupported_option_becomes_a_run_warning() {
+    let s = Sessions::new();
+    let cfg = s.config(&[("FAKE_CLAUDE_HELP_OMIT", "--effort")]);
+    let opts = json!({"effort": "max", "agent": "impl", "skills": ["tdd"]});
+    let (end, warnings) = s.session(&cfg, "s-old", opts.clone());
+    assert_eq!(end, End::Done, "the session still starts and runs");
+    assert_eq!(warnings, ["effort", "skills"]);
+    let argv = s.session_argv("s-old");
+    assert!(has_pair(&argv, "--agent", "impl"), "{argv:?}");
+    assert!(
+        !argv
+            .iter()
+            .any(|a| a == "--effort" || a == "max" || a == "tdd")
+    );
+
+    let events = s.events();
+    assert_eq!(events.len(), 2, "{events:?}");
+    for ((ty, task, sid, data), option) in events.iter().zip(["effort", "skills"]) {
+        assert_eq!(ty, "observed");
+        assert_eq!(task.as_deref(), Some("t_opts"));
+        assert_eq!(sid.as_deref(), Some("s-old"));
+        assert_eq!(data["action"], "run-warning");
+        assert_eq!(data["option"], option);
+    }
+    assert_eq!(
+        events[0].3["warning"],
+        "task option effort skipped: the installed claude has no --effort flag"
+    );
+
+    // A claude whose --help fails: nothing passed, everything warned, the session starts.
+    let broken = s.config(&[("FAKE_CLAUDE_HELP_EXIT", "2")]);
+    let (end, warnings) = s.session(&broken, "s-broken", opts);
+    assert_eq!(end, End::Done);
+    assert_eq!(warnings, ["agent", "effort", "skills"]);
+    let argv = s.session_argv("s-broken");
+    assert!(!argv.iter().any(|a| a == "--agent" || a == "--effort"));
+    assert_eq!(s.events().len(), 5);
+}
+
+#[test]
+fn unsafe_plan_values_never_reach_argv() {
+    let s = Sessions::new();
+    let cfg = s.config(&[]);
+    let evil = "--dangerously-skip-permissions";
+    let (end, warnings) = s.session(
+        &cfg,
+        "s-evil",
+        json!({"agent": evil, "effort": "ultra", "skills": ["a;b"]}),
+    );
+    assert_eq!(end, End::Done);
+    assert_eq!(warnings, ["effort", "agent", "skills"]);
+    let argv = s.session_argv("s-evil");
+    assert!(
+        !argv
+            .iter()
+            .any(|a| a == evil || a == "--agent" || a == "--effort")
+    );
+    let text = serde_json::to_string(&s.events()).unwrap();
+    assert!(!text.contains(evil) && !text.contains("ultra") && !text.contains("a;b"));
+}
+
+#[test]
+fn fake_help_lists_the_option_flags_unless_omitted() {
+    let help = |omit: &str| {
+        let out = Command::new(fake_claude::fake_claude())
+            .arg("--help")
+            .env("FAKE_CLAUDE_HELP_OMIT", omit)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let full = help("");
+    assert!(full.contains("  --agent <agent>") && full.contains("  --effort <level>"));
+    assert!(full.contains("(low, medium, high, xhigh, max)"));
+    let bare = help("--agent, --effort");
+    assert!(
+        !bare.contains("--agent") && !bare.contains("--effort"),
+        "{bare}"
+    );
+    assert!(bare.contains("--settings"));
 }

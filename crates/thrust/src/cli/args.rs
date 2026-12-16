@@ -54,6 +54,8 @@ const VALUE_FLAGS: &[&str] = &[
     "touch",
     "reversible",
     "why",
+    // setup (an intake answer; `run` parses its own)
+    "workers",
 ];
 
 const BOOL_FLAGS: &[&str] = &[
@@ -72,6 +74,9 @@ const BOOL_FLAGS: &[&str] = &[
     "no-intake",
     "yes",
     "apply",
+    // setup
+    "force",
+    "skills",
 ];
 
 /// A usage error: printed with the usage text, exit 2.
@@ -235,6 +240,31 @@ mod tests {
         assert_eq!(a.values("option"), ["a", "b"]);
         assert_eq!(a.values("touch"), ["x.rs"]);
         assert!(a.has("yes") && a.has("no-intake"));
+    }
+
+    #[test]
+    fn setup_flags_parse() {
+        let a = p(&[
+            "setup",
+            "--json",
+            "--write",
+            "--force",
+            "--skills",
+            "--no-intake",
+            "--workers",
+            "auto:3",
+        ])
+        .unwrap();
+        assert_eq!(a.pos, ["setup"]);
+        assert!(
+            ["json", "write", "force", "skills", "no-intake"]
+                .iter()
+                .all(|f| a.has(f))
+        );
+        assert_eq!(a.value("workers"), Some("auto:3"));
+        let h = |a: &[&str]| help_topic(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(h(&["setup", "--help"]).as_deref(), Some("setup"));
+        assert_eq!(h(&["skill", "lint", "-h"]).as_deref(), Some("skill"));
     }
 
     #[test]

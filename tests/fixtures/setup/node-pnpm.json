@@ -1,0 +1,15 @@
+{
+  "stacks": [
+    { "name": "node", "root": "", "manager": "pnpm", "frameworks": ["next", "react", "vite"] }
+  ],
+  "verify": ["pnpm", "test"],
+  "claude": {
+    "agents": ["frontend"],
+    "skills": [],
+    "mcpServers": [],
+    "claudeMd": false
+  },
+  "tools": {},
+  "architecture": null,
+  "warnings": []
+}

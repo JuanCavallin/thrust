@@ -1,0 +1,4 @@
+# helper scripts
+Flask==3.0.3
+-r base.txt
+pytest>=8  # tests

@@ -31,6 +31,25 @@ The optional `thrust-board-ui` mod from the same marketplace draws `/board` with
 - `/thrust-board:claim`: claim a ready task, optionally by id.
 - `/thrust-board:inbox`: read messages left for this session.
 
+## Skills
+
+- `board`: the router for any large request or board question (show, plan, edit, run, work).
+- `board-worker`: the worker loop for one task: scope, notes, done and verify.
+- `plan`: the plan format and the planning loop, from brief to `plan apply`.
+- `setup`: set thrust up in a repo: a skippable three-question intake, the `thrust setup`
+  report, plugin installs the person confirms one by one, then `thrust setup --write`.
+- `design-ui`: screens, states, accessibility and UI tests before building an interface.
+- `design-api-contract`: endpoints, schemas, errors and versioning before an API changes.
+- `design-data-model`: entities, constraints, migrations and indexes before a schema changes.
+- `design-cli-ux`: commands, flags, exit codes and `--json` before a CLI changes.
+- `design-adr`: any other architecture decision (a library, a boundary, caching, security),
+  written down as an ADR with EARS criteria.
+
+`thrust setup [--json] [--write]` reports the repo's stack, verify command and recommended
+plugins and writes `.thrust/settings.json` (it never installs a plugin itself); `thrust skill
+lint <path>...` checks a skill's frontmatter, size and quoting of repo text. See
+[docs/setup.md](../../docs/setup.md).
+
 The `plan` skill teaches the plan format and the planning loop: `thrust plan prompt` (the brief:
 triage, rules, architecture map, related work, intake questions), `plan repair --write`, `plan
 check`, `plan lint`, `plan route` (one session against a board of N workers, with optimizer

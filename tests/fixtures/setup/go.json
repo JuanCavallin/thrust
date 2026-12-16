@@ -1,0 +1,15 @@
+{
+  "stacks": [
+    { "name": "go", "root": "", "manager": "go", "frameworks": ["chi", "gin"] }
+  ],
+  "verify": ["go", "test", "./..."],
+  "claude": {
+    "agents": [],
+    "skills": [],
+    "mcpServers": [],
+    "claudeMd": false
+  },
+  "tools": {},
+  "architecture": null,
+  "warnings": []
+}

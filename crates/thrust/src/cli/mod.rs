@@ -11,6 +11,8 @@ pub mod output;
 mod plan;
 mod remote;
 mod session_window;
+mod setup;
+mod skill;
 mod ui;
 #[cfg(windows)]
 mod viewer;
@@ -96,7 +98,10 @@ pub const USAGE: &str = "usage: thrust <command> [--json] [--session <id>] [--bo
   db check [--json]                 (exit 1 on errors)
   gate refusals [--since 7d] [--json]   (what the scope gate refused, grouped)
   doctor [--json]
-  mcp                               (MCP over stdio; session from THRUST_SESSION)
+  setup [--json] [--write] [--force] [--skills] [--no-intake]   (never opens the DB; no network)
+        [--mode shared|worktree] [--approval auto|manual] [--workers auto|auto:N|N]  (intake)
+  skill lint <path>...              (exit 1 on any problem)
+  mcp                              (MCP over stdio; session from THRUST_SESSION)
   help [<command>]                  (also <command> --help or -h; never opens the DB)
 Given --session, a session that holds a task on a board another session created is a worker and
 may only act on its own task; editing and replanning are the planner's.";
@@ -649,6 +654,13 @@ impl Cx {
         }
         if action_name == "gate.refusals" {
             return gate_refusals(&e, &db_path(), self.a.nonempty("since"));
+        }
+        // Before the role gate: neither opens the board DB, even with --session.
+        if group == "setup" {
+            return self.setup(&e);
+        }
+        if group == "skill" {
+            return self.skill(&e, &cmd);
         }
         let Ok(action) = BoardAction::from_str(&action_name) else {
             return Err(usage(if self.a.pos.is_empty() {
