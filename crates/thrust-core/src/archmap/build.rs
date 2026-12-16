@@ -440,26 +440,15 @@ fn contracts(files: &[FileFacts], layout: &Layout) -> Vec<String> {
         .collect()
 }
 
-/// Revisions x complexity for non-test source files still in the tree, highest first.
-/// The same score as `coupling::hotspots`, kept here so the map does not depend on it.
+/// Revisions x complexity ([`crate::coupling::hotspots`]) for non-test source files still in
+/// the tree, highest first.
 fn hotspots(files: &[FileFacts], churn: &ChurnStats) -> Vec<Hotspot> {
-    let mut out: Vec<Hotspot> = files
+    let complexity: BTreeMap<String, u32> = files
         .iter()
         .filter(|f| ranked(f))
-        .filter_map(|f| {
-            let revisions = churn.revisions.get(&f.path).copied().unwrap_or(0);
-            let score = u64::from(revisions) * u64::from(f.complexity);
-            (score > 0).then(|| Hotspot {
-                path: f.path.clone(),
-                revisions,
-                complexity: f.complexity,
-                score,
-            })
-        })
+        .map(|f| (f.path.clone(), f.complexity))
         .collect();
-    out.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.path.cmp(&b.path)));
-    out.truncate(HOTSPOT_TOP);
-    out
+    crate::coupling::hotspots(churn, &complexity, HOTSPOT_TOP)
 }
 
 /// Co-change pairs whose files both still exist, strongest first.
