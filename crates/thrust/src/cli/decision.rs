@@ -1,5 +1,6 @@
 //! `thrust decision raise|answer|ls` (spec 2026-12-15 planner, section 5): open choices classified
-//! by code as ask, flag or default; workers never block on a two-way door.
+//! by code as ask, flag or default; workers never block on a two-way door. Raise weighs touches
+//! with the cached architecture map's contracts; answer takes a listed option or `other: <x>`.
 
 use crate::cli::*;
 use crate::service::decision::{Decision, DecisionStatus, NewDecision, Raised};
@@ -121,7 +122,9 @@ impl Cx {
         })
     }
 
-    /// `decision answer <id> <choice> [--why <t>]` (planner only).
+    /// `decision answer <id> <choice> [--why <t>]` (planner only). The choice is one of the
+    /// stored options; a new one is spelled `other: <choice>` (the argv grammar refuses unknown
+    /// flags, so there is no `--other`) and recorded with that prefix.
     pub(super) fn decision_answer(&self, e: &Emit) -> Out {
         let sid = self.session()?;
         let id = self.a.need(2, "decision id")?.to_owned();

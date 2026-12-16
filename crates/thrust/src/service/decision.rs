@@ -6,20 +6,29 @@
 //! The caller's [`Asker`]: a worker when it holds the task (running, claimed by it), headless
 //! when `THRUST_HEADLESS=1` (set by `thrust run`), else the planner. A planner's `Ask` verdict is
 //! stored like a flag: the planner puts it to the person and answers it here.
+//!
+//! The classifier sees the contract files of the repo's cached architecture map (never a fresh
+//! build) and, when the board's tasks carry estimates, each unfinished task's criticality from a
+//! seeded Monte Carlo run; the decision blocks the task it is raised on. An answer is one of the
+//! stored options, or a new choice spelled `other: <choice>` and recorded that way.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 
 use rusqlite::OptionalExtension;
 use rusqlite::types::Type;
 use serde::Serialize;
 use serde_json::json;
 use thrust_core::clarify::{Asker, ClarifyCtx, Classified, Verdict, classify};
-use thrust_core::plan::PlanDecision;
+use thrust_core::optimize::RUNS;
+use thrust_core::plan::{PlanDecision, PlannedTask};
+use thrust_core::sim::{CostModel, Estimate, SimTask, monte_carlo};
 use thrust_core::state::{TaskStatus, can_transition};
 use thrust_store::{Conn, EventType, Tx, rusqlite};
 
 use super::{
-    BoardError, Code, NOTE_CAP, Result, Role, Service, Task, TaskPatch, err, must_board, must_task,
+    BoardError, Code, NOTE_CAP, Result, Role, Service, Task, TaskPatch, err, list_tasks,
+    must_board, must_task,
 };
 
 /// Longest question, in chars.
@@ -32,6 +41,12 @@ pub const MAX_OPTION_CHARS: usize = 200;
 pub const MAX_TOUCHES: usize = 50;
 /// Longest `--why`, in chars.
 pub const MAX_WHY_CHARS: usize = 1000;
+/// The prefix that records an answer outside the stored options.
+pub const OTHER_PREFIX: &str = "other:";
+/// Workers the criticality simulation assumes (the planner's default `max_workers`).
+const SIM_WORKERS: usize = 4;
+/// A fixed seed: the same board classifies the same way every time.
+const SIM_SEED: u64 = 0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -204,6 +219,107 @@ fn bounded<'a>(s: &'a str, what: &str, max: usize) -> Result<&'a str> {
     Ok(s)
 }
 
+/// The main worktree of a board's repo, whose key is the git common dir (`<main>/.git`); `None`
+/// for a bare or separate git dir. Mirrors `unblock::main_worktree`.
+fn main_checkout(repo_root: &str) -> Option<PathBuf> {
+    let mut root = repo_root.strip_suffix("/.git")?.to_owned();
+    if root.is_empty() {
+        return None;
+    }
+    // `c:` alone means the drive's current directory; the repo is at the drive root.
+    if root.ends_with(':') {
+        root.push('/');
+    }
+    Some(PathBuf::from(root))
+}
+
+/// The lower median of `xs` (not empty).
+fn lower_median(mut xs: Vec<f64>) -> f64 {
+    xs.sort_by(f64::total_cmp);
+    xs[(xs.len() - 1) / 2]
+}
+
+/// Each unfinished task's criticality (share of runs on the longest chain), keyed by task key,
+/// from [`monte_carlo`] over the board's unfinished tasks; empty when none carries an
+/// `estimate` or the graph does not simulate. A task without an estimate takes the per-field
+/// lower median of the others' (which keeps `low <= mode <= high`); dependencies on finished
+/// tasks are met and dropped.
+fn criticality_of(tasks: &[Task]) -> BTreeMap<String, f64> {
+    let open: Vec<&Task> = tasks
+        .iter()
+        .filter(|t| !matches!(t.status, TaskStatus::Done | TaskStatus::Cancelled))
+        .collect();
+    let ests: Vec<Option<Estimate>> = open
+        .iter()
+        .map(|t| t.plan.as_ref().and_then(PlannedTask::estimate))
+        .collect();
+    let known: Vec<Estimate> = ests.iter().flatten().copied().collect();
+    if known.is_empty() {
+        return BTreeMap::new();
+    }
+    let fill = Estimate {
+        low: lower_median(known.iter().map(|e| e.low).collect()),
+        mode: lower_median(known.iter().map(|e| e.mode).collect()),
+        high: lower_median(known.iter().map(|e| e.high).collect()),
+    };
+    let keys: HashMap<&str, &str> = open
+        .iter()
+        .map(|t| (t.id.as_str(), t.key.as_str()))
+        .collect();
+    let sim: Vec<SimTask> = open
+        .iter()
+        .zip(&ests)
+        .map(|(t, e)| SimTask {
+            key: t.key.clone(),
+            deps: t
+                .depends_on
+                .iter()
+                .filter_map(|id| keys.get(id.as_str()).map(|k| (*k).to_owned()))
+                .collect(),
+            est: e.unwrap_or(fill),
+            conflict_p: 0.0,
+        })
+        .collect();
+    let workers = u32::try_from(open.len().min(SIM_WORKERS)).unwrap_or(1);
+    monte_carlo(&sim, workers, &CostModel::default(), RUNS, SIM_SEED)
+        .map(|f| f.criticality)
+        .unwrap_or_default()
+}
+
+/// The answer as recorded: a listed option (matched exactly, else case-insensitively when that
+/// names one option, and kept in its listed spelling), or `other: <choice>` for a choice given
+/// with the [`OTHER_PREFIX`]. Anything else is INVALID.
+fn recorded_choice(id: &str, options: &[String], choice: &str) -> Result<(String, bool)> {
+    if let Some(o) = options.iter().find(|o| *o == choice) {
+        return Ok((o.clone(), false));
+    }
+    let folded: Vec<&String> = options
+        .iter()
+        .filter(|o| o.to_lowercase() == choice.to_lowercase())
+        .collect();
+    if let [o] = folded.as_slice() {
+        return Ok(((*o).clone(), false));
+    }
+    if choice
+        .get(..OTHER_PREFIX.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(OTHER_PREFIX))
+    {
+        let rest = bounded(
+            &choice[OTHER_PREFIX.len()..],
+            "the other choice",
+            MAX_OPTION_CHARS,
+        )?;
+        return Ok((format!("{OTHER_PREFIX} {rest}"), true));
+    }
+    err(
+        Code::Invalid,
+        format!(
+            "the choice is not one of decision {id}'s options (thrust decision ls --status all \
+             lists them); answer `{OTHER_PREFIX} <choice>` to record a new one"
+        ),
+    )
+}
+
 /// The last `cap` UTF-16 units of `s`, cut at a char boundary (the newest note lines win).
 fn keep_tail(s: &str, cap: usize) -> &str {
     let mut used = 0;
@@ -280,10 +396,11 @@ impl Service<'_> {
             );
         }
 
-        let (t, board) = self.read(|c| {
+        let (t, board, tasks) = self.read(|c| {
             let t = must_task(c, &d.task_id)?;
             let b = must_board(c, &t.board_id)?;
-            Ok((t, b))
+            let tasks = list_tasks(c, &t.board_id)?;
+            Ok((t, b, tasks))
         })?;
         if !board.status.is_open() {
             return err(
@@ -313,8 +430,20 @@ impl Service<'_> {
             Asker::Planner
         };
 
-        // No contract list or criticality here: path shapes weigh the touches, and the blocked
-        // share is the unknown 0.5.
+        // Contracts from the main checkout's cached map only (a miss, a dirty tree, no main
+        // worktree or an unreadable repo leaves the path shapes to weigh the touches); never a
+        // fresh build. The decision blocks its own task, whose blocked
+        // share is its criticality when the board has estimates, else the unknown 0.5.
+        let contracts = match main_checkout(&board.repo_root) {
+            Some(root) if !d.touches.is_empty() => self
+                .arch_map_cached(&root)
+                .ok()
+                .flatten()
+                .map(|m| m.contracts)
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let criticality = criticality_of(&tasks);
         let pd = PlanDecision {
             id: String::new(),
             question: question.clone(),
@@ -322,14 +451,13 @@ impl Service<'_> {
             default: default.clone(),
             touches: d.touches.clone(),
             reversible: d.reversible,
-            blocks: Vec::new(),
+            blocks: vec![t.key.clone()],
         };
-        let criticality = BTreeMap::new();
         let classified = classify(
             &pd,
             &ClarifyCtx {
                 asker,
-                contracts: &[],
+                contracts: &contracts,
                 criticality: &criticality,
             },
         );
@@ -446,7 +574,8 @@ impl Service<'_> {
         })
     }
 
-    /// Records the planner's answer, notes the task and messages its session.
+    /// Records the planner's answer, notes the task and messages its session. `choice` is one of
+    /// the stored options, or `other: <choice>` for a new one (stored with that prefix).
     pub fn decision_answer(
         &self,
         session: &str,
@@ -478,6 +607,7 @@ impl Service<'_> {
                 "workers may not answer decisions; ask the planner (msg send)",
             );
         }
+        let (choice, other) = recorded_choice(&dec.id, &dec.options, &choice)?;
         let answered = self.tx(|tx| {
             let dec = must_decision(tx, &dec.id)?;
             if dec.status == DecisionStatus::Answered {
@@ -500,7 +630,7 @@ impl Service<'_> {
                 tx,
                 &dec.board_id,
                 EventType::DecisionAnswered,
-                json!({ "decisionId": dec.id, "choice": choice }),
+                json!({ "decisionId": dec.id, "choice": choice, "other": other }),
                 dec.task_id.as_deref(),
                 Some(session),
             )?;
@@ -572,7 +702,34 @@ impl Service<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::keep_tail;
+    use super::{keep_tail, lower_median, recorded_choice};
+
+    #[test]
+    fn a_choice_is_a_listed_option_or_marked_other() {
+        let opts = ["Postgres".to_owned(), "sqlite".to_owned()];
+        let ok = |c: &str| recorded_choice("d_1", &opts, c).unwrap();
+        assert_eq!(ok("sqlite"), ("sqlite".to_owned(), false));
+        // Case folds to the listed spelling.
+        assert_eq!(ok("postgres"), ("Postgres".to_owned(), false));
+        assert_eq!(ok("other: duckdb"), ("other: duckdb".to_owned(), true));
+        assert_eq!(ok("Other:duckdb"), ("other: duckdb".to_owned(), true));
+        let e = recorded_choice("d_1", &opts, "duckdb").unwrap_err();
+        assert!(e.message.contains("other: <choice>"), "{}", e.message);
+        assert!(!e.message.contains("duckdb"), "no untrusted echo");
+        assert!(recorded_choice("d_1", &opts, "other:  ").is_err());
+        // A listed option that starts with the prefix is just that option.
+        let opts = ["other: keep".to_owned()];
+        assert_eq!(
+            recorded_choice("d_1", &opts, "other: keep").unwrap(),
+            ("other: keep".to_owned(), false)
+        );
+    }
+
+    #[test]
+    fn lower_median_picks_the_lower_middle() {
+        assert_eq!(lower_median(vec![3.0]), 3.0);
+        assert_eq!(lower_median(vec![4.0, 1.0, 3.0, 2.0]), 2.0);
+    }
 
     #[test]
     fn keep_tail_keeps_the_newest_units() {
