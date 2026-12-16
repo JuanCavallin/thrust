@@ -88,6 +88,9 @@ pub fn plan(tasks: Vec<PlannedTask>, verify: Option<&[&str]>) -> PlanFile {
         request: None,
         verify: verify.map(|v| v.iter().map(|s| s.to_string()).collect()),
         workspace: None,
+        requirements: None,
+        constraints: None,
+        decisions: None,
         tasks,
     }
 }

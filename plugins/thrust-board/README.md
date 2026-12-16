@@ -26,11 +26,23 @@ The optional `thrust-board-ui` mod from the same marketplace draws `/board` with
 
 - `/thrust-board:board`: show, plan, edit, run or work the board for this repository
   (`show`, `add`, `update`, `rm`, `replan`, `new`, `plan`, `run`, `work`).
+- `/thrust-board:plan`: plan work as a checked plan and put it on the right board (an existing
+  related board before a new one), or as one task when a board would not be faster.
 - `/thrust-board:claim`: claim a ready task, optionally by id.
 - `/thrust-board:inbox`: read messages left for this session.
 
-The `board` and `board-worker` skills teach Claude the plan format and the claim, note, done and
-verify loop, and on worktree-mode boards the `task start`, `task done` and merge-queue loop
+The `plan` skill teaches the plan format and the planning loop: `thrust plan prompt` (the brief:
+triage, rules, architecture map, related work, intake questions), `plan repair --write`, `plan
+check`, `plan lint`, `plan route` (one session against a board of N workers, with optimizer
+suggestions) and `plan apply` (preview, then `--yes`). `thrust map arch` prints the cached
+architecture map. `thrust decision raise | answer | ls` records open choices: code decides whether
+to proceed with the default (an ADR note), flag the planner or ask. `thrust plan subplan` expands
+a deferred task into a child board, and `thrust plan reeval` re-evaluates a board after a task
+lands, fails, blocks or stalls. The same commands are MCP tools (`map_arch`, `plan_prompt`,
+`plan_lint`, `plan_repair`, `plan_route`, `plan_apply`, `plan_reeval`, `plan_subplan`,
+`decision_raise`, `decision_answer`, `decision_ls`) in `thrust mcp`.
+
+The `board` and `board-worker` skills teach Claude the claim, note, done and verify loop, and on worktree-mode boards the `task start`, `task done` and merge-queue loop
 (`thrust merge run | status | approve | reject`). `thrust run` works a worktree-mode board with
 headless `claude` sessions on your own plan (never an API key); see the repository README.
 `--workers auto[:max]` sizes concurrency from free memory, CPUs and ready tasks, and
@@ -71,5 +83,5 @@ contact the server you choose. See [docs/PRIVACY.md](../../docs/PRIVACY.md).
 
 ## Source
 
-The skills' plan-format block is copied from `docs/plan-format.md` by `cargo xtask sync-skills`;
+The plan skill's plan-format block is copied from `docs/plan-format.md` by `cargo xtask sync-skills`;
 CI fails when the copy differs. License: MIT.

@@ -382,22 +382,40 @@ fn spawn_merge(
         let mut o = crate::service::merge::runner::DrainOptions::new(true);
         o.board = Some(board_id);
         o.stop = Some(stop.clone());
+        let plain_stop = stop.clone();
         o.verify = Box::new(move |argv, cwd| {
             let r = crate::service::merge::runner::real_verify_until(
                 argv,
                 cwd,
                 crate::service::DEFAULT_VERIFY_TIMEOUT,
+                &plain_stop,
+            );
+            park_if_stopped(&plain_stop);
+            r
+        });
+        // The infra retry (CARGO_TARGET_DIR moved off the shared dir) ends the same way.
+        o.verify_env = Box::new(move |argv, cwd, env, _cancel| {
+            let r = crate::service::merge::runner::real_verify_env(
+                argv,
+                cwd,
+                env,
+                crate::service::DEFAULT_VERIFY_TIMEOUT,
                 &stop,
             );
-            if stop.load(Ordering::SeqCst) {
-                loop {
-                    std::thread::park();
-                }
-            }
+            park_if_stopped(&stop);
             r
         });
         let _ = crate::service::merge::runner::drain_with(&svc, &lock, o);
     })
+}
+
+/// A gate cancelled by `stop` never returns (see [`spawn_merge`]).
+fn park_if_stopped(stop: &AtomicBool) {
+    if stop.load(Ordering::SeqCst) {
+        loop {
+            std::thread::park();
+        }
+    }
 }
 
 struct Runner<'s> {

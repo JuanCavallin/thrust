@@ -1,0 +1,539 @@
+//! The merge gate's infra rule: build-infrastructure failures (a target dir shared across
+//! checkouts) are retried once in a clean target dir and then held, never turned into fix tasks
+//! or a base-red pause. Classifier fixtures are real gate outputs from Windows runs.
+
+mod common;
+mod gitrepo;
+
+use std::cell::RefCell;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+use common::*;
+use gitrepo::*;
+use thrust_board::proc::RunResult;
+use thrust_board::service::merge::classify::{InfraKind, Verdict, classify};
+use thrust_board::service::merge::lock::{Acquire, MergeLock};
+use thrust_board::service::merge::runner::{
+    DrainOptions, DrainReport, EnvVerifyFn, TARGET_DIR_ENV, VerifyFn, drain_with, real_verify_env,
+};
+use thrust_board::service::merge::{self, ItemState, MergeItem};
+use thrust_board::service::{BoardMode, Service};
+use thrust_core::state::TaskStatus;
+
+// ---- fixtures: real gate outputs ---------------------------------------------------------------
+
+/// The checkout the classifier fixtures' gate ran in.
+const GATE_WT: &str = r"C:\Users\juanc\Local Development\thrust\.thrust\worktrees\merge-infra";
+
+/// A shared CARGO_TARGET_DIR: another build holds the binary cargo wants to replace.
+const OS_ERROR_5: &str = "   Compiling thrust-board v0.1.0 (C:\\Users\\juanc\\Local Development\\thrust\\.thrust\\worktrees\\merge-infra\\crates\\thrust)
+error: failed to remove file `C:/Users/juanc/Local Development/thrust/target/board-shared\\debug\\xtask.exe`
+
+Caused by:
+  Access is denied. (os error 5)
+";
+
+/// A shared CARGO_TARGET_DIR: the linker cannot open the test binary another build holds.
+const LNK1104: &str = "  = note: some arguments are omitted. use `--verbose` to show all linker arguments
+  = note: LINK : fatal error LNK1104: cannot open file 'C:\\Users\\juanc\\Local Development\\thrust\\target\\board-shared\\debug\\build\\thrust-board\\93bda04de53d91d2\\out\\merge-93bda04de53d91d2.exe'\r
+
+
+error: could not compile `thrust-board` (test \"merge\") due to 1 previous error
+warning: build failed, waiting for other jobs to finish...
+Error: cargo test --workspace failed (exit code: 101)
+";
+
+/// A test binary built in another worktree (shared target dir) reads its fixtures from there.
+const STALE_FIXTURE: &str = "running 3 tests
+test tokenizer_table ... ok
+test scores_match_ts_within_1e9 ... FAILED
+test fixture_actions_match ... FAILED
+
+failures:
+
+---- scores_match_ts_within_1e9 stdout ----
+
+thread 'scores_match_ts_within_1e9' (15620) panicked at crates\\thrust-core\\tests\\related_cases.rs:17:66:
+C:\\Users\\juanc\\Local Development\\thrust\\.thrust\\worktrees\\prompt-apply\\crates\\thrust-core\\../../tests/fixtures\\related-scores.json: The system cannot find the path specified. (os error 3)
+
+---- fixture_actions_match stdout ----
+
+thread 'fixture_actions_match' (32096) panicked at crates\\thrust-core\\tests\\related_cases.rs:17:66:
+C:\\Users\\juanc\\Local Development\\thrust\\.thrust\\worktrees\\prompt-apply\\crates\\thrust-core\\../../tests/fixtures\\related-cases.json: The system cannot find the path specified. (os error 3)
+
+error: test failed, to rerun pass `-p thrust-core --test related_cases`
+Error: cargo test --workspace failed (exit code: 101)
+";
+
+/// A stale xtask binary whose compiled-in workspace dir was a removed worktree.
+const STALE_XTASK_DIR: &str = "xtask ci: cargo fmt --all --check
+Error: The directory name is invalid. (os error 267)
+";
+
+/// insta compared against the snapshots of another checkout (the base check's scratch worktree).
+const STALE_SNAPSHOT: &str = "Snapshot: narrow_width_falls_back_to_list
+Source: C:\\Users\\juanc\\Local Development\\thrust\\.thrust\\worktrees\\.base-77094c61a7cd\\crates\\thrust-core:85
+───────────────────────────────────────────────────────────────────────────────
+Expression: text(&diamond(), &[], 39, false)
+───────────────────────────────────────────────────────────────────────────────
++new results
+────────────┬──────────────────────────────────────────────────────────────────
+          1 │+layer 0
+────────────┴──────────────────────────────────────────────────────────────────
+To update snapshots run `cargo insta review` or set `INSTA_UPDATE=always`
+Stopped on the first failure. Run `cargo insta test` to run all snapshots.
+
+thread 'narrow_width_falls_back_to_list' (8912) panicked at C:\\Users\\juanc\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\insta-1.49.0\\src\\runtime.rs:734:13:
+snapshot assertion for 'narrow_width_falls_back_to_list' failed in line 85
+
+error: test failed, to rerun pass `-p thrust-core --test map_snapshots`
+Error: cargo test --workspace failed (exit code: 101)
+";
+
+/// A real test failure in the task's own code.
+const REAL_RED: &str = "running 1 test
+test owned_red_creates_fix ... FAILED
+
+failures:
+
+---- owned_red_creates_fix stdout ----
+
+thread 'owned_red_creates_fix' (4120) panicked at crates\\thrust\\tests\\merge.rs:452:5:
+assertion `left == right` failed
+  left: Held
+ right: Red
+
+failures:
+    owned_red_creates_fix
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 30 filtered out; finished in 1.92s
+
+error: test failed, to rerun pass `-p thrust-board --test merge`
+Error: cargo test --workspace failed (exit code: 101)
+";
+
+/// A real compile error.
+const REAL_COMPILE: &str = "error[E0308]: mismatched types
+  --> crates\\thrust\\src\\service\\merge\\runner.rs:12:5
+   |
+12 |     1u8
+   |     ^^^ expected `String`, found `u8`
+
+error: could not compile `thrust-board` (lib) due to 1 previous error
+Error: cargo test --workspace failed (exit code: 101)
+";
+
+/// The fixture's own checkout is missing a file: a real failure, not a stale path.
+const OWN_MISSING_FILE: &str = "thread 'fixture_actions_match' (22724) panicked at crates\\thrust-core\\tests\\related_cases.rs:17:66:
+C:\\Users\\juanc\\Local Development\\thrust\\.thrust\\worktrees\\merge-infra\\crates\\thrust-core\\../../tests/fixtures\\related-cases.json: The system cannot find the path specified. (os error 3)
+error: test failed, to rerun pass `-p thrust-core --test related_cases`
+";
+
+/// The task's own snapshot changed: a real failure.
+const OWN_SNAPSHOT: &str = "Snapshot: map_diamond
+Source: C:\\Users\\juanc\\Local Development\\thrust\\.thrust\\worktrees\\merge-infra\\crates\\thrust-core:85
+To update snapshots run `cargo insta review` or set `INSTA_UPDATE=always`
+thread 'map_diamond' (8912) panicked at C:\\Users\\juanc\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\insta-1.49.0\\src\\runtime.rs:734:13:
+snapshot assertion for 'map_diamond' failed in line 85
+";
+
+/// A task's own code denied access: no cargo removal behind it, so red.
+const OWN_ACCESS_DENIED: &str =
+    "thread 'writes_lock' (77) panicked at crates\\thrust\\tests\\lock.rs:9:5:
+called `Result::unwrap()` on an `Err` value: Access is denied. (os error 5)
+";
+
+fn kind(output: &str, wt: &str) -> Option<InfraKind> {
+    match classify(output, Path::new(wt)) {
+        Verdict::Infra(i) => Some(i.kind),
+        Verdict::Red => None,
+    }
+}
+
+#[test]
+fn classify_shared_target_dir_failures_are_infra() {
+    assert_eq!(kind(OS_ERROR_5, GATE_WT), Some(InfraKind::LockedFile));
+    assert_eq!(kind(LNK1104, GATE_WT), Some(InfraKind::LinkerLocked));
+}
+
+#[test]
+fn classify_stale_compile_time_paths_are_infra() {
+    assert_eq!(kind(STALE_FIXTURE, GATE_WT), Some(InfraKind::StalePath));
+    assert_eq!(kind(STALE_XTASK_DIR, GATE_WT), Some(InfraKind::StalePath));
+    assert_eq!(
+        kind(STALE_SNAPSHOT, GATE_WT),
+        Some(InfraKind::StaleSnapshot)
+    );
+    // The same path, matched without regard to case or separators.
+    let mixed = r"c:/users/JUANC/Local Development/thrust/.thrust/worktrees\merge-infra";
+    assert_eq!(kind(STALE_FIXTURE, mixed), Some(InfraKind::StalePath));
+    // Unix paths too.
+    let unix = "/home/u/repo/.thrust/worktrees/other/crates/core/../../tests/fixtures/x.json: The system cannot find the path specified. (os error 3)";
+    assert_eq!(
+        kind(unix, "/home/u/repo/.thrust/worktrees/a"),
+        Some(InfraKind::StalePath)
+    );
+    assert_eq!(kind(unix, "/home/u/repo/.thrust/worktrees/other"), None);
+}
+
+#[test]
+fn classify_real_failures_are_red() {
+    for out in [
+        REAL_RED,
+        REAL_COMPILE,
+        OWN_MISSING_FILE,
+        OWN_SNAPSHOT,
+        OWN_ACCESS_DENIED,
+        "",
+    ] {
+        assert_eq!(kind(out, GATE_WT), None, "{out}");
+    }
+    // A stale path seen from the checkout it belongs to is that checkout's own failure.
+    let base = r"C:\Users\juanc\Local Development\thrust\.thrust\worktrees\.base-77094c61a7cd";
+    assert_eq!(kind(STALE_SNAPSHOT, base), None);
+    let other = r"C:\Users\juanc\Local Development\thrust\.thrust\worktrees\prompt-apply";
+    assert_eq!(kind(STALE_FIXTURE, other), None);
+}
+
+#[test]
+fn classify_keeps_the_line_that_showed_it() {
+    let Verdict::Infra(i) = classify(OS_ERROR_5, Path::new(GATE_WT)) else {
+        panic!("not infra");
+    };
+    assert_eq!(i.line, "Access is denied. (os error 5)");
+}
+
+// ---- the runner --------------------------------------------------------------------------------
+
+fn ran(exit: i32, out: &str) -> RunResult {
+    RunResult {
+        exit,
+        output_tail: out.into(),
+        timed_out: false,
+    }
+}
+
+fn is_base(cwd: &Path) -> bool {
+    cwd.to_string_lossy().contains(".base-")
+}
+
+/// A plain verify: `task` in the task's worktree, `base` in the base check's scratch worktree.
+fn plain(calls: &Rc<RefCell<Vec<PathBuf>>>, task: RunResult, base: RunResult) -> VerifyFn<'static> {
+    let calls = calls.clone();
+    Box::new(move |_, cwd| {
+        calls.borrow_mut().push(cwd.to_path_buf());
+        if is_base(cwd) {
+            base.clone()
+        } else {
+            task.clone()
+        }
+    })
+}
+
+/// The clean retry's executor: records each cwd with its CARGO_TARGET_DIR.
+type EnvCalls = Rc<RefCell<Vec<(PathBuf, PathBuf)>>>;
+
+fn with_env(calls: &EnvCalls, task: RunResult, base: RunResult) -> EnvVerifyFn<'static> {
+    let calls = calls.clone();
+    Box::new(move |_, cwd, env, _| {
+        let dir = env
+            .iter()
+            .find(|(k, _)| k == &OsString::from(TARGET_DIR_ENV))
+            .map(|(_, v)| PathBuf::from(v))
+            .expect("the retry sets CARGO_TARGET_DIR");
+        // As cargo would: the dir exists once a build ran in it.
+        std::fs::create_dir_all(&dir).unwrap();
+        calls.borrow_mut().push((cwd.to_path_buf(), dir));
+        if is_base(cwd) {
+            base.clone()
+        } else {
+            task.clone()
+        }
+    })
+}
+
+/// Where the retry must put the target dir for a verify in `cwd`.
+fn assert_clean_dir(cwd: &Path, dir: &Path, main: &Path) {
+    match std::env::var_os(TARGET_DIR_ENV).filter(|v| !v.is_empty()) {
+        Some(shared) => {
+            assert_ne!(dir, Path::new(&shared));
+            assert_eq!(dir, cwd.join("target"));
+        }
+        None => {
+            assert_eq!(
+                dunce(dir.parent().unwrap()),
+                dunce(&main.join(".thrust/worktrees"))
+            );
+            assert!(
+                dir.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".target-"),
+                "{dir:?}"
+            );
+        }
+    }
+}
+
+fn opts<'a>(verify: VerifyFn<'a>, verify_env: EnvVerifyFn<'a>) -> DrainOptions<'a> {
+    DrainOptions {
+        verify,
+        verify_env,
+        ..DrainOptions::new(true)
+    }
+}
+
+fn run(svc: &Service<'_>, f: &Fixture, o: DrainOptions<'_>) -> DrainReport {
+    let l = match MergeLock::acquire(&f.path()).unwrap() {
+        Acquire::Got(l) => l,
+        Acquire::Held(h) => panic!("lock held: {h:?}"),
+    };
+    drain_with(svc, &l, o).unwrap()
+}
+
+/// A started worktree-mode board on `main` with one task `a`, done with one commit.
+fn one_task(svc: &Service<'_>, repo: &Repo) -> (String, String, PathBuf) {
+    let b = board(
+        svc,
+        repo,
+        BoardMode::Worktree,
+        Some("main"),
+        &[("a", "src/a/**")],
+        Some(&["check"]),
+    );
+    let t = task_by_key(svc, &b, "a");
+    let (_, wt) = svc.start_task(&t.id, "s1", None, &repo.root).unwrap();
+    write(&wt.path, "src/a/new.txt", "new\n");
+    commit_all(&wt.path, "edit");
+    svc.mark_review(&t.id, "s1", Some(&info(&wt.path))).unwrap();
+    (b, t.id, wt.path)
+}
+
+fn item(svc: &Service<'_>, task: &str) -> MergeItem {
+    merge::queue::list(svc, None)
+        .unwrap()
+        .into_iter()
+        .rev()
+        .find(|i| i.task_id == task)
+        .unwrap_or_else(|| panic!("no item for {task}"))
+}
+
+fn no_fix_tasks(svc: &Service<'_>, b: &str) -> bool {
+    svc.show(b)
+        .unwrap()
+        .tasks
+        .iter()
+        .all(|t| !t.key.contains("-fix-"))
+}
+
+#[test]
+fn retry_then_hold_lands_after_a_clean_pass() {
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let (b, a, wt) = one_task(&svc, &repo);
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let env_calls: EnvCalls = Default::default();
+    // Infra in the task's worktree twice, green at the base: a red owned by infrastructure.
+    let r = run(
+        &svc,
+        &f,
+        opts(
+            plain(&calls, ran(101, OS_ERROR_5), ran(0, "ok")),
+            with_env(&env_calls, ran(0, "ok"), ran(0, "ok")),
+        ),
+    );
+    let it = item(&svc, &a);
+    assert_eq!(it.state, ItemState::Landed, "{r:?}");
+    assert!(
+        it.reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("clean target dir"),
+        "{:?}",
+        it.reason
+    );
+    assert_eq!(repo.sha("refs/heads/main"), it.gate_sha.clone().unwrap());
+    assert_eq!(svc.get_task(&a).unwrap().unwrap().status, TaskStatus::Done);
+    assert!(no_fix_tasks(&svc, &b));
+    assert_eq!(calls.borrow().len(), 3, "two runs and the base check");
+    let env_calls = env_calls.borrow();
+    assert_eq!(env_calls.len(), 1, "one clean run, green");
+    let (cwd, dir) = &env_calls[0];
+    // The worktree is gone once its work landed: compare by name.
+    assert_eq!(cwd.file_name(), wt.file_name());
+    assert!(!is_base(cwd));
+    assert_clean_dir(cwd, dir, &repo.root);
+    if std::env::var_os(TARGET_DIR_ENV).is_none_or(|v| v.is_empty()) {
+        assert!(!dir.exists(), "the fresh target dir is removed");
+    }
+}
+
+#[test]
+fn retry_then_hold_second_infra_holds_without_fix_or_pause() {
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let (b, a, _) = one_task(&svc, &repo);
+    let before = repo.sha("refs/heads/main");
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let env_calls: EnvCalls = Default::default();
+    // Infra everywhere, the base check included: no base red, no fix task.
+    let r = run(
+        &svc,
+        &f,
+        opts(
+            plain(&calls, ran(101, LNK1104), ran(101, STALE_XTASK_DIR)),
+            with_env(&env_calls, ran(101, OS_ERROR_5), ran(101, LNK1104)),
+        ),
+    );
+    let it = item(&svc, &a);
+    assert_eq!(it.state, ItemState::Held, "{r:?}");
+    let reason = it.reason.unwrap();
+    assert!(reason.starts_with("infra:"), "{reason}");
+    assert!(
+        !reason.contains("os error"),
+        "no output in the reason: {reason}"
+    );
+    assert!(r.paused.is_empty(), "infra never pauses the board: {r:?}");
+    assert_eq!(
+        svc.get_task(&a).unwrap().unwrap().status,
+        TaskStatus::Review
+    );
+    assert!(no_fix_tasks(&svc, &b));
+    assert_eq!(repo.sha("refs/heads/main"), before);
+    assert!(
+        svc.inbox("planner", &b)
+            .unwrap()
+            .iter()
+            .any(|m| m.body.contains("held: infra"))
+    );
+    // The base check ran clean too, in its own target dir.
+    let env_calls = env_calls.borrow();
+    assert_eq!(env_calls.len(), 3, "{env_calls:?}");
+    assert!(is_base(&env_calls[2].0));
+    assert_ne!(env_calls[0].1, env_calls[2].1);
+    for (cwd, dir) in env_calls.iter() {
+        assert_clean_dir(cwd, dir, &repo.root);
+    }
+
+    // Nothing paused: a later drain runs the item again once approved.
+    merge::approve(&svc, &a).unwrap();
+    run(
+        &svc,
+        &f,
+        opts(
+            plain(&calls, ran(0, "ok"), ran(0, "ok")),
+            with_env(&EnvCalls::default(), ran(0, "ok"), ran(0, "ok")),
+        ),
+    );
+    assert_eq!(item(&svc, &a).state, ItemState::Landed);
+}
+
+#[test]
+fn retry_then_hold_owned_infra_twice_holds() {
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let (b, a, _) = one_task(&svc, &repo);
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let env_calls: EnvCalls = Default::default();
+    run(
+        &svc,
+        &f,
+        opts(
+            plain(&calls, ran(101, STALE_FIXTURE), ran(0, "ok")),
+            with_env(&env_calls, ran(101, STALE_SNAPSHOT), ran(0, "ok")),
+        ),
+    );
+    let it = item(&svc, &a);
+    assert_eq!(it.state, ItemState::Held);
+    assert!(it.reason.unwrap().starts_with("infra:"));
+    assert!(no_fix_tasks(&svc, &b));
+    // The base was green and stays cached: the clean gate ran only in the task's worktree.
+    assert_eq!(env_calls.borrow().len(), 2);
+    assert!(env_calls.borrow().iter().all(|(c, _)| !is_base(c)));
+}
+
+#[test]
+fn retry_then_hold_real_red_after_the_retry_makes_a_fix_task() {
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let (b, a, _) = one_task(&svc, &repo);
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let env_calls: EnvCalls = Default::default();
+    run(
+        &svc,
+        &f,
+        opts(
+            plain(&calls, ran(101, LNK1104), ran(0, "ok")),
+            with_env(&env_calls, ran(101, REAL_RED), ran(0, "ok")),
+        ),
+    );
+    let it = item(&svc, &a);
+    assert_eq!(it.state, ItemState::Red);
+    assert_eq!(it.reason.as_deref(), Some("gate_red → a-fix-1"));
+    let fix = task_by_key(&svc, &b, "a-fix-1");
+    assert!(fix.note.unwrap().contains("left: Held"));
+}
+
+#[test]
+fn retry_then_hold_real_red_is_unchanged() {
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let (b, a, _) = one_task(&svc, &repo);
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let env_calls: EnvCalls = Default::default();
+    run(
+        &svc,
+        &f,
+        opts(
+            plain(&calls, ran(101, REAL_RED), ran(0, "ok")),
+            with_env(&env_calls, ran(0, "ok"), ran(0, "ok")),
+        ),
+    );
+    assert_eq!(item(&svc, &a).state, ItemState::Red);
+    assert!(task_by_key(&svc, &b, "a-fix-1").note.is_some());
+    assert!(env_calls.borrow().is_empty(), "no retry for a real red");
+}
+
+#[test]
+fn real_verify_env_sets_the_variable_on_the_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let argv: Vec<String> = if cfg!(windows) {
+        &["cmd", "/c", "echo", "%CARGO_TARGET_DIR%"][..]
+    } else {
+        &["sh", "-c", "echo \"$CARGO_TARGET_DIR\"; exit 3"][..]
+    }
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let env = [(
+        OsString::from(TARGET_DIR_ENV),
+        OsString::from("clean-target-marker"),
+    )];
+    let r = real_verify_env(
+        &argv,
+        dir.path(),
+        &env,
+        Duration::from_secs(30),
+        &AtomicBool::new(false),
+    );
+    assert!(r.output_tail.contains("clean-target-marker"), "{r:?}");
+    assert_eq!(r.exit, if cfg!(windows) { 0 } else { 3 });
+    // Cancelled before it starts: nothing runs.
+    let r = real_verify_env(
+        &argv,
+        dir.path(),
+        &env,
+        Duration::from_secs(30),
+        &AtomicBool::new(true),
+    );
+    assert_eq!(r.exit, thrust_board::proc::EXIT_CANCELLED);
+}

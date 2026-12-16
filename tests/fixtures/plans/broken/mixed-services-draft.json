@@ -1,0 +1,13 @@
+{
+  "request": "Gateway, auth and billing services over shared protobufs",
+  "tasks": [
+    { "key": "api_gateway", "title": "API gateway", "acceptance": "The gateway routes /auth and /billing.",
+      "writeScope": ["./services/gateway/**"], "dependsOnKeys": [], "workflowId": " " },
+    { "key": "authService", "title": "Auth service", "acceptance": "Login returns a signed token.",
+      "writeScope": ["./services/auth/**", "./proto//auth.proto"], "dependsOnKeys": ["proto"], "workflowId": "default" },
+    { "key": "proto", "title": "Shared protobufs", "acceptance": "Every service message compiles with protoc.",
+      "writeScope": ["proto/**"], "dependsOnKeys": [], "workflowId": "default" },
+    { "key": "billing", "title": "Billing service", "acceptance": "An invoice is created per paid plan.",
+      "writeScope": ["services/billing/**", "proto/billing.proto"], "dependsOnKeys": ["api-gateway", "Billing"], "workflowId": "default" }
+  ]
+}

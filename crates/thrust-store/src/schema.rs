@@ -128,6 +128,20 @@ pub const MIGRATIONS: &[&str] = &[
      id INTEGER PRIMARY KEY, session_id TEXT NOT NULL REFERENCES run_sessions(id) ON DELETE CASCADE,
      at TEXT NOT NULL, tool TEXT NOT NULL, summary TEXT NOT NULL, result TEXT);
    CREATE INDEX run_steps_session ON run_steps(session_id);"#,
+    // v9 (the planner spec's "schema v8"; v8 went to run activity first): nested boards (the
+    // task a child board expands, its depth, the re-evaluation generation), the cached
+    // architecture map per repo and tree, and decisions raised on a board.
+    r#"ALTER TABLE boards ADD COLUMN parent_task_id TEXT;
+   ALTER TABLE boards ADD COLUMN depth INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE boards ADD COLUMN reeval_generation INTEGER NOT NULL DEFAULT 0;
+   CREATE TABLE arch_cache (
+     repo_key TEXT, tree TEXT, json TEXT NOT NULL, created_at TEXT NOT NULL,
+     PRIMARY KEY(repo_key, tree));
+   CREATE TABLE decisions (
+     id TEXT PRIMARY KEY, board_id TEXT NOT NULL, task_id TEXT, question TEXT NOT NULL,
+     options TEXT NOT NULL, default_choice TEXT, verdict TEXT NOT NULL, one_way INTEGER NOT NULL,
+     status TEXT NOT NULL, answer TEXT, why TEXT, created_at TEXT NOT NULL, answered_at TEXT);
+   CREATE INDEX decisions_board ON decisions(board_id, status);"#,
 ];
 
 /// The schema version this binary writes.

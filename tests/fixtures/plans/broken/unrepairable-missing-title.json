@@ -1,0 +1,9 @@
+{
+  "request": "Rate limiting",
+  "tasks": [
+    { "key": "limiter", "acceptance": "Requests over 100 per minute get 429.",
+      "writeScope": ["src/limit/**"], "dependsOnKeys": [], "workflowId": "default" },
+    { "key": "limiter-config", "title": "Limits from config", "acceptance": "Limits are read from the config file.",
+      "writeScope": ["src/config/limits.rs"], "dependsOnKeys": ["limiter"], "workflowId": "default" }
+  ]
+}

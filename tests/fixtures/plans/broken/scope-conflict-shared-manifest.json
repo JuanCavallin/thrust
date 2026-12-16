@@ -1,0 +1,11 @@
+{
+  "request": "Three features that each add a dependency",
+  "tasks": [
+    { "key": "http", "title": "HTTP client", "acceptance": "fetch() follows one redirect.",
+      "writeScope": ["Cargo.toml", "src/http/**"], "dependsOnKeys": [], "workflowId": "default" },
+    { "key": "json", "title": "JSON output", "acceptance": "--json prints one object per line.",
+      "writeScope": ["Cargo.toml", "src/json/**"], "dependsOnKeys": [], "workflowId": "default" },
+    { "key": "tls", "title": "TLS support", "acceptance": "https URLs work with the system roots.",
+      "writeScope": ["Cargo.toml", "src/tls/**"], "dependsOnKeys": [], "workflowId": "default" }
+  ]
+}

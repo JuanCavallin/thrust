@@ -1,0 +1,9 @@
+{
+  "request": "Release notes and version bump",
+  "tasks": [
+    { "key": "bump", "title": "Bump the version", "acceptance": "The version is 1.4.0 everywhere.",
+      "writeScope": ["./Cargo.toml", ".//crates//core//Cargo.toml"], "dependsOnKeys": ["bump"], "workflowId": "default" },
+    { "key": "notes", "title": "Release notes", "acceptance": "CHANGELOG.md has a 1.4.0 section.",
+      "writeScope": ["./CHANGELOG.md", "docs//release//1.4.md"], "dependsOnKeys": ["bump", "tag"], "workflowId": "default" }
+  ]
+}

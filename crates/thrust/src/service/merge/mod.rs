@@ -3,6 +3,7 @@
 //! target branch.
 
 pub mod advance;
+pub mod classify;
 pub mod conflict;
 pub mod gate;
 pub mod lock;

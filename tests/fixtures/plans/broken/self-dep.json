@@ -1,0 +1,9 @@
+{
+  "request": "A lexer and a token-stream printer",
+  "tasks": [
+    { "key": "lexer", "title": "Lexer", "acceptance": "Every token of the grammar lexes.",
+      "writeScope": ["src/lexer.rs"], "dependsOnKeys": ["lexer"], "workflowId": "default" },
+    { "key": "dump-tokens", "title": "--dump-tokens flag", "acceptance": "--dump-tokens prints one token per line.",
+      "writeScope": ["src/dump.rs"], "dependsOnKeys": ["lexer"], "workflowId": "default" }
+  ]
+}

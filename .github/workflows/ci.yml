@@ -21,6 +21,8 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --workspace
+      # Release binary under 6 MiB on every target (CLAUDE.md).
+      - run: cargo xtask size
   msrv:
     # The workspace's rust-version: keep it building.
     runs-on: ubuntu-latest

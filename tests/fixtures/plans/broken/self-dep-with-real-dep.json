@@ -1,0 +1,11 @@
+{
+  "request": "Text layout and rendering",
+  "tasks": [
+    { "key": "layout", "title": "Line layout", "acceptance": "Lines wrap at the width given.",
+      "writeScope": ["src/layout/**"], "dependsOnKeys": [], "workflowId": "default" },
+    { "key": "render", "title": "Renderer", "acceptance": "Laid-out lines render to a terminal buffer.",
+      "writeScope": ["src/render/**"], "dependsOnKeys": ["render", "layout"], "workflowId": "default" },
+    { "key": "snapshot-tests", "title": "Snapshot tests", "acceptance": "Ten golden screens match.",
+      "writeScope": ["tests/snapshots/**"], "dependsOnKeys": ["render", "snapshot-tests"], "workflowId": "default" }
+  ]
+}

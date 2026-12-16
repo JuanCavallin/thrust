@@ -1,0 +1,9 @@
+{
+  "request": "Formatting and lint gates",
+  "tasks": [
+    { "key": "fmt ", "title": "  Format check  ", "acceptance": " cargo fmt --check passes in CI. ",
+      "writeScope": [" .github/workflows/fmt.yml "], "dependsOnKeys": [], "workflowId": "default" },
+    { "key": "clippy", "title": "Clippy gate", "acceptance": "clippy -D warnings passes in CI.",
+      "writeScope": [".github/workflows/clippy.yml"], "dependsOnKeys": [" fmt"], "workflowId": "default " }
+  ]
+}

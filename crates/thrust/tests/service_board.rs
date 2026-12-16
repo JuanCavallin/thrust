@@ -858,6 +858,9 @@ fn board_view_json_shape() {
         request: None,
         verify: None,
         workspace: None,
+        requirements: None,
+        constraints: None,
+        decisions: None,
         tasks: vec![],
     };
 }

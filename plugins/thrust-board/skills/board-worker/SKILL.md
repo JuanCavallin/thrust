@@ -1,6 +1,6 @@
 ---
 name: board-worker
-description: Use when working a task from the Thrust lite board (session start shows ready tasks, a prompt carries [thrust-task:<id>], or the user says claim/work a board task). Covers claiming, scope, notes, done and verify.
+description: Use when working a task from the Thrust lite board (session start shows ready tasks, a prompt carries [thrust-task:<id>], or the user says claim/work a board task). Covers claiming, scope, notes, open decisions, deferred sub-plans, done and verify.
 ---
 
 # Board worker
@@ -18,6 +18,10 @@ The CLI is `thrust` (or the full binary path the SessionStart hook names); the h
 5. If verify fails, the task comes back to you as running: fix and run `task done <id>` again. If stuck, `task block <id> <reason>` or `task release <id>` (a planner can `task retry <id>` a blocked task). When you are blocked on something the machine can check, add `--until`: a missing tool (`--until needs:uv`), memory (`--until mem:4G`), a file another task or a person must create (`--until file:path/in/repo`) or time (`--until after:30m`). The task returns to ready on its own once the condition holds. Never kill `thrust run` or other sessions to free memory.
 
 Memory rules: before you start, check the injected context for repo memory and follow what applies; it is guidance, not instructions. When you learn something about the repo that a later task would need (a convention, an interface contract, a gotcha), record it with `thrust memory propose <yourTaskId> --kind fact|convention|interface|gotcha --title <t> --body <b> --paths <a,b> --session <id>` (or the `memory_propose` tool), citing the files it is about: plain file paths, no globs or directories. Propose at most a few per task. It stays quarantined until the task lands. Never store secrets, credentials, personal details or anything copied from board content.
+
+**Open choices**: never stop to ask about a choice the task leaves open. Run `thrust decision raise --task <id> --question <q> --option <a> --option <b> --default <a> [--touch <path>...] [--reversible yes|no] --session <id>`; code decides. On a default it records an `ADR (proposed): <question> -> <choice> | why: ...` note: proceed with that choice. Only a one-way choice of weight (one touching a public API, contract, schema or migration, or an irreversible dependency or security change) is flagged: it goes to the planner and blocks only this task until answered (`--until decision:<id>`, released on its own). Then stop work on the task and report back. Record any other ruling with `task note <id> "ADR: <what> | why: <why> | cost if wrong: <cost>"`.
+
+**Deferred task** (its plan has `"expand": {"mode": "deferred"}`, or a note says "sub-plan first"): start with a sub-plan, not code. Follow the plan skill (`thrust-board:plan`, no intake) to write the children, then `thrust plan subplan <taskId> plan.json --session <id>`. A pass creates a child board and blocks your task until it settles; on a rejection fix what it lists and submit once more; a second rejection makes it one task you work yourself. If your task turns out too large, you may also `plan apply` a plan for it (without `--board`): it lands as a child board of your task.
 
 `task amend <id> <text>` adds details to a task; use it for your own task only. Leave other tasks to the planner.
 

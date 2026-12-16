@@ -1,0 +1,1059 @@
+//! Plan lint (spec 2026-12-15 planner, section 4): the planner's rules beyond `plan check`
+//! (criteria with tests, contracts first, hot files, coupled scopes, budget, coverage,
+//! interfaces, task size).
+//!
+//! Dependencies resolve to the first task with the key (as `plan check` does); unknown keys are
+//! ignored. Two tasks are concurrent when neither transitively depends on the other. Scopes are
+//! compared case-sensitively; a scope that does not parse writes nothing here (`plan check`
+//! already reports it). `ctx.contracts` holds contract files and what the tree already provides:
+//! an entry with whitespace is an exact signature; a bare name (letters, digits, `_`, `$`: an
+//! export of a contract file, as the architecture map lists them) provides any signature
+//! declaring that name; any other entry is a path.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::Serialize;
+
+use crate::plan::{PlanFile, PlannedTask, WaveNode, check_scope, plan_waves};
+use crate::scope::{RepoPath, Scope, overlaps, to_repo_path};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum LintCode {
+    CriterionWithoutTest,
+    NoCriteria,
+    ContractsNotFirst,
+    HotFile,
+    CoupledScopes,
+    OverBudget,
+    Uncovered,
+    Orphan,
+    MissingInterfaces,
+    InterfaceMismatch,
+    TooSmall,
+    TooLarge,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    Error,
+    Warn,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Lint {
+    pub code: LintCode,
+    pub severity: Severity,
+    pub keys: Vec<String>,
+    pub message: String,
+}
+
+/// What the lint knows about the repo. `max_tasks` 0 (the derived default) means the spec's
+/// default of 32.
+#[derive(Default)]
+pub struct LintContext<'a> {
+    pub contracts: &'a [String],
+    pub hot_files: &'a [String],
+    pub churn: Option<&'a crate::coupling::ChurnStats>,
+    pub estimates: Option<&'a BTreeMap<String, crate::sim::Estimate>>,
+    pub max_tasks: usize,
+}
+
+/// `max_tasks` when the context leaves it 0.
+pub const DEFAULT_MAX_TASKS: usize = 32;
+/// The plan's estimated total (sum of modes) above which it is over budget: 8 hours.
+pub const BUDGET_MINUTES: f64 = 480.0;
+/// Scope coupling at or above which concurrent tasks are `CoupledScopes`.
+pub const COUPLING_WARN: u32 = 40;
+/// Estimate modes below this are `TooSmall`.
+pub const TOO_SMALL_MINUTES: f64 = 5.0;
+/// Estimate modes above this are `TooLarge`.
+pub const TOO_LARGE_MINUTES: f64 = 120.0;
+
+/// Every lint of spec 4, in plan order: a lint sits at its first key's task; plan-wide lints
+/// (no task key) come last.
+pub fn lint_plan(plan: &crate::plan::PlanFile, ctx: &LintContext<'_>) -> Vec<Lint> {
+    let a = Analysis::new(plan);
+    let mut out = Out::default();
+    for (i, t) in plan.tasks.iter().enumerate() {
+        lint_criteria(i, t, &mut out);
+        lint_size(i, t, ctx, &mut out);
+    }
+    lint_contracts(&a, ctx, &mut out);
+    lint_hot_files(&a, ctx, &mut out);
+    lint_coupling(&a, ctx, &mut out);
+    lint_budget(plan, ctx, &mut out);
+    lint_coverage(plan, &mut out);
+    lint_interfaces(&a, ctx, &mut out);
+    out.finish()
+}
+
+/// Lints with their sort position (task index, `usize::MAX` for plan-wide).
+#[derive(Default)]
+struct Out(Vec<(usize, Lint)>);
+
+impl Out {
+    fn push(
+        &mut self,
+        pos: usize,
+        code: LintCode,
+        severity: Severity,
+        keys: Vec<String>,
+        m: String,
+    ) {
+        self.0.push((
+            pos,
+            Lint {
+                code,
+                severity,
+                keys,
+                message: m,
+            },
+        ));
+    }
+
+    fn finish(mut self) -> Vec<Lint> {
+        self.0.sort_by_key(|(pos, _)| *pos);
+        self.0.into_iter().map(|(_, l)| l).collect()
+    }
+}
+
+/// The plan's dependency graph and parsed scopes.
+struct Analysis<'p> {
+    tasks: &'p [PlannedTask],
+    /// Transitive predecessors of each task (indices), excluding itself unless on a cycle.
+    anc: Vec<BTreeSet<usize>>,
+    scopes: Vec<Option<Scope>>,
+}
+
+impl<'p> Analysis<'p> {
+    fn new(plan: &'p PlanFile) -> Self {
+        let tasks = &plan.tasks[..];
+        let mut first: BTreeMap<&str, usize> = BTreeMap::new();
+        for (i, t) in tasks.iter().enumerate() {
+            first.entry(t.key.as_str()).or_insert(i);
+        }
+        let direct: Vec<Vec<usize>> = tasks
+            .iter()
+            .map(|t| {
+                t.depends_on_keys
+                    .iter()
+                    .filter_map(|d| first.get(d.as_str()).copied())
+                    .collect()
+            })
+            .collect();
+        let anc = (0..tasks.len())
+            .map(|i| {
+                let mut seen = BTreeSet::new();
+                let mut stack = direct[i].clone();
+                while let Some(j) = stack.pop() {
+                    if seen.insert(j) {
+                        stack.extend(&direct[j]);
+                    }
+                }
+                seen
+            })
+            .collect();
+        let scopes = tasks.iter().map(scope_of).collect();
+        Analysis { tasks, anc, scopes }
+    }
+
+    fn key(&self, i: usize) -> String {
+        self.tasks[i].key.clone()
+    }
+
+    fn concurrent(&self, i: usize, j: usize) -> bool {
+        i != j && !self.anc[i].contains(&j) && !self.anc[j].contains(&i)
+    }
+
+    fn writes(&self, i: usize, path: &RepoPath) -> bool {
+        self.scopes[i].as_ref().is_some_and(|s| s.matches(path))
+    }
+}
+
+/// The task's scope as `plan check` reads it (a read-only audit's empty scope included).
+fn scope_of(t: &PlannedTask) -> Option<Scope> {
+    if (t.workflow_id == "audit" || t.workflow_id == "audit_plan") && t.write_scope.is_empty() {
+        return Scope::parse::<&str>(&[], false).ok();
+    }
+    check_scope(&t.write_scope, false).ok().map(|(_, s)| s)
+}
+
+/// A context entry read as a repo path; entries with whitespace are signatures, not files.
+fn as_path(s: &str) -> Option<RepoPath> {
+    if s.chars().any(char::is_whitespace) {
+        return None;
+    }
+    to_repo_path(&s.replace('\\', "/")).ok()
+}
+
+/// A contract entry that is an exported name rather than a file or a signature.
+fn is_export_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+}
+
+/// A contract entry read as a repo path: neither a signature nor an export name.
+fn contract_path(s: &str) -> Option<RepoPath> {
+    if is_export_name(s) {
+        return None;
+    }
+    as_path(s)
+}
+
+/// Words after which a signature names what it declares.
+const DECL_WORDS: [&str; 16] = [
+    "fn",
+    "struct",
+    "enum",
+    "trait",
+    "type",
+    "union",
+    "const",
+    "static",
+    "mod",
+    "class",
+    "interface",
+    "function",
+    "def",
+    "func",
+    "let",
+    "var",
+];
+
+/// The name a signature declares (`pub fn f(x: u32)` declares `f`), when it has one.
+fn declared_name(sig: &str) -> Option<&str> {
+    let mut words = sig.split(|c: char| c.is_whitespace() || "(<:{;=".contains(c));
+    words.find(|w| DECL_WORDS.contains(w))?;
+    let next = words.find(|w| !w.is_empty())?;
+    let end = next
+        .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+        .unwrap_or(next.len());
+    Some(&next[..end]).filter(|n| !n.is_empty())
+}
+
+/// A signature with whitespace runs collapsed to one space, for exact comparison.
+fn norm_sig(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn estimate_of(t: &PlannedTask, ctx: &LintContext<'_>) -> Option<f64> {
+    let e = t
+        .estimate()
+        .or_else(|| ctx.estimates.and_then(|m| m.get(&t.key).copied()))?;
+    e.mode.is_finite().then_some(e.mode)
+}
+
+fn lint_criteria(i: usize, t: &PlannedTask, out: &mut Out) {
+    let criteria = t.criteria.as_deref().unwrap_or_default();
+    if criteria.is_empty() {
+        out.push(
+            i,
+            LintCode::NoCriteria,
+            Severity::Warn,
+            vec![t.key.clone()],
+            format!("task {} has no acceptance criteria", t.key),
+        );
+    }
+    for c in criteria {
+        let untested = c.test.as_deref().is_none_or(|s| s.trim().is_empty());
+        if untested && c.manual != Some(true) {
+            out.push(
+                i,
+                LintCode::CriterionWithoutTest,
+                Severity::Error,
+                vec![t.key.clone()],
+                format!(
+                    "criterion {} of task {} has no test and is not marked manual",
+                    c.id, t.key
+                ),
+            );
+        }
+    }
+}
+
+fn lint_size(i: usize, t: &PlannedTask, ctx: &LintContext<'_>, out: &mut Out) {
+    let Some(mode) = estimate_of(t, ctx) else {
+        return;
+    };
+    if mode < TOO_SMALL_MINUTES {
+        out.push(
+            i,
+            LintCode::TooSmall,
+            Severity::Warn,
+            vec![t.key.clone()],
+            format!(
+                "task {} is estimated at {mode} min (under {TOO_SMALL_MINUTES}): merge it into a neighbour",
+                t.key
+            ),
+        );
+    } else if mode > TOO_LARGE_MINUTES {
+        out.push(
+            i,
+            LintCode::TooLarge,
+            Severity::Warn,
+            vec![t.key.clone()],
+            format!(
+                "task {} is estimated at {mode} min (over {TOO_LARGE_MINUTES}): split it",
+                t.key
+            ),
+        );
+    }
+}
+
+/// A task writing a contract file must be in wave 0 and precede every task that reads it. A
+/// reader consumes a signature the writer produces, or writes under the contract's directory
+/// (where its importers live); other writers of the same file are left to `plan check`.
+fn lint_contracts(a: &Analysis<'_>, ctx: &LintContext<'_>, out: &mut Out) {
+    let wave_nodes: Vec<WaveNode<'_>> = a
+        .tasks
+        .iter()
+        .zip(&a.scopes)
+        .map(|(t, s)| WaveNode {
+            id: &t.key,
+            deps: &t.depends_on_keys,
+            scope: s.as_ref(),
+        })
+        .collect();
+    let waves = plan_waves(&wave_nodes);
+    let wave0: Vec<&str> = waves
+        .first()
+        .map(|w| w.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    let produces: Vec<BTreeSet<String>> = a
+        .tasks
+        .iter()
+        .map(|t| t.interfaces().1.iter().map(|s| norm_sig(s)).collect())
+        .collect();
+    let consumes: Vec<BTreeSet<String>> = a
+        .tasks
+        .iter()
+        .map(|t| t.interfaces().0.iter().map(|s| norm_sig(s)).collect())
+        .collect();
+    for contract in ctx.contracts {
+        let Some(path) = contract_path(contract) else {
+            continue;
+        };
+        let dir_scope = path
+            .as_str()
+            .rsplit_once('/')
+            .and_then(|(dir, _)| Scope::parse(&[format!("{dir}/**")], false).ok());
+        let writers: Vec<usize> = (0..a.tasks.len()).filter(|&i| a.writes(i, &path)).collect();
+        for &w in &writers {
+            let late = !wave0.contains(&a.tasks[w].key.as_str());
+            let unordered: Vec<usize> = (0..a.tasks.len())
+                .filter(|r| !writers.contains(r) && !a.anc[*r].contains(&w))
+                .filter(|&r| {
+                    !produces[w].is_disjoint(&consumes[r])
+                        || match (&dir_scope, &a.scopes[r]) {
+                            (Some(d), Some(s)) => overlaps(d, s),
+                            _ => false,
+                        }
+                })
+                .collect();
+            if !late && unordered.is_empty() {
+                continue;
+            }
+            let mut why = Vec::new();
+            if late {
+                why.push("is not in wave 0".to_owned());
+            }
+            if !unordered.is_empty() {
+                let names: Vec<String> = unordered.iter().map(|&r| a.key(r)).collect();
+                why.push(format!("does not precede {}", names.join(", ")));
+            }
+            let mut keys = vec![a.key(w)];
+            keys.extend(unordered.iter().map(|&r| a.key(r)));
+            out.push(
+                w,
+                LintCode::ContractsNotFirst,
+                Severity::Error,
+                keys,
+                format!(
+                    "task {} writes contract {} but {}",
+                    a.tasks[w].key,
+                    path,
+                    why.join(" and ")
+                ),
+            );
+        }
+    }
+}
+
+/// Two concurrent tasks writing the same hot file; one lint per pair, naming every shared file.
+fn lint_hot_files(a: &Analysis<'_>, ctx: &LintContext<'_>, out: &mut Out) {
+    let mut pairs: BTreeMap<(usize, usize), Vec<String>> = BTreeMap::new();
+    for hot in ctx.hot_files {
+        let Some(path) = as_path(hot) else { continue };
+        let writers: Vec<usize> = (0..a.tasks.len()).filter(|&i| a.writes(i, &path)).collect();
+        for (x, &i) in writers.iter().enumerate() {
+            for &j in &writers[x + 1..] {
+                if a.concurrent(i, j) {
+                    pairs.entry((i, j)).or_default().push(path.to_string());
+                }
+            }
+        }
+    }
+    for ((i, j), files) in pairs {
+        out.push(
+            i,
+            LintCode::HotFile,
+            Severity::Error,
+            vec![a.key(i), a.key(j)],
+            format!(
+                "tasks {} and {} both write hot file {} with no dependency between them",
+                a.tasks[i].key,
+                a.tasks[j].key,
+                files.join(", ")
+            ),
+        );
+    }
+}
+
+/// Concurrent tasks whose scopes change together (`crate::coupling::scope_coupling`, the same
+/// measure `plan route` and the optimizer use).
+fn lint_coupling(a: &Analysis<'_>, ctx: &LintContext<'_>, out: &mut Out) {
+    let Some(churn) = ctx.churn else { return };
+    for i in 0..a.tasks.len() {
+        for j in i + 1..a.tasks.len() {
+            if a.scopes[i].is_none() || a.scopes[j].is_none() || !a.concurrent(i, j) {
+                continue;
+            }
+            let degree = crate::coupling::scope_coupling(
+                &a.tasks[i].write_scope,
+                &a.tasks[j].write_scope,
+                churn,
+            );
+            if degree >= COUPLING_WARN {
+                out.push(
+                    i,
+                    LintCode::CoupledScopes,
+                    Severity::Warn,
+                    vec![a.key(i), a.key(j)],
+                    format!(
+                        "tasks {} and {} run concurrently on scopes that change together (coupling {degree}): add a dependency or merge them",
+                        a.tasks[i].key, a.tasks[j].key
+                    ),
+                );
+            }
+        }
+    }
+}
+
+fn lint_budget(plan: &PlanFile, ctx: &LintContext<'_>, out: &mut Out) {
+    let max = if ctx.max_tasks == 0 {
+        DEFAULT_MAX_TASKS
+    } else {
+        ctx.max_tasks
+    };
+    let n = plan.tasks.len();
+    if n > max {
+        out.push(
+            usize::MAX,
+            LintCode::OverBudget,
+            Severity::Warn,
+            Vec::new(),
+            format!("the plan has {n} tasks, over the budget of {max}: defer or merge some"),
+        );
+    }
+    let total: f64 = plan.tasks.iter().filter_map(|t| estimate_of(t, ctx)).sum();
+    if total > BUDGET_MINUTES {
+        out.push(
+            usize::MAX,
+            LintCode::OverBudget,
+            Severity::Warn,
+            Vec::new(),
+            format!(
+                "the plan is estimated at {total} min, over the budget of {BUDGET_MINUTES} min: defer part of it to a sub-plan"
+            ),
+        );
+    }
+}
+
+fn lint_coverage(plan: &PlanFile, out: &mut Out) {
+    let Some(reqs) = plan.requirements.as_deref().filter(|r| !r.is_empty()) else {
+        return;
+    };
+    let ids: BTreeSet<&str> = reqs.iter().map(|r| r.id.as_str()).collect();
+    let mut covered: BTreeSet<String> = BTreeSet::new();
+    for (i, t) in plan.tasks.iter().enumerate() {
+        let covers = t.covers();
+        if !covers.iter().any(|c| ids.contains(c.as_str())) {
+            out.push(
+                i,
+                LintCode::Orphan,
+                Severity::Warn,
+                vec![t.key.clone()],
+                format!("task {} covers no requirement", t.key),
+            );
+        }
+        covered.extend(covers);
+    }
+    for r in reqs {
+        if !covered.contains(&r.id) {
+            out.push(
+                usize::MAX,
+                LintCode::Uncovered,
+                Severity::Error,
+                Vec::new(),
+                format!("requirement {} is covered by no task", r.id),
+            );
+        }
+    }
+}
+
+/// A dependent task should say what it consumes; every consumed signature must come from a
+/// transitive predecessor's `produces` or be a contract already in the tree (an exact signature,
+/// or an exported name the signature declares).
+fn lint_interfaces(a: &Analysis<'_>, ctx: &LintContext<'_>, out: &mut Out) {
+    let contracts: BTreeSet<String> = ctx.contracts.iter().map(|c| norm_sig(c)).collect();
+    let exported: BTreeSet<&str> = ctx
+        .contracts
+        .iter()
+        .map(|c| c.as_str())
+        .filter(|c| is_export_name(c))
+        .collect();
+    let produces: Vec<BTreeSet<String>> = a
+        .tasks
+        .iter()
+        .map(|t| t.interfaces().1.iter().map(|s| norm_sig(s)).collect())
+        .collect();
+    for (i, t) in a.tasks.iter().enumerate() {
+        if !t.depends_on_keys.is_empty() && !t.extra.contains_key("interfaces") {
+            out.push(
+                i,
+                LintCode::MissingInterfaces,
+                Severity::Warn,
+                vec![t.key.clone()],
+                format!(
+                    "task {} depends on other tasks but declares no interfaces (consumes/produces)",
+                    t.key
+                ),
+            );
+        }
+        for sig in t.interfaces().0 {
+            let sig = norm_sig(&sig);
+            if sig.is_empty()
+                || contracts.contains(&sig)
+                || declared_name(&sig).is_some_and(|n| exported.contains(n))
+                || a.anc[i].iter().any(|&p| produces[p].contains(&sig))
+            {
+                continue;
+            }
+            let others: Vec<usize> = (0..a.tasks.len())
+                .filter(|&p| p != i && produces[p].contains(&sig))
+                .collect();
+            let mut keys = vec![t.key.clone()];
+            let message = if others.is_empty() {
+                format!(
+                    "task {} consumes `{sig}`, which no predecessor produces and no contract provides",
+                    t.key
+                )
+            } else {
+                let names: Vec<String> = others.iter().map(|&p| a.key(p)).collect();
+                keys.extend(names.iter().cloned());
+                format!(
+                    "task {} consumes `{sig}`, produced by {} which it does not depend on",
+                    t.key,
+                    names.join(", ")
+                )
+            };
+            out.push(
+                i,
+                LintCode::InterfaceMismatch,
+                Severity::Error,
+                keys,
+                message,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coupling::{ChurnStats, Coupling};
+    use crate::plan::{Criterion, Requirement};
+    use crate::sim::Estimate;
+    use serde_json::{Map, Value, json};
+
+    fn task(key: &str, scope: &[&str], deps: &[&str]) -> PlannedTask {
+        PlannedTask {
+            key: key.into(),
+            title: format!("Task {key}"),
+            acceptance: "it works".into(),
+            write_scope: scope.iter().map(|s| s.to_string()).collect(),
+            depends_on_keys: deps.iter().map(|s| s.to_string()).collect(),
+            workflow_id: "default".into(),
+            criteria: Some(vec![Criterion {
+                id: "c1".into(),
+                text: "works".into(),
+                test: Some("cargo test".into()),
+                manual: None,
+            }]),
+            extra: Map::new(),
+        }
+    }
+
+    fn with(mut t: PlannedTask, field: &str, v: Value) -> PlannedTask {
+        t.extra.insert(field.into(), v);
+        t
+    }
+
+    fn plan(tasks: Vec<PlannedTask>) -> PlanFile {
+        PlanFile {
+            request: None,
+            verify: None,
+            workspace: None,
+            tasks,
+            requirements: None,
+            constraints: None,
+            decisions: None,
+        }
+    }
+
+    fn strs(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn of(lints: &[Lint], code: LintCode) -> Vec<&Lint> {
+        lints.iter().filter(|l| l.code == code).collect()
+    }
+
+    fn lint(p: &PlanFile) -> Vec<Lint> {
+        lint_plan(p, &LintContext::default())
+    }
+
+    #[test]
+    fn criterion_without_test() {
+        let mut t = task("a", &["src/a.rs"], &[]);
+        t.criteria.as_mut().unwrap().push(Criterion {
+            id: "c2".into(),
+            text: "looks right".into(),
+            test: None,
+            manual: None,
+        });
+        let l = lint(&plan(vec![t.clone()]));
+        let hit = of(&l, LintCode::CriterionWithoutTest);
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].severity, Severity::Error);
+        assert_eq!(hit[0].keys, strs(&["a"]));
+        assert!(hit[0].message.contains("c2"));
+
+        // Negative: manual criteria and tested ones pass.
+        t.criteria.as_mut().unwrap()[1].manual = Some(true);
+        assert!(of(&lint(&plan(vec![t])), LintCode::CriterionWithoutTest).is_empty());
+    }
+
+    #[test]
+    fn no_criteria() {
+        let mut t = task("a", &["src/a.rs"], &[]);
+        t.criteria = None;
+        let l = lint(&plan(vec![t.clone()]));
+        assert_eq!(of(&l, LintCode::NoCriteria)[0].severity, Severity::Warn);
+        t.criteria = Some(Vec::new());
+        assert_eq!(of(&lint(&plan(vec![t])), LintCode::NoCriteria).len(), 1);
+
+        assert!(
+            of(
+                &lint(&plan(vec![task("a", &["src/a.rs"], &[])])),
+                LintCode::NoCriteria
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn contracts_not_first() {
+        let contracts = strs(&["src/api.rs"]);
+        let ctx = LintContext {
+            contracts: &contracts,
+            ..LintContext::default()
+        };
+        // The contract writer waits on another task: not wave 0, and a sibling reader runs
+        // concurrently with it.
+        let p = plan(vec![
+            task("setup", &["./build.rs"], &[]),
+            task("api", &["src/api.rs"], &["setup"]),
+            task("user", &["src/user.rs"], &[]),
+        ]);
+        let l = lint_plan(&p, &ctx);
+        let hit = of(&l, LintCode::ContractsNotFirst);
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].keys, strs(&["api", "user"]));
+        assert!(hit[0].message.contains("wave 0"));
+
+        // A reader found by interfaces outside the contract's directory.
+        let p = plan(vec![
+            with(
+                task("api", &["src/api.rs"], &[]),
+                "interfaces",
+                json!({"produces": ["pub fn f()"]}),
+            ),
+            with(
+                task("cli", &["bin/cli.rs"], &[]),
+                "interfaces",
+                json!({"consumes": ["pub fn f()"]}),
+            ),
+        ]);
+        assert_eq!(
+            of(&lint_plan(&p, &ctx), LintCode::ContractsNotFirst)[0].keys,
+            strs(&["api", "cli"])
+        );
+
+        // Negative: wave 0 and every reader depends on it.
+        let p = plan(vec![
+            task("api", &["src/api.rs"], &[]),
+            task("user", &["src/user.rs"], &["api"]),
+            task("docs", &["docs/x.md"], &[]),
+        ]);
+        assert!(of(&lint_plan(&p, &ctx), LintCode::ContractsNotFirst).is_empty());
+    }
+
+    #[test]
+    fn hot_file() {
+        let hot = strs(&["src/lib.rs"]);
+        let ctx = LintContext {
+            hot_files: &hot,
+            ..LintContext::default()
+        };
+        let p = plan(vec![
+            task("a", &["src/lib.rs"], &[]),
+            task("b", &["src/**"], &[]),
+        ]);
+        let l = lint_plan(&p, &ctx);
+        let hit = of(&l, LintCode::HotFile);
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].keys, strs(&["a", "b"]));
+        assert_eq!(hit[0].severity, Severity::Error);
+
+        let p = plan(vec![
+            task("a", &["src/lib.rs"], &[]),
+            task("b", &["src/**"], &["a"]),
+        ]);
+        assert!(of(&lint_plan(&p, &ctx), LintCode::HotFile).is_empty());
+    }
+
+    #[test]
+    fn coupled_scopes() {
+        let churn = ChurnStats {
+            pairs: vec![Coupling {
+                a: "src/a.rs".into(),
+                b: "src/b.rs".into(),
+                shared: 9,
+                degree: 55,
+            }],
+            ..ChurnStats::default()
+        };
+        let ctx = LintContext {
+            churn: Some(&churn),
+            ..LintContext::default()
+        };
+        let p = plan(vec![
+            task("b", &["src/b.rs"], &[]),
+            task("a", &["src/a.rs"], &[]),
+        ]);
+        let l = lint_plan(&p, &ctx);
+        let hit = of(&l, LintCode::CoupledScopes);
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].severity, Severity::Warn);
+        assert!(hit[0].message.contains("55"));
+
+        // Negative: ordered tasks, or coupling under 40.
+        let ordered = plan(vec![
+            task("b", &["src/b.rs"], &[]),
+            task("a", &["src/a.rs"], &["b"]),
+        ]);
+        assert!(of(&lint_plan(&ordered, &ctx), LintCode::CoupledScopes).is_empty());
+        let weak = ChurnStats {
+            pairs: vec![Coupling {
+                degree: 39,
+                ..churn.pairs[0].clone()
+            }],
+            ..ChurnStats::default()
+        };
+        let ctx = LintContext {
+            churn: Some(&weak),
+            ..LintContext::default()
+        };
+        assert!(of(&lint_plan(&p, &ctx), LintCode::CoupledScopes).is_empty());
+    }
+
+    #[test]
+    fn over_budget() {
+        let est = json!({"low": 60.0, "mode": 100.0, "high": 120.0});
+        let tasks: Vec<PlannedTask> = (0..5)
+            .map(|i| {
+                with(
+                    task(&format!("t{i}"), &[&format!("src/{i}.rs")], &[]),
+                    "estimate",
+                    est.clone(),
+                )
+            })
+            .collect();
+        let l = lint(&plan(tasks.clone()));
+        let hit = of(&l, LintCode::OverBudget);
+        assert_eq!(hit.len(), 1, "500 min is over 8 hours");
+        assert!(hit[0].keys.is_empty());
+
+        let ctx = LintContext {
+            max_tasks: 4,
+            ..LintContext::default()
+        };
+        assert_eq!(
+            of(&lint_plan(&plan(tasks.clone()), &ctx), LintCode::OverBudget).len(),
+            2
+        );
+
+        // Negative: 4 x 100 min, default max of 32; estimates may come from the context.
+        assert!(of(&lint(&plan(tasks[..4].to_vec())), LintCode::OverBudget).is_empty());
+        let plain: Vec<PlannedTask> = (0..5)
+            .map(|i| task(&format!("t{i}"), &[&format!("src/{i}.rs")], &[]))
+            .collect();
+        let ests: BTreeMap<String, Estimate> = (0..5)
+            .map(|i| {
+                (
+                    format!("t{i}"),
+                    Estimate {
+                        low: 1.0,
+                        mode: 90.0,
+                        high: 100.0,
+                    },
+                )
+            })
+            .collect();
+        let ctx = LintContext {
+            estimates: Some(&ests),
+            ..LintContext::default()
+        };
+        assert!(of(&lint_plan(&plan(plain), &ctx), LintCode::OverBudget).is_empty());
+    }
+
+    fn with_reqs(tasks: Vec<PlannedTask>, ids: &[&str]) -> PlanFile {
+        let mut p = plan(tasks);
+        p.requirements = Some(
+            ids.iter()
+                .map(|id| Requirement {
+                    id: id.to_string(),
+                    text: "THE SYSTEM SHALL work".into(),
+                })
+                .collect(),
+        );
+        p
+    }
+
+    #[test]
+    fn uncovered() {
+        let p = with_reqs(
+            vec![with(task("a", &["src/a.rs"], &[]), "covers", json!(["R1"]))],
+            &["R1", "R2"],
+        );
+        let l = lint(&p);
+        let hit = of(&l, LintCode::Uncovered);
+        assert_eq!(hit.len(), 1);
+        assert!(hit[0].message.contains("R2"));
+        assert_eq!(hit[0].severity, Severity::Error);
+
+        let p = with_reqs(
+            vec![with(
+                task("a", &["src/a.rs"], &[]),
+                "covers",
+                json!(["R1", "R2"]),
+            )],
+            &["R1", "R2"],
+        );
+        assert!(of(&lint(&p), LintCode::Uncovered).is_empty());
+    }
+
+    #[test]
+    fn orphan() {
+        let p = with_reqs(
+            vec![
+                with(task("a", &["src/a.rs"], &[]), "covers", json!(["R1"])),
+                with(task("b", &["src/b.rs"], &[]), "covers", json!(["R9"])),
+                task("c", &["src/c.rs"], &[]),
+            ],
+            &["R1"],
+        );
+        let l = lint(&p);
+        let keys: Vec<&Vec<String>> = of(&l, LintCode::Orphan).iter().map(|l| &l.keys).collect();
+        assert_eq!(keys, vec![&strs(&["b"]), &strs(&["c"])]);
+
+        // Negative: without requirements nothing is an orphan.
+        assert!(
+            of(
+                &lint(&plan(vec![task("c", &["src/c.rs"], &[])])),
+                LintCode::Orphan
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn missing_interfaces() {
+        let p = plan(vec![
+            task("a", &["src/a.rs"], &[]),
+            task("b", &["src/b.rs"], &["a"]),
+        ]);
+        let l = lint(&p);
+        let hit = of(&l, LintCode::MissingInterfaces);
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].keys, strs(&["b"]));
+
+        let p = plan(vec![
+            task("a", &["src/a.rs"], &[]),
+            with(
+                task("b", &["src/b.rs"], &["a"]),
+                "interfaces",
+                json!({"consumes": []}),
+            ),
+        ]);
+        assert!(of(&lint(&p), LintCode::MissingInterfaces).is_empty());
+    }
+
+    #[test]
+    fn interface_mismatch() {
+        let produces = json!({"produces": ["pub fn  f(x: u32)\n-> u32"]});
+        let consumes = json!({"consumes": ["pub fn f(x: u32) -> u32"]});
+        // Producer exists but is not a predecessor; a second consumer has no producer at all.
+        let p = plan(vec![
+            with(
+                task("a", &["src/a.rs"], &[]),
+                "interfaces",
+                produces.clone(),
+            ),
+            with(
+                task("b", &["src/b.rs"], &[]),
+                "interfaces",
+                consumes.clone(),
+            ),
+            with(
+                task("c", &["src/c.rs"], &["a"]),
+                "interfaces",
+                json!({"consumes": ["pub struct Missing"]}),
+            ),
+        ]);
+        let l = lint(&p);
+        let hit = of(&l, LintCode::InterfaceMismatch);
+        assert_eq!(hit.len(), 2);
+        assert_eq!(hit[0].keys, strs(&["b", "a"]));
+        assert!(hit[1].message.contains("pub struct Missing"));
+
+        // Negative: transitive predecessor (whitespace-normalized) and an in-tree contract.
+        let contracts = strs(&["pub struct  Missing"]);
+        let ctx = LintContext {
+            contracts: &contracts,
+            ..LintContext::default()
+        };
+        let p = plan(vec![
+            with(task("a", &["src/a.rs"], &[]), "interfaces", produces),
+            with(task("m", &["src/m.rs"], &["a"]), "interfaces", json!({})),
+            with(task("b", &["src/b.rs"], &["m"]), "interfaces", consumes),
+            with(
+                task("c", &["src/c.rs"], &[]),
+                "interfaces",
+                json!({"consumes": ["pub struct Missing"]}),
+            ),
+        ]);
+        assert!(of(&lint_plan(&p, &ctx), LintCode::InterfaceMismatch).is_empty());
+    }
+
+    #[test]
+    fn export_names_provide_signatures_and_are_not_paths() {
+        // The arch map's contract file plus its exports, as `plan lint` passes them.
+        let contracts = strs(&["src/api.rs", "Store", "open_db"]);
+        let ctx = LintContext {
+            contracts: &contracts,
+            ..LintContext::default()
+        };
+        let p = plan(vec![
+            with(
+                task("a", &["**"], &[]),
+                "interfaces",
+                json!({"consumes": ["pub struct Store<T>", "pub(crate) fn open_db(p: &Path)"]}),
+            ),
+            with(
+                task("b", &["src/b.rs"], &[]),
+                "interfaces",
+                json!({"consumes": ["pub fn other()", "impl Store"]}),
+            ),
+        ]);
+        let l = lint_plan(&p, &ctx);
+        let hit = of(&l, LintCode::InterfaceMismatch);
+        assert_eq!(hit.len(), 2, "{hit:?}");
+        assert!(hit.iter().all(|h| h.keys == strs(&["b"])));
+        // `**` writes src/api.rs but no file named `Store` or `open_db`.
+        let cnf = of(&l, LintCode::ContractsNotFirst);
+        assert!(
+            cnf.iter().all(|h| h.message.contains("src/api.rs")),
+            "{cnf:?}"
+        );
+
+        assert_eq!(declared_name("pub fn  f(x: u32) -> u32"), Some("f"));
+        assert_eq!(declared_name("export function g<T>()"), Some("g"));
+        assert_eq!(declared_name("class Foo:"), Some("Foo"));
+        assert_eq!(declared_name("impl Store"), None);
+    }
+
+    #[test]
+    fn too_small_and_too_large() {
+        let est = |m: f64| json!({"low": m / 2.0, "mode": m, "high": m * 2.0});
+        let p = plan(vec![
+            with(task("s", &["src/s.rs"], &[]), "estimate", est(4.0)),
+            with(task("l", &["src/l.rs"], &[]), "estimate", est(121.0)),
+            with(task("ok", &["src/ok.rs"], &[]), "estimate", est(5.0)),
+            with(task("ok2", &["src/ok2.rs"], &[]), "estimate", est(120.0)),
+            task("none", &["src/n.rs"], &[]),
+        ]);
+        let l = lint(&p);
+        assert_eq!(
+            of(&l, LintCode::TooSmall)
+                .iter()
+                .map(|l| &l.keys)
+                .collect::<Vec<_>>(),
+            vec![&strs(&["s"])]
+        );
+        assert_eq!(
+            of(&l, LintCode::TooLarge)
+                .iter()
+                .map(|l| &l.keys)
+                .collect::<Vec<_>>(),
+            vec![&strs(&["l"])]
+        );
+    }
+
+    #[test]
+    fn lints_come_in_plan_order() {
+        let mut a = task("a", &["src/a.rs"], &[]);
+        a.criteria = None;
+        let p = with_reqs(
+            vec![
+                a,
+                with(task("b", &["src/b.rs"], &["a"]), "covers", json!(["R1"])),
+            ],
+            &["R1", "R2"],
+        );
+        let l = lint(&p);
+        let firsts: Vec<Option<&str>> = l
+            .iter()
+            .map(|l| l.keys.first().map(String::as_str))
+            .collect();
+        assert_eq!(firsts, vec![Some("a"), Some("a"), Some("b"), None]);
+        assert_eq!(l.last().unwrap().code, LintCode::Uncovered);
+    }
+
+    #[test]
+    fn serializes_codes_screaming() {
+        let l = Lint {
+            code: LintCode::ContractsNotFirst,
+            severity: Severity::Warn,
+            keys: vec![],
+            message: String::new(),
+        };
+        let v = serde_json::to_value(&l).unwrap();
+        assert_eq!(v["code"], "CONTRACTS_NOT_FIRST");
+        assert_eq!(v["severity"], "warn");
+    }
+}

@@ -1,6 +1,8 @@
 //! `thrust merge run`: drains the queue one item at a time, FIFO, under the merge lock, following
 //! spec §5 steps 1-8 exactly. Limits: the compare-and-swap is retried 2 times (then `stale`), a
 //! chain gets 2 fix generations (then `held`), and base results are cached per target SHA.
+//! A red gate whose output shows build infrastructure (see [`super::classify`]) is retried once
+//! with the child's CARGO_TARGET_DIR moved off the shared dir; infra again holds the item.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -12,11 +14,13 @@ use std::time::Duration;
 use serde::Serialize;
 use serde_json::json;
 use thrust_core::plan::PlannedTask;
+use thrust_core::reeval::Trigger;
 use thrust_core::state::TaskStatus;
 use thrust_git::{Git, worktree};
 use thrust_store::{Conn, EventType, Tx};
 
 use super::advance::{AdvanceError, Advanced, advance};
+use super::classify::{Infra, Verdict, classify};
 use super::gate::{GateCx, GateOutcome, RUNNER_SESSION, tail_chars};
 use super::lock::MergeLock;
 use super::queue::{self, fix_reason};
@@ -26,7 +30,7 @@ use super::{
     ensure_excluded, git_err, is_thrust_branch, main_worktree, paused_at, run_ident, set_paused,
     unmerged_paths,
 };
-use crate::proc::{EnvPolicy, RunResult, RunSpec, run_bounded_until};
+use crate::proc::{EXIT_CANCELLED, EnvPolicy, RunResult, RunSpec, run_bounded_until};
 use crate::service::{
     Board, BoardMode, DEFAULT_VERIFY_TIMEOUT, Result, Service, StatusOpts, Task, TaskPatch,
     VERIFY_OUTPUT_CAP, list_tasks, must_board, must_task,
@@ -44,6 +48,11 @@ pub const FIX_NOTE_CAP: usize = 2000;
 pub const STAGE_SUBJECT: &str = "thrust: stage merge conflict";
 
 pub type VerifyFn<'a> = Box<dyn FnMut(&[String], &Path) -> RunResult + 'a>;
+/// One verify with these variables set on top of the env, ended once the flag is set.
+pub type EnvVerifyFn<'a> =
+    Box<dyn FnMut(&[String], &Path, &[(OsString, OsString)], &AtomicBool) -> RunResult + 'a>;
+/// The variable the infra retry moves off a shared target dir.
+pub const TARGET_DIR_ENV: &str = "CARGO_TARGET_DIR";
 /// Called after a green gate with the item and the gated SHA.
 pub type AfterGate<'a> = Box<dyn FnMut(&MergeItem, &str) + 'a>;
 
@@ -55,6 +64,9 @@ pub struct DrainOptions<'a> {
     pub once: bool,
     /// Runs one verify: the real bounded executor unless a test stands in.
     pub verify: VerifyFn<'a>,
+    /// Runs one verify of the infra retry, with CARGO_TARGET_DIR set (and `stop` as its cancel
+    /// flag): the real bounded executor unless a test stands in.
+    pub verify_env: EnvVerifyFn<'a>,
     /// Called after each green gate with the item and the gated SHA (tests).
     pub after_gate: Option<AfterGate<'a>>,
     /// A step to fail on purpose (tests): `stage_commit`.
@@ -70,6 +82,9 @@ impl DrainOptions<'_> {
             board: None,
             once,
             verify: Box::new(|argv, cwd| real_verify(argv, cwd, DEFAULT_VERIFY_TIMEOUT)),
+            verify_env: Box::new(|argv, cwd, env, cancel| {
+                real_verify_env(argv, cwd, env, DEFAULT_VERIFY_TIMEOUT, cancel)
+            }),
             after_gate: None,
             fail_at: test_fault(),
             poll: Duration::from_secs(3),
@@ -102,11 +117,43 @@ pub fn real_verify_until(
     timeout: Duration,
     cancel: &AtomicBool,
 ) -> RunResult {
+    verify_with(argv, cwd, EnvPolicy::StripBilling, timeout, cancel)
+}
+
+/// [`real_verify_until`] with `env` set on top of the stripped env: the infra retry's executor.
+/// Already cancelled, nothing runs.
+pub fn real_verify_env(
+    argv: &[String],
+    cwd: &Path,
+    env: &[(OsString, OsString)],
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> RunResult {
+    if cancel.load(Ordering::SeqCst) {
+        return RunResult {
+            exit: EXIT_CANCELLED,
+            output_tail: String::new(),
+            timed_out: false,
+        };
+    }
+    let policy = EnvPolicy::StripBilling.with_overrides(env.to_vec(), Vec::new());
+    verify_with(argv, cwd, policy, timeout, cancel)
+}
+
+/// One bounded verify run: no shell, its own process tree, `timeout`, `cancel`, and the last
+/// `VERIFY_OUTPUT_CAP` bytes.
+fn verify_with(
+    argv: &[String],
+    cwd: &Path,
+    env: EnvPolicy,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> RunResult {
     let mut r = run_bounded_until(
         RunSpec {
             argv: argv.iter().map(OsString::from).collect(),
             cwd: cwd.to_path_buf(),
-            env: EnvPolicy::StripBilling,
+            env,
             stdin: None,
             timeout,
             output_cap: VERIFY_OUTPUT_CAP,
@@ -211,6 +258,7 @@ pub fn drain_with(
             board: &board,
             repo,
             base_cache: &mut base_cache,
+            fresh: Vec::new(),
         };
         let (report, step) = run.item(&it)?;
         rep.items.push(report);
@@ -256,10 +304,25 @@ enum End {
     Landed(Vec<String>),
     Stale(String),
     Held(String),
-    Fix { kind: &'static str, note: String },
+    Fix {
+        kind: &'static str,
+        note: String,
+    },
     Awaiting,
     Requeued(String),
     Paused(String),
+    /// The drain was stopped during the infra retry: nothing is recorded, the item stays
+    /// running and the next drain recovers it.
+    Abandoned,
+}
+
+/// What step 5 decided.
+enum Gate {
+    Ran(GateOutcome),
+    /// Infra again on the retry in a clean target dir.
+    Infra(Infra),
+    /// The drain was stopped during the retry.
+    Stopped,
 }
 
 struct Run<'r, 'a, 's> {
@@ -268,6 +331,8 @@ struct Run<'r, 'a, 's> {
     board: &'r Board,
     repo: Git,
     base_cache: &'r mut HashMap<String, bool>,
+    /// Fresh target dirs the infra retry made for this item; removed when it ends.
+    fresh: Vec<PathBuf>,
 }
 
 impl Run<'_, '_, '_> {
@@ -284,7 +349,113 @@ impl Run<'_, '_, '_> {
             // Never leave an item running on an unexpected error: a person looks.
             Err(e) => End::Held(format!("merge failed: {e}")),
         };
+        for d in self.fresh.drain(..) {
+            let _ = std::fs::remove_dir_all(&d);
+        }
         self.finish(it, &task, end)
+    }
+
+    fn stopped(&self) -> bool {
+        self.o
+            .stop
+            .as_ref()
+            .is_some_and(|s| s.load(Ordering::SeqCst))
+    }
+
+    /// Step 5 with the infra rule. A red gate whose deciding output (the task's second run, or
+    /// the base check behind a base red) is infra runs the whole gate once more with
+    /// CARGO_TARGET_DIR off the shared dir; from then on this item's gates stay clean, and infra
+    /// on a clean gate is final. A cached base result is only ever a real one.
+    fn verify(
+        &mut self,
+        it: &MergeItem,
+        argv: &[String],
+        wt: &Path,
+        t0: &str,
+        clean: &mut bool,
+    ) -> Result<Gate> {
+        loop {
+            let is_clean = *clean;
+            let main = if is_clean {
+                Some(main_worktree(&self.repo)?)
+            } else {
+                None
+            };
+            let never = AtomicBool::new(false);
+            let cancel = self.o.stop.clone();
+            let mut runs: Vec<(PathBuf, RunResult)> = Vec::new();
+            let outcome = {
+                let plain = &mut self.o.verify;
+                let with_env = &mut self.o.verify_env;
+                let fresh = &mut self.fresh;
+                let mut rec = |a: &[String], cwd: &Path| -> RunResult {
+                    let r = match &main {
+                        Some(main) => {
+                            let env = retry_env(cwd, wt, main, &it.id, fresh);
+                            with_env(a, cwd, &env, cancel.as_deref().unwrap_or(&never))
+                        }
+                        None => plain(a, cwd),
+                    };
+                    runs.push((cwd.to_path_buf(), r.clone()));
+                    r
+                };
+                let mut cx = GateCx {
+                    svc: self.svc,
+                    argv,
+                    worktree: wt,
+                    repo: &self.repo,
+                    t0,
+                    verify: &mut rec,
+                    base_cache: &mut *self.base_cache,
+                };
+                super::gate::run(&mut cx, it)?
+            };
+            if is_clean && self.stopped() {
+                return Ok(Gate::Stopped);
+            }
+            let infra = match &outcome {
+                GateOutcome::OwnedRed { .. } => runs
+                    .iter()
+                    .rev()
+                    .find(|(c, _)| c == wt)
+                    .and_then(|(c, r)| infra_of(&r.output_tail, c)),
+                GateOutcome::BaseRed => {
+                    let v = runs
+                        .iter()
+                        .rev()
+                        .find(|(c, _)| c != wt)
+                        .and_then(|(c, r)| infra_of(&r.output_tail, c));
+                    if v.is_some() {
+                        // Not a verdict on the base: the next gate checks it again.
+                        self.base_cache.remove(t0);
+                    }
+                    v
+                }
+                _ => None,
+            };
+            let Some(infra) = infra else {
+                return Ok(Gate::Ran(outcome));
+            };
+            self.svc.tx(|tx| {
+                Service::write_evidence(
+                    tx,
+                    &it.task_id,
+                    RUNNER_SESSION,
+                    "merge",
+                    false,
+                    &json!({
+                        "infra": infra.kind.as_str(),
+                        "line": infra.line,
+                        "cleanTargetDir": is_clean,
+                    }),
+                )?;
+                Ok(())
+            })?;
+            if is_clean {
+                return Ok(Gate::Infra(infra));
+            }
+            *clean = true;
+        }
     }
 
     /// Step 2's claim check, re-read from the DB: run before the first rebase, before every
@@ -377,6 +548,8 @@ impl Run<'_, '_, '_> {
         // The branch head the next rebase works on: what was validated, or what was gated.
         let mut expect = commit_of(&wg, "HEAD")?;
         let mut retries = 0;
+        // Set once an infra verdict sent the gate to a clean target dir.
+        let mut clean = false;
         loop {
             let Some(t0) = branch_sha(&self.repo, &target)? else {
                 return Ok(End::Held(format!("the target branch {target} is gone")));
@@ -423,17 +596,16 @@ impl Run<'_, '_, '_> {
                 .tx(|tx| queue::set_sha(tx, &it.id, "head_sha", &head))?;
 
             // 5. Verify.
-            let outcome = {
-                let mut cx = GateCx {
-                    svc: self.svc,
-                    argv: &argv,
-                    worktree: &wt,
-                    repo: &self.repo,
-                    t0: &t0,
-                    verify: &mut *self.o.verify,
-                    base_cache: self.base_cache,
-                };
-                super::gate::run(&mut cx, it)?
+            let outcome = match self.verify(it, &argv, &wt, &t0, &mut clean)? {
+                Gate::Ran(o) => o,
+                Gate::Infra(infra) => {
+                    return Ok(End::Held(format!(
+                        "infra: verify failed on build infrastructure ({}), not on the task's code, again after a retry in a clean target dir; no fix task. Fix the environment, then thrust merge approve {}",
+                        infra.kind.describe(),
+                        task.id
+                    )));
+                }
+                Gate::Stopped => return Ok(End::Abandoned),
             };
             let (gate, flaky) = match outcome {
                 GateOutcome::Green { sha, flaky } => (sha, flaky),
@@ -478,6 +650,12 @@ impl Run<'_, '_, '_> {
                     let mut note = landed_note(&adv, &tip, &gate, &it.branch);
                     if flaky {
                         note.push("flaky: verify was green only on the rerun".into());
+                    }
+                    if clean {
+                        note.push(
+                            "infra: green on the retry in a clean target dir after a build-infrastructure failure"
+                                .into(),
+                        );
                     }
                     return Ok(End::Landed(note));
                 }
@@ -537,12 +715,24 @@ impl Run<'_, '_, '_> {
         let key = &task.key;
         let mut fix_task = None;
         let (step, after) = match end {
+            End::Abandoned => {
+                let now = self.svc.read(|c| queue::must(c, &it.id))?;
+                return Ok((report(&now, task, None), Step::Stop("stopped".into())));
+            }
             End::Landed(mut note) => {
                 // The worktree goes first, so its outcome is part of the landed record.
                 note.extend(self.cleanup(it, task));
                 let note = (!note.is_empty()).then(|| note.join("; "));
                 let after = record_landed(self.svc, it, note)?;
                 promote_landed(self.svc, &Git::new(&self.board.repo_root), &after);
+                // Outside the landing's transaction, and never changing it: an error is a
+                // `reeval.error` event.
+                self.svc.reeval_after(
+                    &self.board.id,
+                    &Trigger::Landed {
+                        task: it.task_id.clone(),
+                    },
+                );
                 (Step::Next, after)
             }
             End::Stale(why) => {
@@ -793,6 +983,53 @@ pub fn fix_limit(c: &Conn, board: &str) -> u32 {
 
 fn canon(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// The infra verdict on `output` from a verify in `cwd`, when it holds for the path as given
+/// and as resolved (a symlinked temp dir must not make a path look foreign).
+fn infra_of(output: &str, cwd: &Path) -> Option<Infra> {
+    let Verdict::Infra(infra) = classify(output, cwd) else {
+        return None;
+    };
+    match classify(output, &canon(cwd)) {
+        Verdict::Infra(_) => Some(infra),
+        Verdict::Red => None,
+    }
+}
+
+/// The infra retry's env for a verify in `cwd`. With CARGO_TARGET_DIR in the env, cargo's own
+/// default for the checkout (`<cwd>/target`), set explicitly so a `build.target-dir` in a cargo
+/// config cannot put the shared dir back; without one, a fresh per-item dir under
+/// `.thrust/worktrees` (wiped before first use, removed when the item ends), one for the task's
+/// worktree and one for the base check, never shared between checkouts.
+fn retry_env(
+    cwd: &Path,
+    wt: &Path,
+    main: &Path,
+    item: &str,
+    fresh: &mut Vec<PathBuf>,
+) -> Vec<(OsString, OsString)> {
+    let dir = if std::env::var_os(TARGET_DIR_ENV).is_some_and(|v| !v.is_empty()) {
+        cwd.join("target")
+    } else {
+        let id: String = item
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .take(12)
+            .collect();
+        let name = if cwd == wt {
+            format!(".target-{id}")
+        } else {
+            format!(".target-{id}-base")
+        };
+        let d = main.join(WORKTREES_DIR).join(name);
+        if !fresh.contains(&d) {
+            let _ = std::fs::remove_dir_all(&d);
+            fresh.push(d.clone());
+        }
+        d
+    };
+    vec![(TARGET_DIR_ENV.into(), dir.into_os_string())]
 }
 
 fn short(sha: &str) -> &str {

@@ -8,6 +8,8 @@
 //! - `file:<relative path>`: the path exists under the repo root (no absolute paths, no `..`).
 //! - `after:<RFC 3339 time | duration>`: now is at or past that time. A duration (`30m`,
 //!   `1h30m`, `2d`) is resolved against the `now` given to [`Unblock::parse`].
+//! - `decision:<id>`: the decision has been answered (spec: planner, section 5).
+//! - `board:<id>`: the board is done or cancelled (a child board, spec: planner, section 6).
 //!
 //! Parsing produces a normalized form ([`Unblock`]'s `Display`) that parses back to itself, so the
 //! store keeps the normalized string. Nothing here runs a command or touches the file system:
@@ -30,6 +32,10 @@ pub trait Probe {
     fn file_exists(&self, rel: &str) -> bool;
     /// Seconds since the Unix epoch.
     fn now(&self) -> i64;
+    /// Whether decision `id` has been answered.
+    fn decision_answered(&self, id: &str) -> bool;
+    /// Whether board `id` is settled: done or cancelled.
+    fn board_settled(&self, id: &str) -> bool;
 }
 
 /// One condition, normalized.
@@ -40,6 +46,10 @@ pub enum Cond {
     File(String),
     /// Unix seconds.
     After(i64),
+    /// A decision id.
+    Decision(String),
+    /// A board id.
+    Board(String),
 }
 
 impl Cond {
@@ -50,6 +60,8 @@ impl Cond {
             Cond::Mem(n) => probe.available_memory().is_some_and(|a| a >= *n),
             Cond::File(f) => probe.file_exists(f),
             Cond::After(t) => probe.now() >= *t,
+            Cond::Decision(id) => probe.decision_answered(id),
+            Cond::Board(id) => probe.board_settled(id),
         }
     }
 }
@@ -61,6 +73,8 @@ impl fmt::Display for Cond {
             Cond::Mem(n) => write!(f, "mem:{}", format_size(*n)),
             Cond::File(p) => write!(f, "file:{p}"),
             Cond::After(t) => write!(f, "after:{}", format_rfc3339(*t)),
+            Cond::Decision(id) => write!(f, "decision:{id}"),
+            Cond::Board(id) => write!(f, "board:{id}"),
         }
     }
 }
@@ -79,7 +93,9 @@ pub enum UnblockError {
     TooMany(usize),
     #[error("unblock condition too long: {0} chars (at most {MAX_ITEM_LEN})")]
     TooLong(usize),
-    #[error("unknown unblock condition `{0}` (expected needs:, mem:, file: or after:)")]
+    #[error(
+        "unknown unblock condition `{0}` (expected needs:, mem:, file:, after:, decision: or board:)"
+    )]
     UnknownKind(String),
     #[error("needs: wants a plain program name (letters, digits, `.`, `_`, `+`, `-`), got `{0}`")]
     BadProgram(String),
@@ -93,6 +109,8 @@ pub enum UnblockError {
     BadPath(String),
     #[error("after: wants an RFC 3339 time or a duration like 30m, got `{0}`")]
     BadTime(String),
+    #[error("{0}: wants an id (letters, digits, `_`, `-`), got `{1}`")]
+    BadId(&'static str, String),
 }
 
 impl Unblock {
@@ -155,6 +173,8 @@ fn parse_item(item: &str, now: i64) -> Result<Cond, UnblockError> {
         "after" => parse_after(value, now)
             .map(Cond::After)
             .ok_or_else(|| UnblockError::BadTime(value.to_string())),
+        "decision" => parse_id("decision", value).map(Cond::Decision),
+        "board" => parse_id("board", value).map(Cond::Board),
         other => Err(UnblockError::UnknownKind(other.to_string())),
     }
 }
@@ -169,6 +189,18 @@ fn parse_program(v: &str) -> Result<String, UnblockError> {
         Ok(v.to_string())
     } else {
         Err(UnblockError::BadProgram(v.to_string()))
+    }
+}
+
+/// A board, task or decision id: `b_<uuid>`, `d_<uuid>` and the like.
+fn parse_id(kind: &'static str, v: &str) -> Result<String, UnblockError> {
+    let ok = !v.is_empty()
+        && v.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    if ok {
+        Ok(v.to_string())
+    } else {
+        Err(UnblockError::BadId(kind, v.to_string()))
     }
 }
 
@@ -399,6 +431,8 @@ mod tests {
         mem: Option<u64>,
         files: &'static [&'static str],
         now: i64,
+        answered: &'static [&'static str],
+        settled: &'static [&'static str],
     }
 
     impl Probe for Fake {
@@ -414,6 +448,12 @@ mod tests {
         fn now(&self) -> i64 {
             self.now
         }
+        fn decision_answered(&self, id: &str) -> bool {
+            self.answered.contains(&id)
+        }
+        fn board_settled(&self, id: &str) -> bool {
+            self.settled.contains(&id)
+        }
     }
 
     const FAKE: Fake = Fake {
@@ -421,6 +461,8 @@ mod tests {
         mem: Some(4 << 30),
         files: &["Cargo.lock", "target/release/thrust"],
         now: NOW,
+        answered: &["d_1"],
+        settled: &["b_child-1"],
     };
 
     /// Splits a `left => right` table row.
@@ -471,6 +513,10 @@ mod tests {
             "after:2028-02-29T00:00:00Z => after:2028-02-29T00:00:00Z",
             "needs:uv,mem:2G => needs:uv,mem:2G",
             "needs:uv, file:a/b ,after:1m => needs:uv,file:a/b,after:2026-12-15T12:01:00Z",
+            "decision:d_1 => decision:d_1",
+            " decision : d_0a-9F  => decision:d_0a-9F",
+            "board:b_26303254-2264-4fac-a9bb-3f52b5675ffa => board:b_26303254-2264-4fac-a9bb-3f52b5675ffa",
+            "board:b_1,decision:d_2 => board:b_1,decision:d_2",
         ];
         for r in rows {
             let (input, want) = row(r);
@@ -534,6 +580,12 @@ mod tests {
             "after:2027-01-01T00:00:00+2:00 => BadTime",
             "after:2027-01-01T00:00:00+24:00 => BadTime",
             "after:1969-12-31T23:59:59Z => BadTime",
+            "decision: => BadId",
+            "decision:d/1 => BadId",
+            "decision:d 1 => BadId",
+            "board:b:1 => BadId",
+            "board:../b => BadId",
+            "DECISION:d_1 => UnknownKind",
         ];
         for r in rows {
             let (input, want) = row(r);
@@ -553,6 +605,8 @@ mod tests {
         assert_eq!(err("mem:4X"), BadSize("4X".into()));
         assert_eq!(err("after:soon"), BadTime("soon".into()));
         assert_eq!(err("run:x"), UnknownKind("run".into()));
+        assert_eq!(err("decision:a/b"), BadId("decision", "a/b".into()));
+        assert_eq!(err("board:"), BadId("board", String::new()));
     }
 
     #[test]
@@ -561,6 +615,13 @@ mod tests {
         assert_eq!(e.to_string(), "file: path may not contain `..`: `../x`");
         let e = Unblock::parse("needs:a/b", NOW).unwrap_err();
         assert!(e.to_string().contains("plain program name"), "{e}");
+        let e = Unblock::parse("board:a b", NOW).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "board: wants an id (letters, digits, `_`, `-`), got `a b`"
+        );
+        let e = Unblock::parse("run:x", NOW).unwrap_err();
+        assert!(e.to_string().contains("decision: or board:"), "{e}");
     }
 
     #[test]
@@ -599,6 +660,12 @@ mod tests {
             "after:2026-12-15T12:00:01Z => false",
             "needs:uv,mem:1G,file:Cargo.lock,after:0m => true",
             "needs:uv,needs:cargo => false",
+            "decision:d_1 => true",
+            "decision:d_2 => false",
+            "board:b_child-1 => true",
+            "board:b_other => false",
+            "decision:d_1,board:b_child-1,needs:uv => true",
+            "decision:d_1,board:b_other => false",
         ];
         for r in rows {
             let (input, want) = row(r);

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::json;
+use thrust_core::reeval::Trigger;
 use thrust_core::state::TaskStatus;
 
 use super::{
@@ -204,6 +205,18 @@ impl Service<'_> {
                 )
             }
         })?;
+        // After the verify's own transaction: re-evaluation never changes its outcome, and an
+        // error there is a `reeval.error` event.
+        let trigger = if ok {
+            Trigger::Landed {
+                task: task.id.clone(),
+            }
+        } else {
+            Trigger::Red {
+                task: task.id.clone(),
+            }
+        };
+        self.reeval_after(&task.board_id, &trigger);
         Ok(VerifyOutcome {
             ok,
             task,

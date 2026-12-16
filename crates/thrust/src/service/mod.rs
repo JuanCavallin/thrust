@@ -6,11 +6,16 @@
 //! [`crate::clock`].
 
 pub mod activity;
+pub mod archmap;
 mod board;
+pub mod calibrate;
+pub mod decision;
 mod memory;
 pub mod merge;
 mod messages;
+pub mod nest;
 mod proposals;
+pub mod reeval;
 mod roles;
 mod task;
 mod unblock;

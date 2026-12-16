@@ -78,7 +78,8 @@ claude plugin install thrust-board@thrust-board
 claude plugin install thrust-board-ui@thrust-board
 ```
 
-`cargo xtask sync-skills` copies the plan-format block of `docs/plan-format.md` into the board
-skill; `--check` (and `cargo test --workspace`) fails on drift.
+`cargo xtask sync-skills` copies the plan-format block of `docs/plan-format.md` into the plan
+skill (`plugins/thrust-board/skills/plan/SKILL.md`); `--check` (and `cargo test --workspace`)
+fails on drift.
 
 License: MIT.

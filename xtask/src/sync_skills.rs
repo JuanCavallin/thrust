@@ -1,5 +1,6 @@
 //! `cargo xtask sync-skills [--check]`: copies the plan-format block of `docs/plan-format.md`
-//! into the skills that teach it. Installed plugins only carry their own directory, so the block
+//! into the skill that teaches it (the plan skill; the board and board-worker skills route plan
+//! writing through it, so the block is loaded once). Installed plugins only carry their own directory, so the block
 //! cannot be a link. `--check` changes nothing and fails when a copy differs; CI runs it, and
 //! `crates/thrust/tests/plugin_shim.rs` (`skills_in_sync`) includes this file to run the same check.
 //!
@@ -9,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const SOURCE: &str = "docs/plan-format.md";
-pub const TARGETS: &[&str] = &["plugins/thrust-board/skills/board/SKILL.md"];
+pub const TARGETS: &[&str] = &["plugins/thrust-board/skills/plan/SKILL.md"];
 const BEGIN: &str = "<!-- plan-format:begin -->";
 const END: &str = "<!-- plan-format:end -->";
 
@@ -86,7 +87,7 @@ mod tests {
             std::env::temp_dir().join(format!("xtask-sync-{}-{}", std::process::id(), skill.len()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("docs")).unwrap();
-        fs::create_dir_all(dir.join("plugins/thrust-board/skills/board")).unwrap();
+        fs::create_dir_all(dir.join(TARGETS[0]).parent().unwrap()).unwrap();
         fs::write(
             dir.join(SOURCE),
             format!("intro\n{BEGIN}\nnew rules\n{END}\noutro\n"),

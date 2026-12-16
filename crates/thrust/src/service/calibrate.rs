@@ -1,0 +1,678 @@
+//! Estimate priors from this repo's history (spec 2026-12-15 planner, section 4): task
+//! claim-to-done minutes from events and `run_sessions` durations, fed to
+//! `thrust_core::sim::estimate::calibrate`.
+//!
+//! Also the plan analysis `plan lint`, `plan repair` and `plan route` share with the MCP tools,
+//! and their `--json` shapes: ONE estimate map per plan (the task's `estimate`, else
+//! `sim::estimate` with the calibrated priors) feeds lint, route and the optimizer alike, and the
+//! repo facts (contracts, hot files, co-change pairs) come from an architecture map.
+//!
+//! A history sample is one done task of the repo: the summed durations of its finished
+//! `run_sessions` when it has any (headless agent time, retries included), else the minutes it
+//! spent running per its events (from a claim or a move to `running` until its next status
+//! change, summed over retries). The task's criterion count keys the sample.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::Serialize;
+use serde_json::Value;
+use thrust_core::archmap::{self, ArchMap};
+use thrust_core::coupling::{ChurnStats, scope_coupling};
+use thrust_core::optimize::{self, Suggestion};
+use thrust_core::plan::{PlanFile, PlanReport, PlannedTask, check_plan, check_scope};
+use thrust_core::planlint::{self, Lint, LintContext, Severity};
+use thrust_core::repair::{self, Fix};
+use thrust_core::sim::estimate::{self, Priors, TaskFacts};
+use thrust_core::sim::{self, CostModel, Estimate, Route, RouteInput, RouteReport, SimTask};
+use thrust_store::rusqlite;
+
+use super::{BoardError, Code, Result, Service};
+use crate::clock;
+
+/// `plan route`'s worker counts when `--workers-max` is not given (spec 4): at most this many,
+/// and no more than the runner's memory admission allows on this machine.
+pub const DEFAULT_MAX_WORKERS: u32 = 4;
+/// `RouteOpts::max_workers` when `--workers-max` was not given: `route_out` asks the admission.
+pub const WORKERS_FROM_ADMISSION: u32 = 0;
+/// The highest `--workers-max` accepted.
+pub const MAX_WORKERS: u32 = 32;
+/// Monte Carlo runs when `--runs` is not given.
+pub const DEFAULT_RUNS: u32 = 1000;
+/// The highest `--runs` accepted.
+pub const MAX_RUNS: u32 = 100_000;
+/// The seed when `--seed` is not given: the optimizer's, so a route is reproducible.
+pub const DEFAULT_SEED: u64 = optimize::SEED;
+
+impl Service<'_> {
+    /// Priors from the finished tasks of the repo keyed `repo_key`; empty priors without history.
+    pub fn calibrate_priors(&self, repo_key: &str) -> Result<Priors> {
+        Ok(estimate::calibrate(&self.task_history(repo_key)?))
+    }
+
+    /// (facts, minutes) of every done task of the repo with a measurable duration, by task id.
+    pub fn task_history(&self, repo_key: &str) -> Result<Vec<(TaskFacts, f64)>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT t.id, t.plan_json, t.write_scope_json FROM tasks t
+                 JOIN boards b ON b.id = t.board_id
+                 WHERE b.repo_root = ?1 AND t.status = 'done' ORDER BY t.id",
+            )?;
+            let done: Vec<(String, Option<String>, String)> = st
+                .query_map(rusqlite::params![repo_key], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            if done.is_empty() {
+                return Ok(Vec::new());
+            }
+
+            let mut st = c.prepare_cached(
+                "SELECT rs.task_id, rs.started_at, rs.ended_at FROM run_sessions rs
+                 JOIN runs r ON r.id = rs.run_id JOIN boards b ON b.id = r.board_id
+                 WHERE b.repo_root = ?1 AND rs.ended_at IS NOT NULL",
+            )?;
+            let mut run_minutes: BTreeMap<String, f64> = BTreeMap::new();
+            let rows = st.query_map(rusqlite::params![repo_key], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (task, start, end) = row?;
+                if let Some(m) = minutes_between(&start, &end) {
+                    *run_minutes.entry(task).or_default() += m;
+                }
+            }
+
+            let mut st = c.prepare_cached(
+                "SELECT e.task_id, e.type, e.at, e.data_json FROM events e
+                 JOIN boards b ON b.id = e.board_id
+                 WHERE b.repo_root = ?1 AND e.task_id IS NOT NULL
+                   AND e.type IN ('task.claimed', 'task.status')
+                 ORDER BY e.board_id, e.seq",
+            )?;
+            let mut marks: BTreeMap<String, Vec<Mark>> = BTreeMap::new();
+            let rows = st.query_map(rusqlite::params![repo_key], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?;
+            for row in rows {
+                let (task, kind, at, data) = row?;
+                let Some(at) = clock::parse_iso(&at) else {
+                    continue;
+                };
+                let ms = at.as_millisecond();
+                let running = kind == "task.claimed"
+                    || serde_json::from_str::<Value>(&data)
+                        .ok()
+                        .and_then(|d| d.get("to").and_then(Value::as_str).map(str::to_owned))
+                        .is_some_and(|to| to == "running");
+                marks.entry(task).or_default().push(if running {
+                    Mark::Start(ms)
+                } else {
+                    Mark::Stop(ms)
+                });
+            }
+
+            let mut out = Vec::new();
+            for (id, plan_json, scope_json) in done {
+                let minutes = match run_minutes.get(&id) {
+                    Some(m) => Some(*m),
+                    None => marks.get(&id).and_then(|m| running_minutes(m)),
+                };
+                let Some(minutes) = minutes.filter(|m| m.is_finite() && *m > 0.0) else {
+                    continue;
+                };
+                out.push((stored_facts(plan_json.as_deref(), &scope_json), minutes));
+            }
+            Ok(out)
+        })
+    }
+}
+
+/// A task event that starts or stops its running time, in epoch milliseconds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Mark {
+    Start(i64),
+    Stop(i64),
+}
+
+/// Minutes spent running: each start (the first of a run of starts) to the next stop, summed.
+/// `None` when no interval closes.
+fn running_minutes(marks: &[Mark]) -> Option<f64> {
+    let mut open: Option<i64> = None;
+    let mut total: Option<f64> = None;
+    for m in marks {
+        match (*m, open) {
+            (Mark::Start(t), None) => open = Some(t),
+            (Mark::Start(_), Some(_)) => {}
+            (Mark::Stop(t), Some(s)) => {
+                if t > s {
+                    *total.get_or_insert(0.0) += (t - s) as f64 / 60_000.0;
+                }
+                open = None;
+            }
+            (Mark::Stop(_), None) => {}
+        }
+    }
+    total
+}
+
+fn minutes_between(start: &str, end: &str) -> Option<f64> {
+    let (s, e) = (clock::parse_iso(start)?, clock::parse_iso(end)?);
+    let ms = e.as_millisecond() - s.as_millisecond();
+    (ms > 0).then(|| ms as f64 / 60_000.0)
+}
+
+/// Facts of a stored task: its plan's criteria (none for a task added without a plan) and
+/// scope.
+fn stored_facts(plan_json: Option<&str>, scope_json: &str) -> TaskFacts {
+    let plan: Option<Value> = plan_json.and_then(|p| serde_json::from_str(p).ok());
+    let criteria = plan
+        .as_ref()
+        .and_then(|p| p.get("criteria"))
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let scope: Vec<String> = serde_json::from_str(scope_json).unwrap_or_default();
+    facts(criteria, &scope)
+}
+
+fn facts(criteria: usize, scope: &[String]) -> TaskFacts {
+    TaskFacts {
+        criteria: u32::try_from(criteria).unwrap_or(u32::MAX),
+        scope_files: u32::try_from(scope.len()).unwrap_or(u32::MAX),
+        lang: scope
+            .first()
+            .map_or(archmap::Lang::Other, |p| archmap::lang_of(p)),
+    }
+}
+
+/// A planned task's facts for `sim::estimate`.
+pub fn task_facts(t: &PlannedTask) -> TaskFacts {
+    facts(t.criteria.as_ref().map_or(0, Vec::len), &t.write_scope)
+}
+
+/// Where a task's estimate came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EstimateSource {
+    /// The task's own `estimate`.
+    Plan,
+    /// `sim::estimate` with priors from this repo's finished tasks.
+    History,
+    /// `sim::estimate` without history: minutes per criterion.
+    Default,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct TaskEstimate {
+    #[serde(flatten)]
+    pub est: Estimate,
+    pub source: EstimateSource,
+}
+
+/// The one estimate map of a plan: each key's first task's `estimate`, else `sim::estimate` of
+/// its facts with `priors`.
+pub fn plan_estimates(plan: &PlanFile, priors: &Priors) -> BTreeMap<String, TaskEstimate> {
+    let fallback = if priors.samples > 0 {
+        EstimateSource::History
+    } else {
+        EstimateSource::Default
+    };
+    let mut out = BTreeMap::new();
+    for t in &plan.tasks {
+        if out.contains_key(&t.key) {
+            continue;
+        }
+        let e = match t.estimate() {
+            Some(est) => TaskEstimate {
+                est,
+                source: EstimateSource::Plan,
+            },
+            None => TaskEstimate {
+                est: estimate::estimate(&task_facts(t), priors),
+                source: fallback,
+            },
+        };
+        out.insert(t.key.clone(), e);
+    }
+    out
+}
+
+fn bare(est: &BTreeMap<String, TaskEstimate>) -> BTreeMap<String, Estimate> {
+    est.iter().map(|(k, e)| (k.clone(), e.est)).collect()
+}
+
+/// What the plan commands know about the repo, from its architecture map.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RepoFacts {
+    /// A map was available.
+    pub map: bool,
+    /// Contract files and the names they export (`LintContext::contracts`).
+    pub contracts: Vec<String>,
+    /// Contract files only (the optimizer's `contracts`).
+    pub contract_files: Vec<String>,
+    /// The map's hotspots.
+    pub hot_files: Vec<String>,
+    /// The map's co-change pairs (the map keeps pairs, not per-file revisions).
+    pub churn: ChurnStats,
+}
+
+impl RepoFacts {
+    pub fn from_map(map: Option<&ArchMap>) -> RepoFacts {
+        let Some(m) = map else {
+            return RepoFacts::default();
+        };
+        let mut contract_files = m.contracts.clone();
+        contract_files.sort();
+        contract_files.dedup();
+        let files: BTreeSet<&str> = contract_files.iter().map(String::as_str).collect();
+        let mut contracts = contract_files.clone();
+        for f in m.files.iter().filter(|f| files.contains(f.path.as_str())) {
+            contracts.extend(
+                f.exports
+                    .iter()
+                    .filter(|x| {
+                        !x.is_empty()
+                            && x.chars()
+                                .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+                    })
+                    .cloned(),
+            );
+        }
+        contracts.sort();
+        contracts.dedup();
+        RepoFacts {
+            map: true,
+            contracts,
+            contract_files,
+            hot_files: m.hotspots.iter().map(|h| h.path.clone()).collect(),
+            churn: ChurnStats {
+                pairs: m.coupling.clone(),
+                ..ChurnStats::default()
+            },
+        }
+    }
+}
+
+/// `plan lint --json`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct LintOut {
+    /// No error lints.
+    pub ok: bool,
+    pub errors: usize,
+    pub warnings: usize,
+    /// A cached architecture map informed contracts, hot files and coupling.
+    pub arch_map: bool,
+    pub lints: Vec<Lint>,
+}
+
+pub fn lint_out(plan: &PlanFile, repo: &RepoFacts, priors: &Priors) -> LintOut {
+    let est = bare(&plan_estimates(plan, priors));
+    let ctx = LintContext {
+        contracts: &repo.contracts,
+        hot_files: &repo.hot_files,
+        churn: repo.map.then_some(&repo.churn),
+        estimates: Some(&est),
+        max_tasks: 0,
+    };
+    let lints = planlint::lint_plan(plan, &ctx);
+    let errors = lints
+        .iter()
+        .filter(|l| l.severity == Severity::Error)
+        .count();
+    LintOut {
+        ok: errors == 0,
+        errors,
+        warnings: lints.len() - errors,
+        arch_map: repo.map,
+        lints,
+    }
+}
+
+/// `plan repair --json`: the fixes, the repaired plan's check and the repaired plan.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RepairOut {
+    pub fixes: Vec<Fix>,
+    pub check: PlanReport,
+    /// The file was rewritten (`--write` with at least one fix).
+    pub written: bool,
+    pub plan: PlanFile,
+}
+
+pub fn repair_out(mut plan: PlanFile, fold_case: bool) -> RepairOut {
+    let fixes = repair::repair(&mut plan, fold_case);
+    let check = check_plan(&plan.tasks, fold_case);
+    RepairOut {
+        fixes,
+        check,
+        written: false,
+        plan,
+    }
+}
+
+/// `plan route` options.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RouteOpts {
+    /// The `--workers-max` cap; [`WORKERS_FROM_ADMISSION`] (the default) means "not given".
+    pub max_workers: u32,
+    pub runs: u32,
+    pub seed: u64,
+}
+
+impl Default for RouteOpts {
+    fn default() -> Self {
+        RouteOpts {
+            max_workers: WORKERS_FROM_ADMISSION,
+            runs: DEFAULT_RUNS,
+            seed: DEFAULT_SEED,
+        }
+    }
+}
+
+/// `plan route --json`: the core route report, then the optimizer's suggestions and the inputs
+/// the simulation used.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RouteOut {
+    #[serde(flatten)]
+    pub report: RouteReport,
+    pub suggestions: Vec<Suggestion>,
+    /// The highest observed scope coupling between concurrent tasks.
+    pub max_coupling: u32,
+    pub arch_map: bool,
+    pub priors: Priors,
+    pub estimates: BTreeMap<String, TaskEstimate>,
+    /// The largest worker count the route considered.
+    pub workers_cap: u32,
+    /// Where `workers_cap` came from.
+    pub workers_cap_source: WorkersCapSource,
+}
+
+/// Where `plan route`'s worker cap came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkersCapSource {
+    /// The runner's memory admission on this machine.
+    Admission,
+    /// `--workers-max`.
+    Flag,
+}
+
+/// The workers `thrust run --workers auto` would admit on an idle machine: the runner's own
+/// `decide` over the live memory probe and CPU count, capped at [`DEFAULT_MAX_WORKERS`].
+/// Honors `THRUST_RUN_RESERVE`; session memory is the seed (no board is involved). Debug builds
+/// honor `THRUST_TEST_MEM` and `THRUST_TEST_CPUS` like the runner.
+pub fn admission_workers() -> u32 {
+    use crate::runner::Machine;
+    use crate::runner::admit::{
+        DEFAULT_RESERVE, Decision, Inputs, SESSION_MEM_SEED, Workers, decide, parse_size,
+    };
+    let machine = Machine::live();
+    let reserve = std::env::var(crate::runner::RESERVE_ENV)
+        .ok()
+        .and_then(|v| parse_size(&v).ok())
+        .unwrap_or(DEFAULT_RESERVE);
+    let inputs = Inputs {
+        mem: (machine.memory)(),
+        reserve,
+        per_session: SESSION_MEM_SEED,
+        cpus: machine.cpus,
+        // Plenty of work, so the cap does not depend on the plan.
+        ready: usize::MAX / 2,
+        active: 0,
+    };
+    let max = DEFAULT_MAX_WORKERS as usize;
+    let n = match decide(Workers::Auto { max }, &inputs) {
+        Decision::Claim(k) => k,
+        // With nothing active the first session is always allowed.
+        _ => 1,
+    };
+    n.clamp(1, max) as u32
+}
+
+/// Routes a plan that passes `check_plan` (else an invalid-plan error with its problems). A
+/// task's conflict probability is its highest scope coupling with a concurrent task / 100.
+pub fn route_out(
+    plan: &PlanFile,
+    repo: &RepoFacts,
+    priors: &Priors,
+    opts: RouteOpts,
+    fold_case: bool,
+) -> Result<RouteOut> {
+    let check = check_plan(&plan.tasks, fold_case);
+    if !check.ok {
+        return Err(BoardError {
+            code: Code::Invalid,
+            message: "invalid plan: run plan repair, then plan check".to_owned(),
+            problems: check.problems,
+        });
+    }
+    let estimates = plan_estimates(plan, priors);
+    let est = bare(&estimates);
+    let mut conflict: BTreeMap<&str, u32> = BTreeMap::new();
+    let mut max_coupling = 0;
+    for (i, j, degree) in concurrent_coupling(&plan.tasks, &repo.churn) {
+        max_coupling = max_coupling.max(degree);
+        for k in [i, j] {
+            let c = conflict.entry(plan.tasks[k].key.as_str()).or_default();
+            *c = (*c).max(degree);
+        }
+    }
+    let tasks: Vec<SimTask> = plan
+        .tasks
+        .iter()
+        .map(|t| SimTask {
+            key: t.key.clone(),
+            deps: t.depends_on_keys.clone(),
+            est: est[&t.key],
+            conflict_p: f64::from(conflict.get(t.key.as_str()).copied().unwrap_or(0).min(100))
+                / 100.0,
+        })
+        .collect();
+    let deferred: Vec<String> = plan
+        .tasks
+        .iter()
+        .filter(|t| t.deferred())
+        .map(|t| t.key.clone())
+        .collect();
+    let cost = CostModel::default();
+    let (cap, source) = if opts.max_workers == WORKERS_FROM_ADMISSION {
+        (admission_workers(), WorkersCapSource::Admission)
+    } else {
+        (opts.max_workers, WorkersCapSource::Flag)
+    };
+    let mut report = sim::route(&RouteInput {
+        tasks: &tasks,
+        deferred: &deferred,
+        max_workers: cap,
+        max_coupling,
+        cost,
+        runs: opts.runs,
+        seed: opts.seed,
+    })
+    .map_err(|e| BoardError::new(Code::Invalid, format!("cannot simulate the plan: {e}")))?;
+    let workers = match &report.route {
+        Route::Single => cap,
+        Route::Board { workers } | Route::Skeleton { workers, .. } => *workers,
+    };
+    report.reasons.push(match source {
+        WorkersCapSource::Admission => {
+            format!("workers capped at {cap} by this machine's memory admission")
+        }
+        WorkersCapSource::Flag => format!("workers capped at {cap} by --workers-max"),
+    });
+    let suggestions = optimize::improve(
+        &plan.tasks,
+        &est,
+        &repo.churn,
+        &repo.contract_files,
+        workers,
+        &cost,
+    );
+    Ok(RouteOut {
+        report,
+        suggestions,
+        max_coupling,
+        arch_map: repo.map,
+        priors: priors.clone(),
+        estimates,
+        workers_cap: cap,
+        workers_cap_source: source,
+    })
+}
+
+/// (i, j, scope coupling) of every pair of concurrent tasks (neither depends on the other,
+/// transitively) whose scopes parse, i < j, coupling above 0.
+fn concurrent_coupling(tasks: &[PlannedTask], churn: &ChurnStats) -> Vec<(usize, usize, u32)> {
+    if churn.pairs.is_empty() {
+        return Vec::new();
+    }
+    let mut first: BTreeMap<&str, usize> = BTreeMap::new();
+    for (i, t) in tasks.iter().enumerate() {
+        first.entry(t.key.as_str()).or_insert(i);
+    }
+    let anc: Vec<BTreeSet<usize>> = (0..tasks.len())
+        .map(|i| {
+            let mut seen = BTreeSet::new();
+            let mut stack: Vec<usize> = tasks[i]
+                .depends_on_keys
+                .iter()
+                .filter_map(|d| first.get(d.as_str()).copied())
+                .collect();
+            while let Some(j) = stack.pop() {
+                if seen.insert(j) {
+                    stack.extend(
+                        tasks[j]
+                            .depends_on_keys
+                            .iter()
+                            .filter_map(|d| first.get(d.as_str()).copied()),
+                    );
+                }
+            }
+            seen
+        })
+        .collect();
+    let parses: Vec<bool> = tasks
+        .iter()
+        .map(|t| check_scope(&t.write_scope, false).is_ok())
+        .collect();
+    let mut out = Vec::new();
+    for i in 0..tasks.len() {
+        for j in i + 1..tasks.len() {
+            if !parses[i] || !parses[j] || anc[i].contains(&j) || anc[j].contains(&i) {
+                continue;
+            }
+            let degree = scope_coupling(&tasks[i].write_scope, &tasks[j].write_scope, churn);
+            if degree > 0 {
+                out.push((i, j, degree));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use thrust_core::coupling::Coupling;
+    use thrust_core::plan::parse_plan_file;
+
+    #[test]
+    fn running_minutes_sums_intervals_and_ignores_stray_marks() {
+        let m = 60_000;
+        let marks = [
+            Mark::Stop(0),
+            Mark::Start(0),
+            Mark::Start(5 * m),
+            Mark::Stop(10 * m),
+            Mark::Stop(11 * m),
+            Mark::Start(20 * m),
+            Mark::Stop(25 * m),
+            Mark::Start(30 * m),
+        ];
+        assert_eq!(running_minutes(&marks), Some(15.0));
+        assert_eq!(running_minutes(&[Mark::Start(0)]), None);
+        assert_eq!(running_minutes(&[]), None);
+    }
+
+    #[test]
+    fn stored_facts_read_criteria_and_scope() {
+        let f = stored_facts(
+            Some(r#"{"key":"a","criteria":[{"id":"c1"},{"id":"c2"}]}"#),
+            r#"["src/a.rs","src/b.rs"]"#,
+        );
+        assert_eq!((f.criteria, f.scope_files), (2, 2));
+        assert_eq!(f.lang, archmap::Lang::Rust);
+        let f = stored_facts(None, "not json");
+        assert_eq!((f.criteria, f.scope_files), (0, 0));
+    }
+
+    fn plan(json: &str) -> PlanFile {
+        parse_plan_file(json).unwrap()
+    }
+
+    #[test]
+    fn estimates_prefer_the_plan_then_the_priors() {
+        let p = plan(
+            r#"[{"key":"a","title":"A","acceptance":"x","writeScope":["a.rs"],"dependsOnKeys":[],"workflowId":"default",
+                 "estimate":{"low":1,"mode":2,"high":3}},
+                {"key":"b","title":"B","acceptance":"x","writeScope":["b.rs"],"dependsOnKeys":[],"workflowId":"default",
+                 "criteria":[{"id":"c1","text":"t","test":"cargo test"}]}]"#,
+        );
+        let e = plan_estimates(&p, &Priors::default());
+        assert_eq!(e["a"].source, EstimateSource::Plan);
+        assert_eq!(e["a"].est.mode, 2.0);
+        assert_eq!(e["b"].source, EstimateSource::Default);
+        assert_eq!(e["b"].est.mode, estimate::DEFAULT_MIN_PER_CRITERION);
+
+        let priors = Priors {
+            median_by_criteria: BTreeMap::from([(1, 42.0)]),
+            samples: 7,
+        };
+        let e = plan_estimates(&p, &priors);
+        assert_eq!(e["a"].est.mode, 2.0);
+        assert_eq!(e["b"].source, EstimateSource::History);
+        assert_eq!(e["b"].est.mode, 42.0);
+    }
+
+    #[test]
+    fn coupling_counts_only_concurrent_pairs() {
+        let p = plan(
+            r#"[{"key":"a","title":"A","acceptance":"x","writeScope":["src/a.rs"],"dependsOnKeys":[],"workflowId":"default"},
+                {"key":"b","title":"B","acceptance":"x","writeScope":["src/b.rs"],"dependsOnKeys":[],"workflowId":"default"},
+                {"key":"c","title":"C","acceptance":"x","writeScope":["src/c.rs"],"dependsOnKeys":["a"],"workflowId":"default"}]"#,
+        );
+        let churn = ChurnStats {
+            pairs: vec![
+                Coupling {
+                    a: "src/a.rs".into(),
+                    b: "src/b.rs".into(),
+                    shared: 3,
+                    degree: 70,
+                },
+                Coupling {
+                    a: "src/a.rs".into(),
+                    b: "src/c.rs".into(),
+                    shared: 3,
+                    degree: 90,
+                },
+            ],
+            ..ChurnStats::default()
+        };
+        assert_eq!(concurrent_coupling(&p.tasks, &churn), vec![(0, 1, 70)]);
+        let repo = RepoFacts {
+            map: true,
+            churn,
+            ..RepoFacts::default()
+        };
+        let out = route_out(&p, &repo, &Priors::default(), RouteOpts::default(), false).unwrap();
+        assert_eq!(out.max_coupling, 70);
+        assert_eq!(out.report.route, Route::Single);
+    }
+}

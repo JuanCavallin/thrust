@@ -1,0 +1,15 @@
+{
+  "request": "Split the monolith into core, store and cli crates",
+  "tasks": [
+    { "key": "setupWorkspace", "title": "Workspace manifest", "acceptance": "cargo build builds three crates.",
+      "writeScope": ["Cargo.toml", "crates\\core\\Cargo.toml"], "dependsOnKeys": [], "workflowId": "default" },
+    { "key": "coreTypes", "title": "Core types", "acceptance": "Board, Task and Event live in core.",
+      "writeScope": ["crates\\core\\src\\types.rs"], "dependsOnKeys": ["setup-workspace"], "workflowId": "default" },
+    { "key": "storage", "title": "Store crate", "acceptance": "The store opens and migrates a database.",
+      "writeScope": ["crates/store/src/**", "Cargo.toml"], "dependsOnKeys": ["core-types", "storage"], "workflowId": "default" },
+    { "key": "storage", "title": "Store tests", "acceptance": "Migrations are tested from every version.",
+      "writeScope": ["crates/store/tests/**"], "dependsOnKeys": ["storage"], "workflowId": "default" },
+    { "key": "cli", "title": "CLI crate", "acceptance": "The binary links core and store.",
+      "writeScope": ["crates/cli/**", "Cargo.toml"], "dependsOnKeys": ["core_types"], "workflowId": "default" }
+  ]
+}

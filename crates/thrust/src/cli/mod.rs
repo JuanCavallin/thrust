@@ -4,8 +4,11 @@
 
 pub mod args;
 pub mod dbcheck;
+mod decision;
 pub mod doctor;
+mod map;
 pub mod output;
+mod plan;
 mod remote;
 mod ui;
 #[cfg(windows)]
@@ -27,6 +30,7 @@ use thrust_git::{Git, RepoId};
 use thrust_store::{OpenMode, Store, StoreError};
 
 use crate::clock;
+use crate::service::nest::Nesting;
 use crate::service::{
     BoardAction, BoardError, BoardMode, BoardView, Code, DEFAULT_VERIFY_TIMEOUT, MemoryItem,
     MemoryKind, MemoryStatus, Message, NewMemory, NewProposal, NewTask, Proposal, ProposalOp,
@@ -38,8 +42,20 @@ use output::{Cap, JsNum, clean, json_line, summary, summary_until, task_line, un
 
 pub const USAGE: &str = "usage: thrust <command> [--json] [--session <id>] [--board <id>]
   plan check <file>
+  plan lint <file> | repair <file> [--write] | route <file> [--workers-max N] [--runs N] [--seed N]
+  plan prompt [<draft>] [--request <t>] [--board <id>] [--budget N] [--no-intake]
+  plan apply <file> [--yes] [--parent <taskId> | --board <id>]
+             [--mode shared|worktree] [--target <branch>] [--approval auto|manual]  (a new board)
+  plan reeval [--board <id>] [--trigger landed:<task>|red:<task>|...] [--apply]
+              (--apply needs --session: the board's planner)
+  plan subplan <taskId> <file>
+  map arch [--write] [--budget N] [--refresh]
+  decision raise --task <id> --question <q> --option <a> [--option <b>...] [--default <a>]
+                 [--touch <path>...] [--reversible yes|no]
+  decision answer <id> <choice> [--why <t>] | ls [--status open|answered|all]
   board create <file> [--title <t>] [--mode shared|worktree] [--target <branch>]
                [--approval auto|manual]
+  board create <file> --parent <taskId> [--title <t>]  (child board; inherits mode and target)
   board start | pause | resume | cancel | show | list [--all] | edit <ops.json>
   board map [--json] [--width <n>] [--ascii]
   board replan <planFile> [--dry-run]
@@ -54,7 +70,8 @@ pub const USAGE: &str = "usage: thrust <command> [--json] [--session <id>] [--bo
   task propose --title <t> --acceptance <a> --scope <a,b> [--after <k1,k2>] --reason <why>
   task propose --update <taskId> [--title <t>] [--acceptance <a>] [--scope <a,b>] --reason <why>
   task proposals [--status proposed|accepted|dismissed|duplicate|all]
-  task accept <proposalId> [--related <taskId> --reason <why>] | dismiss <proposalId> [<reason>]
+  task accept <proposalId> [--related <taskId> --reason <why>]
+  task dismiss <proposalId> [<reason> | --reason <why>]
   task claim [<taskId>] [--agent <label>] | release <id> | note <id> <text> | done <id>
   task start <id> [--agent <label>]  (worktree mode: claims it and prints its worktree)
   task verify <id> [--cwd <dir>] [--timeout <ms>] | retry <id> | cancel <id>
@@ -78,6 +95,7 @@ pub const USAGE: &str = "usage: thrust <command> [--json] [--session <id>] [--bo
   gate refusals [--since 7d] [--json]   (what the scope gate refused, grouped)
   doctor [--json]
   mcp                               (MCP over stdio; session from THRUST_SESSION)
+  help [<command>]                  (also <command> --help or -h; never opens the DB)
 Given --session, a session that holds a task on a board another session created is a worker and
 may only act on its own task; editing and replanning are the planner's.";
 
@@ -136,21 +154,25 @@ impl Emit {
 /// Runs one command line (without the program name) and returns the exit code. Output goes to
 /// this process's stdout and stderr.
 pub fn run(argv: &[String]) -> i32 {
+    // Hooks must exit 0 whatever they are given: a non-zero exit can erase a user prompt. Their
+    // stdout is the hook's answer, so `--help` there is not a usage request.
+    if argv.first().is_some_and(|s| s == "hook") {
+        return crate::hooks::run(&argv[1..]);
+    }
+    // Before anything opens the DB: a usage request must never create or migrate it.
+    if let Some(topic) = args::help_topic(argv) {
+        print_out(&usage_for(&topic));
+        return 0;
+    }
     #[cfg(windows)]
     if argv.first().is_some_and(|s| s == "ui") && argv.get(1).is_some_and(|s| s == "viewer") {
         return viewer::run(argv);
     }
     match argv.first().map(String::as_str) {
-        // Hooks must exit 0 whatever they are given: a non-zero exit can erase a user prompt.
-        Some("hook") => return crate::hooks::run(&argv[1..]),
         Some("mcp") => return crate::mcp::run(&argv[1..]),
         Some("run") => return crate::runner::cli(&argv[1..]),
         Some("--version" | "-V") if argv.len() == 1 => {
             print_out(&format!("thrust {}", env!("CARGO_PKG_VERSION")));
-            return 0;
-        }
-        Some("--help" | "-h" | "help") if argv.len() == 1 => {
-            print_out(USAGE);
             return 0;
         }
         _ => {}
@@ -185,6 +207,33 @@ pub fn run(argv: &[String]) -> i32 {
             }
             1
         }
+    }
+}
+
+/// The usage header and the [`USAGE`] entries for `topic` (a command group such as `plan`), with
+/// their continuation lines; the whole text for no topic or one with no entry.
+fn usage_for(topic: &str) -> String {
+    let mut lines = USAGE.lines();
+    let mut out: Vec<&str> = lines.next().into_iter().collect();
+    let mut keep = false;
+    let mut found = false;
+    for line in lines {
+        if line.starts_with("   ") {
+            // A continuation of the entry above.
+        } else if let Some(entry) = line.strip_prefix("  ") {
+            keep = entry.split_whitespace().next() == Some(topic);
+            found |= keep;
+        } else {
+            keep = false;
+        }
+        if keep {
+            out.push(line);
+        }
+    }
+    if topic.is_empty() || !found {
+        USAGE.to_owned()
+    } else {
+        out.join("\n")
     }
 }
 
@@ -271,24 +320,14 @@ fn gate_refusals(e: &Emit, db: &Path, since: Option<&str>) -> Out {
     })
 }
 
-/// `THRUST_BOARD_DB`, else `~/.thrust/board.sqlite`.
+/// `THRUST_BOARD_DB`, else `~/.thrust/board.sqlite`. The store owns the rule, since it guards
+/// the default file against a debug build's migration.
 pub fn db_path() -> PathBuf {
-    if let Some(p) = std::env::var_os("THRUST_BOARD_DB").filter(|p| !p.is_empty()) {
-        return PathBuf::from(p);
-    }
-    home_dir().join(".thrust").join("board.sqlite")
+    thrust_store::db_path()
 }
 
 fn home_dir() -> PathBuf {
-    let keys: &[&str] = if cfg!(windows) {
-        &["USERPROFILE", "HOME"]
-    } else {
-        &["HOME"]
-    };
-    keys.iter()
-        .find_map(|k| std::env::var_os(k).filter(|v| !v.is_empty()))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
+    thrust_store::home_dir()
 }
 
 /// `path.resolve(cwd, p)`: absolute, with `.` and `..` folded lexically.
@@ -617,9 +656,12 @@ impl Cx {
             }));
         };
         // Advisory: the gate runs only when the caller says who it is. `plan check` never
-        // needs the DB.
+        // needs the DB. `board create --parent` is checked by its service: the holder of the
+        // parent task (a worker) or the parent board's planner.
+        let nested_create = action == BoardAction::BoardCreate && self.a.value("parent").is_some();
         if let Some(sid) = self.a.nonempty("session")
             && action != BoardAction::PlanCheck
+            && !nested_create
         {
             let key = self.repo_key()?;
             let role = self.svc()?.role_of(sid, key.as_deref())?;
@@ -751,6 +793,17 @@ impl Cx {
             }
             A::MsgSend => self.msg_send(&e),
             A::MsgInbox => self.msg_inbox(&e),
+            A::MapArch => self.map_arch(&e),
+            A::PlanLint => self.plan_lint(&e),
+            A::PlanRepair => self.plan_repair(&e),
+            A::PlanRoute => self.plan_route(&e),
+            A::PlanPrompt => self.plan_prompt(&e),
+            A::PlanApply => self.plan_apply(&e),
+            A::PlanReeval => self.plan_reeval(&e),
+            A::PlanSubplan => self.plan_subplan(&e),
+            A::DecisionRaise => self.decision_raise(&e),
+            A::DecisionAnswer => self.decision_answer(&e),
+            A::DecisionLs => self.decision_ls(&e),
         }
     }
 
@@ -801,6 +854,9 @@ impl Cx {
         let repo = self.need_repo()?.clone();
         let file = resolve(&self.cwd, self.a.need(2, "plan file")?);
         let plan = load_plan(&file)?;
+        if let Some(parent) = self.a.value("parent") {
+            return self.board_create_child(e, &repo, &plan, &file, parent);
+        }
         let mode = match self.a.value("mode") {
             None => BoardMode::Shared,
             Some(m) => BoardMode::parse(m)
@@ -841,6 +897,39 @@ impl Cx {
         e.ok(&v, || summary(&v))
     }
 
+    /// `board create <plan> --parent <taskId>`: mode, target and approval come from the parent
+    /// board, so the flags that set them are refused.
+    fn board_create_child(
+        &self,
+        e: &Emit,
+        repo: &RepoId,
+        plan: &PlanFile,
+        file: &Path,
+        parent: &str,
+    ) -> Out {
+        if ["mode", "target", "approval"]
+            .iter()
+            .any(|f| self.a.value(f).is_some())
+        {
+            return Err(usage(
+                "--parent inherits the parent board's mode, target and approval; drop --mode, \
+                 --target and --approval",
+            ));
+        }
+        let sid = self.session()?;
+        let svc = self.svc()?;
+        let v = svc.create_child_board(
+            repo,
+            plan,
+            self.a.value("title"),
+            &file_name(file),
+            parent,
+            &sid,
+        )?;
+        let nest = svc.nesting(&v.board.id)?;
+        e.ok(&NestedView::new(&v, &nest), || nested_summary(&v, &nest))
+    }
+
     fn board_list(&self, e: &Emit) -> Out {
         let svc = self.svc()?;
         let repo = if self.a.has("all") {
@@ -878,7 +967,14 @@ impl Cx {
             }
             let open = svc.proposals(&id, Some(ProposalStatus::Proposed))?.len();
             let until = svc.unblock_conditions(&id)?;
-            return e.ok(&v, || summary_until(&v, open, &until));
+            let nest = svc.nesting(&id)?;
+            return e.ok(&NestedView::new(&v, &nest), || {
+                let text = summary_until(&v, open, &until);
+                match nest_line(&nest) {
+                    Some(line) => format!("{text}\n{line}"),
+                    None => text,
+                }
+            });
         };
         // The server is optional for `show`: an unreachable one only costs the remote section.
         let (results, extra) = match remote::results(&url, &rid) {
@@ -1007,14 +1103,19 @@ impl Cx {
             None => Vec::new(),
         };
         let modes = allowed_modes(&role, &mode_state(&views, &role.own_tasks));
+        let nests: Vec<Nesting> = views
+            .iter()
+            .map(|v| svc.nesting(&v.board.id))
+            .collect::<Result<_, _>>()?;
         let boards: Vec<ContextBoard<'_>> = views
             .iter()
-            .map(|v| ContextBoard {
+            .zip(&nests)
+            .map(|(v, n)| ContextBoard {
                 id: &v.board.id,
                 title: &v.board.title,
                 status: v.board.status.as_str(),
-                parent_task_id: None,
-                depth: 0,
+                parent_task_id: n.parent_task_id.as_deref(),
+                depth: n.depth,
                 counts: v.counts,
                 backend: if v.board.managed_on().is_some() {
                     "server"
@@ -1816,6 +1917,60 @@ impl Cx {
 }
 
 // JSON shapes, in the Node field order.
+
+/// A board view whose `board` also carries `parentTaskId` and `depth` for a child board. A root
+/// board serializes exactly as [`BoardView`] does.
+#[derive(Serialize)]
+struct NestedView<'a> {
+    board: NestedBoard<'a>,
+    tasks: &'a [Task],
+    counts: crate::service::Counts,
+    waves: &'a [Vec<String>],
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NestedBoard<'a> {
+    #[serde(flatten)]
+    board: &'a crate::service::Board,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_task_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "is_root_depth")]
+    depth: u32,
+}
+
+fn is_root_depth(d: &u32) -> bool {
+    *d == 0
+}
+
+impl<'a> NestedView<'a> {
+    fn new(v: &'a BoardView, n: &'a Nesting) -> Self {
+        NestedView {
+            board: NestedBoard {
+                board: &v.board,
+                parent_task_id: n.parent_task_id.as_deref(),
+                depth: n.depth,
+            },
+            tasks: &v.tasks,
+            counts: v.counts,
+            waves: &v.waves,
+        }
+    }
+}
+
+/// `child of task <id>, depth <n>` for a child board; ids only, no session text.
+fn nest_line(n: &Nesting) -> Option<String> {
+    n.parent_task_id
+        .as_ref()
+        .map(|t| format!("child of task {t}, depth {}", n.depth))
+}
+
+fn nested_summary(v: &BoardView, n: &Nesting) -> String {
+    match nest_line(n) {
+        Some(line) => format!("{}\n{line}", summary(v)),
+        None => summary(v),
+    }
+}
 
 #[derive(Serialize)]
 struct ShowOut<'a> {

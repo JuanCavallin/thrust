@@ -474,6 +474,12 @@ impl thrust_core::unblock::Probe for FakeProbe {
     fn now(&self) -> i64 {
         self.now
     }
+    fn decision_answered(&self, _: &str) -> bool {
+        false
+    }
+    fn board_settled(&self, _: &str) -> bool {
+        false
+    }
 }
 
 /// `T0` in Unix seconds.
@@ -1246,9 +1252,37 @@ fn worker_memory_roles() {
     }
 }
 
+/// The planner's commands (spec 2026-12-15): lint, route, prompt, sub-plan, raise and the arch
+/// map need no task; repair, apply, reeval, answer and ls are the planner's.
+#[test]
+fn planner_command_roles() {
+    for a in [
+        BoardAction::MapArch,
+        BoardAction::PlanLint,
+        BoardAction::PlanRoute,
+        BoardAction::PlanPrompt,
+        BoardAction::PlanSubplan,
+        BoardAction::PlanApply,
+        BoardAction::DecisionRaise,
+    ] {
+        authorize(&worker(&["t1"]), a, None).unwrap();
+        authorize(&worker(&["t1"]), a, Some("t2")).unwrap();
+    }
+    for a in [
+        BoardAction::PlanRepair,
+        BoardAction::PlanReeval,
+        BoardAction::DecisionAnswer,
+        BoardAction::DecisionLs,
+    ] {
+        let e = expect_err(authorize(&worker(&["t1"]), a, Some("t1")), Code::Forbidden);
+        assert!(e.message.starts_with("workers may not "), "{e}");
+        authorize(&planner(), a, None).unwrap();
+    }
+}
+
 #[test]
 fn board_actions_round_trip() {
-    assert_eq!(BoardAction::ALL.len(), 42);
+    assert_eq!(BoardAction::ALL.len(), 53);
     for a in BoardAction::ALL {
         assert_eq!(a.as_str().parse::<BoardAction>().unwrap(), *a);
     }

@@ -1,0 +1,21 @@
+{
+  "request": "A toy compiler to WebAssembly with a small runtime",
+  "tasks": [
+    { "key": "contracts", "title": "Shared AST and type definitions", "acceptance": "The AST and Type enums compile and are documented.",
+      "writeScope": ["src/api/types.rs"], "dependsOnKeys": [], "workflowId": "default" },
+    { "key": "Parser", "title": "Parser", "acceptance": "Every example program parses.",
+      "writeScope": ["src\\parser\\**"], "dependsOnKeys": ["contracts"], "workflowId": "default" },
+    { "key": "Type Checker", "title": "Type checker", "acceptance": "Ill-typed examples are refused with a span.",
+      "writeScope": ["src/check/**", "src/api/types.rs"], "dependsOnKeys": ["parser"], "workflowId": "default" },
+    { "key": "codegen", "title": "Code generation", "acceptance": "Typed programs lower to an IR.",
+      "writeScope": ["src/codegen/**"], "dependsOnKeys": ["type-checker", "optimizer"], "workflowId": "default" },
+    { "key": "codegen", "title": "Wasm backend", "acceptance": "The IR emits a valid wasm module.",
+      "writeScope": ["src/codegen/wasm/**"], "dependsOnKeys": ["codegen"], "workflowId": "default" },
+    { "key": "runtime", "title": "Runtime", "acceptance": "The runtime hosts a module and prints its output.",
+      "writeScope": ["./runtime//**"], "dependsOnKeys": [], "workflowId": "default" },
+    { "key": "stdlib", "title": "Standard library", "acceptance": "print, len and range work from programs.",
+      "writeScope": ["runtime/std/**", "src/codegen/builtins.rs"], "dependsOnKeys": ["runtime", "stdlib"], "workflowId": "default" },
+    { "key": "e2e", "title": "End-to-end examples", "acceptance": "Every example compiles, runs and matches its expected output.",
+      "writeScope": ["tests/e2e/**"], "dependsOnKeys": ["Codegen", "stdlib"], "workflowId": "  " }
+  ]
+}

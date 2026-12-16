@@ -1,0 +1,11 @@
+{
+  "request": "A small web app with an API server and a client",
+  "tasks": [
+    { "key": "API Server", "title": "HTTP API server", "acceptance": "GET /health answers 200.",
+      "writeScope": ["server/**"], "dependsOnKeys": [], "workflowId": "default" },
+    { "key": "Web Client", "title": "Browser client", "acceptance": "The client lists items from the API.",
+      "writeScope": ["web/**"], "dependsOnKeys": ["api-server"], "workflowId": "default" },
+    { "key": "e2e", "title": "End-to-end test", "acceptance": "A browser test lists one item.",
+      "writeScope": ["e2e/**"], "dependsOnKeys": ["API Server", "web client"], "workflowId": "default" }
+  ]
+}

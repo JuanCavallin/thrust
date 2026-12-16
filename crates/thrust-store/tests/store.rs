@@ -61,11 +61,11 @@ const V3_TABLES: &[&str] = &[
 ];
 
 #[test]
-fn fresh_db_reaches_v8() {
+fn fresh_db_reaches_v9() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("nested/dir/board.sqlite");
     let store = Store::open(&path, OpenMode::ReadWrite).unwrap();
-    assert_eq!(SCHEMA_VERSION, 8);
+    assert_eq!(SCHEMA_VERSION, 9);
     assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
     assert_eq!(meta(&store, "claim_seq").as_deref(), Some("0"));
     let (jm, fk, bt, sync): (String, i64, i64, i64) = store
@@ -397,17 +397,28 @@ fn event_row_shape() {
 #[test]
 fn event_type_names_match_node() {
     let names: Vec<&str> = EventType::ALL.iter().map(|e| e.as_str()).collect();
-    assert_eq!(names.len(), 26);
+    assert_eq!(names.len(), 32);
     assert_eq!(names[0], "board.created");
     assert_eq!(names[20], "related.shown");
     assert_eq!(
-        &names[21..],
+        &names[21..26],
         [
             "proposal.created",
             "proposal.accepted",
             "proposal.dismissed",
             "proposals.shown",
             "task.unblocked"
+        ]
+    );
+    assert_eq!(
+        &names[26..],
+        [
+            "decision.raised",
+            "decision.answered",
+            "subplan.rejected",
+            "expansion.degraded",
+            "reeval.applied",
+            "reeval.error"
         ]
     );
     for e in EventType::ALL {
@@ -707,6 +718,99 @@ fn v5_db_migrates_to_latest() {
             Ok(())
         })
         .unwrap();
+}
+
+/// The planner migration (v9, the spec's "schema v8") on a v7 and a v8 file: rows kept, boards
+/// get the nesting columns with their defaults, and the new tables are usable.
+#[test]
+fn v7_and_v8_dbs_migrate_to_the_planner_schema() {
+    for from in [7usize, 8] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("board.sqlite");
+        {
+            let c = rusqlite::Connection::open(&path).unwrap();
+            for sql in &thrust_store::MIGRATIONS[..from] {
+                c.execute_batch(sql).unwrap();
+            }
+            c.execute_batch(&format!(
+                "INSERT INTO meta (key, value) VALUES ('version', '{from}');
+                 INSERT INTO boards (id, repo_root, title, status, created_at, updated_at, mode)
+                   VALUES ('b1', '/r/.git', 't', 'running', 'x', 'x', 'worktree');
+                 INSERT INTO tasks (id, board_id, key, title, acceptance, write_scope_json,
+                   depends_on_json, status, created_at, updated_at, unblock_when)
+                   VALUES ('t1', 'b1', 'k', 'T', 'a', '[]', '[]', 'blocked', 'x', 'x',
+                   'needs:uv');"
+            ))
+            .unwrap();
+        }
+        let store = Store::open(&path, OpenMode::ReadWrite).unwrap();
+        assert_eq!(store.schema_version().unwrap(), 9, "from v{from}");
+        store
+            .write(|tx| {
+                let (parent, depth, generation): (Option<String>, i64, i64) = tx.query_row(
+                    "SELECT parent_task_id, depth, reeval_generation FROM boards WHERE id = 'b1'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?;
+                assert_eq!((parent, depth, generation), (None, 0, 0));
+                let until: String =
+                    tx.query_row("SELECT unblock_when FROM tasks WHERE id = 't1'", [], |r| {
+                        r.get(0)
+                    })?;
+                assert_eq!(until, "needs:uv", "v{from} rows preserved");
+                assert_eq!(
+                    columns(tx, "arch_cache"),
+                    ["repo_key", "tree", "json", "created_at"]
+                );
+                assert_eq!(
+                    columns(tx, "decisions"),
+                    [
+                        "id",
+                        "board_id",
+                        "task_id",
+                        "question",
+                        "options",
+                        "default_choice",
+                        "verdict",
+                        "one_way",
+                        "status",
+                        "answer",
+                        "why",
+                        "created_at",
+                        "answered_at"
+                    ]
+                );
+                tx.execute(
+                    "INSERT INTO arch_cache (repo_key, tree, json, created_at)
+                     VALUES ('/r/.git', 'abc', '{}', 'x')",
+                    [],
+                )?;
+                // One map per repo and tree.
+                assert!(
+                    tx.execute(
+                        "INSERT INTO arch_cache (repo_key, tree, json, created_at)
+                         VALUES ('/r/.git', 'abc', '{}', 'y')",
+                        [],
+                    )
+                    .is_err()
+                );
+                tx.execute(
+                    "INSERT INTO decisions (id, board_id, task_id, question, options, verdict,
+                       one_way, status, created_at)
+                     VALUES ('d_1', 'b1', 't1', 'q', '[\"a\"]', 'flag', 1, 'open', 'x')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        assert_eq!(version_of(&path), "9");
+        assert_eq!(
+            version_of(&thrust_store::backup_path(&path, from as i64)),
+            from.to_string(),
+            "the pre-upgrade copy is kept"
+        );
+    }
 }
 
 fn version_of(path: &Path) -> String {

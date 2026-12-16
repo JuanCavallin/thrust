@@ -1,0 +1,508 @@
+use super::*;
+use proptest::prelude::*;
+use proptest::sample::Index;
+
+fn est(low: f64, mode: f64, high: f64) -> Estimate {
+    Estimate { low, mode, high }
+}
+
+fn task(key: &str, deps: &[&str], mode: f64) -> SimTask {
+    SimTask {
+        key: key.to_string(),
+        deps: deps.iter().map(|d| d.to_string()).collect(),
+        est: est(mode, mode, mode),
+        conflict_p: 0.0,
+    }
+}
+
+fn bare() -> CostModel {
+    CostModel {
+        spinup_min: 0.0,
+        spinup_tokens: 0,
+        tokens_per_min: 0,
+        merge_gate_min: 0.0,
+        rework_frac: 0.0,
+        lambda_min_per_mtok: 0.0,
+    }
+}
+
+fn no_dur() -> BTreeMap<String, f64> {
+    BTreeMap::new()
+}
+
+fn slot<'a>(s: &'a Schedule, key: &str) -> &'a Slot {
+    s.slots.iter().find(|x| x.key == key).unwrap()
+}
+
+#[test]
+fn critical_path_of_a_diamond_takes_the_heavy_side() {
+    let t = vec![
+        task("a", &[], 1.0),
+        task("b", &["a"], 5.0),
+        task("c", &["a"], 2.0),
+        task("d", &["b", "c"], 1.0),
+        task("x", &[], 3.0),
+    ];
+    let (path, len) = critical_path(&t, &no_dur()).unwrap();
+    assert_eq!(path, vec!["a", "b", "d"]);
+    assert_eq!(len, 7.0);
+    let dur = BTreeMap::from([("c".to_string(), 10.0)]);
+    let (path, len) = critical_path(&t, &dur).unwrap();
+    assert_eq!(path, vec!["a", "c", "d"]);
+    assert_eq!(len, 12.0);
+}
+
+#[test]
+fn critical_path_edge_cases() {
+    assert_eq!(critical_path(&[], &no_dur()).unwrap(), (Vec::new(), 0.0));
+    let zero = vec![task("a", &[], 0.0), task("b", &["a"], 0.0)];
+    assert_eq!(critical_path(&zero, &no_dur()).unwrap().1, 0.0);
+    // A duplicate key keeps the first task.
+    let dup = vec![task("a", &[], 2.0), task("a", &[], 9.0)];
+    assert_eq!(
+        critical_path(&dup, &no_dur()).unwrap(),
+        (vec!["a".to_string()], 2.0)
+    );
+}
+
+#[test]
+fn cycles_and_unknown_deps_are_errors() {
+    let cyc = vec![
+        task("a", &["c"], 1.0),
+        task("b", &["a"], 1.0),
+        task("c", &["b"], 1.0),
+        task("d", &[], 1.0),
+    ];
+    let err = critical_path(&cyc, &no_dur()).unwrap_err();
+    assert!(matches!(err, SimError::Cycle(ref k) if ["a", "b", "c"].contains(&k.as_str())));
+    assert_eq!(
+        critical_path(&[task("a", &["a"], 1.0)], &no_dur()),
+        Err(SimError::Cycle("a".into()))
+    );
+    let unknown = vec![task("a", &["ghost"], 1.0)];
+    assert_eq!(
+        list_schedule(&unknown, &no_dur(), 2, &bare()),
+        Err(SimError::UnknownDep("ghost".into()))
+    );
+    assert!(monte_carlo(&cyc, 2, &bare(), 10, 1).is_err());
+    let input = RouteInput {
+        tasks: &unknown,
+        deferred: &[],
+        max_workers: 2,
+        max_coupling: 0,
+        cost: CostModel::default(),
+        runs: 10,
+        seed: 1,
+    };
+    assert!(route(&input).is_err());
+}
+
+#[test]
+fn schedule_chain_pays_spinup_rework_and_gate() {
+    let mut t = vec![task("a", &[], 10.0), task("b", &["a"], 20.0)];
+    t[1].conflict_p = 0.5;
+    let cost = CostModel {
+        spinup_min: 4.0,
+        merge_gate_min: 3.0,
+        rework_frac: 0.5,
+        ..bare()
+    };
+    let s = list_schedule(&t, &no_dur(), 3, &cost).unwrap();
+    let a = slot(&s, "a");
+    assert_eq!((a.start, a.end, a.merged), (0.0, 14.0, 17.0));
+    let b = slot(&s, "b");
+    // 4 spin-up + 20 work + 20 * 0.5 * 0.5 rework.
+    assert_eq!((b.start, b.end, b.merged), (17.0, 46.0, 49.0));
+    assert_eq!(s.makespan, 49.0);
+}
+
+#[test]
+fn merge_queue_is_serial_and_fifo() {
+    let t = vec![
+        task("a", &[], 10.0),
+        task("b", &[], 10.0),
+        task("c", &[], 12.0),
+    ];
+    let cost = CostModel {
+        merge_gate_min: 5.0,
+        ..bare()
+    };
+    let s = list_schedule(&t, &no_dur(), 3, &cost).unwrap();
+    let merged: Vec<f64> = ["a", "b", "c"].iter().map(|k| slot(&s, k).merged).collect();
+    assert_eq!(merged, vec![15.0, 20.0, 25.0]);
+    assert_eq!(s.makespan, 25.0);
+}
+
+#[test]
+fn workers_are_reused_and_zero_means_one() {
+    let t = vec![
+        task("a", &[], 5.0),
+        task("b", &[], 5.0),
+        task("c", &[], 5.0),
+    ];
+    let s = list_schedule(&t, &no_dur(), 0, &bare()).unwrap();
+    assert!(s.slots.iter().all(|x| x.worker == 0));
+    assert_eq!(s.makespan, 15.0);
+    let s = list_schedule(&t, &no_dur(), 2, &bare()).unwrap();
+    assert_eq!(s.makespan, 10.0);
+    let empty = list_schedule(&[], &no_dur(), 2, &bare()).unwrap();
+    assert_eq!(empty.slots.len(), 0);
+    assert_eq!(empty.makespan, 0.0);
+}
+
+#[test]
+fn higher_rank_starts_first() {
+    // "long" heads a chain, so it outranks the isolated "short" even though it comes later.
+    let t = vec![
+        task("short", &[], 1.0),
+        task("long", &[], 5.0),
+        task("tail", &["long"], 5.0),
+    ];
+    let s = list_schedule(&t, &no_dur(), 1, &bare()).unwrap();
+    let order: Vec<&str> = s.slots.iter().map(|x| x.key.as_str()).collect();
+    assert_eq!(order, vec!["long", "tail", "short"]);
+}
+
+/// Ruling: a second worker can be slower than one. With two workers the short independent task
+/// finishes first and takes the merge queue ahead of the chain head; with one worker the chain
+/// head runs first and the short task's merge waits behind it.
+#[test]
+fn merge_queue_anomaly_two_workers_slower_than_one() {
+    let t = vec![
+        task("h", &[], 10.0),
+        task("h2", &["h"], 10.0),
+        task("l", &[], 1.0),
+    ];
+    let cost = CostModel {
+        merge_gate_min: 10.0,
+        ..bare()
+    };
+    let one = list_schedule(&t, &no_dur(), 1, &cost).unwrap();
+    let two = list_schedule(&t, &no_dur(), 2, &cost).unwrap();
+    assert_eq!(one.makespan, 40.0);
+    assert_eq!(two.makespan, 41.0);
+    // The sound bound: at most (n - 1) merge gates worse.
+    assert!(two.makespan <= one.makespan + 2.0 * cost.merge_gate_min);
+}
+
+#[test]
+fn monte_carlo_with_fixed_estimates_is_exact() {
+    let t = vec![task("a", &[], 10.0), task("b", &["a"], 20.0)];
+    let cost = CostModel {
+        spinup_min: 2.0,
+        spinup_tokens: 1000,
+        tokens_per_min: 100,
+        merge_gate_min: 1.0,
+        ..bare()
+    };
+    let f = monte_carlo(&t, 2, &cost, 50, 7).unwrap();
+    assert_eq!(f.p50, 36.0);
+    assert_eq!(f.p80, 36.0);
+    assert_eq!(f.tokens, 2 * 1000 + 30 * 100);
+    assert_eq!(f.criticality.get("a"), Some(&1.0));
+    assert_eq!(f.criticality.get("b"), Some(&1.0));
+    assert!((f.utilization - 34.0 / 72.0).abs() < 1e-12);
+    let z = monte_carlo(&t, 0, &cost, 0, 7).unwrap();
+    assert_eq!(z.workers, 1);
+}
+
+#[test]
+fn monte_carlo_samples_inside_the_range() {
+    let t = vec![SimTask {
+        key: "a".into(),
+        deps: vec![],
+        est: est(10.0, 20.0, 50.0),
+        conflict_p: 0.0,
+    }];
+    let f = monte_carlo(&t, 1, &bare(), 2000, 3).unwrap();
+    assert!(f.p50 > 10.0 && f.p80 < 50.0 && f.p50 <= f.p80);
+    // PERT mean (10 + 4 * 20 + 50) / 6 = 23.3; the median sits near it.
+    assert!((f.p50 - 22.5).abs() < 2.0, "p50 {}", f.p50);
+}
+
+fn ranged(key: &str) -> SimTask {
+    SimTask {
+        key: key.into(),
+        deps: vec![],
+        est: est(5.0, 10.0, 40.0),
+        conflict_p: 0.0,
+    }
+}
+
+#[test]
+fn streams_are_per_task() {
+    let base = vec![ranged("a"), ranged("b"), ranged("c")];
+    let mut more = vec![ranged("z")];
+    more.extend(base.iter().cloned());
+    more.insert(2, ranged("new"));
+    let g1 = Graph::new(&base).unwrap();
+    let g2 = Graph::new(&more).unwrap();
+    for run in 0..20 {
+        let d1 = draw(&g1, 42, run);
+        let d2 = draw(&g2, 42, run);
+        for (i, k) in g1.keys.iter().enumerate() {
+            let j = g2.keys.iter().position(|x| x == k).unwrap();
+            assert_eq!(d1[i], d2[j], "task {k} run {run}");
+        }
+        assert_ne!(d1[0], d1[1], "tasks must not share a stream");
+    }
+    assert_ne!(draw(&g1, 42, 0), draw(&g1, 42, 1));
+    assert_ne!(draw(&g1, 42, 0), draw(&g1, 43, 0));
+}
+
+fn route_of(tasks: &[SimTask], deferred: &[String], coupling: u32) -> RouteReport {
+    route(&RouteInput {
+        tasks,
+        deferred,
+        max_workers: 4,
+        max_coupling: coupling,
+        cost: CostModel::default(),
+        runs: 200,
+        seed: 11,
+    })
+    .unwrap()
+}
+
+fn independent(n: usize) -> Vec<SimTask> {
+    (0..n)
+        .map(|i| SimTask {
+            key: format!("t{i}"),
+            deps: vec![],
+            est: est(30.0, 40.0, 60.0),
+            conflict_p: 0.1,
+        })
+        .collect()
+}
+
+#[test]
+fn route_two_task_chain_is_single() {
+    let t = vec![
+        SimTask {
+            key: "a".into(),
+            deps: vec![],
+            est: est(20.0, 40.0, 80.0),
+            conflict_p: 0.1,
+        },
+        SimTask {
+            key: "b".into(),
+            deps: vec!["a".into()],
+            est: est(20.0, 40.0, 80.0),
+            conflict_p: 0.1,
+        },
+    ];
+    let r = route_of(&t, &[], 0);
+    assert_eq!(r.route, Route::Single);
+    assert_eq!(r.critical_path, vec!["a", "b"]);
+    assert_eq!(r.boards.len(), 4);
+    assert!(!r.reasons.is_empty());
+    assert!(r.reasons.iter().any(|s| s.contains("above 70%")));
+}
+
+#[test]
+fn route_six_independent_tasks_is_a_board() {
+    let r = route_of(&independent(6), &[], 0);
+    let Route::Board { workers } = r.route else {
+        panic!("expected a board, got {:?}: {:?}", r.route, r.reasons);
+    };
+    assert!(workers >= 2);
+    assert!(r.speedup > 1.15);
+    assert_eq!(
+        r.boards.iter().map(|f| f.workers).collect::<Vec<_>>(),
+        [1, 2, 3, 4]
+    );
+    assert!(r.reasons.len() >= 5);
+    // Reasons carry numbers, never task keys.
+    assert!(r.reasons.iter().all(|s| !s.contains("t0")));
+}
+
+#[test]
+fn route_with_a_deferred_key_is_a_skeleton() {
+    let deferred = vec!["t3".to_string(), "t3".to_string(), "missing".to_string()];
+    let r = route_of(&independent(6), &deferred, 0);
+    let Route::Skeleton { workers, deferred } = r.route else {
+        panic!("expected a skeleton, got {:?}", r.route);
+    };
+    assert!(workers >= 2);
+    assert_eq!(deferred, vec!["t3"]);
+}
+
+#[test]
+fn route_with_heavy_coupling_is_single() {
+    let r = route_of(&independent(6), &[], 75);
+    assert_eq!(r.route, Route::Single);
+    assert!(r.reasons.iter().any(|s| s.contains("at or above 60")));
+}
+
+#[test]
+fn route_tiny_work_and_empty_plans_are_single() {
+    let tiny: Vec<SimTask> = (0..4).map(|i| task(&format!("t{i}"), &[], 2.0)).collect();
+    let r = route_of(&tiny, &[], 0);
+    assert_eq!(r.route, Route::Single);
+    assert!(
+        r.reasons
+            .iter()
+            .any(|s| s.contains("spin-up would dominate"))
+    );
+    let r = route_of(&[], &[], 0);
+    assert_eq!(r.route, Route::Single);
+    assert!(!r.reasons.is_empty());
+}
+
+#[test]
+fn route_serializes_with_a_kind_tag() {
+    let v = serde_json::to_value(Route::Board { workers: 3 }).unwrap();
+    assert_eq!(v, serde_json::json!({"kind": "board", "workers": 3}));
+}
+
+/// Random DAGs: task i may depend on earlier tasks; the list is then shuffled so input order is
+/// not a topological order.
+fn dag() -> impl Strategy<Value = Vec<SimTask>> {
+    let row = (
+        0.0f64..30.0,
+        0.0f64..30.0,
+        0.0f64..30.0,
+        prop_oneof![Just(0.0), 0.0f64..1.0],
+        proptest::collection::vec(any::<Index>(), 0..3),
+    );
+    proptest::collection::vec(row, 0..10)
+        .prop_map(|rows| {
+            rows.into_iter()
+                .enumerate()
+                .map(|(i, (a, b, c, p, deps))| {
+                    let mut d: Vec<String> = if i == 0 {
+                        Vec::new()
+                    } else {
+                        deps.iter().map(|x| format!("t{}", x.index(i))).collect()
+                    };
+                    d.sort();
+                    d.dedup();
+                    SimTask {
+                        key: format!("t{i}"),
+                        deps: d,
+                        est: est(a, a + b, a + b + c),
+                        conflict_p: p,
+                    }
+                })
+                .collect::<Vec<_>>()
+        })
+        .prop_shuffle()
+}
+
+fn cost_model() -> impl Strategy<Value = CostModel> {
+    (
+        prop_oneof![Just(0.0), 0.0f64..8.0],
+        prop_oneof![Just(0.0), 0.0f64..8.0],
+        0.0f64..1.0,
+    )
+        .prop_map(|(spinup, gate, rework)| CostModel {
+            spinup_min: spinup,
+            merge_gate_min: gate,
+            rework_frac: rework,
+            ..CostModel::default()
+        })
+}
+
+fn tol(x: f64) -> f64 {
+    1e-9 * (1.0 + x.abs())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { failure_persistence: None, cases: 256, ..ProptestConfig::default() })]
+
+    #[test]
+    fn schedule_respects_deps_workers_and_the_queue(
+        tasks in dag(), workers in 1u32..5, cost in cost_model()
+    ) {
+        let s = list_schedule(&tasks, &no_dur(), workers, &cost).unwrap();
+        prop_assert_eq!(s.slots.len(), tasks.len());
+        let by_key: BTreeMap<&str, &Slot> = s.slots.iter().map(|x| (x.key.as_str(), x)).collect();
+        prop_assert_eq!(by_key.len(), tasks.len());
+        for t in &tasks {
+            let me = by_key[t.key.as_str()];
+            prop_assert!(me.worker < workers);
+            prop_assert!(me.end >= me.start);
+            prop_assert!(me.merged + tol(me.merged) >= me.end + cost.merge_gate_min);
+            for d in &t.deps {
+                let dep = by_key[d.as_str()];
+                prop_assert!(me.start + tol(me.start) >= dep.merged, "{} starts before {} merges", t.key, d);
+            }
+        }
+        // No worker runs two tasks at once.
+        for w in 0..workers {
+            let mut mine: Vec<&Slot> = s.slots.iter().filter(|x| x.worker == w).collect();
+            mine.sort_by(|a, b| a.start.total_cmp(&b.start));
+            for pair in mine.windows(2) {
+                prop_assert!(pair[1].start + tol(pair[1].start) >= pair[0].end);
+            }
+        }
+        // One merge at a time.
+        let mut merges: Vec<f64> = s.slots.iter().map(|x| x.merged).collect();
+        merges.sort_by(f64::total_cmp);
+        for pair in merges.windows(2) {
+            prop_assert!(pair[1] + tol(pair[1]) >= pair[0] + cost.merge_gate_min);
+        }
+        let top = s.slots.iter().map(|x| x.merged).fold(0.0, f64::max);
+        prop_assert_eq!(s.makespan, top);
+    }
+
+    #[test]
+    fn makespan_is_at_least_the_critical_path(
+        tasks in dag(), workers in 1u32..5, cost in cost_model()
+    ) {
+        let (_, cp) = critical_path(&tasks, &no_dur()).unwrap();
+        let s = list_schedule(&tasks, &no_dur(), workers, &cost).unwrap();
+        prop_assert!(s.makespan + tol(s.makespan) >= cp);
+    }
+
+    /// Ruling: "1 worker is never faster than N" is false with a FIFO merge queue (see
+    /// `merge_queue_anomaly_two_workers_slower_than_one`). Sound instead: N workers are never
+    /// idle together with the queue, so makespan_N <= total worker time + n gates, while
+    /// makespan_1 >= total worker time + 1 gate; and with no gate the order holds exactly.
+    #[test]
+    fn more_workers_are_at_most_n_minus_1_gates_slower(
+        tasks in dag(), workers in 2u32..5, cost in cost_model()
+    ) {
+        let one = list_schedule(&tasks, &no_dur(), 1, &cost).unwrap().makespan;
+        let many = list_schedule(&tasks, &no_dur(), workers, &cost).unwrap().makespan;
+        let n = tasks.len() as f64;
+        let gate = cost.merge_gate_min;
+        prop_assert!(many <= one + (n - 1.0).max(0.0) * gate + tol(one), "1: {one}, {workers}: {many}");
+        let free = CostModel { merge_gate_min: 0.0, ..cost };
+        let one = list_schedule(&tasks, &no_dur(), 1, &free).unwrap().makespan;
+        let many = list_schedule(&tasks, &no_dur(), workers, &free).unwrap().makespan;
+        prop_assert!(many <= one + tol(one), "no gate, 1: {one}, {workers}: {many}");
+    }
+
+    #[test]
+    fn monte_carlo_is_deterministic_and_ordered(
+        tasks in dag(), workers in 1u32..4, seed in any::<u64>()
+    ) {
+        let cost = CostModel::default();
+        let a = monte_carlo(&tasks, workers, &cost, 40, seed).unwrap();
+        let b = monte_carlo(&tasks, workers, &cost, 40, seed).unwrap();
+        prop_assert_eq!(&a, &b);
+        prop_assert!(a.p80 >= a.p50);
+        prop_assert!(a.utilization >= 0.0 && a.utilization <= 1.0 + 1e-9);
+        prop_assert_eq!(a.criticality.len(), tasks.len());
+        prop_assert!(a.criticality.values().all(|c| (0.0..=1.0).contains(c)));
+    }
+
+    #[test]
+    fn route_always_explains_itself(tasks in dag(), coupling in 0u32..100) {
+        let r = route(&RouteInput {
+            tasks: &tasks,
+            deferred: &[],
+            max_workers: 3,
+            max_coupling: coupling,
+            cost: CostModel::default(),
+            runs: 20,
+            seed: 5,
+        })
+        .unwrap();
+        prop_assert!(!r.reasons.is_empty());
+        prop_assert_eq!(r.boards.len(), 3);
+        if let Route::Board { workers } = r.route {
+            prop_assert!(workers >= 2);
+        }
+    }
+}

@@ -1,0 +1,13 @@
+{
+  "request": "Documentation pass",
+  "tasks": [
+    { "key": "docs", "title": "API reference", "acceptance": "Every endpoint is documented.",
+      "writeScope": ["docs/api/**"], "dependsOnKeys": [], "workflowId": "default" },
+    { "key": "docs", "title": "User guide", "acceptance": "The guide covers install and first run.",
+      "writeScope": ["docs/guide/**"], "dependsOnKeys": [], "workflowId": "default" },
+    { "key": "docs", "title": "FAQ", "acceptance": "The ten most asked questions are answered.",
+      "writeScope": ["docs/faq.md"], "dependsOnKeys": [], "workflowId": "default" },
+    { "key": "link-check", "title": "Link checker in CI", "acceptance": "CI fails on a dead link.",
+      "writeScope": [".github/workflows/links.yml"], "dependsOnKeys": ["docs"], "workflowId": "default" }
+  ]
+}

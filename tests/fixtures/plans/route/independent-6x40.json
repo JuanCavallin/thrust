@@ -1,0 +1,23 @@
+{
+  "request": "Six independent exporters",
+  "tasks": [
+    { "key": "export-csv", "title": "CSV exporter", "acceptance": "A board exports to CSV.",
+      "writeScope": ["src/export/csv.rs"], "dependsOnKeys": [], "workflowId": "default",
+      "estimate": { "low": 32, "mode": 40, "high": 60 } },
+    { "key": "export-json", "title": "JSON exporter", "acceptance": "A board exports to JSON.",
+      "writeScope": ["src/export/json.rs"], "dependsOnKeys": [], "workflowId": "default",
+      "estimate": { "low": 32, "mode": 40, "high": 60 } },
+    { "key": "export-markdown", "title": "Markdown exporter", "acceptance": "A board exports to a Markdown table.",
+      "writeScope": ["src/export/markdown.rs"], "dependsOnKeys": [], "workflowId": "default",
+      "estimate": { "low": 32, "mode": 40, "high": 60 } },
+    { "key": "export-html", "title": "HTML exporter", "acceptance": "A board exports to a static HTML page.",
+      "writeScope": ["src/export/html.rs"], "dependsOnKeys": [], "workflowId": "default",
+      "estimate": { "low": 32, "mode": 40, "high": 60 } },
+    { "key": "export-dot", "title": "Graphviz exporter", "acceptance": "The dependency graph exports to DOT.",
+      "writeScope": ["src/export/dot.rs"], "dependsOnKeys": [], "workflowId": "default",
+      "estimate": { "low": 32, "mode": 40, "high": 60 } },
+    { "key": "export-ics", "title": "Calendar exporter", "acceptance": "Due dates export to an .ics file.",
+      "writeScope": ["src/export/ics.rs"], "dependsOnKeys": [], "workflowId": "default",
+      "estimate": { "low": 32, "mode": 40, "high": 60 } }
+  ]
+}

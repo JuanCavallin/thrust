@@ -96,6 +96,36 @@ fn is_settled(s: TaskStatus) -> bool {
     matches!(s, TaskStatus::Done | TaskStatus::Cancelled)
 }
 
+/// The columns of a new board row besides its id, status and timestamps.
+pub(crate) struct BoardRow<'a> {
+    pub repo_key: &'a str,
+    pub title: String,
+    /// The verify argv as stored JSON.
+    pub verify: Option<String>,
+    pub session: Option<&'a str>,
+    pub mode: BoardMode,
+    pub target: Option<&'a str>,
+    pub merge_approval: &'a str,
+    /// The parent task and the board's depth, for a child board.
+    pub parent: Option<(&'a str, u32)>,
+}
+
+/// `title`, else `plan.request`, else `file_name` without its extension.
+pub(crate) fn board_title(plan: &PlanFile, title: Option<&str>, file_name: &str) -> String {
+    title
+        .map(str::to_owned)
+        .or_else(|| plan.request.clone())
+        .unwrap_or_else(|| strip_extension(file_name).to_owned())
+}
+
+/// The plan's verify argv as stored JSON, when it has a non-empty one.
+pub(crate) fn plan_verify(plan: &PlanFile) -> Option<String> {
+    plan.verify
+        .as_ref()
+        .filter(|v| !v.is_empty())
+        .map(|v| serde_json::to_string(v).expect("strings serialize"))
+}
+
 /// TS `basename(file).replace(/\.[^.]*$/, '')`.
 fn strip_extension(name: &str) -> &str {
     match name.rfind('.') {
@@ -124,51 +154,67 @@ impl<'s> Service<'s> {
             return err(Code::Invalid, "--target needs --mode worktree");
         }
         self.assert_plan(&plan.tasks)?;
-        let title = title
-            .map(str::to_owned)
-            .or_else(|| plan.request.clone())
-            .unwrap_or_else(|| strip_extension(file_name).to_owned());
-        let verify = plan
-            .verify
-            .as_ref()
-            .filter(|v| !v.is_empty())
-            .map(|v| serde_json::to_string(v).expect("strings serialize"));
+        let row = BoardRow {
+            repo_key: &repo.key,
+            title: board_title(plan, title, file_name),
+            verify: plan_verify(plan),
+            session,
+            mode,
+            target,
+            merge_approval: "auto",
+            parent: None,
+        };
         self.tx(|tx| {
-            let at = tx.now();
-            let board_id = format!("b_{}", uuid::Uuid::new_v4());
-            tx.execute(
-                "INSERT INTO boards (id, repo_root, title, status, verify_json, remote_json,
-                   created_by_session, created_at, updated_at, mode, target_ref, merge_approval)
-                 VALUES (?1, ?2, ?3, 'draft', ?4, NULL, ?5, ?6, ?6, ?7, ?8, 'auto')",
-                rusqlite::params![
-                    board_id,
-                    repo.key,
-                    title,
-                    verify,
-                    session.filter(|s| !s.is_empty()),
-                    at,
-                    mode.as_str(),
-                    target
-                ],
-            )?;
-            let ids: HashMap<String, String> = plan
-                .tasks
-                .iter()
-                .map(|t| (t.key.clone(), new_task_id()))
-                .collect();
-            for p in &plan.tasks {
-                self.insert_planned(tx, &board_id, p, &ids, &at)?;
-            }
-            Self::event(
-                tx,
-                &board_id,
-                EventType::BoardCreated,
-                json!({ "title": title, "tasks": plan.tasks.len() }),
-                None,
-                None,
-            )?;
+            let board_id = self.insert_board(tx, plan, &row)?;
             self.view(tx, &board_id)
         })
+    }
+
+    /// Inserts a draft board, its tasks and `board.created`; returns the board id. A child
+    /// board's event also names its parent task and depth.
+    pub(crate) fn insert_board(
+        &self,
+        tx: &Tx,
+        plan: &PlanFile,
+        row: &BoardRow<'_>,
+    ) -> Result<String> {
+        let at = tx.now();
+        let board_id = format!("b_{}", uuid::Uuid::new_v4());
+        let (parent_task, depth) = row.parent.map_or((None, 0), |(t, d)| (Some(t), d));
+        tx.execute(
+            "INSERT INTO boards (id, repo_root, title, status, verify_json, remote_json,
+               created_by_session, created_at, updated_at, mode, target_ref, merge_approval,
+               parent_task_id, depth)
+             VALUES (?1, ?2, ?3, 'draft', ?4, NULL, ?5, ?6, ?6, ?7, ?8, ?9, ?10, ?11)",
+            rusqlite::params![
+                board_id,
+                row.repo_key,
+                row.title,
+                row.verify,
+                row.session.filter(|s| !s.is_empty()),
+                at,
+                row.mode.as_str(),
+                row.target,
+                row.merge_approval,
+                parent_task,
+                depth
+            ],
+        )?;
+        let ids: HashMap<String, String> = plan
+            .tasks
+            .iter()
+            .map(|t| (t.key.clone(), new_task_id()))
+            .collect();
+        for p in &plan.tasks {
+            self.insert_planned(tx, &board_id, p, &ids, &at)?;
+        }
+        let mut data = json!({ "title": row.title, "tasks": plan.tasks.len() });
+        if let Some(t) = parent_task {
+            data["parentTaskId"] = json!(t);
+            data["depth"] = json!(depth);
+        }
+        Self::event(tx, &board_id, EventType::BoardCreated, data, None, None)?;
+        Ok(board_id)
     }
 
     pub fn start(&self, id: &str) -> Result<BoardView> {
@@ -484,7 +530,7 @@ impl<'s> Service<'s> {
 
     // ---- internals
 
-    fn assert_plan(&self, tasks: &[PlannedTask]) -> Result<()> {
+    pub(crate) fn assert_plan(&self, tasks: &[PlannedTask]) -> Result<()> {
         if tasks.is_empty() {
             return err(Code::Invalid, "a board needs at least one task");
         }
