@@ -29,18 +29,25 @@ pub(super) fn run(argv: &[String]) -> i32 {
         Opener::Unknown => None,
     };
     // AllocConsole points the standard handles at the new window, so the pipes are put back.
-    // Handles that are consoles die with the old one and are left to the new one.
-    let std_handles = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
+    // Handles that are consoles die with the old one and are left to the new one; they are
+    // told apart now, as a dead console handle no longer reads as one after the swap.
+    let std_handles = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|id| {
         // SAFETY: plain queries of this process's standard handles.
-        .map(|id| (id, unsafe { GetStdHandle(id) }));
+        let h = unsafe { GetStdHandle(id) };
+        (id, h, unsafe { GetFileType(h) } != FILE_TYPE_CHAR)
+    });
+    // A process started without a console (DETACHED_PROCESS) has none to free, so only a
+    // failed AllocConsole is fatal.
     // SAFETY: no console handle is held across the swap.
-    if unsafe { FreeConsole() } == 0 || unsafe { AllocConsole() } == 0 {
+    unsafe { FreeConsole() };
+    // SAFETY: called with no console attached.
+    if unsafe { AllocConsole() } == 0 {
         eprintln!("viewer: {}", io::Error::last_os_error());
         return 1;
     }
-    for (id, h) in std_handles {
-        // SAFETY: `h` was a valid handle of this process, and a non-console one survives the swap.
-        if unsafe { GetFileType(h) } != FILE_TYPE_CHAR {
+    for (id, h, keep) in std_handles {
+        if keep {
+            // SAFETY: `h` is a valid non-console handle of this process, which survives the swap.
             unsafe { SetStdHandle(id, h) };
         }
     }
@@ -63,7 +70,8 @@ pub(super) fn run(argv: &[String]) -> i32 {
 
 /// This process's parent, the viewer's opener.
 enum Opener {
-    /// A waitable handle to it, which the caller closes.
+    /// A waitable handle to it, kept open for the life of the process by the thread that
+    /// watches it.
     Watch(windows_sys::Win32::Foundation::HANDLE),
     /// It has already exited: no such process, or its pid now names a newer process.
     Gone,

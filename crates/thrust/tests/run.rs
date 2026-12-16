@@ -1021,7 +1021,7 @@ fn auto_workers_share_the_machine_with_other_boards() {
     let (_other_repo, other) = other_board(&env, std::process::id());
     let dir = env.p("live");
     let script = format!("init\nenter {dir}\nleave {dir}\nresult\n");
-    let child = env
+    let mut child = env
         .command(&script, &["--workers", "auto:2"])
         .env("THRUST_TEST_MEM", share_mem())
         .env("THRUST_TEST_CPUS", "8")
@@ -1029,11 +1029,33 @@ fn auto_workers_share_the_machine_with_other_boards() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    wait_until(deadline, "the run to start", || {
-        open_run_of(&env.store, &env.board).is_some()
+    // The runner's stderr, line by line, so the test can wait for its first admission tick.
+    let stderr = child.stderr.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let reader = std::thread::spawn(move || {
+        use std::io::BufRead;
+        for line in std::io::BufReader::new(stderr).lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
     });
-    std::thread::sleep(Duration::from_secs(1));
+    let mut err = String::new();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(line) => {
+                err.push_str(&line);
+                err.push('\n');
+                if line.contains("waiting for a slot") {
+                    break;
+                }
+            }
+            Err(e) => panic!("no `waiting for a slot` line ({e:?})\nstderr: {err}"),
+        }
+    }
     assert_eq!(
         session_count(&env.store),
         2,
@@ -1049,9 +1071,14 @@ fn auto_workers_share_the_machine_with_other_boards() {
             Ok(())
         })
         .unwrap();
-    let out = child.wait_with_output().unwrap();
+    let mut out = child.wait_with_output().unwrap();
+    reader.join().unwrap();
+    for line in rx.try_iter() {
+        err.push_str(&line);
+        err.push('\n');
+    }
+    out.stderr = err.clone().into_bytes();
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
-    let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(
         err.matches("waiting for a slot").count(),
         1,
@@ -1090,6 +1117,33 @@ fn dead_runs_do_not_count_against_admission() {
 }
 
 #[test]
+fn unusable_admit_lock_does_not_stall_the_board() {
+    // A directory where admit.lock belongs cannot be opened as the lock: the runner logs it once
+    // and admits without the lock.
+    let env = Env::new(&SHARE_TASKS);
+    std::fs::create_dir(thrust_board::runner::admit_lock_path(&env.db)).unwrap();
+    let dir = env.p("live");
+    let script = format!("init\nenter {dir}\nleave {dir}\nresult\n");
+    let out = env
+        .command(&script, &["--workers", "auto:3"])
+        .env("THRUST_TEST_MEM", share_mem())
+        .env("THRUST_TEST_CPUS", "8")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    for k in ["a", "b", "c"] {
+        assert_eq!(env.task(k).status, TaskStatus::Done, "{k}\n{}", text(&out));
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        err.matches("could not take the admit lock").count(),
+        1,
+        "logged once\n{}",
+        text(&out)
+    );
+}
+
+#[test]
 fn busy_admit_lock_skips_the_tick() {
     let env = Env::new(&SHARE_TASKS);
     let lock = AdmitLock::try_acquire(&env.db)
@@ -1105,7 +1159,12 @@ fn busy_admit_lock_skips_the_tick() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    std::thread::sleep(Duration::from_secs(2));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    wait_until(deadline, "the run to start", || {
+        open_run_of(&env.store, &env.board).is_some()
+    });
+    // The runner ticks every 200 ms while idle: give it several ticks against the held lock.
+    std::thread::sleep(Duration::from_secs(1));
     let live = env.path("live.count");
     assert!(!live.exists(), "a session started while the lock was held");
     assert_eq!(

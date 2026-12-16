@@ -880,18 +880,22 @@ impl Runner<'_> {
         }
         // One tick at a time on the machine: another runner admitting now would read the same
         // load. Its tick is short, so this one is skipped, not waited for. The guard is held
-        // until the sessions this tick starts are recorded.
-        let _admitting = match AdmitLock::try_acquire(&self.opts.session.db) {
-            Ok(Some(lock)) => lock,
+        // until the sessions this tick starts are recorded. A lock that cannot be taken at all
+        // (an I/O error, not a busy lock) must not stall the board: the tick goes on without it.
+        let admitting = match AdmitLock::try_acquire(&self.opts.session.db) {
+            Ok(Some(lock)) => Some(lock),
             Ok(None) => return Ok(()),
             Err(e) => {
                 self.log_load_error(&format!("could not take the admit lock: {e}"), log);
-                return Ok(());
+                None
             }
         };
         let load = match self.machine_load() {
             Ok(load) => {
-                self.last_load_error = None;
+                // A lock error stays the last one logged, so it is not logged every tick.
+                if admitting.is_some() {
+                    self.last_load_error = None;
+                }
                 load
             }
             Err(e) => {
