@@ -5,8 +5,10 @@
 //! Dependencies resolve to the first task with the key (as `plan check` does); unknown keys are
 //! ignored. Two tasks are concurrent when neither transitively depends on the other. Scopes are
 //! compared case-sensitively; a scope that does not parse writes nothing here (`plan check`
-//! already reports it). `ctx.contracts` holds both contract files and exact signatures already in
-//! the tree: an entry with whitespace is a signature, any other entry is also tried as a path.
+//! already reports it). `ctx.contracts` holds contract files and what the tree already provides:
+//! an entry with whitespace is an exact signature; a bare name (letters, digits, `_`, `$`: an
+//! export of a contract file, as the architecture map lists them) provides any signature
+//! declaring that name; any other entry is a path.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -186,6 +188,52 @@ fn as_path(s: &str) -> Option<RepoPath> {
     to_repo_path(&s.replace('\\', "/")).ok()
 }
 
+/// A contract entry that is an exported name rather than a file or a signature.
+fn is_export_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+}
+
+/// A contract entry read as a repo path: neither a signature nor an export name.
+fn contract_path(s: &str) -> Option<RepoPath> {
+    if is_export_name(s) {
+        return None;
+    }
+    as_path(s)
+}
+
+/// Words after which a signature names what it declares.
+const DECL_WORDS: [&str; 16] = [
+    "fn",
+    "struct",
+    "enum",
+    "trait",
+    "type",
+    "union",
+    "const",
+    "static",
+    "mod",
+    "class",
+    "interface",
+    "function",
+    "def",
+    "func",
+    "let",
+    "var",
+];
+
+/// The name a signature declares (`pub fn f(x: u32)` declares `f`), when it has one.
+fn declared_name(sig: &str) -> Option<&str> {
+    let mut words = sig.split(|c: char| c.is_whitespace() || "(<:{;=".contains(c));
+    words.find(|w| DECL_WORDS.contains(w))?;
+    let next = words.find(|w| !w.is_empty())?;
+    let end = next
+        .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+        .unwrap_or(next.len());
+    Some(&next[..end]).filter(|n| !n.is_empty())
+}
+
 /// A signature with whitespace runs collapsed to one space, for exact comparison.
 fn norm_sig(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -285,7 +333,7 @@ fn lint_contracts(a: &Analysis<'_>, ctx: &LintContext<'_>, out: &mut Out) {
         .map(|t| t.interfaces().0.iter().map(|s| norm_sig(s)).collect())
         .collect();
     for contract in ctx.contracts {
-        let Some(path) = as_path(contract) else {
+        let Some(path) = contract_path(contract) else {
             continue;
         };
         let dir_scope = path
@@ -364,31 +412,20 @@ fn lint_hot_files(a: &Analysis<'_>, ctx: &LintContext<'_>, out: &mut Out) {
     }
 }
 
-/// Highest co-change degree between a file `x` matches and one `y` matches.
-fn scope_degree(x: &Scope, y: &Scope, churn: &crate::coupling::ChurnStats) -> u32 {
-    churn
-        .pairs
-        .iter()
-        .filter_map(|p| {
-            let (pa, pb) = (as_path(&p.a)?, as_path(&p.b)?);
-            let hit = (x.matches(&pa) && y.matches(&pb)) || (x.matches(&pb) && y.matches(&pa));
-            hit.then_some(p.degree)
-        })
-        .max()
-        .unwrap_or(0)
-}
-
+/// Concurrent tasks whose scopes change together (`crate::coupling::scope_coupling`, the same
+/// measure `plan route` and the optimizer use).
 fn lint_coupling(a: &Analysis<'_>, ctx: &LintContext<'_>, out: &mut Out) {
     let Some(churn) = ctx.churn else { return };
     for i in 0..a.tasks.len() {
         for j in i + 1..a.tasks.len() {
-            let (Some(x), Some(y)) = (&a.scopes[i], &a.scopes[j]) else {
-                continue;
-            };
-            if !a.concurrent(i, j) {
+            if a.scopes[i].is_none() || a.scopes[j].is_none() || !a.concurrent(i, j) {
                 continue;
             }
-            let degree = scope_degree(x, y, churn);
+            let degree = crate::coupling::scope_coupling(
+                &a.tasks[i].write_scope,
+                &a.tasks[j].write_scope,
+                churn,
+            );
             if degree >= COUPLING_WARN {
                 out.push(
                     i,
@@ -468,9 +505,16 @@ fn lint_coverage(plan: &PlanFile, out: &mut Out) {
 }
 
 /// A dependent task should say what it consumes; every consumed signature must come from a
-/// transitive predecessor's `produces` or be a contract already in the tree.
+/// transitive predecessor's `produces` or be a contract already in the tree (an exact signature,
+/// or an exported name the signature declares).
 fn lint_interfaces(a: &Analysis<'_>, ctx: &LintContext<'_>, out: &mut Out) {
     let contracts: BTreeSet<String> = ctx.contracts.iter().map(|c| norm_sig(c)).collect();
+    let exported: BTreeSet<&str> = ctx
+        .contracts
+        .iter()
+        .map(|c| c.as_str())
+        .filter(|c| is_export_name(c))
+        .collect();
     let produces: Vec<BTreeSet<String>> = a
         .tasks
         .iter()
@@ -493,6 +537,7 @@ fn lint_interfaces(a: &Analysis<'_>, ctx: &LintContext<'_>, out: &mut Out) {
             let sig = norm_sig(&sig);
             if sig.is_empty()
                 || contracts.contains(&sig)
+                || declared_name(&sig).is_some_and(|n| exported.contains(n))
                 || a.anc[i].iter().any(|&p| produces[p].contains(&sig))
             {
                 continue;
@@ -913,6 +958,43 @@ mod tests {
             ),
         ]);
         assert!(of(&lint_plan(&p, &ctx), LintCode::InterfaceMismatch).is_empty());
+    }
+
+    #[test]
+    fn export_names_provide_signatures_and_are_not_paths() {
+        // The arch map's contract file plus its exports, as `plan lint` passes them.
+        let contracts = strs(&["src/api.rs", "Store", "open_db"]);
+        let ctx = LintContext {
+            contracts: &contracts,
+            ..LintContext::default()
+        };
+        let p = plan(vec![
+            with(
+                task("a", &["**"], &[]),
+                "interfaces",
+                json!({"consumes": ["pub struct Store<T>", "pub(crate) fn open_db(p: &Path)"]}),
+            ),
+            with(
+                task("b", &["src/b.rs"], &[]),
+                "interfaces",
+                json!({"consumes": ["pub fn other()", "impl Store"]}),
+            ),
+        ]);
+        let l = lint_plan(&p, &ctx);
+        let hit = of(&l, LintCode::InterfaceMismatch);
+        assert_eq!(hit.len(), 2, "{hit:?}");
+        assert!(hit.iter().all(|h| h.keys == strs(&["b"])));
+        // `**` writes src/api.rs but no file named `Store` or `open_db`.
+        let cnf = of(&l, LintCode::ContractsNotFirst);
+        assert!(
+            cnf.iter().all(|h| h.message.contains("src/api.rs")),
+            "{cnf:?}"
+        );
+
+        assert_eq!(declared_name("pub fn  f(x: u32) -> u32"), Some("f"));
+        assert_eq!(declared_name("export function g<T>()"), Some("g"));
+        assert_eq!(declared_name("class Foo:"), Some("Foo"));
+        assert_eq!(declared_name("impl Store"), None);
     }
 
     #[test]
