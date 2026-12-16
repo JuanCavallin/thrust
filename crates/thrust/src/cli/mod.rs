@@ -30,6 +30,7 @@ use thrust_git::{Git, RepoId};
 use thrust_store::{OpenMode, Store, StoreError};
 
 use crate::clock;
+use crate::service::nest::Nesting;
 use crate::service::{
     BoardAction, BoardError, BoardMode, BoardView, Code, DEFAULT_VERIFY_TIMEOUT, MemoryItem,
     MemoryKind, MemoryStatus, Message, NewMemory, NewProposal, NewTask, Proposal, ProposalOp,
@@ -50,6 +51,7 @@ pub const USAGE: &str = "usage: thrust <command> [--json] [--session <id>] [--bo
   decision answer <id> <choice> [--why <t>] | ls [--status open|answered|all]
   board create <file> [--title <t>] [--mode shared|worktree] [--target <branch>]
                [--approval auto|manual]
+  board create <file> --parent <taskId> [--title <t>]  (child board; inherits mode and target)
   board start | pause | resume | cancel | show | list [--all] | edit <ops.json>
   board map [--json] [--width <n>] [--ascii]
   board replan <planFile> [--dry-run]
@@ -627,9 +629,12 @@ impl Cx {
             }));
         };
         // Advisory: the gate runs only when the caller says who it is. `plan check` never
-        // needs the DB.
+        // needs the DB. `board create --parent` is checked by its service: the holder of the
+        // parent task (a worker) or the parent board's planner.
+        let nested_create = action == BoardAction::BoardCreate && self.a.value("parent").is_some();
         if let Some(sid) = self.a.nonempty("session")
             && action != BoardAction::PlanCheck
+            && !nested_create
         {
             let key = self.repo_key()?;
             let role = self.svc()?.role_of(sid, key.as_deref())?;
@@ -822,6 +827,9 @@ impl Cx {
         let repo = self.need_repo()?.clone();
         let file = resolve(&self.cwd, self.a.need(2, "plan file")?);
         let plan = load_plan(&file)?;
+        if let Some(parent) = self.a.value("parent") {
+            return self.board_create_child(e, &repo, &plan, &file, parent);
+        }
         let mode = match self.a.value("mode") {
             None => BoardMode::Shared,
             Some(m) => BoardMode::parse(m)
@@ -862,6 +870,39 @@ impl Cx {
         e.ok(&v, || summary(&v))
     }
 
+    /// `board create <plan> --parent <taskId>`: mode, target and approval come from the parent
+    /// board, so the flags that set them are refused.
+    fn board_create_child(
+        &self,
+        e: &Emit,
+        repo: &RepoId,
+        plan: &PlanFile,
+        file: &Path,
+        parent: &str,
+    ) -> Out {
+        if ["mode", "target", "approval"]
+            .iter()
+            .any(|f| self.a.value(f).is_some())
+        {
+            return Err(usage(
+                "--parent inherits the parent board's mode, target and approval; drop --mode, \
+                 --target and --approval",
+            ));
+        }
+        let sid = self.session()?;
+        let svc = self.svc()?;
+        let v = svc.create_child_board(
+            repo,
+            plan,
+            self.a.value("title"),
+            &file_name(file),
+            parent,
+            &sid,
+        )?;
+        let nest = svc.nesting(&v.board.id)?;
+        e.ok(&NestedView::new(&v, &nest), || nested_summary(&v, &nest))
+    }
+
     fn board_list(&self, e: &Emit) -> Out {
         let svc = self.svc()?;
         let repo = if self.a.has("all") {
@@ -899,7 +940,14 @@ impl Cx {
             }
             let open = svc.proposals(&id, Some(ProposalStatus::Proposed))?.len();
             let until = svc.unblock_conditions(&id)?;
-            return e.ok(&v, || summary_until(&v, open, &until));
+            let nest = svc.nesting(&id)?;
+            return e.ok(&NestedView::new(&v, &nest), || {
+                let text = summary_until(&v, open, &until);
+                match nest_line(&nest) {
+                    Some(line) => format!("{text}\n{line}"),
+                    None => text,
+                }
+            });
         };
         // The server is optional for `show`: an unreachable one only costs the remote section.
         let (results, extra) = match remote::results(&url, &rid) {
@@ -1028,14 +1076,19 @@ impl Cx {
             None => Vec::new(),
         };
         let modes = allowed_modes(&role, &mode_state(&views, &role.own_tasks));
+        let nests: Vec<Nesting> = views
+            .iter()
+            .map(|v| svc.nesting(&v.board.id))
+            .collect::<Result<_, _>>()?;
         let boards: Vec<ContextBoard<'_>> = views
             .iter()
-            .map(|v| ContextBoard {
+            .zip(&nests)
+            .map(|(v, n)| ContextBoard {
                 id: &v.board.id,
                 title: &v.board.title,
                 status: v.board.status.as_str(),
-                parent_task_id: None,
-                depth: 0,
+                parent_task_id: n.parent_task_id.as_deref(),
+                depth: n.depth,
                 counts: v.counts,
                 backend: if v.board.managed_on().is_some() {
                     "server"
@@ -1837,6 +1890,60 @@ impl Cx {
 }
 
 // JSON shapes, in the Node field order.
+
+/// A board view whose `board` also carries `parentTaskId` and `depth` for a child board. A root
+/// board serializes exactly as [`BoardView`] does.
+#[derive(Serialize)]
+struct NestedView<'a> {
+    board: NestedBoard<'a>,
+    tasks: &'a [Task],
+    counts: crate::service::Counts,
+    waves: &'a [Vec<String>],
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NestedBoard<'a> {
+    #[serde(flatten)]
+    board: &'a crate::service::Board,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_task_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "is_root_depth")]
+    depth: u32,
+}
+
+fn is_root_depth(d: &u32) -> bool {
+    *d == 0
+}
+
+impl<'a> NestedView<'a> {
+    fn new(v: &'a BoardView, n: &'a Nesting) -> Self {
+        NestedView {
+            board: NestedBoard {
+                board: &v.board,
+                parent_task_id: n.parent_task_id.as_deref(),
+                depth: n.depth,
+            },
+            tasks: &v.tasks,
+            counts: v.counts,
+            waves: &v.waves,
+        }
+    }
+}
+
+/// `child of task <id>, depth <n>` for a child board; ids only, no session text.
+fn nest_line(n: &Nesting) -> Option<String> {
+    n.parent_task_id
+        .as_ref()
+        .map(|t| format!("child of task {t}, depth {}", n.depth))
+}
+
+fn nested_summary(v: &BoardView, n: &Nesting) -> String {
+    match nest_line(n) {
+        Some(line) => format!("{}\n{line}", summary(v)),
+        None => summary(v),
+    }
+}
 
 #[derive(Serialize)]
 struct ShowOut<'a> {
