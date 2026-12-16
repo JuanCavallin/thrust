@@ -13,6 +13,12 @@
 //!   new tasks are added (`board edit` with an add op). New tasks get dependency edges on the
 //!   board's tasks whose scopes overlap theirs and on related unfinished tasks, so they never
 //!   write next to running work.
+//!
+//!   A board whose tasks are all done or cancelled is skipped, and so is a worktree-mode board
+//!   whose target branch does not contain this checkout's HEAD (its tasks would branch from code
+//!   the plan was not written against). Skipped boards are printed with the reason; `--board`
+//!   naming such a board is a conflict, never a silent switch. Shared boards have no target
+//!   branch, so only the first check applies to them.
 //! - `new`: `board create`.
 //!
 //! A `single` route turns the plan into one task (unless it revises pending tasks). Files the
@@ -35,6 +41,7 @@ use thrust_core::sim::Route;
 use thrust_core::state::TaskStatus;
 use thrust_core::subplan::{SubplanCode, check_subplan};
 use thrust_core::treecaps::TreeLimits;
+use thrust_git::worktree;
 
 use super::prompt::quote;
 use crate::cli::*;
@@ -70,6 +77,15 @@ enum Pick {
     New { why: String },
 }
 
+/// An open board plan apply passed over, and why.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Skipped {
+    board_id: String,
+    title: String,
+    reason: String,
+}
+
 /// `plan apply --json`.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -96,6 +112,9 @@ struct ApplyOut {
     edges: BTreeMap<String, Vec<String>>,
     /// The replan's dry run, one line per op.
     diff: Vec<String>,
+    /// Open boards that could not take the plan.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    skipped: Vec<Skipped>,
     warnings: Vec<String>,
     commands: Vec<String>,
     argv: Vec<Vec<String>>,
@@ -127,7 +146,7 @@ impl Cx {
         let single = route == "single" && plan.tasks.len() > 1;
 
         let svc = self.svc()?;
-        let pick = self.pick_target(&svc, &repo.key, &plan, session.as_deref(), fold)?;
+        let (pick, skipped) = self.pick_target(&svc, &repo, &plan, session.as_deref(), fold)?;
         let board_flags: Vec<(&str, &str)> = ["mode", "target", "approval"]
             .into_iter()
             .filter_map(|f| self.a.value(f).map(|v| (f, v)))
@@ -160,6 +179,7 @@ impl Cx {
             replanned: Vec::new(),
             edges: BTreeMap::new(),
             diff: Vec::new(),
+            skipped,
             warnings: Vec::new(),
             commands: Vec::new(),
             argv: Vec::new(),
@@ -378,43 +398,51 @@ impl Cx {
     }
 
     /// `--parent`, then `--board`, then the session's own task, then the best related open
-    /// board, else a new board.
+    /// board that can take the plan, else a new board. Also returns the open boards skipped.
     fn pick_target(
         &self,
         svc: &Service<'_>,
-        repo_key: &str,
+        repo: &RepoId,
         plan: &PlanFile,
         session: Option<&str>,
         fold: bool,
-    ) -> Result<Pick, CliError> {
+    ) -> Result<(Pick, Vec<Skipped>), CliError> {
+        let git = Git::new(&repo.toplevel);
         if let Some(p) = self.a.nonempty("parent") {
             let parent = svc
                 .get_task(p)?
                 .ok_or_else(|| board_err(Code::NotFound, format!("task {p} not found")))?;
-            return Ok(Pick::Child {
+            let pick = Pick::Child {
                 why: format!(
                     "--parent names task {}: the plan becomes its child board",
                     parent.id
                 ),
                 parent: Box::new(parent),
-            });
+            };
+            return Ok((pick, Vec::new()));
         }
         if let Some(b) = self.a.nonempty("board") {
             let id = svc.resolve_board("", Some(b))?.id;
             let view = svc.show(&id)?;
-            if !view.board.status.is_open() {
+            // Named on purpose, so a board that cannot take the plan is refused, never swapped
+            // for another.
+            if let Some(why) = unfit(&view, &git) {
                 return Err(board_err(
                     Code::Conflict,
-                    format!("board {id} is {}", view.board.status.as_str()),
+                    format!(
+                        "board {id} cannot take this plan: {why}; name another board, or leave \
+                         out --board to pick one"
+                    ),
                 ));
             }
-            return Ok(Pick::Board {
+            let pick = Pick::Board {
                 why: format!("--board names board {id}"),
                 view: Box::new(view),
-            });
+            };
+            return Ok((pick, Vec::new()));
         }
         if let Some(sid) = session {
-            let role = svc.role_of(sid, Some(repo_key))?;
+            let role = svc.role_of(sid, Some(&repo.key))?;
             let mut held = Vec::new();
             for id in &role.own_tasks {
                 held.extend(svc.get_task(id)?);
@@ -432,17 +460,27 @@ impl Cx {
                         t.id
                     ),
                 };
-                return Ok(Pick::Child {
+                let pick = Pick::Child {
                     parent: Box::new(t.clone()),
                     why,
-                });
+                };
+                return Ok((pick, Vec::new()));
             }
         }
-        let views = svc.open_boards(repo_key)?;
+        let views = svc.open_boards(&repo.key)?;
         let open = views.len();
+        let mut skipped = Vec::new();
         let mut best: Option<(f64, usize, usize)> = None;
         for (i, v) in views.iter().enumerate() {
             if v.board.managed_on().is_some() {
+                continue;
+            }
+            if let Some(reason) = unfit(v, &git) {
+                skipped.push(Skipped {
+                    board_id: v.board.id.clone(),
+                    title: v.board.title.clone(),
+                    reason,
+                });
                 continue;
             }
             let hits = related_hits(svc, v, &plan.tasks)?;
@@ -458,7 +496,7 @@ impl Cx {
                 best = Some((score, related, i));
             }
         }
-        Ok(match best {
+        let pick = match best {
             Some((score, related, i)) => {
                 let view = views.into_iter().nth(i).expect("index from the same list");
                 Pick::Board {
@@ -474,16 +512,55 @@ impl Cx {
             None => Pick::New {
                 why: if open == 0 {
                     "no open board in this repository".to_owned()
-                } else {
+                } else if skipped.is_empty() {
                     format!("none of the {open} open boards holds related work")
+                } else {
+                    format!(
+                        "none of the {open} open boards holds related work it can take ({} \
+                         skipped)",
+                        skipped.len()
+                    )
                 },
             },
-        })
+        };
+        Ok((pick, skipped))
     }
 }
 
 fn editable(s: TaskStatus) -> bool {
     matches!(s, TaskStatus::Pending | TaskStatus::Ready)
+}
+
+/// Why a board cannot take more work from this checkout, or `None` when it can: it is not
+/// open, every task is done or cancelled, or (worktree mode) its target branch does not contain
+/// the checkout's HEAD. The reason names the target branch, so it is printed as untrusted text.
+fn unfit(view: &BoardView, git: &Git) -> Option<String> {
+    if !view.board.status.is_open() {
+        return Some(format!("the board is {}", view.board.status.as_str()));
+    }
+    if !view.tasks.is_empty()
+        && view
+            .tasks
+            .iter()
+            .all(|t| matches!(t.status, TaskStatus::Done | TaskStatus::Cancelled))
+    {
+        return Some("every task is done or cancelled".to_owned());
+    }
+    if view.board.mode != BoardMode::Worktree {
+        return None;
+    }
+    let Some(target) = view.board.target_ref.as_deref() else {
+        return Some("the worktree-mode board has no target branch".to_owned());
+    };
+    match worktree::is_ancestor(git, "HEAD", target) {
+        Ok(true) => None,
+        Ok(false) => Some(format!(
+            "its target branch {target} does not contain this checkout's HEAD"
+        )),
+        Err(e) => Some(format!(
+            "cannot tell whether its target branch {target} contains this checkout's HEAD: {e}"
+        )),
+    }
 }
 
 /// The held task a plan is for: a worker's only running task, else the one held task whose
@@ -945,6 +1022,11 @@ fn apply_text(o: &ApplyOut) -> String {
         items.push(format!("revises {}", o.replanned.join(", ")));
     }
     items.extend(o.diff.iter().map(|d| format!("replan: {d}")));
+    items.extend(
+        o.skipped
+            .iter()
+            .map(|s| format!("skipped board {} ({}): {}", s.board_id, s.title, s.reason)),
+    );
     items.extend(o.warnings.iter().map(|w| format!("warning: {w}")));
     let block = untrusted(&items, Cap::ALL);
     if !block.is_empty() {
