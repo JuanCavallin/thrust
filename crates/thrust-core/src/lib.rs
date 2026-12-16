@@ -7,6 +7,7 @@ pub mod edit;
 pub mod glob;
 pub mod map;
 pub mod optimize;
+pub mod outcome;
 pub mod plan;
 pub mod planlint;
 pub mod reeval;

@@ -6,16 +6,19 @@ pub mod args;
 pub mod dbcheck;
 mod decision;
 pub mod doctor;
+mod help;
 mod map;
 pub mod output;
 mod plan;
 mod remote;
+mod report;
 mod session_window;
 mod setup;
 mod skill;
 mod ui;
 #[cfg(windows)]
 mod viewer;
+mod wait;
 
 use std::cell::OnceCell;
 use std::io::Write;
@@ -27,7 +30,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use thrust_core::edit::{EditOp, Update, parse_edit_ops_value};
 use thrust_core::map::{MapTask, layout, render_json, render_text};
-use thrust_core::plan::{PlanFile, check_plan, parse_plan_file};
+use thrust_core::plan::{PlanError, PlanFile, check_plan, parse_plan_check, parse_plan_file};
 use thrust_core::related::{RelatedHit, RelatedQuery};
 use thrust_git::{Git, RepoId};
 use thrust_store::{OpenMode, Store, StoreError};
@@ -65,6 +68,8 @@ pub const USAGE: &str = "usage: thrust <command> [--json] [--session <id>] [--bo
   board push [--api <url>] [--plan-only]
   board context [--json]
   board intent --mode <m> (--explicit | --inferred)
+  board report [--json]             (what landed and failed, with attempts and spend)
+  board wait [--timeout 30m]        (until no task can move on its own; exit 1 on timeout)
   task add --title <t> --acceptance <a> --scope <a,b> [--after <k1,k2>] [--key <k>]
            [--related <id> --reason <why>]  (needed to add past a strong match)
   task amend <id> <text>
@@ -168,7 +173,7 @@ pub fn run(argv: &[String]) -> i32 {
     }
     // Before anything opens the DB: a usage request must never create or migrate it.
     if let Some(topic) = args::help_topic(argv) {
-        print_out(&usage_for(&topic));
+        print_out(&help::text(&topic));
         return 0;
     }
     #[cfg(windows)]
@@ -214,33 +219,6 @@ pub fn run(argv: &[String]) -> i32 {
             }
             1
         }
-    }
-}
-
-/// The usage header and the [`USAGE`] entries for `topic` (a command group such as `plan`), with
-/// their continuation lines; the whole text for no topic or one with no entry.
-fn usage_for(topic: &str) -> String {
-    let mut lines = USAGE.lines();
-    let mut out: Vec<&str> = lines.next().into_iter().collect();
-    let mut keep = false;
-    let mut found = false;
-    for line in lines {
-        if line.starts_with("   ") {
-            // A continuation of the entry above.
-        } else if let Some(entry) = line.strip_prefix("  ") {
-            keep = entry.split_whitespace().next() == Some(topic);
-            found |= keep;
-        } else {
-            keep = false;
-        }
-        if keep {
-            out.push(line);
-        }
-    }
-    if topic.is_empty() || !found {
-        USAGE.to_owned()
-    } else {
-        out.join("\n")
     }
 }
 
@@ -366,6 +344,11 @@ fn file_name(p: &Path) -> String {
 
 /// Reads and parses a plan file; every failure is `INVALID` naming the file.
 fn load_plan(path: &Path) -> Result<PlanFile, CliError> {
+    load_plan_with_check(path).map(|(plan, _)| plan)
+}
+
+/// [`load_plan`] and the plan's optional `check` argv, read from the same text.
+fn load_plan_with_check(path: &Path) -> Result<(PlanFile, Option<Vec<String>>), CliError> {
     let label = path.display().to_string();
     let text = std::fs::read_to_string(path).map_err(|e| {
         board_err(
@@ -373,7 +356,10 @@ fn load_plan(path: &Path) -> Result<PlanFile, CliError> {
             format!("Cannot read {label}: {}", io_text(&e)),
         )
     })?;
-    parse_plan_file(&text).map_err(|e| board_err(Code::Invalid, e.message_for(&label)))
+    let invalid = |e: PlanError| board_err(Code::Invalid, e.message_for(&label));
+    let plan = parse_plan_file(&text).map_err(invalid)?;
+    let check = parse_plan_check(&text).map_err(invalid)?;
+    Ok((plan, check))
 }
 
 /// An io error by its kind (`entity not found`): the same words on every platform, where the
@@ -704,6 +690,8 @@ impl Cx {
             A::BoardReplan => self.board_replan(&e),
             A::BoardContext => self.board_context(&e),
             A::BoardIntent => self.board_intent(&e),
+            A::BoardReport => self.board_report(&e),
+            A::BoardWait => self.board_wait(&e),
             A::TaskClaim => self.task_claim(&e),
             A::TaskRelease => {
                 let sid = self.session()?;
@@ -867,9 +855,9 @@ impl Cx {
     fn board_create(&self, e: &Emit) -> Out {
         let repo = self.need_repo()?.clone();
         let file = resolve(&self.cwd, self.a.need(2, "plan file")?);
-        let plan = load_plan(&file)?;
+        let (plan, check) = load_plan_with_check(&file)?;
         if let Some(parent) = self.a.value("parent") {
-            return self.board_create_child(e, &repo, &plan, &file, parent);
+            return self.board_create_child(e, &repo, &plan, check.as_deref(), &file, parent);
         }
         let mode = match self.a.value("mode") {
             None => BoardMode::Shared,
@@ -895,9 +883,10 @@ impl Cx {
             return Err(usage("--approval auto|manual needs --mode worktree"));
         }
         let svc = self.svc()?;
-        let mut v = svc.create_board(
+        let mut v = svc.create_board_with_check(
             &repo,
             &plan,
+            check.as_deref(),
             self.a.value("title"),
             &file_name(&file),
             mode,
@@ -918,6 +907,7 @@ impl Cx {
         e: &Emit,
         repo: &RepoId,
         plan: &PlanFile,
+        check: Option<&[String]>,
         file: &Path,
         parent: &str,
     ) -> Out {
@@ -940,6 +930,9 @@ impl Cx {
             parent,
             &sid,
         )?;
+        if check.is_some() {
+            svc.set_board_check(&v.board.id, check)?;
+        }
         let nest = svc.nesting(&v.board.id)?;
         e.ok(&NestedView::new(&v, &nest), || nested_summary(&v, &nest))
     }

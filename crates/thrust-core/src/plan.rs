@@ -170,6 +170,8 @@ pub enum PlanError {
     Task { index: usize, issue: Issue },
     #[error("\"verify\" must be an array of commands.")]
     Verify,
+    #[error("\"check\" must be a non-empty argv array of strings.")]
+    Check,
     #[error("\"workspace\" must be {{\"name\", \"repos\": {{name: path}}}}.")]
     Workspace,
     #[error("\"requirements\" is invalid: {0}")]
@@ -225,9 +227,35 @@ fn waves_or_empty<S: Serializer>(w: &Option<Vec<Vec<String>>>, s: S) -> Result<S
     }
 }
 
-/// Parse plan file text: a task array or `{request, verify, workspace, tasks}`.
+/// Parse plan file text: a task array or `{request, verify, check, workspace, tasks}`.
 pub fn parse_plan_file(json: &str) -> Result<PlanFile, PlanError> {
     parse_plan_file_with(json, 1)
+}
+
+/// The plan's optional `check`: a fast argv the merge gate runs before `verify`, stored on the
+/// board (`boards.check_json`). It is not a [`PlanFile`] field, so plans built in code keep their
+/// shape; `parse_plan_file` refuses a malformed one, and this reads it from the same text.
+/// `None` for a task array, a missing or `null` `check`.
+pub fn parse_plan_check(json: &str) -> Result<Option<Vec<String>>, PlanError> {
+    let v: Value = serde_json::from_str(json).map_err(|e| PlanError::Json(e.to_string()))?;
+    check_argv(v.get("check"))
+}
+
+/// `check`: absent or `null`, else a non-empty array of non-empty strings.
+fn check_argv(v: Option<&Value>) -> Result<Option<Vec<String>>, PlanError> {
+    let Some(v) = v.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let argv = v
+        .as_array()
+        .filter(|a| !a.is_empty())
+        .and_then(|a| {
+            a.iter()
+                .map(|c| c.as_str().filter(|s| !s.is_empty()).map(str::to_owned))
+                .collect::<Option<Vec<_>>>()
+        })
+        .ok_or(PlanError::Check)?;
+    Ok(Some(argv))
 }
 
 /// `parse_plan_file` for `plan repair`: an empty `workflowId` parses (repair defaults it);
@@ -288,6 +316,7 @@ fn parse_plan_file_with(json: &str, min_workflow: usize) -> Result<PlanFile, Pla
             .ok_or(PlanError::Verify)?;
         out.verify = Some(cmds);
     }
+    check_argv(o.get("check"))?;
     if let Some(ws) = o.get("workspace") {
         let name = ws.get("name").and_then(Value::as_str);
         let repos = ws.get("repos").and_then(Value::as_object);

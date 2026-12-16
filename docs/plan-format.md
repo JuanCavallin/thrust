@@ -14,6 +14,8 @@ A plan file is a JSON object; only `tasks` is required (a bare task array also p
 
 - `request`: the goal in one paragraph and what is true when it is done.
 - `verify`: the board's verify command as an argv array, e.g. `["cargo", "test"]`.
+- `check` (optional): a fast argv the merge gate runs before `verify`, e.g. `["cargo", "check"]`.
+  A non-empty array of non-empty strings; `board create` stores it on the board.
 - `requirements` (at most 100): `[{ "id": "R1", "text": "WHEN <trigger> THE SYSTEM SHALL
   <response>" }]`, in EARS form. With requirements present, every requirement is in some task's
   `covers` (else lint `UNCOVERED`) and every task covers one (else `ORPHAN`).

@@ -14,13 +14,16 @@ mod memory;
 pub mod merge;
 mod messages;
 pub mod nest;
+pub mod outcome;
 mod proposals;
 pub mod reeval;
+pub mod report;
 mod roles;
 pub mod setup;
 mod task;
 mod unblock;
 mod verify;
+pub mod wait;
 
 use std::fmt;
 
@@ -49,6 +52,7 @@ pub use messages::{Message, Session};
 pub use proposals::{
     MAX_OPEN_PER_BOARD, MAX_OPEN_PER_SESSION, NewProposal, Proposal, ProposalOp, ProposalStatus,
 };
+pub use report::BoardReport;
 pub use roles::{
     BoardAction, ModeBoard, ModeState, Role, RouteMode, SessionRole, allowed_modes, authorize,
     mode_state,
@@ -56,6 +60,7 @@ pub use roles::{
 pub use task::{Evidence, NOTE_CAP, NewTask, WorktreeInfo, guard_message, unique_key};
 pub use unblock::SystemProbe;
 pub use verify::{DEFAULT_VERIFY_TIMEOUT, VERIFY_OUTPUT_CAP, VERIFY_OUTPUT_TAIL, VerifyOutcome};
+pub use wait::WaitState;
 
 /// The default claim lease.
 pub const DEFAULT_LEASE: SignedDuration = SignedDuration::from_mins(30);

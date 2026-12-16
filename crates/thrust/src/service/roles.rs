@@ -53,6 +53,8 @@ actions! {
     BoardPush => "board.push",
     BoardContext => "board.context",
     BoardIntent => "board.intent",
+    BoardReport => "board.report",
+    BoardWait => "board.wait",
     TaskAdd => "task.add",
     TaskUpdate => "task.update",
     TaskRm => "task.rm",
@@ -120,11 +122,14 @@ pub struct SessionRole {
 
 /// Worker commands that need no task. `decision raise` and `plan subplan` name a task, but
 /// their services check that the caller holds it (spec 2026-12-15 sections 5 and 6).
-const WORKER_FREE: [BoardAction; 20] = [
+const WORKER_FREE: [BoardAction; 22] = [
     BoardAction::BoardShow,
     BoardAction::BoardList,
     BoardAction::BoardContext,
     BoardAction::BoardIntent,
+    // Reads: what landed and failed, and waiting for the board to settle.
+    BoardAction::BoardReport,
+    BoardAction::BoardWait,
     BoardAction::PlanCheck,
     BoardAction::TaskRelated,
     BoardAction::TaskPropose,
@@ -332,5 +337,23 @@ mod tests {
         };
         assert!(authorize(&worker, BoardAction::PlanApply, None).is_ok());
         assert!(authorize(&worker, BoardAction::BoardReplan, None).is_err());
+    }
+
+    #[test]
+    fn report_and_wait_are_reads_any_session_may_run() {
+        let worker = SessionRole {
+            id: "w".to_owned(),
+            role: Role::Worker,
+            own_tasks: vec!["t_1".to_owned()],
+        };
+        for (a, name) in [
+            (BoardAction::BoardReport, "board.report"),
+            (BoardAction::BoardWait, "board.wait"),
+        ] {
+            assert_eq!(a.as_str(), name);
+            assert_eq!(name.parse::<BoardAction>().unwrap(), a);
+            assert!(BoardAction::ALL.contains(&a));
+            assert!(authorize(&worker, a, None).is_ok());
+        }
     }
 }

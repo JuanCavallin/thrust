@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::json;
+use thrust_core::outcome::Outcome;
 use thrust_core::plan::PlannedTask;
 use thrust_core::reeval::Trigger;
 use thrust_core::state::TaskStatus;
@@ -33,7 +34,7 @@ use super::{
 use crate::proc::{EXIT_CANCELLED, EnvPolicy, RunResult, RunSpec, run_bounded_until};
 use crate::service::{
     Board, BoardMode, DEFAULT_VERIFY_TIMEOUT, Result, Service, StatusOpts, Task, TaskPatch,
-    VERIFY_OUTPUT_CAP, list_tasks, must_board, must_task,
+    VERIFY_OUTPUT_CAP, list_tasks, must_board, must_task, outcome,
 };
 
 /// CAS (and branch-moved) retries after the first try.
@@ -752,7 +753,7 @@ impl Run<'_, '_, '_> {
                 })?;
                 (Step::Next, it2)
             }
-            End::Held(why) => (Step::Next, self.hold(it, key, &why, None)?),
+            End::Held(why) => (Step::Next, self.hold(it, key, &why, None, None)?),
             End::Paused(t0) => {
                 let why = format!(
                     "base red: verify is red on the target at {} as well; merges of this board are paused until the target moves (or thrust merge approve {})",
@@ -761,7 +762,7 @@ impl Run<'_, '_, '_> {
                 );
                 (
                     Step::Paused(t0.clone()),
-                    self.hold(it, key, &why, Some(&t0))?,
+                    self.hold(it, key, &why, Some(&t0), None)?,
                 )
             }
             End::Awaiting => {
@@ -803,18 +804,32 @@ impl Run<'_, '_, '_> {
                     fix_task = Some(fk);
                     (Step::Next, i)
                 }
-                Err(why) => (Step::Next, self.hold(it, key, &why, None)?),
+                // No fix task can be made: the item fails for good unless a person steps in.
+                Err(why) => (Step::Next, self.hold(it, key, &why, None, Some(task))?),
             },
         };
         Ok((report(&after, task, fix_task), step))
     }
 
-    fn hold(&self, it: &MergeItem, key: &str, why: &str, pause: Option<&str>) -> Result<MergeItem> {
+    /// Holds the item for a person. With `failed`, the item cannot land without one, so the
+    /// task's failed outcome is recorded in the same transaction (an approval that later lands
+    /// it replaces the outcome).
+    fn hold(
+        &self,
+        it: &MergeItem,
+        key: &str,
+        why: &str,
+        pause: Option<&str>,
+        failed: Option<&Task>,
+    ) -> Result<MergeItem> {
         let planner = self.board.created_by_session.clone();
         self.svc.tx(|tx| {
             let i = queue::set_state_in(tx, &it.id, ItemState::Held, Some(why))?;
             if let Some(t0) = pause {
                 set_paused(tx, &self.board.id, Some(t0))?;
+            }
+            if let Some(task) = failed {
+                outcome::record(tx, &i, task, Outcome::Failed, Some(why))?;
             }
             message(
                 tx,
@@ -1093,6 +1108,7 @@ pub(crate) fn record_landed(
             if let Some(root) = &i.fix_of {
                 close_chain(tx, &i.board_id, root, &t.key)?;
             }
+            outcome::record(tx, &i, &t, Outcome::Landed, i.reason.as_deref())?;
             Service::settle(tx, &t.board_id)?;
         }
         Ok(i)

@@ -61,11 +61,11 @@ const V3_TABLES: &[&str] = &[
 ];
 
 #[test]
-fn fresh_db_reaches_v9() {
+fn fresh_db_reaches_v10() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("nested/dir/board.sqlite");
     let store = Store::open(&path, OpenMode::ReadWrite).unwrap();
-    assert_eq!(SCHEMA_VERSION, 9);
+    assert_eq!(SCHEMA_VERSION, 10);
     assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
     assert_eq!(meta(&store, "claim_seq").as_deref(), Some("0"));
     let (jm, fk, bt, sync): (String, i64, i64, i64) = store
@@ -744,7 +744,7 @@ fn v7_and_v8_dbs_migrate_to_the_planner_schema() {
             .unwrap();
         }
         let store = Store::open(&path, OpenMode::ReadWrite).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 9, "from v{from}");
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION, "from v{from}");
         store
             .write(|tx| {
                 let (parent, depth, generation): (Option<String>, i64, i64) = tx.query_row(
@@ -804,13 +804,126 @@ fn v7_and_v8_dbs_migrate_to_the_planner_schema() {
             })
             .unwrap();
         drop(store);
-        assert_eq!(version_of(&path), "9");
+        assert_eq!(version_of(&path), SCHEMA_VERSION.to_string());
         assert_eq!(
             version_of(&thrust_store::backup_path(&path, from as i64)),
             from.to_string(),
             "the pre-upgrade copy is kept"
         );
     }
+}
+
+/// v10 on a v9 file: rows kept, boards get `check_json` (NULL), and the outcome, verify-cache
+/// and gate-step tables take rows with their keys enforced.
+#[test]
+fn v9_db_migrates_to_outcomes_and_gate_steps() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("board.sqlite");
+    {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        for sql in &thrust_store::MIGRATIONS[..9] {
+            c.execute_batch(sql).unwrap();
+        }
+        c.execute_batch(
+            "INSERT INTO meta (key, value) VALUES ('version', '9');
+             INSERT INTO boards (id, repo_root, title, status, created_at, updated_at, mode)
+               VALUES ('b1', '/r/.git', 't', 'running', 'x', 'x', 'worktree');
+             INSERT INTO tasks (id, board_id, key, title, acceptance, write_scope_json,
+               depends_on_json, status, created_at, updated_at)
+               VALUES ('t1', 'b1', 'k', 'T', 'a', '[]', '[]', 'review', 'x', 'x');
+             INSERT INTO merge_items (id, board_id, task_id, claim_token, branch, head_sha,
+               state, updated_at)
+               VALUES ('m1', 'b1', 't1', 1, 'thrust/k', 'abc', 'running', 'x');",
+        )
+        .unwrap();
+    }
+    let store = Store::open(&path, OpenMode::ReadWrite).unwrap();
+    assert_eq!(SCHEMA_VERSION, 10);
+    assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+    store
+        .write(|tx| {
+            let sql = "SELECT check_json FROM boards WHERE id = 'b1'";
+            let check: Option<String> = tx.query_row(sql, [], |r| r.get(0))?;
+            assert_eq!(check, None);
+            assert_eq!(
+                columns(tx, "task_outcomes"),
+                [
+                    "task_id",
+                    "board_id",
+                    "key",
+                    "outcome",
+                    "attempts",
+                    "fix_of",
+                    "gate_sha",
+                    "reason",
+                    "tokens_in",
+                    "tokens_out",
+                    "cost_usd",
+                    "started_at",
+                    "at"
+                ]
+            );
+            assert_eq!(
+                columns(tx, "verify_cache"),
+                ["repo_key", "tree", "argv_json", "ok", "ms", "at"]
+            );
+            assert_eq!(
+                columns(tx, "gate_steps"),
+                ["id", "item_id", "step", "ok", "ms", "cached", "detail", "at"]
+            );
+            tx.execute(
+                "INSERT INTO task_outcomes (task_id, board_id, key, outcome, at)
+                 VALUES ('t1', 'b1', 'k', 'landed', 'x')",
+                [],
+            )?;
+            // One outcome per task, and only a known one.
+            assert!(
+                tx.execute(
+                    "INSERT INTO task_outcomes (task_id, board_id, key, outcome, at)
+                     VALUES ('t1', 'b1', 'k', 'failed', 'y')",
+                    [],
+                )
+                .is_err()
+            );
+            assert!(
+                tx.execute(
+                    "INSERT INTO task_outcomes (task_id, board_id, key, outcome, at)
+                     VALUES ('t2', 'b1', 'k2', 'red', 'y')",
+                    [],
+                )
+                .is_err()
+            );
+            tx.execute(
+                "INSERT INTO verify_cache (repo_key, tree, argv_json, ok, ms, at)
+                 VALUES ('/r/.git', 'tree1', '[\"cargo\",\"test\"]', 1, 1200, 'x')",
+                [],
+            )?;
+            assert!(
+                tx.execute(
+                    "INSERT INTO verify_cache (repo_key, tree, argv_json, ok, ms, at)
+                     VALUES ('/r/.git', 'tree1', '[\"cargo\",\"test\"]', 0, 1, 'y')",
+                    [],
+                )
+                .is_err()
+            );
+            tx.execute(
+                "INSERT INTO gate_steps (item_id, step, ok, ms, at)
+                 VALUES ('m1', 'verify', 1, 900, 'x')",
+                [],
+            )?;
+            // Deleting the board takes its outcomes and its items' gate steps with it.
+            tx.execute("DELETE FROM boards WHERE id = 'b1'", [])?;
+            let left: i64 = tx.query_row(
+                "SELECT (SELECT count(*) FROM task_outcomes) + (SELECT count(*) FROM gate_steps)",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(left, 0);
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    assert_eq!(version_of(&path), "10");
 }
 
 fn version_of(path: &Path) -> String {

@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 use thrust_core::plan::{
-    PlanError, PlanReport, PlannedTask, ProblemCode, check_plan, parse_plan_file,
+    PlanError, PlanReport, PlannedTask, ProblemCode, check_plan, parse_plan_check, parse_plan_file,
 };
 
 fn task_json() -> Value {
@@ -53,6 +53,44 @@ fn accepts_the_full_shape() {
     let mut want = plan.clone();
     want["request"] = json!("do it");
     assert_eq!(serde_json::to_value(&f).unwrap(), want);
+}
+
+/// `check` is read beside the plan (it is not a `PlanFile` field) and refused when malformed.
+#[test]
+fn check_argv_is_optional_and_validated() {
+    let mut plan = json!({"check": ["cargo", "check"], "tasks": [task_json()]});
+    plan["verify"] = json!(["cargo", "test"]);
+    let with = plan.to_string();
+    let f = parse_plan_file(&with).unwrap();
+    assert_eq!(f.tasks.len(), 1);
+    assert_eq!(
+        parse_plan_check(&with).unwrap(),
+        Some(vec!["cargo".to_owned(), "check".to_owned()])
+    );
+    for none in [
+        json!({"tasks": [task_json()]}),
+        json!({"check": null, "tasks": [task_json()]}),
+        json!([task_json()]),
+    ] {
+        let text = none.to_string();
+        parse_plan_file(&text).unwrap();
+        assert_eq!(parse_plan_check(&text).unwrap(), None, "{text}");
+    }
+    for bad in [
+        json!("cargo check"),
+        json!([]),
+        json!(["cargo", 1]),
+        json!(["cargo", ""]),
+    ] {
+        let text = json!({"check": bad, "tasks": [task_json()]}).to_string();
+        assert_eq!(parse_plan_file(&text), Err(PlanError::Check), "{text}");
+        assert_eq!(parse_plan_check(&text), Err(PlanError::Check), "{text}");
+    }
+    assert_eq!(
+        PlanError::Check.message_for("<repo>/p.json"),
+        "<repo>/p.json: \"check\" must be a non-empty argv array of strings."
+    );
+    assert!(matches!(parse_plan_check("{"), Err(PlanError::Json(_))));
 }
 
 #[test]

@@ -126,6 +126,18 @@ pub(crate) fn plan_verify(plan: &PlanFile) -> Option<String> {
         .map(|v| serde_json::to_string(v).expect("strings serialize"))
 }
 
+/// Stores `check` as `boards.check_json`; an empty argv is stored as none.
+fn set_check(tx: &Tx, board_id: &str, check: Option<&[String]>) -> Result<()> {
+    let json = check
+        .filter(|c| !c.is_empty())
+        .map(|c| serde_json::to_string(c).expect("strings serialize"));
+    tx.execute(
+        "UPDATE boards SET check_json = ?1 WHERE id = ?2",
+        rusqlite::params![json, board_id],
+    )?;
+    Ok(())
+}
+
 /// TS `basename(file).replace(/\.[^.]*$/, '')`.
 fn strip_extension(name: &str) -> &str {
     match name.rfind('.') {
@@ -150,6 +162,23 @@ impl<'s> Service<'s> {
         target: Option<&str>,
         session: Option<&str>,
     ) -> Result<BoardView> {
+        self.create_board_with_check(repo, plan, None, title, file_name, mode, target, session)
+    }
+
+    /// [`Service::create_board`] that also stores the plan's `check` argv
+    /// (`thrust_core::plan::parse_plan_check`) on the board, in the same transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_board_with_check(
+        &self,
+        repo: &RepoId,
+        plan: &PlanFile,
+        check: Option<&[String]>,
+        title: Option<&str>,
+        file_name: &str,
+        mode: BoardMode,
+        target: Option<&str>,
+        session: Option<&str>,
+    ) -> Result<BoardView> {
         if target.is_some() && mode != BoardMode::Worktree {
             return err(Code::Invalid, "--target needs --mode worktree");
         }
@@ -166,7 +195,27 @@ impl<'s> Service<'s> {
         };
         self.tx(|tx| {
             let board_id = self.insert_board(tx, plan, &row)?;
+            set_check(tx, &board_id, check)?;
             self.view(tx, &board_id)
+        })
+    }
+
+    /// Sets (or with `None` clears) the board's `check` argv.
+    pub fn set_board_check(&self, id: &str, check: Option<&[String]>) -> Result<()> {
+        self.tx(|tx| {
+            must_board(tx, id)?;
+            set_check(tx, id, check)
+        })
+    }
+
+    /// The board's `check` argv, when it has a non-empty one of strings.
+    pub fn board_check(&self, id: &str) -> Result<Option<Vec<String>>> {
+        self.read(|c| {
+            must_board(c, id)?;
+            let sql = "SELECT check_json FROM boards WHERE id = ?1";
+            let json: Option<String> = c.query_row(sql, [id], |r| r.get(0))?;
+            let argv = json.and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok());
+            Ok(argv.filter(|v| !v.is_empty()))
         })
     }
 

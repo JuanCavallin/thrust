@@ -68,6 +68,28 @@ const TOOLS: &[Tool] = &[
         params: &[BOARD],
     },
     Tool {
+        name: "board_report",
+        description: "What landed and failed on the board, with gate attempts and spend.",
+        cmd: ["board", "report"],
+        params: &[BOARD],
+    },
+    Tool {
+        name: "board_wait",
+        description: "Wait until no task on the board can move on its own, or the timeout passes \
+                      (then an error result). Read-only.",
+        cmd: ["board", "wait"],
+        params: &[
+            Param {
+                name: "timeout",
+                kind: Kind::Str,
+                required: false,
+                arg: Arg::Flag("timeout"),
+                description: "How long to wait: 30m, 12h or seconds; 30m when omitted.",
+            },
+            BOARD,
+        ],
+    },
+    Tool {
         name: "task_claim",
         description: "Claim a ready task (the given one, or the next one that fits).",
         cmd: ["task", "claim"],
@@ -792,6 +814,11 @@ const TRUSTED_KEYS: &[&str] = &[
     "reviewHead",
     "shas",
     "repoRoot",
+    // `board report` and `board wait`: an enum value, task ids and a sha.
+    "outcome",
+    "fixOf",
+    "gateSha",
+    "moving",
 ];
 
 /// Per-item cap of an error's untrusted block (one error, a few plan problems).

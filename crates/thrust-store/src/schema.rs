@@ -142,6 +142,26 @@ pub const MIGRATIONS: &[&str] = &[
      options TEXT NOT NULL, default_choice TEXT, verdict TEXT NOT NULL, one_way INTEGER NOT NULL,
      status TEXT NOT NULL, answer TEXT, why TEXT, created_at TEXT NOT NULL, answered_at TEXT);
    CREATE INDEX decisions_board ON decisions(board_id, status);"#,
+    // v10: outcomes and the gate's record. One `task_outcomes` row per task once its merge item
+    // lands or fails for good (`thrust_core::outcome`); verify results cached by repo, tree and
+    // argv; each gate step of a merge item with its time; and the plan's optional fast `check`
+    // argv on the board.
+    r#"CREATE TABLE task_outcomes (
+     task_id TEXT PRIMARY KEY, board_id TEXT NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+     key TEXT NOT NULL, outcome TEXT NOT NULL CHECK(outcome IN ('landed','failed')),
+     attempts INTEGER NOT NULL DEFAULT 1, fix_of TEXT, gate_sha TEXT, reason TEXT,
+     tokens_in INTEGER NOT NULL DEFAULT 0, tokens_out INTEGER NOT NULL DEFAULT 0, cost_usd REAL,
+     started_at TEXT, at TEXT NOT NULL);
+   CREATE INDEX task_outcomes_board ON task_outcomes(board_id, outcome);
+   CREATE TABLE verify_cache (
+     repo_key TEXT NOT NULL, tree TEXT NOT NULL, argv_json TEXT NOT NULL, ok INTEGER NOT NULL,
+     ms INTEGER NOT NULL, at TEXT NOT NULL, PRIMARY KEY(repo_key, tree, argv_json));
+   CREATE TABLE gate_steps (
+     id INTEGER PRIMARY KEY, item_id TEXT NOT NULL REFERENCES merge_items(id) ON DELETE CASCADE,
+     step TEXT NOT NULL, ok INTEGER NOT NULL, ms INTEGER NOT NULL,
+     cached INTEGER NOT NULL DEFAULT 0, detail TEXT, at TEXT NOT NULL);
+   CREATE INDEX gate_steps_item ON gate_steps(item_id);
+   ALTER TABLE boards ADD COLUMN check_json TEXT;"#,
 ];
 
 /// The schema version this binary writes.
