@@ -195,6 +195,32 @@ pub struct SessionReport {
     /// `SPAWN_ERROR`, `stopped` (the run stopped) or `stepped_down` (low memory).
     pub outcome: String,
     pub detail: String,
+    /// The plan's per-task options the session started without (`[]` when none).
+    pub warnings: Vec<WarningReport>,
+}
+
+/// A skipped per-task option, as the board's `run-warning` event records it. Built by thrust:
+/// names the option and never echoes a plan value beyond a fixed effort level.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WarningReport {
+    /// `effort`, `agent` or `skills`.
+    pub option: String,
+    /// `task option <option> skipped: <why>`, the line the run log prints.
+    pub warning: String,
+}
+
+impl From<&claude::OptionWarning> for WarningReport {
+    fn from(w: &claude::OptionWarning) -> WarningReport {
+        WarningReport {
+            option: w.option.to_owned(),
+            warning: w.to_string(),
+        }
+    }
+}
+
+fn warning_reports(s: &Session) -> Vec<WarningReport> {
+    s.warnings.iter().map(WarningReport::from).collect()
 }
 
 /// Why a run could not start.
@@ -821,6 +847,7 @@ impl Runner<'_> {
                         task_key: task.key,
                         outcome: "SPAWN_ERROR".into(),
                         detail: e.to_string(),
+                        warnings: Vec::new(),
                     });
                     return Ok(());
                 }
@@ -847,6 +874,9 @@ impl Runner<'_> {
             task.key,
             wt.path.display()
         ));
+        for w in &session.warnings {
+            log(&format!("{}: {w}", task.key));
+        }
         self.active.push(session);
         Ok(())
     }
@@ -901,6 +931,7 @@ impl Runner<'_> {
             task_key: s.task_key.clone(),
             outcome: outcome.into(),
             detail: String::new(),
+            warnings: warning_reports(&s),
         });
     }
 
@@ -987,6 +1018,7 @@ impl Runner<'_> {
             task_key: s.task_key.clone(),
             outcome,
             detail,
+            warnings: warning_reports(&s),
         });
         Ok(())
     }
