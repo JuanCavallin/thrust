@@ -1,9 +1,6 @@
-//! The release size budget (CLAUDE.md: release binary under 6 MB): build the release `thrust`
-//! binary and fail if it is 6 MiB or larger. CI runs it on every OS, since the size is per target.
-//!
-//! Built as the `size` test target of xtask (see xtask/Cargo.toml), so it runs as
-//! `cargo test -p xtask --test size -- --ignored`; `run` is written to back a
-//! `cargo xtask size` subcommand once main.rs dispatches to it.
+//! `cargo xtask size`: the release size budget (CLAUDE.md: release binary under 6 MB). Builds the
+//! release `thrust` binary and fails if it is 6 MiB or larger. CI runs it on every OS, since the
+//! size is per target.
 use std::path::{Path, PathBuf};
 
 /// The budget: the binary must be strictly smaller than 6 MiB.
@@ -67,20 +64,7 @@ fn mib(bytes: u64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{LIMIT, check, run};
-    use std::path::Path;
-
-    /// The real check: a release build (minutes), so CI runs it on its own with `--ignored`.
-    #[test]
-    #[ignore = "release build; run with: cargo test -p xtask --test size -- --ignored"]
-    fn release_binary_is_under_the_size_budget() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("xtask sits in the workspace root");
-        if let Err(e) = run(root, &[]) {
-            panic!("{e}");
-        }
-    }
+    use super::{LIMIT, check};
 
     #[test]
     fn size_under_limit_passes() {

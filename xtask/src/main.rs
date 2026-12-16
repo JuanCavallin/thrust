@@ -1,6 +1,8 @@
 //! Release and fixture helpers. `golden` is the normalizer the golden-fixture harness uses;
-//! `sync-skills` copies the plan-format block into the skills; `ci` runs fmt, clippy and tests.
+//! `sync-skills` copies the plan-format block into the skills; `ci` runs fmt, clippy and tests;
+//! `size` builds the release binary and checks it against the 6 MiB budget.
 mod golden;
+mod size;
 mod sync_skills;
 
 use std::path::{Path, PathBuf};
@@ -12,7 +14,10 @@ fn main() -> anyhow::Result<()> {
     match args.first().map(String::as_str) {
         Some("sync-skills") => sync_skills::run(root, &args[1..]).map_err(anyhow::Error::msg),
         Some("ci") => ci(root),
-        _ => anyhow::bail!("usage: cargo xtask sync-skills [--check] | cargo xtask ci"),
+        Some("size") => size::run(root, &args[1..]),
+        _ => anyhow::bail!(
+            "usage: cargo xtask sync-skills [--check] | cargo xtask ci | cargo xtask size"
+        ),
     }
 }
 
