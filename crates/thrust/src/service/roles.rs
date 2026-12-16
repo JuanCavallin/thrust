@@ -120,7 +120,7 @@ pub struct SessionRole {
 
 /// Worker commands that need no task. `decision raise` and `plan subplan` name a task, but
 /// their services check that the caller holds it (spec 2026-12-15 sections 5 and 6).
-const WORKER_FREE: [BoardAction; 19] = [
+const WORKER_FREE: [BoardAction; 20] = [
     BoardAction::BoardShow,
     BoardAction::BoardList,
     BoardAction::BoardContext,
@@ -139,6 +139,7 @@ const WORKER_FREE: [BoardAction; 19] = [
     BoardAction::PlanRoute,
     BoardAction::PlanPrompt,
     BoardAction::PlanSubplan,
+    BoardAction::PlanApply,
     BoardAction::DecisionRaise,
 ];
 /// Worker commands that act on one of the worker's own tasks.
@@ -316,4 +317,20 @@ pub fn allowed_modes(r: &SessionRole, s: &ModeState) -> Vec<RouteMode> {
         modes.push(RouteMode::Work);
     }
     modes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_may_plan_apply_but_not_replan() {
+        let worker = SessionRole {
+            id: "w".to_owned(),
+            role: Role::Worker,
+            own_tasks: vec!["t_1".to_owned()],
+        };
+        assert!(authorize(&worker, BoardAction::PlanApply, None).is_ok());
+        assert!(authorize(&worker, BoardAction::BoardReplan, None).is_err());
+    }
 }
