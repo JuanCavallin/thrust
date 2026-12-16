@@ -220,6 +220,36 @@ fn monte_carlo_samples_inside_the_range() {
     assert!((f.p50 - 22.5).abs() < 2.0, "p50 {}", f.p50);
 }
 
+fn ranged(key: &str) -> SimTask {
+    SimTask {
+        key: key.into(),
+        deps: vec![],
+        est: est(5.0, 10.0, 40.0),
+        conflict_p: 0.0,
+    }
+}
+
+#[test]
+fn streams_are_per_task() {
+    let base = vec![ranged("a"), ranged("b"), ranged("c")];
+    let mut more = vec![ranged("z")];
+    more.extend(base.iter().cloned());
+    more.insert(2, ranged("new"));
+    let g1 = Graph::new(&base).unwrap();
+    let g2 = Graph::new(&more).unwrap();
+    for run in 0..20 {
+        let d1 = draw(&g1, 42, run);
+        let d2 = draw(&g2, 42, run);
+        for (i, k) in g1.keys.iter().enumerate() {
+            let j = g2.keys.iter().position(|x| x == k).unwrap();
+            assert_eq!(d1[i], d2[j], "task {k} run {run}");
+        }
+        assert_ne!(d1[0], d1[1], "tasks must not share a stream");
+    }
+    assert_ne!(draw(&g1, 42, 0), draw(&g1, 42, 1));
+    assert_ne!(draw(&g1, 42, 0), draw(&g1, 43, 0));
+}
+
 fn route_of(tasks: &[SimTask], deferred: &[String], coupling: u32) -> RouteReport {
     route(&RouteInput {
         tasks,

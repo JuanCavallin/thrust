@@ -121,6 +121,8 @@ struct Graph {
     order: Vec<usize>,
     est: Vec<Estimate>,
     conflict: Vec<f64>,
+    /// FNV-1a of each key, the identity of its random stream.
+    key_hash: Vec<u64>,
 }
 
 impl Graph {
@@ -172,6 +174,7 @@ impl Graph {
             return Err(SimError::Cycle(picked[v].key.clone()));
         }
         Ok(Graph {
+            key_hash: picked.iter().map(|t| key_hash(&t.key)).collect(),
             keys: picked.iter().map(|t| t.key.clone()).collect(),
             deps,
             children,
@@ -404,10 +407,30 @@ fn pert(rng: &mut Rng, e: &Estimate) -> f64 {
     low + span * rng.beta(a, b)
 }
 
-/// The draws of one run, one per task in input order. Every forecast of one seed sees the same
-/// draws (common random numbers), so forecasts for different worker counts compare run by run.
-fn draw(g: &Graph, rng: &mut Rng) -> Vec<f64> {
-    g.est.iter().map(|e| pert(rng, e)).collect()
+/// FNV-1a over the key bytes: a fixed, platform-independent hash.
+fn key_hash(key: &str) -> u64 {
+    key.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// The stream seed of one task in one run: the run seed, the key hash and the run index, each
+/// folded in through a splitmix64 step so nearby inputs give unrelated streams.
+fn stream_seed(seed: u64, key: u64, run: u32) -> u64 {
+    let a = Rng::new(seed ^ key).next_u64();
+    Rng::new(a ^ u64::from(run).wrapping_mul(0x9E37_79B9_7F4A_7C15)).next_u64()
+}
+
+/// The draws of one run, one per task in input order, each from its own stream keyed by the
+/// task, so adding or removing a task leaves the others' draws unchanged. Every forecast of one
+/// seed sees the same draws (common random numbers), so forecasts for different worker counts
+/// compare run by run.
+fn draw(g: &Graph, seed: u64, run: u32) -> Vec<f64> {
+    g.est
+        .iter()
+        .zip(&g.key_hash)
+        .map(|(e, &h)| pert(&mut Rng::new(stream_seed(seed, h, run)), e))
+        .collect()
 }
 
 /// Nearest-rank quantile of sorted samples.
@@ -431,14 +454,13 @@ fn board_forecast(g: &Graph, workers: u32, model: &CostModel, runs: u32, seed: u
     let workers = workers.max(1);
     let runs = runs.max(1);
     let cost = Cost::new(model);
-    let mut rng = Rng::new(seed);
     let mut spans = Vec::with_capacity(runs as usize);
     let mut busy = 0.0;
     let mut capacity = 0.0;
     let mut tokens = 0.0;
     let mut on_path = vec![0u32; g.len()];
-    for _ in 0..runs {
-        let d = draw(g, &mut rng);
+    for run in 0..runs {
+        let d = draw(g, seed, run);
         let run = simulate(g, &d, workers, &cost);
         spans.push(run.makespan);
         busy += run.busy;
@@ -474,13 +496,12 @@ fn board_forecast(g: &Graph, workers: u32, model: &CostModel, runs: u32, seed: u
 fn single_forecast(g: &Graph, model: &CostModel, runs: u32, seed: u64) -> Forecast {
     let runs = runs.max(1);
     let cost = Cost::new(model);
-    let mut rng = Rng::new(seed);
     let mut spans = Vec::with_capacity(runs as usize);
     let mut busy = 0.0;
     let mut capacity = 0.0;
     let mut tokens = 0.0;
-    for _ in 0..runs {
-        let total: f64 = draw(g, &mut rng).iter().sum();
+    for run in 0..runs {
+        let total: f64 = draw(g, seed, run).iter().sum();
         if g.len() == 0 {
             spans.push(0.0);
             continue;
