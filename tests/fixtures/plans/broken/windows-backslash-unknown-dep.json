@@ -1,0 +1,9 @@
+{
+  "request": "Argument parsing for the CLI crate",
+  "tasks": [
+    { "key": "cli-args", "title": "Argument parser", "acceptance": "--help lists every flag.",
+      "writeScope": ["crates\\cli\\src\\args.rs"], "dependsOnKeys": ["setup"], "workflowId": "default" },
+    { "key": "cli-errors", "title": "Usage errors", "acceptance": "An unknown flag exits 2 with usage.",
+      "writeScope": ["crates\\cli\\src\\errors.rs", "crates\\cli\\tests\\usage.rs"], "dependsOnKeys": ["cli-args"], "workflowId": "default" }
+  ]
+}

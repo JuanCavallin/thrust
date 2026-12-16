@@ -1,0 +1,13 @@
+{
+  "request": "Event bus, two consumers and metrics",
+  "tasks": [
+    { "key": "bus", "title": "Event bus", "acceptance": "publish/subscribe delivers in order.",
+      "writeScope": ["src/events/**"], "dependsOnKeys": [], "workflowId": "default" },
+    { "key": "audit-log", "title": "Audit log consumer", "acceptance": "Every event is appended to the audit log.",
+      "writeScope": ["src/events/audit.rs", "src/audit/**"], "dependsOnKeys": ["bus"], "workflowId": "default" },
+    { "key": "mailer", "title": "Mail consumer", "acceptance": "Signup events send a welcome mail.",
+      "writeScope": ["src/events/mail.rs", "src/mail/**"], "dependsOnKeys": [], "workflowId": "default" },
+    { "key": "metrics", "title": "Event metrics", "acceptance": "Each event kind has a counter.",
+      "writeScope": ["src/metrics/**", "src/mail/metrics.rs"], "dependsOnKeys": [], "workflowId": "default" }
+  ]
+}

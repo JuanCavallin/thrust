@@ -1,0 +1,11 @@
+{
+  "request": "Test coverage for the storage layer",
+  "tasks": [
+    { "key": "store", "title": "Storage layer cleanup", "acceptance": "Store::open takes a path and a mode.",
+      "writeScope": ["src/store/**"], "dependsOnKeys": [], "workflowId": "default" },
+    { "key": "tests", "title": "Unit tests", "acceptance": "Every public Store method has a unit test.",
+      "writeScope": ["tests/unit/**"], "dependsOnKeys": ["store"], "workflowId": "default" },
+    { "key": "tests", "title": "Integration tests", "acceptance": "Two processes share one store safely.",
+      "writeScope": ["tests/integration/**"], "dependsOnKeys": ["store"], "workflowId": "default" }
+  ]
+}

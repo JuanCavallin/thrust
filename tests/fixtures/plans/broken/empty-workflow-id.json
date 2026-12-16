@@ -1,0 +1,9 @@
+{
+  "request": "Health check endpoint and its probe",
+  "tasks": [
+    { "key": "health", "title": "Health endpoint", "acceptance": "GET /healthz answers 200 with the version.",
+      "writeScope": ["src/health.rs"], "dependsOnKeys": [], "workflowId": "" },
+    { "key": "probe", "title": "Kubernetes probe", "acceptance": "The deployment's liveness probe uses /healthz.",
+      "writeScope": ["deploy/probe.yaml"], "dependsOnKeys": ["health"], "workflowId": "" }
+  ]
+}

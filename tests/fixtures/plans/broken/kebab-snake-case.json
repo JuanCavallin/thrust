@@ -1,0 +1,11 @@
+{
+  "request": "Database schema, migrations and seed data",
+  "tasks": [
+    { "key": "db_schema", "title": "Define the schema", "acceptance": "schema.sql creates every table.",
+      "writeScope": ["db/schema.sql"], "dependsOnKeys": [], "workflowId": "default" },
+    { "key": "db_migrations", "title": "Migrations from v1", "acceptance": "Migrating a v1 database gives the new schema.",
+      "writeScope": ["db/migrations/**"], "dependsOnKeys": ["db-schema"], "workflowId": "default" },
+    { "key": "seed_data", "title": "Seed data for development", "acceptance": "make seed fills every table.",
+      "writeScope": ["db/seed/**"], "dependsOnKeys": ["db_migrations"], "workflowId": "default" }
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "request": "Cache layer",
+  "tasks": [
+    { "key": "cache", "title": "In-memory cache", "acceptance": "get/set/evict with an LRU bound.",
+      "writeScope": ["src/cache/**", "src/cache/**", "src\\cache\\**"], "dependsOnKeys": [], "workflowId": "default" },
+    { "key": "cache-metrics", "title": "Cache hit metrics", "acceptance": "Hits and misses are counted.",
+      "writeScope": ["src/metrics/cache.rs"], "dependsOnKeys": ["cache", "cache", "Cache", "metrics"], "workflowId": "default" }
+  ]
+}

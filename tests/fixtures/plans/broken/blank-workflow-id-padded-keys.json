@@ -1,0 +1,11 @@
+{
+  "request": "Build pipeline",
+  "tasks": [
+    { "key": " build ", "title": "Build script", "acceptance": "make build produces dist/.",
+      "writeScope": ["Makefile"], "dependsOnKeys": [], "workflowId": "  " },
+    { "key": "package", "title": "Package the build", "acceptance": "dist/ zips into a release archive.",
+      "writeScope": ["scripts/package.sh"], "dependsOnKeys": ["build"], "workflowId": " " },
+    { "key": "publish", "title": "Publish the archive", "acceptance": "The archive uploads to the release page.",
+      "writeScope": ["scripts/publish.sh"], "dependsOnKeys": ["package "], "workflowId": "\t" }
+  ]
+}

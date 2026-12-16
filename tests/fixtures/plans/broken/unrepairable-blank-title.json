@@ -1,0 +1,9 @@
+{
+  "request": "Search index",
+  "tasks": [
+    { "key": "index", "title": "   ", "acceptance": "Documents are indexed on save.",
+      "writeScope": ["src/index/**"], "dependsOnKeys": [], "workflowId": "default" },
+    { "key": "search", "title": "Search endpoint", "acceptance": "GET /search?q= returns ranked hits.",
+      "writeScope": ["src/search/**"], "dependsOnKeys": ["index"], "workflowId": "default" }
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "request": "UI theme and dark mode",
+  "tasks": [
+    { "key": "ui-shell", "title": "UI shell", "acceptance": "The app shell renders a header and a body.",
+      "writeScope": ["./src/ui/**"], "dependsOnKeys": [], "workflowId": "default" },
+    { "key": "dark-mode", "title": "Dark mode", "acceptance": "The theme follows the system setting.",
+      "writeScope": ["./src/ui/theme.ts", "./src/settings/appearance.ts"], "dependsOnKeys": [], "workflowId": "default" }
+  ]
+}

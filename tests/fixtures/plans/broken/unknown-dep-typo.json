@@ -1,0 +1,11 @@
+{
+  "request": "A calculator language: parser, evaluator and REPL",
+  "tasks": [
+    { "key": "parse", "title": "Expression parser", "acceptance": "1 + 2 * 3 parses with precedence.",
+      "writeScope": ["src/parse/**"], "dependsOnKeys": [], "workflowId": "default" },
+    { "key": "eval", "title": "Evaluator", "acceptance": "1 + 2 * 3 evaluates to 7.",
+      "writeScope": ["src/eval/**"], "dependsOnKeys": ["parser"], "workflowId": "default" },
+    { "key": "repl", "title": "Interactive REPL", "acceptance": "The REPL prints results and keeps history.",
+      "writeScope": ["src/repl/**"], "dependsOnKeys": ["eval"], "workflowId": "default" }
+  ]
+}

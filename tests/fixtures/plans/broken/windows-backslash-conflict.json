@@ -1,0 +1,9 @@
+{
+  "request": "Core engine and its tests, drafted on Windows",
+  "tasks": [
+    { "key": "core", "title": "Core engine", "acceptance": "The engine runs one tick.",
+      "writeScope": ["src\\core\\**"], "dependsOnKeys": [], "workflowId": "default" },
+    { "key": "core-tests", "title": "Engine tests", "acceptance": "Tick, pause and resume are tested.",
+      "writeScope": ["src\\core\\tests\\**"], "dependsOnKeys": [], "workflowId": "default" }
+  ]
+}

@@ -1,0 +1,30 @@
+{
+  "request": "Config loading for the CLI",
+  "tasks": [
+    {
+      "key": "parseConfig",
+      "title": "Parse the config file",
+      "acceptance": "A TOML config parses into Config; unknown keys are an error.",
+      "writeScope": ["src/config/**"],
+      "dependsOnKeys": [],
+      "workflowId": "default",
+      "criteria": [{ "id": "c1", "text": "unknown keys are refused", "test": "cargo test config" }]
+    },
+    {
+      "key": "loadPlugins",
+      "title": "Load plugins named in the config",
+      "acceptance": "Plugins listed in the config load in order.",
+      "writeScope": ["src/plugins/**"],
+      "dependsOnKeys": ["parse-config"],
+      "workflowId": "default"
+    },
+    {
+      "key": "cli",
+      "title": "Wire config and plugins into the CLI",
+      "acceptance": "thrust --config <file> uses the file.",
+      "writeScope": ["src/main.rs"],
+      "dependsOnKeys": ["loadPlugins"],
+      "workflowId": "default"
+    }
+  ]
+}

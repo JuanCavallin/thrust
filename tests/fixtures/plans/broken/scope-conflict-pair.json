@@ -1,0 +1,9 @@
+{
+  "request": "User model and its API",
+  "tasks": [
+    { "key": "models", "title": "Data models", "acceptance": "User and Team models round-trip through JSON.",
+      "writeScope": ["src/models/**"], "dependsOnKeys": [], "workflowId": "default" },
+    { "key": "api", "title": "User endpoints", "acceptance": "POST /users creates a user.",
+      "writeScope": ["src/api/**", "src/models/user.rs"], "dependsOnKeys": [], "workflowId": "default" }
+  ]
+}

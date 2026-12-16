@@ -1,0 +1,11 @@
+{
+  "request": "Login and session handling",
+  "tasks": [
+    { "key": "Auth", "title": "Password login", "acceptance": "A user logs in with a password.",
+      "writeScope": ["src/auth/password.rs"], "dependsOnKeys": [], "workflowId": "default" },
+    { "key": "auth", "title": "Token refresh", "acceptance": "An expired token refreshes once.",
+      "writeScope": ["src/auth/refresh.rs"], "dependsOnKeys": [], "workflowId": "default" },
+    { "key": "sessions", "title": "Session store", "acceptance": "Sessions survive a restart.",
+      "writeScope": ["src/sessions/**"], "dependsOnKeys": ["AUTH"], "workflowId": "default" }
+  ]
+}

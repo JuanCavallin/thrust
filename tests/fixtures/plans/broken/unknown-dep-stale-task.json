@@ -1,0 +1,11 @@
+{
+  "request": "Move settings from JSON to TOML",
+  "tasks": [
+    { "key": "toml-reader", "title": "TOML settings reader", "acceptance": "settings.toml loads.",
+      "writeScope": ["src/settings/toml.rs"], "dependsOnKeys": [], "workflowId": "default" },
+    { "key": "convert", "title": "Convert old settings files", "acceptance": "settings.json converts to settings.toml once.",
+      "writeScope": ["src/settings/convert.rs"], "dependsOnKeys": ["toml-reader", "legacy-migrate"], "workflowId": "default" },
+    { "key": "docs", "title": "Document the TOML settings", "acceptance": "docs/settings.md lists every key.",
+      "writeScope": ["docs/settings.md"], "dependsOnKeys": ["convert", "write-changelog"], "workflowId": "default" }
+  ]
+}

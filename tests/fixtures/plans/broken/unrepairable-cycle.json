@@ -1,0 +1,11 @@
+{
+  "request": "Three modules that each wait on the next",
+  "tasks": [
+    { "key": "scheduler", "title": "Scheduler", "acceptance": "Jobs run at their time.",
+      "writeScope": ["src/scheduler/**"], "dependsOnKeys": ["queue"], "workflowId": "default" },
+    { "key": "queue", "title": "Job queue", "acceptance": "Jobs survive a restart.",
+      "writeScope": ["src/queue/**"], "dependsOnKeys": ["worker"], "workflowId": "default" },
+    { "key": "worker", "title": "Worker pool", "acceptance": "Four workers drain the queue.",
+      "writeScope": ["src/worker/**"], "dependsOnKeys": ["scheduler"], "workflowId": "default" }
+  ]
+}

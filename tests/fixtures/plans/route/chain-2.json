@@ -1,0 +1,11 @@
+{
+  "request": "Add a --version flag and document it",
+  "tasks": [
+    { "key": "version-flag", "title": "--version flag", "acceptance": "thrust --version prints the crate version.",
+      "writeScope": ["src/main.rs"], "dependsOnKeys": [], "workflowId": "default",
+      "estimate": { "low": 24, "mode": 30, "high": 45 } },
+    { "key": "version-docs", "title": "Document --version", "acceptance": "The README lists --version.",
+      "writeScope": ["README.md"], "dependsOnKeys": ["version-flag"], "workflowId": "default",
+      "estimate": { "low": 24, "mode": 30, "high": 45 } }
+  ]
+}
