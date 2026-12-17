@@ -109,8 +109,8 @@ fn doctor_reports_db_version() {
     let (_, out, _) = doctor(home.path(), &[], &["--json"]);
     let v = json(&out);
     assert_eq!(v["db"]["exists"], true);
-    assert_eq!(v["db"]["version"], 12);
-    assert_eq!(v["db"]["binaryVersion"], 12);
+    assert_eq!(v["db"]["version"], thrust_store::SCHEMA_VERSION);
+    assert_eq!(v["db"]["binaryVersion"], thrust_store::SCHEMA_VERSION);
     assert_eq!(v["db"]["writeLocked"], false);
 }
 

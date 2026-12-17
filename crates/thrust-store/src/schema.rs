@@ -196,6 +196,14 @@ pub const MIGRATIONS: &[&str] = &[
      subject TEXT NOT NULL, judged TEXT NOT NULL, actual TEXT NOT NULL,
      detail_json TEXT NOT NULL, at TEXT NOT NULL);
    CREATE INDEX judge_shadow_task ON judge_shadow(task_id);"#,
+    // v13: per-session context. The cache split of a headless session's input, its peak context
+    // size, its turn count and a downsampled context-size series (JSON array). All nullable:
+    // NULL means the stream did not report it, never 0.
+    r#"ALTER TABLE run_sessions ADD COLUMN cache_read_tokens INTEGER;
+   ALTER TABLE run_sessions ADD COLUMN cache_creation_tokens INTEGER;
+   ALTER TABLE run_sessions ADD COLUMN peak_ctx_tokens INTEGER;
+   ALTER TABLE run_sessions ADD COLUMN turns INTEGER;
+   ALTER TABLE run_sessions ADD COLUMN ctx_series_json TEXT;"#,
 ];
 
 /// The schema version this binary writes.
