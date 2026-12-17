@@ -25,6 +25,7 @@ use thrust_git::{Git, worktree};
 use thrust_store::rusqlite::{self, OptionalExtension};
 
 use super::classify::{Verdict, classify};
+use super::pool;
 use super::slots::{self, Priority};
 use super::{GateStep, MergeItem, WORKTREES_DIR, commit_of, git_err, main_worktree};
 use crate::proc::{EXIT_SIGNAL, EXIT_SPAWN, EXIT_TIMEOUT, RunResult};
@@ -571,10 +572,17 @@ fn run_one(
     Ok(Timed { r, ms })
 }
 
-/// Verify at `t0` in a scratch detached worktree, removed afterwards. Returns the run and where
-/// it ran.
+/// Verify at `t0`: in the pool's persistent base slot when the pool is on and the slot is free,
+/// else in a scratch detached worktree, removed afterwards. Returns the run and where it ran.
 fn run_at_base(cx: &mut GateCx<'_, '_>, item: &MergeItem) -> Result<(Timed, PathBuf)> {
     let main = main_worktree(cx.repo)?;
+    if pool::enabled(&main)
+        && let Some(slot) = pool::base_slot(cx.repo, &main, cx.t0)
+    {
+        let t0 = cx.t0.to_owned();
+        let r = run_one(cx, item, &slot.path, &t0, 3);
+        return Ok((r?, slot.path.clone()));
+    }
     let short: String = cx.t0.chars().take(12).collect();
     let dir = main.join(WORKTREES_DIR).join(format!(".base-{short}"));
     let p = dir.to_string_lossy().into_owned();

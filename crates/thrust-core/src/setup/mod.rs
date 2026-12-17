@@ -328,6 +328,15 @@ pub struct MergeSettings {
     pub close_satisfied: bool,
 }
 
+/// Where task worktrees come from.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WorktreeSettings {
+    /// Lease task worktrees from persistent pool slots (`.thrust/worktrees/pool-<n>`) that keep
+    /// their build output between tasks, instead of one new worktree per task. Off unless set.
+    pub pool: bool,
+}
+
 /// `.thrust/settings.json`. Missing fields take their defaults when read.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -343,6 +352,7 @@ pub struct Settings {
     pub tiers: BTreeMap<String, TierModel>,
     pub gate: GateSettings,
     pub merge: MergeSettings,
+    pub worktrees: WorktreeSettings,
 }
 
 impl Default for Settings {
@@ -357,6 +367,7 @@ impl Default for Settings {
             tiers: BTreeMap::new(),
             gate: GateSettings::default(),
             merge: MergeSettings::default(),
+            worktrees: WorktreeSettings::default(),
         }
     }
 }
@@ -464,7 +475,8 @@ mod tests {
                           "maxDepth": 2, "maxChildren": 1, "maxDescendants": 16},
                 "tiers": {},
                 "gate": {"interactive": "ask", "contained": false},
-                "merge": {"closeSatisfied": false}
+                "merge": {"closeSatisfied": false},
+                "worktrees": {"pool": false}
             })
         );
     }
@@ -478,6 +490,9 @@ mod tests {
         assert_eq!(s.rails.timeout, "30m");
         assert_eq!(s.workers, "auto");
         assert_eq!(s.version, 1);
+        assert!(!s.worktrees.pool, "the worktree pool is off unless set");
+        let on: Settings = serde_json::from_value(json!({"worktrees": {"pool": true}})).unwrap();
+        assert!(on.worktrees.pool);
     }
 
     #[test]

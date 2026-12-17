@@ -8,6 +8,7 @@ pub mod conflict;
 pub mod gate;
 pub mod holds;
 pub mod lock;
+pub mod pool;
 pub mod prefetch;
 pub mod queue;
 pub mod recover;
@@ -194,6 +195,8 @@ pub struct StartedWorktree {
 }
 
 /// Creates (or reuses) the worktree of `key` on `branch`, from `base` when the branch is new.
+/// With the worktree pool on ([`pool::enabled`]) it leases a pool slot instead of making
+/// `.thrust/worktrees/<key>`.
 pub(crate) fn make_task_worktree(
     git: &Git,
     key: &str,
@@ -213,6 +216,9 @@ pub(crate) fn make_task_worktree(
             branch: branch.to_owned(),
             created: false,
         });
+    }
+    if pool::enabled(&main) {
+        return pool::lease(git, &main, branch, base);
     }
     if branch_sha(git, branch)?.is_some() {
         // The branch survived an earlier worktree (released task): check it out again.
