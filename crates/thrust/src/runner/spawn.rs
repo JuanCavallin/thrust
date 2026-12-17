@@ -70,7 +70,7 @@ use super::claude::{
 use super::limits::{self, PlanLimit, PlanWindow, SessionUse, Tally};
 use crate::clock::Clock;
 use crate::proc::{EnvPolicy, RunSpec, TreeChild, TreeKiller, run_bounded, spawn_tree};
-use crate::service::{Activity, Task};
+use crate::service::{Activity, Service, Task};
 
 /// Bytes kept of one stderr line.
 const STDERR_LINE_BYTES: usize = 64 * 1024;
@@ -708,7 +708,13 @@ fn start(
         resume_prompt(task)
     } else {
         let hint = std::env::var(SUB_SCOPE_HINT_ENV).is_ok_and(|v| v.trim() == "1");
-        let mut prompt = prompt(task, worktree, session_id, &cfg.thrust, context);
+        let extra = worker_context_at(&cfg.db, task, worktree);
+        let context = match (context.is_empty(), extra.is_empty()) {
+            (_, true) => context.to_owned(),
+            (true, false) => extra,
+            (false, false) => format!("{context}\n\n{extra}"),
+        };
+        let mut prompt = prompt(task, worktree, session_id, &cfg.thrust, &context);
         if hint {
             prompt.push_str(&sub_scope_hint(task));
         }
@@ -1122,6 +1128,345 @@ pub fn previous_attempt(c: &super::recover::Checkpoint, max_chars: usize) -> Str
         sha = c.sha,
         r = c.ref_name,
     )
+}
+
+// ---- worker context: dependencies, interfaces, the archmap slice and observations ---------------
+
+/// Most dependencies whose notes and changed paths the prompt carries.
+pub const MAX_DEPS: usize = 5;
+/// The most of one dependency's note the prompt carries.
+const DEP_NOTE_CAP: usize = 1500;
+/// Most changed paths listed for one dependency.
+const DEP_PATHS: usize = 20;
+/// The "Interfaces you build on" section's cap.
+pub const INTERFACES_CAP: usize = 16_000;
+/// The dependencies section's cap.
+const DEPS_CAP: usize = 8_000;
+/// The archmap slice's cap.
+const SLICE_CAP: usize = 6_000;
+/// The observations block's cap.
+const OBSERVATIONS_CAP: usize = 4_000;
+/// The longest signature line kept.
+const SIG_CHARS: usize = 200;
+/// Most callers listed for one file of the slice.
+const MAX_CALLERS: usize = 8;
+/// All worker-context sections together; past it sections go in [`DROP_ORDER`].
+pub const CONTEXT_BUDGET: usize = 24_000;
+
+/// A section of the worker context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    Dependencies,
+    Interfaces,
+    ArchmapSlice,
+    Observations,
+}
+
+/// The order sections are dropped in when the context is over budget: the map slice first (the
+/// worker can read the files), the observations last.
+pub const DROP_ORDER: [Section; 4] = [
+    Section::ArchmapSlice,
+    Section::Interfaces,
+    Section::Dependencies,
+    Section::Observations,
+];
+
+/// The non-empty `sections`, in their order, joined by a blank line; while the total is over
+/// `budget`, whole sections go in [`DROP_ORDER`].
+pub fn fit_sections(sections: &[(Section, String)], budget: usize) -> String {
+    let mut keep: Vec<&(Section, String)> =
+        sections.iter().filter(|(_, s)| !s.is_empty()).collect();
+    let total = |k: &[&(Section, String)]| -> usize {
+        k.iter().map(|(_, s)| s.chars().count() + 2).sum::<usize>()
+    };
+    for drop in DROP_ORDER {
+        if total(&keep) <= budget {
+            break;
+        }
+        keep.retain(|(s, _)| *s != drop);
+    }
+    keep.iter()
+        .map(|(_, s)| s.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn untrusted(s: &str) -> String {
+    format!(
+        "<untrusted-board-content>\n{}\n</untrusted-board-content>",
+        s.trim_end().replace('<', "&lt;")
+    )
+}
+
+/// `lines` under `head`, untrusted-wrapped, cut at a line boundary to fit `cap`; empty when
+/// no line fits.
+fn capped_section(head: &str, lines: &[String], cap: usize) -> String {
+    let fixed = head.chars().count() + untrusted("").chars().count() + 1;
+    let mut used = fixed;
+    let mut body = String::new();
+    for l in lines {
+        let n = l.chars().count() + 1;
+        if used + n > cap {
+            break;
+        }
+        used += n;
+        body.push_str(l);
+        body.push('\n');
+    }
+    if body.is_empty() {
+        return String::new();
+    }
+    format!("{head}\n{}", untrusted(&body))
+}
+
+/// What one dependency left: its key, title, note and the paths its commits changed.
+struct Dep {
+    key: String,
+    title: String,
+    note: Option<String>,
+    paths: Vec<String>,
+}
+
+/// Up to [`MAX_DEPS`] of `task`'s dependencies with the paths their commit evidence names.
+fn dependencies(svc: &Service<'_>, task: &Task) -> crate::service::Result<Vec<Dep>> {
+    let mut out = Vec::new();
+    for id in task.depends_on.iter().take(MAX_DEPS) {
+        let Some(t) = svc.get_task(id)? else {
+            continue;
+        };
+        let rows: Vec<String> = svc.read(|c| {
+            let mut st = c.prepare(
+                "SELECT data_json FROM evidence WHERE task_id = ?1 AND kind = 'commit' AND ok = 1
+                 ORDER BY id",
+            )?;
+            let rows = st
+                .query_map([&t.id], |r| r.get(0))?
+                .collect::<std::result::Result<Vec<String>, _>>()?;
+            Ok(rows)
+        })?;
+        let mut paths: Vec<String> = Vec::new();
+        for r in rows {
+            let Ok(v) = serde_json::from_str::<Value>(&r) else {
+                continue;
+            };
+            for p in v
+                .get("paths")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                if !paths.iter().any(|x| x == p) {
+                    paths.push(p.to_owned());
+                }
+            }
+        }
+        out.push(Dep {
+            key: t.key,
+            title: t.title,
+            note: t.note.filter(|n| !n.trim().is_empty()),
+            paths,
+        });
+    }
+    Ok(out)
+}
+
+fn deps_section(deps: &[Dep]) -> String {
+    let mut lines = Vec::new();
+    for d in deps {
+        lines.push(format!("- {}: {}", d.key, d.title));
+        if !d.paths.is_empty() {
+            let more = d.paths.len().saturating_sub(DEP_PATHS);
+            let mut l = format!(
+                "  changed: {}",
+                d.paths
+                    .iter()
+                    .take(DEP_PATHS)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            if more > 0 {
+                l.push_str(&format!(" (and {more} more)"));
+            }
+            lines.push(l);
+        }
+        if let Some(n) = &d.note {
+            let n: String = n.trim().chars().take(DEP_NOTE_CAP).collect();
+            lines.push(format!("  note: {}", n.replace('\n', "\n    ")));
+        }
+    }
+    capped_section(
+        "## Dependencies\nThe tasks this one depends on (landed), their notes and the paths \
+         they changed:",
+        &lines,
+        DEPS_CAP,
+    )
+}
+
+/// The declaration line of `name` in `text`: the first line that declares it (`pub`, `export`,
+/// `def`, `func`, `class`, ...), without its body opener, at most [`SIG_CHARS`].
+fn signature_of(text: &str, name: &str) -> Option<String> {
+    const LEADS: &[&str] = &[
+        "pub ",
+        "export ",
+        "def ",
+        "async def ",
+        "func ",
+        "class ",
+        "type ",
+        "interface ",
+        "function ",
+        "const ",
+        "struct ",
+        "enum ",
+        "trait ",
+    ];
+    let word = |l: &str| {
+        l.match_indices(name).any(|(i, _)| {
+            let before = l[..i].chars().next_back();
+            let after = l[i + name.len()..].chars().next();
+            let ident = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+            !ident(before) && !ident(after)
+        })
+    };
+    text.lines().map(str::trim).find_map(|l| {
+        if !LEADS.iter().any(|p| l.starts_with(p)) || !word(l) {
+            return None;
+        }
+        let l = l.split_once('{').map_or(l, |(h, _)| h).trim_end();
+        let l = l.strip_suffix(':').unwrap_or(l).trim_end();
+        Some(l.chars().take(SIG_CHARS).collect())
+    })
+}
+
+/// The public items in the files the dependencies changed, with their declaration lines read
+/// from `worktree`.
+fn interfaces_section(
+    deps: &[Dep],
+    map: &thrust_core::archmap::ArchMap,
+    worktree: &Path,
+) -> String {
+    let mut lines = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for d in deps {
+        for p in &d.paths {
+            if !seen.insert(p.as_str()) {
+                continue;
+            }
+            let Some(f) = map.files.iter().find(|f| f.path == *p) else {
+                continue;
+            };
+            if f.exports.is_empty() || f.is_test {
+                continue;
+            }
+            let text = std::fs::read_to_string(worktree.join(p)).unwrap_or_default();
+            lines.push(format!("{p} (from {}):", d.key));
+            for e in &f.exports {
+                let sig = signature_of(&text, e).unwrap_or_else(|| e.clone());
+                lines.push(format!("  {sig}"));
+            }
+        }
+    }
+    capped_section(
+        "## Interfaces you build on\nPublic items your dependencies merged (use them as they \
+         are):",
+        &lines,
+        INTERFACES_CAP,
+    )
+}
+
+/// The map's files inside `task`'s scope: their exports, the tests that cover them and the files
+/// that import them (one hop).
+fn slice_section(task: &Task, map: &thrust_core::archmap::ArchMap, fold_case: bool) -> String {
+    let Ok(scope) = thrust_core::scope::Scope::parse(&task.write_scope, fold_case) else {
+        return String::new();
+    };
+    let in_scope = |p: &str| thrust_core::scope::to_repo_path(p).is_ok_and(|rp| scope.matches(&rp));
+    let mut lines = Vec::new();
+    for f in map.files.iter().filter(|f| in_scope(&f.path)) {
+        let mut l = format!("- {}", f.path);
+        if f.is_test {
+            l.push_str(" (test)");
+        }
+        if !f.exports.is_empty() {
+            l.push_str(&format!("; exports: {}", f.exports.join(", ")));
+        }
+        if let Some(t) = map.tests_for.get(&f.path).filter(|t| !t.is_empty()) {
+            l.push_str(&format!("; tests: {}", t.join(", ")));
+        }
+        let callers: Vec<&str> = map
+            .files
+            .iter()
+            .filter(|c| c.path != f.path && c.imports.contains(&f.path))
+            .map(|c| c.path.as_str())
+            .collect();
+        if !callers.is_empty() {
+            let more = callers.len().saturating_sub(MAX_CALLERS);
+            l.push_str(&format!(
+                "; callers: {}",
+                callers
+                    .iter()
+                    .take(MAX_CALLERS)
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            if more > 0 {
+                l.push_str(&format!(" (and {more} more)"));
+            }
+        }
+        lines.push(l);
+    }
+    capped_section(
+        "## Your scope in the architecture map\nFiles in your write scope, their exports, tests \
+         and callers:",
+        &lines,
+        SLICE_CAP,
+    )
+}
+
+/// The worker context for `task` in `worktree`: its dependencies' notes and changed paths, the
+/// interfaces they merged, the archmap slice for its scope and the board's observations, fitted
+/// to [`CONTEXT_BUDGET`]. A section that cannot be read is left out.
+pub fn worker_context(svc: &Service<'_>, task: &Task, worktree: &Path) -> String {
+    let deps = dependencies(svc, task).unwrap_or_default();
+    let fold_case = thrust_git::repo_key(worktree)
+        .ok()
+        .flatten()
+        .is_some_and(|r| r.fold_case);
+    let map = match svc.arch_map_cached(worktree) {
+        Ok(Some(m)) => Some(m),
+        _ => svc.arch_map(worktree, false).ok(),
+    };
+    let (interfaces, slice) = match &map {
+        Some(m) => (
+            interfaces_section(&deps, m, worktree),
+            slice_section(task, m, fold_case),
+        ),
+        None => (String::new(), String::new()),
+    };
+    let observations =
+        crate::service::observations::block(svc, &task.id, OBSERVATIONS_CAP).unwrap_or_default();
+    fit_sections(
+        &[
+            (Section::Dependencies, deps_section(&deps)),
+            (Section::Interfaces, interfaces),
+            (Section::ArchmapSlice, slice),
+            (Section::Observations, observations),
+        ],
+        CONTEXT_BUDGET,
+    )
+}
+
+/// [`worker_context`] over the board at `db`; empty when it cannot be opened.
+fn worker_context_at(db: &Path, task: &Task, worktree: &Path) -> String {
+    let Ok(mut store) = Store::open(db, OpenMode::NoCreate) else {
+        return String::new();
+    };
+    crate::clock::install(&mut store);
+    let svc = Service::new(&store, false);
+    worker_context(&svc, task, worktree)
 }
 
 pub fn verify_line(verify: Option<&[String]>) -> String {
