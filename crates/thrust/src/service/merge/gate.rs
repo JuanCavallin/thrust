@@ -10,12 +10,17 @@
 //! worktree is keyed: changes outside HEAD make its tree a lie. A base red whose output reads as
 //! build infrastructure is never kept. Each verify waits for a build slot ([`super::slots`]) and
 //! every step, run or cached, lands in `gate_steps` with its time and exit code.
+//!
+//! The repo's `.thrust/commands.json`, read from the gate worktree, adds two steps before the
+//! verify: `setup` once per worktree (marked in its git dir) and `related`, the related tests,
+//! when [`commands::select`] picks them for the change. Without the file the gate is unchanged.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use thrust_core::commands::{self, Commands, Selection};
 use thrust_git::{Git, worktree};
 use thrust_store::rusqlite::{self, OptionalExtension};
 
@@ -118,6 +123,12 @@ pub fn run(cx: &mut GateCx<'_, '_>, item: &MergeItem) -> Result<GateOutcome> {
             return Ok(GateOutcome::Green { sha, flaky: false });
         }
     }
+    // A bad commands file is no gate of its own: the board verify still decides.
+    if let Ok(Some(c)) = commands::load(cx.worktree)
+        && let Some(o) = repo_commands(cx, item, &c, &sha)?
+    {
+        return Ok(o);
+    }
     let first = run_one(cx, item, cx.worktree, &sha, 1)?;
     if first.r.exit == 0 {
         if let Some(k) = &key {
@@ -167,6 +178,112 @@ pub fn run(cx: &mut GateCx<'_, '_>, item: &MergeItem) -> Result<GateOutcome> {
     } else {
         Ok(GateOutcome::BaseRed)
     }
+}
+
+/// The file in the worktree's git dir that says setup ran there, holding the setup argv.
+const SETUP_MARKER: &str = "thrust-gate-setup";
+
+/// The repo's own steps before the verify: `setup` once per gate worktree, then the related
+/// tests when [`commands::select`] picks them for the change from `t0`. `Some` is the gate's
+/// outcome when a step failed; `None` lets the verify run.
+fn repo_commands(
+    cx: &mut GateCx<'_, '_>,
+    item: &MergeItem,
+    c: &Commands,
+    sha: &str,
+) -> Result<Option<GateOutcome>> {
+    let wt_git = Git::new(cx.worktree);
+    if let Some(setup) = &c.setup {
+        let marker = wt_git
+            .run(&["rev-parse", "--absolute-git-dir"])
+            .ok()
+            .map(|o| PathBuf::from(o.text().trim()).join(SETUP_MARKER));
+        let want = json!(setup).to_string();
+        let done = marker
+            .as_ref()
+            .and_then(|m| std::fs::read_to_string(m).ok())
+            .is_some_and(|t| t == want);
+        if !done {
+            let r = repo_step(cx, item, "setup", setup, sha)?;
+            if r.exit != 0 {
+                // A worktree that cannot be set up is no verdict on the task: a person looks.
+                return Ok(Some(GateOutcome::Env { exit: r.exit }));
+            }
+            if let Some(m) = &marker {
+                let _ = std::fs::write(m, &want);
+            }
+        }
+    }
+    let changed = changed_files(&wt_git, cx.t0);
+    let Selection::Related(argv) = commands::select(c, &changed) else {
+        return Ok(None);
+    };
+    let r = repo_step(cx, item, "related", &argv, sha)?;
+    if r.exit == 0 {
+        return Ok(None);
+    }
+    if is_env_failure(r.exit) {
+        return Ok(Some(GateOutcome::Env { exit: r.exit }));
+    }
+    Ok(Some(GateOutcome::OwnedRed {
+        tail: tail_chars(&r.output_tail, VERIFY_OUTPUT_TAIL).to_owned(),
+    }))
+}
+
+/// The repo paths changed between the merge base with `t0` and HEAD; empty when git cannot
+/// say, which [`commands::select`] reads as the full suite.
+fn changed_files(git: &Git, t0: &str) -> Vec<String> {
+    let range = format!("{t0}...HEAD");
+    match git.run(&["diff", "--name-only", "-z", "--no-renames", &range, "--"]) {
+        Ok(out) => out
+            .stdout
+            .split(|b| *b == 0)
+            .filter(|p| !p.is_empty())
+            .map(|p| String::from_utf8_lossy(p).into_owned())
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// One repo command run in a build slot, recorded as a `gate_steps` row named `step` and
+/// through the timings seam.
+fn repo_step(
+    cx: &mut GateCx<'_, '_>,
+    item: &MergeItem,
+    step: &str,
+    argv: &[String],
+    sha: &str,
+) -> Result<RunResult> {
+    let cwd = cx.worktree;
+    let s = slotted(cx, argv, cwd);
+    cx.svc.tx(|tx| {
+        super::record_gate_step(
+            tx,
+            &item.id,
+            &GateStep {
+                step,
+                ok: s.r.exit == 0,
+                ms: s.ms,
+                cached: false,
+                detail: json!({
+                    "exit": s.r.exit,
+                    "sha": sha,
+                    "argv": argv,
+                    "slot": s.slot,
+                    "slotWaitMs": s.wait_ms,
+                }),
+            },
+        )
+    })?;
+    let _ = crate::service::timings::record_gate_output(
+        cx.svc,
+        &item.id,
+        step,
+        &s.r.output_tail,
+        s.ms,
+        s.r.exit,
+    );
+    Ok(s.r)
 }
 
 enum Base {
@@ -351,15 +468,15 @@ struct Timed {
     ms: u64,
 }
 
-/// One verify run in a build slot, recorded as `verify` evidence on the task and as a
-/// `gate_steps` row of the item.
-fn run_one(
-    cx: &mut GateCx<'_, '_>,
-    item: &MergeItem,
-    cwd: &Path,
-    sha: &str,
-    run: u32,
-) -> Result<Timed> {
+/// One run in a build slot: the result, its time, the slot taken and the wait for it.
+struct Slotted {
+    r: RunResult,
+    ms: u64,
+    slot: Value,
+    wait_ms: u64,
+}
+
+fn slotted(cx: &mut GateCx<'_, '_>, argv: &[String], cwd: &Path) -> Slotted {
     let waited = Instant::now();
     let slot = slots::acquire(
         &slots::dir(cx.svc.store().path()),
@@ -369,15 +486,39 @@ fn run_one(
     );
     let wait_ms = ms_since(waited);
     // The cap saves memory; it never stops a merge. No slot in time, or none to be had: run.
-    let slot_note = match &slot {
+    let note = match &slot {
         Ok(Some(s)) => json!(s.index()),
         Ok(None) => json!("timeout"),
         Err(e) => json!(format!("error: {e}")),
     };
     let started = Instant::now();
-    let r = (cx.verify)(cx.argv, cwd);
+    let r = (cx.verify)(argv, cwd);
     let ms = ms_since(started);
     drop(slot);
+    Slotted {
+        r,
+        ms,
+        slot: note,
+        wait_ms,
+    }
+}
+
+/// One verify run in a build slot, recorded as `verify` evidence on the task and as a
+/// `gate_steps` row of the item.
+fn run_one(
+    cx: &mut GateCx<'_, '_>,
+    item: &MergeItem,
+    cwd: &Path,
+    sha: &str,
+    run: u32,
+) -> Result<Timed> {
+    let argv = cx.argv;
+    let Slotted {
+        r,
+        ms,
+        slot: slot_note,
+        wait_ms,
+    } = slotted(cx, argv, cwd);
     let step = match run {
         1 => "verify",
         2 => "verify_rerun",

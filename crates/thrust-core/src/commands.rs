@@ -92,9 +92,143 @@ pub fn load(repo_root: &Path) -> Result<Option<Commands>, String> {
     }
 }
 
+/// The word in `testRelated` that stands for the changed files, one argv word per file.
+pub const FILES_PLACEHOLDER: &str = "{files}";
+
+/// Paths whose change always needs the full suite, whatever `fullSuitePaths` says: manifests,
+/// lockfiles, build and toolchain configs, and contract files. Slash-less globs match a basename
+/// anywhere.
+pub const ALWAYS_FULL: &[&str] = &[
+    // Manifests.
+    "Cargo.toml",
+    "package.json",
+    "pyproject.toml",
+    "setup.py",
+    "setup.cfg",
+    "requirements*.txt",
+    "go.mod",
+    "Gemfile",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "*.csproj",
+    // Lockfiles.
+    "Cargo.lock",
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "bun.lockb",
+    "go.sum",
+    "poetry.lock",
+    "uv.lock",
+    "Gemfile.lock",
+    // Configs.
+    "rust-toolchain",
+    "rust-toolchain.toml",
+    ".cargo/config.toml",
+    ".cargo/config",
+    "build.rs",
+    "tsconfig*.json",
+    "Makefile",
+    "justfile",
+    ".thrust/commands.json",
+    ".github/workflows/**",
+    // Contracts.
+    "*.proto",
+    "*.graphql",
+    "*.schema.json",
+    "openapi.{json,yaml,yml}",
+];
+
+/// What the gate runs for a change: the related tests (an argv) or the full suite.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Selection {
+    /// `testRelated` with [`FILES_PLACEHOLDER`] replaced by the changed files.
+    Related(Vec<String>),
+    Full,
+}
+
+/// Whether the change `changed` (repo-relative paths) can be checked with the related tests.
+/// Full when there is no `testRelated`, nothing changed, a path is not a plain repo path, or a
+/// path matches `fullSuitePaths` or [`ALWAYS_FULL`]. A bad `fullSuitePaths` glob means full.
+pub fn select(c: &Commands, changed: &[String]) -> Selection {
+    let Some(related) = &c.test_related else {
+        return Selection::Full;
+    };
+    if changed.is_empty() {
+        return Selection::Full;
+    }
+    let mut globs: Vec<&str> = ALWAYS_FULL.to_vec();
+    globs.extend(c.full_suite_paths.iter().map(String::as_str));
+    let Ok(full) = crate::scope::Scope::parse(&globs, false) else {
+        return Selection::Full;
+    };
+    for p in changed {
+        match crate::scope::to_repo_path(p) {
+            Ok(rp) if !full.matches(&rp) => {}
+            _ => return Selection::Full,
+        }
+    }
+    let mut argv = Vec::with_capacity(related.len() + changed.len());
+    for w in related {
+        if w == FILES_PLACEHOLDER {
+            argv.extend(changed.iter().cloned());
+        } else if w.contains(FILES_PLACEHOLDER) {
+            argv.push(w.replace(FILES_PLACEHOLDER, &changed.join(" ")));
+        } else {
+            argv.push(w.clone());
+        }
+    }
+    Selection::Related(argv)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn related(full: &[&str]) -> Commands {
+        Commands {
+            test_related: argv(&["t", "--", "{files}"]),
+            full_suite_paths: full.iter().map(|s| (*s).to_owned()).collect(),
+            ..Commands::default()
+        }
+    }
+
+    fn paths(p: &[&str]) -> Vec<String> {
+        p.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn select_runs_related_outside_full_suite_paths() {
+        let c = related(&["schema/**"]);
+        assert_eq!(
+            select(&c, &paths(&["src/a.rs", "src/b.rs"])),
+            Selection::Related(paths(&["t", "--", "src/a.rs", "src/b.rs"]))
+        );
+        for full in [
+            &["schema/x.sql"][..],
+            &["src/a.rs", "crates/x/Cargo.toml"],
+            &["Cargo.lock"],
+            &["api/v1.proto"],
+            &[".thrust/commands.json"],
+            &[],
+            &["../x"],
+        ] {
+            assert_eq!(select(&c, &paths(full)), Selection::Full, "{full:?}");
+        }
+        assert_eq!(
+            select(&Commands::default(), &paths(&["src/a.rs"])),
+            Selection::Full
+        );
+        let embedded = Commands {
+            test_related: argv(&["t", "--only={files}"]),
+            ..Commands::default()
+        };
+        assert_eq!(
+            select(&embedded, &paths(&["a", "b"])),
+            Selection::Related(paths(&["t", "--only=a b"]))
+        );
+    }
     use crate::setup::{GateInteractive, Settings, TierModel, model_for_tier};
     use serde_json::json;
 
