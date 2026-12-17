@@ -9,6 +9,9 @@ use serde_json::Value;
 
 const SETTINGS: &str = ".thrust/settings.json";
 const ARCH: &str = ".thrust/architecture.md";
+const WORKER_MCP: &str = ".thrust/worker/mcp.json";
+const WORKER_MD: &str = ".thrust/worker/CLAUDE.md";
+const WORKER_PLUGIN: &str = ".thrust/worker/plugin-dir.json";
 
 struct Fixture {
     repo: tempfile::TempDir,
@@ -238,7 +241,10 @@ fn write_refuses_edits() {
         v["written"],
         serde_json::json!([
             {"path": SETTINGS, "action": "created"},
-            {"path": ARCH, "action": "created"}
+            {"path": ARCH, "action": "created"},
+            {"path": WORKER_MCP, "action": "created"},
+            {"path": WORKER_MD, "action": "created"},
+            {"path": WORKER_PLUGIN, "action": "created"}
         ])
     );
     let settings = std::fs::read_to_string(root.join(SETTINGS)).unwrap();
@@ -263,7 +269,10 @@ fn write_refuses_edits() {
         json(&out)["written"],
         serde_json::json!([
             {"path": SETTINGS, "action": "unchanged"},
-            {"path": ARCH, "action": "unchanged"}
+            {"path": ARCH, "action": "unchanged"},
+            {"path": WORKER_MCP, "action": "unchanged"},
+            {"path": WORKER_MD, "action": "unchanged"},
+            {"path": WORKER_PLUGIN, "action": "unchanged"}
         ])
     );
     assert_eq!(snapshot(root), written, "an identical re-run wrote a file");
@@ -311,4 +320,103 @@ fn write_refuses_edits() {
     );
     assert_eq!(snapshot(root), before);
     assert!(!f.db().exists());
+}
+
+#[test]
+fn write_puts_the_worker_profile_and_keeps_edited_profile_files() {
+    let f = fixture();
+    let root = f.path();
+    // A repo MCP server the shipped catalog does not approve, and a worker CLAUDE.md the person
+    // wrote before setup ever ran.
+    put(
+        root,
+        ".mcp.json",
+        r#"{"mcpServers": {"db": {"command": "db-mcp", "env": {"ANTHROPIC_API_KEY": "k"}}}}"#,
+    );
+    put(root, WORKER_MD, "# my own worker notes\n");
+
+    let (code, out, err) = f.setup(&["--write", "--no-intake", "--json"]);
+    assert_eq!(code, 0, "{out} {err}");
+    let v = json(&out);
+    let action = |path: &str| {
+        v["written"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["path"] == path)
+            .map(|w| w["action"].as_str().unwrap().to_owned())
+    };
+    assert_eq!(action(WORKER_MCP).as_deref(), Some("created"));
+    assert_eq!(action(WORKER_PLUGIN).as_deref(), Some("created"));
+    assert_eq!(action(WORKER_MD).as_deref(), Some("kept"));
+    assert_eq!(
+        std::fs::read_to_string(root.join(WORKER_MD)).unwrap(),
+        "# my own worker notes\n",
+        "a person's file is never overwritten"
+    );
+    // The planner sees what workers get: the repo server is reported as left out.
+    assert_eq!(v["workerProfile"]["mcpServers"], serde_json::json!([]));
+    assert_eq!(v["workerProfile"]["leftOut"], serde_json::json!(["db"]));
+
+    let mcp: Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join(WORKER_MCP)).unwrap()).unwrap();
+    let servers = mcp["mcpServers"].as_object().unwrap();
+    assert_eq!(servers.keys().collect::<Vec<_>>(), ["thrust"], "{mcp}");
+    assert_eq!(servers["thrust"]["args"], serde_json::json!(["mcp"]));
+    let mcp_text = std::fs::read_to_string(root.join(WORKER_MCP)).unwrap();
+    assert!(!mcp_text.contains("ANTHROPIC"), "{mcp_text}");
+    let plugin: Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join(WORKER_PLUGIN)).unwrap()).unwrap();
+    assert_eq!(plugin["version"], 1);
+
+    // An edit to setup's own profile file is kept too, with no error, and survives re-runs.
+    let edited = format!("{mcp_text}\n");
+    std::fs::write(root.join(WORKER_MCP), &edited).unwrap();
+    let (code, out, err) = f.setup(&["--write", "--json"]);
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(
+        out.contains(r#"{"path":".thrust/worker/mcp.json","action":"kept"}"#),
+        "{out}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join(WORKER_MCP)).unwrap(),
+        edited
+    );
+
+    // The text form names the profile and keeps repo names inside the untrusted block.
+    let (code, text, err) = f.setup(&["--no-intake"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        text.contains("worker profile: 0 repo MCP server(s)"),
+        "{text}"
+    );
+    let start = text.find("<untrusted-board-content>").unwrap();
+    let end = text.find("</untrusted-board-content>").unwrap();
+    assert!(
+        text[start..end].contains("left out (not in the catalog): db"),
+        "{text}"
+    );
+    assert!(!text[end..].contains("db-mcp"));
+    assert!(!f.db().exists());
+}
+
+#[test]
+fn map_arch_write_records_the_lock_so_setup_does_not_refuse() {
+    let f = fixture();
+    let root = f.path();
+    let out = Command::new(env!("CARGO_BIN_EXE_thrust"))
+        .args(["map", "arch", "--write", "--json"])
+        .current_dir(root)
+        .env("THRUST_BOARD_DB", f.scratch.path().join("map.sqlite"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(root.join(ARCH).is_file());
+    let lock = std::fs::read_to_string(root.join(".thrust/setup.lock")).unwrap();
+    assert!(lock.contains(ARCH), "{lock}");
+
+    // setup --write replaces map's output as its own, without --force.
+    let (code, out, err) = f.setup(&["--write", "--no-intake", "--json"]);
+    assert_eq!(code, 0, "{out} {err}");
+    assert_eq!(json(&out)["written"][1]["action"], "updated");
 }

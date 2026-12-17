@@ -56,17 +56,9 @@ impl Cx {
         let map = &out.map;
         let markdown = archmap::render_markdown(map, budget);
         let written = if self.a.has("write") {
-            let path = root.join(ARCH_FILE);
-            let io = |e: std::io::Error| {
-                board_err(
-                    Code::Unavailable,
-                    format!("cannot write {}: {}", path.display(), io_text(&e)),
-                )
-            };
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir).map_err(io)?;
-            }
-            std::fs::write(&path, &markdown).map_err(io)?;
+            // Through setup's writer, so `.thrust/setup.lock` records the hash and a later
+            // `thrust setup --write` sees the file as its own output, not as an edit.
+            crate::service::setup::write_files(&root, &[(ARCH_FILE, markdown.clone())], true)?;
             Some(ARCH_FILE)
         } else {
             None

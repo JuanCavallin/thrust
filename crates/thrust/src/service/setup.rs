@@ -23,7 +23,7 @@ use serde_json::Value;
 use thrust_core::archmap::{self, ArchMap};
 use thrust_core::setup::{
     self as core, Approval, ArchSummary, CONTENT_CAP, IntakeAnswers, MAX_CONTENT_FILES, Mode,
-    Recommendation, RepoListing, Settings, SetupReport, skill,
+    Recommendation, RepoListing, Settings, SetupReport, WorkerProfile, skill, worker,
 };
 use thrust_git::Git;
 use thrust_store::{OpenMode, Store};
@@ -70,6 +70,9 @@ pub struct Gathered {
     pub paths: Vec<String>,
     /// The architecture map, when one was built.
     pub map: Option<ArchMap>,
+    /// The worker profile in brief, and its files as `--write` writes them.
+    pub worker: WorkerProfile,
+    pub worker_files: Vec<(&'static str, String)>,
 }
 
 /// Lists the repo at or above `cwd`, detects its stack, probes tool versions, builds the
@@ -118,6 +121,7 @@ pub fn gather(cwd: &Path) -> Result<Gathered> {
     let catalog = core::parse_catalog(CATALOG)
         .map_err(|e| BoardError::new(Code::Invalid, format!("the shipped catalog: {e}")))?;
     let recommendations = core::recommend(&report, &catalog);
+    let (worker, worker_files) = worker_profile(&root, &catalog);
     Ok(Gathered {
         architecture_md: render_architecture(map.as_ref()),
         root,
@@ -125,7 +129,48 @@ pub fn gather(cwd: &Path) -> Result<Gathered> {
         recommendations,
         paths: listing.paths,
         map,
+        worker,
+        worker_files,
     })
+}
+
+/// The worker profile under `.thrust/worker` (docs/setup.md): thrust's MCP server (this binary)
+/// plus the `.mcp.json` servers the catalog's `[[mcp]]` list approves, the worker `CLAUDE.md`,
+/// and the thrust-board plugin directory: `THRUST_PLUGIN_DIR` when it is a plugin, else the
+/// repo's own `plugins/thrust-board`.
+pub fn worker_profile(
+    root: &Path,
+    catalog: &core::Catalog,
+) -> (WorkerProfile, Vec<(&'static str, String)>) {
+    let mcp_text = read_capped(&root.join(".mcp.json"));
+    let (approved, left_out) = worker::approved_mcp(mcp_text.as_deref(), catalog);
+    let thrust = std::env::current_exe()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "thrust".to_owned());
+    let is_plugin = |d: &Path| d.join(".claude-plugin").join("plugin.json").is_file();
+    let plugin_dir = std::env::var_os("THRUST_PLUGIN_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|d| is_plugin(d))
+        .map(|d| d.to_string_lossy().into_owned())
+        .or_else(|| {
+            is_plugin(&root.join("plugins").join("thrust-board"))
+                .then(|| "plugins/thrust-board".to_owned())
+        });
+    let files = vec![
+        (worker::WORKER_MCP, worker::render_mcp(&thrust, &approved)),
+        (worker::WORKER_CLAUDE_MD, worker::render_claude_md()),
+        (
+            worker::WORKER_PLUGIN,
+            worker::render_plugin_ref(plugin_dir.as_deref()),
+        ),
+    ];
+    let profile = WorkerProfile {
+        mcp_servers: approved.into_keys().collect(),
+        left_out,
+        plugin_dir,
+    };
+    (profile, files)
 }
 
 /// The generated skills as `--write --skills` writes them, each checked with `skill lint`. A
@@ -473,6 +518,8 @@ pub enum FileAction {
     Overwritten,
     /// It already held the new content; not touched.
     Unchanged,
+    /// A worker profile file someone edited (or setup never wrote): left as it is, no error.
+    Kept,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -526,6 +573,7 @@ pub fn write_files(
             Some(c) if c == *new => FileAction::Unchanged,
             Some(c) if lock.get(*rel) == Some(&hash(&c)) => FileAction::Updated,
             Some(_) if force => FileAction::Overwritten,
+            Some(_) if worker::is_profile_file(rel) => FileAction::Kept,
             Some(_) => {
                 edited.push(*rel);
                 continue;
@@ -547,6 +595,10 @@ pub fn write_files(
     let mut next = lock.clone();
     let mut out = Vec::new();
     for (rel, new, action) in plan {
+        if action == FileAction::Kept {
+            out.push(Written { path: rel, action });
+            continue;
+        }
         if action != FileAction::Unchanged {
             let path = root.join(rel);
             if let Some(parent) = path.parent() {

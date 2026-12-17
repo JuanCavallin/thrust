@@ -2,7 +2,8 @@
 
 `thrust setup` looks at a repo and reports what a board needs: the stack, the verify command,
 the Claude Code agents, skills and MCP servers already there, tool versions and a summary of the
-architecture map. With `--write` it writes `.thrust/settings.json` and `.thrust/architecture.md`.
+architecture map. With `--write` it writes `.thrust/settings.json`, `.thrust/architecture.md`
+and the [worker profile](#the-worker-profile) under `.thrust/worker/`.
 The `/thrust-board:setup` skill drives it: a short intake, the report, plugin installs the person
 confirms one by one, then `thrust setup --write`.
 
@@ -13,9 +14,9 @@ thrust skill lint <path>...
 ```
 
 - `--json`: the report as one JSON line. Without `--write` setup writes no file.
-- `--write`: write `.thrust/settings.json` and `.thrust/architecture.md`. A file someone edited
-  since setup last wrote it is refused unless `--force` is given (see
-  [Writing and edits](#writing-and-edits)).
+- `--write`: write `.thrust/settings.json`, `.thrust/architecture.md` and the worker profile. A
+  file someone edited since setup last wrote it is refused unless `--force` is given; an edited
+  worker profile file is kept instead (see [Writing and edits](#writing-and-edits)).
 - `--skills` (with `--write`): also write the generated repo skills (see
   [Generated skills](#generated-skills-d4)).
 - `--no-intake`: leave the intake questions out of the report. Workers and headless runs pass
@@ -60,7 +61,9 @@ runs install nothing.
 | `warnings` | What detection could not settle. |
 
 The setup command adds the recommendations (`name`, `description`, `install`, `reason`,
-`warning`) and, unless `--no-intake`, the intake questions to its output. Repo-derived text
+`warning`), `workerProfile` (`mcpServers`: the repo MCP servers workers get, `leftOut`: those
+the catalog does not approve, `pluginDir`) and, unless `--no-intake`, the intake questions to its
+output. A planner reads `workerProfile` and `claude` to name the repo's tooling on its tasks. Repo-derived text
 (paths, names, descriptions) appears in text output only inside `<untrusted-board-content>`.
 
 Detection reads only the listing: every tracked path, plus the content (at most 64 KiB each,
@@ -161,6 +164,35 @@ A missing required key is reported at its entry's `[[plugin]]` line; an empty fi
 with no entries. Recommendations keep catalog order. Each one's `reason` is `always`,
 `stack:<matched name>` or `warn`.
 
+An `[[mcp]]` header instead approves a repo MCP server for the worker profile: its keys are
+`name` (the `.mcp.json` `mcpServers` key, unique among `[[mcp]]` entries) and `description`,
+both required; any other key is an error. The shipped catalog approves none, so by default
+workers get only thrust's own server.
+
+```toml
+[[mcp]]
+name = "db"
+description = "The repo's database server, read-only"
+```
+
+## The worker profile
+
+`--write` writes three files under `.thrust/worker/` for headless workers (`thrust run`):
+
+- `mcp.json`: the worker's `--mcp-config`. Server `thrust` runs this thrust binary as
+  `thrust mcp`, taking the session, DB and headless flag from the worker's environment. Each
+  `.mcp.json` server the catalog's `[[mcp]]` list approves is copied as it is, minus `env`
+  entries that would bill an API account (`ANTHROPIC_*`, `CLAUDE_CODE_*`, `OPENAI_*`, `CODEX_*`,
+  `AI_GATEWAY_*`, `AWS_BEARER_TOKEN_BEDROCK`). A repo server named `thrust` is always left out.
+- `CLAUDE.md`: a short worker brief (scope, `run_check` with a filter, `task done`, a 5-line
+  final message). Fixed text, no repo content.
+- `plugin-dir.json`: `{"version": 1, "pluginDir": ...}`, the thrust-board plugin directory for
+  `--plugin-dir`: `THRUST_PLUGIN_DIR` when it is a plugin directory, else `plugins/thrust-board`
+  when the repo carries the plugin, else `null`.
+
+The runner uses `.thrust/worker/mcp.json` when the worktree has one, else thrust's server alone.
+These files are the person's to edit: setup never overwrites an edited one (it reports `kept`).
+
 ## Writing and edits
 
 `.thrust/setup.lock` records, for each file setup wrote, a hash of its content as written
@@ -178,18 +210,19 @@ On `--write` each file is, in this order of checks:
 | `unchanged` | It already holds exactly the new content; not touched. |
 | `updated` | It still matches the hash in the lock (setup's own output), and the new content differs; replaced. |
 | `overwritten` | It matches neither (someone edited it, or it has no lock entry), and `--force` was given. |
-| refused | As above without `--force`: CONFLICT naming each such file, exit 1, and nothing is written. |
+| `kept` | A worker profile file as above without `--force`: left as it is, no error, no lock change. |
+| refused | Any other file as above without `--force`: CONFLICT naming each such file, exit 1, and nothing is written. |
 
 So a file that merely differs from what setup would write now (new answers, a changed repo) is
 replaced as long as nobody edited it; only an edit since setup's last write, or a file setup
 never wrote, needs `--force`. The lock is rewritten only when a hash changes. A file or a link
 where one of setup's directories should be (`.thrust`, `.claude/skills/<name>`) is refused with
 INVALID before anything is written. `--json` lists each file's `path` and `action` in
-`written`, in the order above (settings, architecture, then the skills with `--skills`).
+`written`: settings, architecture, the skills with `--skills`, then the three worker profile
+files.
 
-Known gap: `thrust map arch --write` also writes `.thrust/architecture.md` but records no lock
-entry, so the next `thrust setup --write` sees that file as edited and refuses it until
-`--force` is given.
+`thrust map arch --write` writes `.thrust/architecture.md` through the same writer and records
+its hash in the lock, so the next `thrust setup --write` replaces it as setup's own output.
 
 ## Generated skills (D4)
 

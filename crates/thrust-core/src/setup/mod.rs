@@ -17,10 +17,12 @@ mod catalog;
 mod detect;
 mod lint;
 pub mod skill;
+pub mod worker;
 
 pub use catalog::{parse_catalog, recommend};
 pub use detect::detect;
 pub use lint::lint_skill;
+pub use worker::WorkerProfile;
 
 /// The most bytes of one file's content a listing carries; a larger file is listed by path only.
 pub const CONTENT_CAP: usize = 64 * 1024;
@@ -169,10 +171,20 @@ pub struct CatalogEntry {
     pub when: When,
 }
 
+/// A repo MCP server name the catalog lets into the worker profile (`[[mcp]]`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpEntry {
+    pub name: String,
+    pub description: String,
+}
+
 /// The plugin catalog shipped in `plugins/thrust-board/catalog.toml`, in file order.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Catalog {
     pub entries: Vec<CatalogEntry>,
+    /// The `[[mcp]]` entries: repo MCP servers headless workers may load.
+    #[serde(default)]
+    pub mcp: Vec<McpEntry>,
 }
 
 /// Why a catalog was refused: the 1-based line (0 for the whole file) and what is wrong.
