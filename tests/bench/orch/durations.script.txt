@@ -1,0 +1,21 @@
+# Set durations: a 300 ms, b 500 ms, c 200 ms (after a), d 400 ms (after b). On two workers
+# the ideal makespan is 900 ms (b then d); everything above it is orchestration overhead.
+init
+when a stamp start a
+when b stamp start b
+when c stamp start c
+when d stamp start d
+when a sleep 300
+when b sleep 500
+when c sleep 200
+when d sleep 400
+when a commit src/a
+when b commit src/b
+when c commit src/c
+when d commit src/d
+when a stamp end a
+when b stamp end b
+when c stamp end c
+when d stamp end d
+done
+result

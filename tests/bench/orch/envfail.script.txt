@@ -1,0 +1,9 @@
+# An environment failure: e's first session exits 1 before the model says anything; the
+# runner relaunches it. Recovery time is the gap between the two launches.
+when e stamp launch e
+init
+first {dir}/e-failed exit 1
+when e commit src/e
+when e stamp end e
+done
+result

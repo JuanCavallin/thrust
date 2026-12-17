@@ -1,0 +1,11 @@
+# `cargo xtask bench orch --check` fails when a metric is above its value here (ms).
+# Measured on a Windows 11 dev box (debug build, other runs sharing it), 2026-12-17, two runs:
+# overhead_per_task 2216/4522, queue_latency 3789/7025, conflict_overhead_per_task 4684/4635,
+# recovery 293/317, stall_detection 73/62. The limits leave room for slower CI runners (about
+# 2x the worst run, at least 3 s); lower them as the runner gets faster, and never raise one to
+# hide a regression without saying why in the PR.
+overhead_per_task_ms 10000
+queue_latency_ms 15000
+conflict_overhead_per_task_ms 15000
+recovery_ms 3000
+stall_detection_ms 3000

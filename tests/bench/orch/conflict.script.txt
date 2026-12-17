@@ -1,0 +1,12 @@
+# A conflict: x and y both rewrite src/shared/s.txt (200 ms each). Run side by side the second
+# merge conflicts; ordered, they run one after the other (ideal makespan 400 ms).
+init
+when x stamp start x
+when y stamp start y
+sleep 200
+when x edit src/shared/s.txt written by x
+when y edit src/shared/s.txt written by y
+when x stamp end x
+when y stamp end y
+done
+result

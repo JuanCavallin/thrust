@@ -23,6 +23,8 @@ jobs:
       - run: cargo test --workspace
       # Release binary under 6 MiB on every target (CLAUDE.md).
       - run: cargo xtask size
+      # Orchestration overhead on the fake claude, against tests/bench/orch/thresholds.txt.
+      - run: cargo xtask bench orch --check
   msrv:
     # The workspace's rust-version: keep it building.
     runs-on: ubuntu-latest

@@ -39,6 +39,13 @@
 //! - `mcp <path>`: start every server of `--mcp-config` as Claude would (its env on top of this
 //!   process's), list its tools over MCP, and write `{name: {config, tools}}` to `path`.
 //!
+//! - `when <key> <step>`: run `step` only in a session whose prompt names task `key` (a
+//!   `Task <key>:` line), so one script scripts each task of a board differently.
+//! - `stamp <label>`: append `<unix ms> <label> <prompt bytes>` to the file `FAKE_CLAUDE_STAMPS`
+//!   names, if set (the timeline `cargo xtask bench orch` reads).
+//! - `edit <path> <text>`: write `text` to `path` under the cwd and commit it (two tasks editing
+//!   one file make a merge conflict).
+//!
 //! When the script ends (a `result`, `limit` or `exit` step, or its last line) the `SessionEnd`
 //! hooks run, as the real CLI's do on exit, unless `FAKE_CLAUDE_NO_SESSION_END` is set. With
 //! `FAKE_CLAUDE_LINGER_MS` the process then waits that long before exiting (a slow shutdown).
@@ -276,8 +283,15 @@ impl Fake {
         let _ = std::fs::create_dir_all(dir);
         let name = format!("{dir}/fake-{}.txt", std::process::id());
         write(&name, "fake work\n");
+        self.commit_paths(&[name.as_str()]);
+    }
+
+    /// `git add` then commit `paths`, as the fake worker's one commit.
+    fn commit_paths(&self, paths: &[&str]) {
+        let mut add = vec!["add", "--"];
+        add.extend_from_slice(paths);
         for a in [
-            vec!["add", "--", name.as_str()],
+            add,
             vec![
                 "-c",
                 "user.name=fake",
@@ -500,6 +514,34 @@ impl Fake {
                 write(rest, &Value::Object(env).to_string());
             }
             "args" => write(rest, &json!(self.argv).to_string()),
+            "when" => {
+                let (key, step) = rest.split_once(' ').unwrap_or((rest, ""));
+                let header = format!("Task {key}:");
+                if self
+                    .prompt
+                    .lines()
+                    .any(|l| l.trim_start().starts_with(&header))
+                {
+                    return self.step(step.trim());
+                }
+            }
+            "stamp" => {
+                let ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis());
+                if let Some(path) = std::env::var_os("FAKE_CLAUDE_STAMPS") {
+                    let line = format!("{ms} {rest} {}", self.prompt.len());
+                    append_line(&PathBuf::from(path), &line);
+                }
+            }
+            "edit" => {
+                let (path, text) = rest.split_once(' ').unwrap_or((rest, ""));
+                if let Some(parent) = std::path::Path::new(path).parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                write(path, &format!("{text}\n"));
+                self.commit_paths(&[path]);
+            }
             "done" => self.done(),
             "commit" => self.commit(rest),
             "mcp" => self.mcp(rest),

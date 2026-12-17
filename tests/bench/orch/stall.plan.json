@@ -1,0 +1,8 @@
+{
+  "request": "Orchestration bench: a session that stalls",
+  "verify": ["git", "--version"],
+  "tasks": [
+    { "key": "s", "title": "Stall forever", "acceptance": "s is blocked",
+      "writeScope": ["src/s/**"], "dependsOnKeys": [], "workflowId": "default" }
+  ]
+}
