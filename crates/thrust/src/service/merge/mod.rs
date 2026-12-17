@@ -12,6 +12,7 @@ pub mod prefetch;
 pub mod queue;
 pub mod recover;
 pub mod runner;
+pub mod satisfied;
 pub mod slots;
 pub mod trigger;
 
