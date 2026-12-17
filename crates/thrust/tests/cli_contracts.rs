@@ -115,11 +115,12 @@ fn board_report_and_wait_read_the_board() {
     let o = thrust(cwd, &db, &["board", "report"]);
     assert!(stdout(&o).contains("no outcomes yet"), "{}", stdout(&o));
 
-    // Two ready tasks can still move: the wait times out with exit 1.
+    // Two ready tasks can still move: the wait times out with exit 4.
     let o = thrust(cwd, &db, &["board", "wait", "--timeout", "1", "--json"]);
-    assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
+    assert_eq!(o.status.code(), Some(4), "{}", stdout(&o));
     let w = json_out(&o);
     assert_eq!(w["settled"], false);
+    assert_eq!(w["outcome"], "timeout");
     assert_eq!(w["moving"].as_array().unwrap().len(), 2);
     let o = thrust(cwd, &db, &["board", "wait", "--timeout", "soon"]);
     assert_eq!(o.status.code(), Some(2));
