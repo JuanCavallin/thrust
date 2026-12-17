@@ -1,0 +1,11 @@
+---
+source: crates/thrust-core/tests/scaffold_codegen.rs
+expression: "after[\"crates/demo/src/lib.rs\"].clone()"
+---
+//! Demo.
+
+pub mod a;
+pub mod b;
+pub mod route;
+
+pub use a::A;

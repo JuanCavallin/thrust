@@ -1,0 +1,24 @@
+---
+source: crates/thrust-core/tests/scaffold_codegen.rs
+expression: show(&out.ops)
+---
+== Create crates/tool/src/cfg.rs (Source, owner -)
+#[allow(dead_code)] // thrust-scaffold
+pub struct Cfg {
+    pub n: u8,
+}
+
+== Create crates/tool/src/run.rs (Module, owner -)
+mod go;
+
+== Create crates/tool/src/run/go.rs (Source, owner t)
+#[allow(dead_code)] // thrust-scaffold
+pub fn go(_: u8) {
+    todo!("thrust-scaffold:t")
+}
+
+== Append crates/tool/src/main.rs (Module, owner -)
+mod cfg;
+
+== Append crates/tool/src/main.rs (Module, owner -)
+mod run;
