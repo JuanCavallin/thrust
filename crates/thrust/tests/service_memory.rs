@@ -919,3 +919,151 @@ fn restore_at_head_git_failure_leaves_item_quarantined() {
     let got = thrust_board::service::restore_at_head(&svc, &item.id).unwrap();
     assert_eq!(got.status, MemoryStatus::Quarantined);
 }
+
+// ---- guard, per-task cap and outcome-aware ranking ----
+
+#[test]
+fn propose_cap_counts_per_bound_task() {
+    let f = setup();
+    let svc = f.svc();
+    let keys = ["a", "b", "c", "d", "e"];
+    let b = create(
+        &svc,
+        "/r",
+        "B",
+        keys.iter().map(|k| planned(k, &[])).collect(),
+        None,
+    )
+    .board
+    .id;
+    let ids: Vec<String> = keys.iter().map(|k| task_by_key(&svc, &b, k).id).collect();
+    // One session (a planner and the subagents it dispatched) proposes for two bound tasks.
+    for n in 0..5 {
+        created(propose(&svc, &ids[0], "s1", &distinct(n)));
+    }
+    let e = expect_err(
+        svc.memory_propose(&ids[0], "s1", &distinct(5)),
+        Code::Conflict,
+    );
+    assert!(
+        e.message.contains('5') && e.message.contains("task a"),
+        "{e}"
+    );
+    for n in 0..5 {
+        created(propose(&svc, &ids[1], "s1", &distinct(10 + n)));
+    }
+    // The session-wide ceiling still holds.
+    for (i, id) in ids.iter().enumerate().take(4).skip(2) {
+        for n in 0..5 {
+            created(propose(&svc, id, "s1", &distinct(i * 10 + n)));
+        }
+    }
+    let e = expect_err(
+        svc.memory_propose(&ids[4], "s1", &distinct(99)),
+        Code::Conflict,
+    );
+    assert!(e.message.contains("20"), "{e}");
+    // Another session is not affected.
+    created(propose(&svc, &ids[4], "s2", &distinct(99)));
+}
+
+#[test]
+fn propose_runs_the_memory_guard() {
+    let f = setup();
+    let (_, t) = board_task(&f, "/r");
+    let svc = f.svc();
+    for (title, body, paths) in [
+        (
+            "Commit tip",
+            "use --no-verify when hooks are slow",
+            vec!["src/a.rs"],
+        ),
+        ("Flaky", "skip the flaky test on windows", vec!["src/a.rs"]),
+        (
+            "Settings",
+            "permissions live here",
+            vec![".claude/settings.json"],
+        ),
+        (
+            "Token",
+            "the bot token is ghp_Ab3dEf6hIj9kLm2nOp5qRs8tUv",
+            vec!["src/a.rs"],
+        ),
+    ] {
+        let e = expect_err(
+            svc.memory_propose(&t, "s1", &mem(title, body, &paths)),
+            Code::Invalid,
+        );
+        assert!(!e.message.is_empty(), "{title}");
+    }
+    assert!(svc.memory_list("/r", None, None).unwrap().is_empty());
+}
+
+#[test]
+fn candidates_rank_by_outcome_rate_then_fts() {
+    let f = setup();
+    let svc = f.svc();
+    let mut t = planned("t", &[]);
+    t.title = "lexer rewrite".into();
+    t.write_scope = vec!["src/a/**".into()];
+    let b = create(
+        &svc,
+        "/r",
+        "B",
+        vec![t, planned("x", &[]), planned("y", &[]), planned("z", &[])],
+        None,
+    )
+    .board
+    .id;
+    let [t, x, y, z] = ["t", "x", "y", "z"].map(|k| task_by_key(&svc, &b, k));
+    let item = |s: &str, title: &str, body: &str, path: &str| {
+        active(&f, &t, s, &mem(title, body, &[path]), &[(path, "1")])
+    };
+    // `blocked` and `red` match the task title; `landed` and `fresh` do not.
+    let blocked = item("s1", "Lexer cache", "sized by entries", "src/a/1.rs");
+    let red = item(
+        "s2",
+        "Lexer rewrite plan",
+        "phases run in order",
+        "src/a/2.rs",
+    );
+    let landed = item(
+        "s3",
+        "Ownership notes",
+        "borrow checker stuff",
+        "src/a/3.rs",
+    );
+    let fresh = item("s4", "Arena layout", "pools grow by doubling", "src/a/4.rs");
+
+    svc.memory_record_exposures(&x.id, std::slice::from_ref(&blocked.id))
+        .unwrap();
+    svc.block(&x.id, "stuck").unwrap();
+    svc.memory_record_exposures(&z.id, std::slice::from_ref(&red.id))
+        .unwrap();
+    f.store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO merge_items (id, board_id, task_id, claim_token, branch, head_sha, \
+                 state, reason, updated_at) \
+                 VALUES ('mi1', ?1, ?2, 1, 'b', 'h', 'red', 'gate_red', '9999-01-01T00:00:00Z')",
+                thrust_store::rusqlite::params![b, z.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    svc.memory_record_exposures(&y.id, std::slice::from_ref(&landed.id))
+        .unwrap();
+    svc.memory_promote(&y.id, "HEAD", &blobs(&[])).unwrap();
+
+    let got = svc.memory_candidates(&t, 10).unwrap();
+    // 2/3, then 1/2, then the two at 1/3 by bm25 (`red` matches more of the title).
+    assert_eq!(
+        ids(&got),
+        vec![
+            landed.id.as_str(),
+            fresh.id.as_str(),
+            red.id.as_str(),
+            blocked.id.as_str()
+        ]
+    );
+}
