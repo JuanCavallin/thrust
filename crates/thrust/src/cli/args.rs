@@ -62,6 +62,8 @@ const VALUE_FLAGS: &[&str] = &[
     "failure",
     "page",
     "path",
+    // board replay
+    "policy",
 ];
 
 const BOOL_FLAGS: &[&str] = &[

@@ -211,7 +211,6 @@ fn the_contracts_2_commands_exit_not_implemented() {
     for args in [
         &["plan", "scaffold", "plan.json"][..],
         &["plan", "backtest", "plan.json"],
-        &["board", "replay"],
         &["stats", "export"],
     ] {
         let o = thrust(cwd, &db, args);
