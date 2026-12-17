@@ -204,7 +204,13 @@ pub fn authorize(r: &SessionRole, action: BoardAction, task_id: Option<&str>) ->
             format!("workers may only act on their own task {own}"),
         ))
     };
-    // `task start` is a claim plus a worktree.
+    // `task start` is a claim plus a worktree. On a task the worker already holds (a dispatched,
+    // pre-bound worker) it only makes or reprints that task's worktree, so it is allowed: without
+    // it no worktree is recorded and the gate treats the main checkout as the worker's.
+    let holds = |id: Option<&str>| id.is_some_and(|id| r.own_tasks.iter().any(|t| t == id));
+    if action == BoardAction::TaskStart && holds(task_id) {
+        return Ok(());
+    }
     if matches!(action, BoardAction::TaskClaim | BoardAction::TaskStart) {
         return if r.own_tasks.is_empty() {
             Ok(())
@@ -387,5 +393,23 @@ mod tests {
         let out = BoardAction::TaskCheckOutput;
         assert_eq!(out.as_str(), "task.check_output");
         assert!(authorize(&worker, out, None).is_ok());
+    }
+    #[test]
+    fn a_worker_may_start_the_task_it_holds_but_claim_nothing_more() {
+        let worker = SessionRole {
+            id: "w".to_owned(),
+            role: Role::Worker,
+            own_tasks: vec!["t_1".to_owned()],
+        };
+        // A pre-bound (dispatched) worker makes or reprints the worktree of its own task.
+        assert!(authorize(&worker, BoardAction::TaskStart, Some("t_1")).is_ok());
+        assert!(authorize(&worker, BoardAction::TaskStart, Some("t_2")).is_err());
+        assert!(authorize(&worker, BoardAction::TaskStart, None).is_err());
+        assert!(authorize(&worker, BoardAction::TaskClaim, Some("t_1")).is_err());
+        let fresh = SessionRole {
+            own_tasks: vec![],
+            ..worker
+        };
+        assert!(authorize(&fresh, BoardAction::TaskStart, Some("t_2")).is_ok());
     }
 }
