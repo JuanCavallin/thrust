@@ -25,6 +25,7 @@
 //! - `child <pidfile>`: start a grandchild that hangs and write its pid (process-tree kills).
 //! - `env <path>` / `args <path>` / `stdin <path>`: dump the environment, argv or the prompt
 //!   read from stdin as JSON (`stdin` as text).
+//! - `replay <path>`: print the lines of a captured real stream as they are (no exit).
 //! - `exit <code>`: exit now.
 //! - `first <path> <step>`: run `step` only if `path` does not exist yet (and create it), so
 //!   only the first session of a run takes it.
@@ -455,6 +456,21 @@ impl Fake {
             }
             "leave" => {
                 let _ = std::fs::remove_file(format!("{rest}/{}", std::process::id()));
+            }
+            "replay" => {
+                // `replay <path>`: print the lines of a captured stream as they are.
+                match std::fs::read_to_string(rest) {
+                    Ok(s) => {
+                        for l in s.lines() {
+                            println!("{l}");
+                        }
+                        flush();
+                    }
+                    Err(e) => {
+                        eprintln!("fake-claude: cannot replay {rest}: {e}");
+                        return Some(ExitCode::from(3));
+                    }
+                }
             }
             "sleep" => std::thread::sleep(Duration::from_millis(rest.parse().unwrap_or(0))),
             "hang" => hang(),

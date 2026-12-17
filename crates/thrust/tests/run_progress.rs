@@ -76,6 +76,10 @@ impl Env {
             .env("THRUST_BOARD_DB", &self.db)
             .env("THRUST_CLAUDE_BIN", fake_claude::fake_claude())
             .env("FAKE_CLAUDE_SCRIPT", &script_path)
+            // Pin a roomy machine: the admission must not read the host's free memory.
+            .env("THRUST_TEST_MEM", format!("{0},{0}", 64u64 << 30))
+            .env("THRUST_TEST_CPUS", "8")
+            .env_remove("THRUST_RUN_RESERVE")
             .stdin(Stdio::null());
         c
     }
