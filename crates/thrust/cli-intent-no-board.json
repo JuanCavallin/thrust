@@ -1,0 +1,17 @@
+[
+  {
+    "exit": 0,
+    "stdout": "{\"seq\":1,\"mode\":\"new\",\"explicit\":true}\n",
+    "stderr": ""
+  },
+  {
+    "exit": 0,
+    "stdout": "intent show recorded (event 2)\n",
+    "stderr": ""
+  },
+  {
+    "exit": 0,
+    "stdout": "{\"board_id\":\"repo:<repo>/.git\",\"data_json\":{\"explicit\":true,\"mode\":\"new\"},\"seq\":1,\"session_id\":\"p\",\"task_id\":null,\"type\":\"intent.chosen\"}\n{\"board_id\":\"repo:<repo>/.git\",\"data_json\":{\"explicit\":false,\"mode\":\"show\"},\"seq\":2,\"session_id\":\"p\",\"task_id\":null,\"type\":\"intent.chosen\"}\n",
+    "stderr": ""
+  }
+]

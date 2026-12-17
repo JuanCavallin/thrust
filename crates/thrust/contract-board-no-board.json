@@ -1,0 +1,37 @@
+[
+  {
+    "exit": 0,
+    "stdout": "no boards\n",
+    "stderr": ""
+  },
+  {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "NOT_FOUND: no board for this repository\n"
+  },
+  {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "NOT_FOUND: no board for this repository\n"
+  },
+  {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "NOT_FOUND: no board for this repository\n"
+  },
+  {
+    "exit": 0,
+    "stdout": "{\"repoKey\":\"<repo>/.git\",\"session\":{\"id\":\"s1\",\"role\":\"planner\",\"boundTaskId\":null},\"boards\":[],\"held\":[],\"allowedModes\":[\"show\",\"new\",\"plan\"]}\n",
+    "stderr": ""
+  },
+  {
+    "exit": 0,
+    "stdout": "session s1: planner\nheld: none\nmodes: show, new, plan\n",
+    "stderr": ""
+  },
+  {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "NOT_FOUND: no board for this repository\n"
+  }
+]

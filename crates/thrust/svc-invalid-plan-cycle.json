@@ -1,0 +1,17 @@
+[
+  {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "invalid plan: dependency cycle: a -> b -> a\n  CYCLE: dependency cycle: a -> b -> a\n"
+  },
+  {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "invalid plan: dependency cycle: a -> b -> a\n  CYCLE: dependency cycle: a -> b -> a\n"
+  },
+  {
+    "exit": 0,
+    "stdout": "no boards\n",
+    "stderr": ""
+  }
+]
