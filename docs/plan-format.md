@@ -3,14 +3,39 @@
 The plan file format the board plugin teaches. `cargo xtask sync-skills` copies the block below
 into `plugins/thrust-board/skills/plan/SKILL.md` (installed plugins only carry their own
 directory, so it cannot be a link); `cargo xtask sync-skills --check` and `cargo test --workspace`
-fail when the skill's copy differs. Edit it here. The schema comes from `thrust-core`'s
-`parse_plan_file` and plan check (`crates/thrust-core/src/plan.rs`), the lint codes from
-`crates/thrust-core/src/planlint.rs`.
+fail when the skill's copy differs. Edit it here. The block is the short form a planner loads
+every time; the sections after it are the full reference (`thrust plan prompt` prints the
+sections and rules a plan needs, and `plan lint` names each problem). The schema comes from
+`thrust-core`'s `parse_plan_file` and plan check (`crates/thrust-core/src/plan.rs`), the lint
+codes from `crates/thrust-core/src/planlint.rs`.
 
 <!-- plan-format:begin -->
 <!-- Generated from docs/plan-format.md by `cargo xtask sync-skills`: edit that file, not this block. -->
 
-A plan file is a JSON object; only `tasks` is required (a bare task array also parses):
+A plan file is a JSON object; only `tasks` (at most 32) is required. Top level: `request` (the
+goal and what is true when done), `verify` (argv, e.g. `["cargo", "test"]`), optional `check`
+(a fast argv the merge gate runs first), `requirements` (`{ "id", "text" }` in EARS form, each in
+some task's `covers`), `constraints` (rules for every task; `review:` entries are the 3 to 5
+riskiest edge cases, each naming its criterion) and `decisions` (`{ "id", "question",
+"options", "default", "touches", "reversible", "blocks" }`; plan with the default).
+
+Each task: `key`, `title`, `acceptance` (checkable from tests and git), `writeScope` (narrow
+globs; concurrent tasks disjoint), `dependsOnKeys`, `criteria` (`{ "id", "text", "test" }`,
+each test a runnable command inside the task's scope), `covers`, `interfaces` (`{ "consumes",
+"produces" }`, exact signatures; contract writers run first), `estimate` (`{ "low", "mode",
+"high" }` minutes; mode 5 to 120, total under 8 hours), `tier`, and optional `effort`, `skills`,
+`agent`, `expand` (`{ "mode": "deferred" }` only when the breakdown waits on unlanded work).
+
+**Tier rule**: `frontier` for contracts, new design and cross-crate work; `cheap` for tasks that
+only add tests, docs or wiring; `standard` otherwise (`local` only when settings map one).
+Tests belong in the task that changes the code, not in a tests-only step after it.
+
+Run `plan check` until ok and `plan lint` until it has no errors; fix what they list. Lint codes
+and every field in full: `docs/plan-format.md`.
+
+<!-- plan-format:end -->
+
+## Top-level fields
 
 - `request`: the goal in one paragraph and what is true when it is done.
 - `verify`: the board's verify command as an argv array, e.g. `["cargo", "test"]`.
@@ -28,7 +53,7 @@ A plan file is a JSON object; only `tasks` is required (a bare task array also p
   `blocks` lists task keys that wait on it. Plan with the default.
 - `tasks`: at most 32, each a `PlannedTaskInput`.
 
-Each task:
+## Task fields
 
 - `key`: short unique id; other tasks name it in `dependsOnKeys`.
 - `title` and `acceptance`: what done means, checkable from evidence (tests, git), not from what
@@ -40,28 +65,67 @@ Each task:
 - `workflowId` (required; `plan repair` fills in `default`): the workstream the task belongs to;
   `default` unless the board has several.
 - `criteria`: structured acceptance, `[{ "id", "text", "test" }]`, where `test` is the command or
-  test file that proves it (`null` with `"manual": true` only when no command can check it). Give
-  each task at least one runnable test (lint `NO_CRITERIA`, `CRITERION_WITHOUT_TEST`). An edit
-  that changes `acceptance` drops the criteria unless the same edit sets them.
+  test file that proves it (`null` with `"manual": true` only when no command can check it). An
+  edit that changes `acceptance` drops the criteria unless the same edit sets them.
 - `covers`: the requirement ids the task meets.
 - `interfaces`: `{ "consumes": [...], "produces": [...] }`, exact signatures. A task that writes
   a shared contract (type, schema, command shape, file format) runs first and lists its
-  signatures in `produces`; consumers copy them verbatim into `consumes` and depend on it (lint
-  `CONTRACTS_NOT_FIRST`, `INTERFACE_MISMATCH`; a task with dependencies and no `interfaces` is
-  `MISSING_INTERFACES`).
+  signatures in `produces`; consumers copy them verbatim into `consumes` and depend on it.
 - `estimate`: `{ "low", "mode", "high" }` in minutes of agent work, `0 <= low <= mode <= high`.
-  A mode under 5 is `TOO_SMALL` (merge it), over 120 `TOO_LARGE` (split it); the plan's total
-  stays under 8 hours (`OVER_BUDGET`). `plan route` uses these, else the repo's history.
+  `plan route` uses these, else the repo's history.
+- `tier`: `local`, `cheap`, `standard` or `frontier`; `.thrust/settings.json` `tiers` maps each
+  to a model (see the tier rule below).
+- `effort` (`low`, `medium`, `high`, `xhigh`, `max`) reaches the worker's session as `--effort`:
+  set `low` on a small task its interfaces and tests pin down (one module and its tests), and
+  leave it out for design, debugging or cross-cutting work. On the three `tools/bench` boards
+  (Python and Rust), `low` kept every hidden test and cut wall time and cost by about a quarter.
 - `expand`: `{ "mode": "deferred", "reason": "..." }`, only for a large node whose breakdown
   depends on work that has not landed. Its holder submits the children with `plan subplan` once
   its dependencies land. Plan everything else now.
 
-`tier`, `effort`, `skills`, `designRefs`, `agent`, `subagents` and `treatment` are also accepted
-on a task and carried verbatim. `effort` (`low`, `medium`, `high`, `xhigh`, `max`) reaches the
-worker's session as `--effort`: set `low` on a small task its interfaces and tests pin down (one
-module and its tests), and leave it out for design, debugging or cross-cutting work. On the three
-`tools/bench` boards (Python and Rust), `low` kept every hidden test and cut wall time and cost
-by about a quarter. Run `plan check` until it reports ok and `plan lint` until it has
-no errors before applying a plan; fix every problem they list.
+`skills`, `designRefs`, `agent`, `subagents` and `treatment` are also accepted on a task and
+carried verbatim.
 
-<!-- plan-format:end -->
+## The tier rule
+
+Pick the cheapest tier that can do the task without guessing:
+
+- `frontier`: a task that writes a contract other tasks consume, designs something new (a format,
+  an algorithm, an architecture), or changes code across crates or packages.
+- `cheap`: a task that only adds tests, docs or wiring (registering a module, a flag, a route)
+  against interfaces another task already fixed.
+- `standard`: everything else.
+- `local`: only when `.thrust/settings.json` `tiers` maps it to a model.
+
+A task without a tier is lint `TIER_MISSING` (a warning: the runner then picks the default model).
+
+## Lint codes
+
+`plan lint` reports each problem with its code, severity and the task keys involved; it exits 1
+on an error. `plan check` reports `SCOPE_CONFLICT` and schema problems first.
+
+| Code | When |
+| --- | --- |
+| `NO_CRITERIA` | A task has no criteria. |
+| `CRITERION_WITHOUT_TEST` | A criterion has no runnable test (and is not `manual`). |
+| `CRITERION_TEST_OUT_OF_SCOPE` | A criterion's test file (or the file its `--test NAME` resolves to) is outside its task's write scope: the worker could not fix it. |
+| `CONTRACTS_NOT_FIRST` | A task consumes a contract that a later or concurrent task produces. |
+| `INTERFACE_MISMATCH` | A `consumes` entry differs from the producer's `produces` signature. |
+| `MISSING_INTERFACES` | A task with dependencies lists no `interfaces`. |
+| `CONSUME_UNPRODUCED` | A consumed interface no task produces or specifies. |
+| `SPEC_INCOMPLETE`, `SPEC_UNOWNED` | An `interfaces.spec` entry lacks a signature, location or implementer, or its file is in no task's scope. |
+| `BEHAVIOR_UNTESTED` | A `behavior` consume whose producer has no test. |
+| `HOT_FILE`, `COUPLED_SCOPES` | Concurrent tasks touch a hotspot, or files that change together. |
+| `SCOPE_MISS` | A new Rust file whose declaring module file (`mod.rs`, `lib.rs`, `main.rs` or `<dir>.rs`) no task writes. |
+| `UNREACHABLE_FILE` | A new Rust file no declared module reaches. |
+| `UNOWNED_TESTS` | An in-scope source file's linked tests are in no task's scope. |
+| `STANDALONE_TESTS_STEP` | A tests-only task with a single dependency: fold it into that dependency. |
+| `TIER_MISSING` | A task has no `tier`. |
+| `UNCOVERED`, `ORPHAN` | A requirement no task covers, or a task that covers none. |
+| `TOO_SMALL`, `TOO_LARGE` | An estimate mode under 5 minutes (merge it) or over 120 (split it). |
+| `OVER_BUDGET` | The plan's total is over 8 hours. |
+| `ESTIMATE_GAP` | An estimate far from the repo's history for similar work. |
+
+`plan route` also prints optimizer suggestions: `merge`, `split`, `toWave0`, `serialize` and
+`fusePar` (run two independent short tasks as one task: one session, one merge). Apply the ones
+you agree with and route again.

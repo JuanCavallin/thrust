@@ -1,6 +1,7 @@
 //! `thrust setup`: report the repo's stack, verify command, Claude assets, tool versions and
 //! architecture summary with plugin recommendations (`--json` writes nothing); `--write` writes
-//! `.thrust/settings.json` and `.thrust/architecture.md` (`--force` over edited files,
+//! `.thrust/settings.json`, `.thrust/architecture.md` and the worker profile under
+//! `.thrust/worker` (`--force` over edited files,
 //! `--skills` also `.claude/skills/self-test/SKILL.md` and
 //! `.claude/skills/repo-architecture/SKILL.md`). Never opens or creates the board DB; no
 //! network. The work is in [`crate::service::setup`].
@@ -8,7 +9,7 @@
 use serde::Serialize;
 use thrust_core::setup::{
     Approval, IntakeAnswers, IntakeQuestion, Mode, Recommendation, Settings, SetupReport,
-    intake_questions,
+    WorkerProfile, intake_questions, worker,
 };
 
 use crate::cli::*;
@@ -80,8 +81,11 @@ impl SetupArgs {
 /// (none with `--no-intake`), the settings as `--write` writes them and, with `--write`, what
 /// happened to each file.
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct SetupOut<'a> {
     report: &'a SetupReport,
+    /// The repo tooling workers get: approved MCP servers, those left out, the plugin dir.
+    worker_profile: &'a WorkerProfile,
     recommendations: &'a [Recommendation],
     intake: Vec<IntakeQuestion>,
     settings: &'a Settings,
@@ -103,6 +107,8 @@ impl Cx {
                 // Rendered and linted before anything is written.
                 files.extend(setup::render_skills(&g)?);
             }
+            // The worker profile last: an edited profile file is kept, never refused.
+            files.extend(g.worker_files.iter().cloned());
             Some(setup::write_files(&g.root, &files, args.force)?)
         } else {
             None
@@ -114,6 +120,7 @@ impl Cx {
         };
         let out = SetupOut {
             report: &g.report,
+            worker_profile: &g.worker,
             recommendations: &g.recommendations,
             intake,
             settings: &settings,
@@ -170,6 +177,17 @@ fn setup_text(o: &SetupOut<'_>) -> String {
             json_word(&o.settings.mode),
             json_word(&o.settings.approval)
         ),
+        format!(
+            "worker profile: {} repo MCP server(s) approved by the catalog, {} left out, plugin \
+             dir {}",
+            o.worker_profile.mcp_servers.len(),
+            o.worker_profile.left_out.len(),
+            if o.worker_profile.plugin_dir.is_some() {
+                "found"
+            } else {
+                "not found"
+            }
+        ),
     ];
 
     let mut items = Vec::new();
@@ -205,6 +223,20 @@ fn setup_text(o: &SetupOut<'_>) -> String {
         items.extend(a.contracts.iter().map(|c| format!("contract: {c}")));
         items.extend(a.hotspots.iter().map(|h| format!("hotspot: {h}")));
     }
+    let wp = o.worker_profile;
+    items.extend(
+        wp.mcp_servers
+            .iter()
+            .map(|m| format!("worker MCP server: {m}")),
+    );
+    items.extend(
+        wp.left_out
+            .iter()
+            .map(|m| format!("worker MCP server left out (not in the catalog): {m}")),
+    );
+    if let Some(d) = &wp.plugin_dir {
+        items.push(format!("worker plugin dir: {d}"));
+    }
     items.push(format!("settings workers: {}", o.settings.workers));
     items.extend(r.warnings.iter().map(|w| format!("warning: {w}")));
     lines.push(untrusted(&items, Cap::ALL));
@@ -239,9 +271,13 @@ fn setup_text(o: &SetupOut<'_>) -> String {
     }
     match o.written {
         None => lines.push(format!(
-            "nothing written; --write writes {} and {} (--skills also {} and {})",
+            "nothing written; --write writes {}, {} and the worker profile ({}, {}, {}) (--skills \
+             also {} and {})",
             setup::SETTINGS_FILE,
             setup::ARCH_FILE,
+            worker::WORKER_MCP,
+            worker::WORKER_CLAUDE_MD,
+            worker::WORKER_PLUGIN,
             setup::SELF_TEST_SKILL,
             setup::ARCH_SKILL
         )),

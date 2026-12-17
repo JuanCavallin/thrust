@@ -161,7 +161,10 @@ fn generated_skills_pass_skill_lint() {
             {"path": ".thrust/settings.json", "action": "created"},
             {"path": ".thrust/architecture.md", "action": "created"},
             {"path": SELF_TEST, "action": "created"},
-            {"path": ARCH_SKILL, "action": "created"}
+            {"path": ARCH_SKILL, "action": "created"},
+            {"path": ".thrust/worker/mcp.json", "action": "created"},
+            {"path": ".thrust/worker/CLAUDE.md", "action": "created"},
+            {"path": ".thrust/worker/plugin-dir.json", "action": "created"}
         ])
     );
     assert!(!f.db().exists(), "setup must never create the DB");
@@ -226,7 +229,7 @@ fn generated_skills_pass_skill_lint() {
         .iter()
         .map(|w| w["action"].as_str().unwrap())
         .collect();
-    assert_eq!(actions, ["unchanged"; 4]);
+    assert_eq!(actions, ["unchanged"; 7]);
     let edited = format!("{self_test}\nMy own note.\n");
     std::fs::write(f.path().join(SELF_TEST), &edited).unwrap();
     let (code, out, err) = f.setup(&["--write", "--skills"]);
@@ -242,7 +245,8 @@ fn generated_skills_pass_skill_lint() {
     // Without --skills, the skills are not touched.
     let (code, out, err) = f.setup(&["--write", "--json"]);
     assert_eq!(code, 0, "{err}");
-    assert_eq!(json(&out)["written"].as_array().unwrap().len(), 2);
+    // Settings, architecture and the three worker profile files.
+    assert_eq!(json(&out)["written"].as_array().unwrap().len(), 5);
 }
 
 #[test]

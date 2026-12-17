@@ -130,6 +130,42 @@ fn refused(text: &str, line: usize, needle: &str) {
 }
 
 #[test]
+fn mcp_entries_approve_repo_servers_for_the_worker_profile() {
+    let text = "[[mcp]]\nname = \"db\"\ndescription = \"the repo's database server\"\n\n[[plugin]]\nname = \"x\"\ndescription = \"d\"\ninstall = [\"claude\", \"plugin\", \"install\", \"x\"]\nwhen = \"always\"\n";
+    let catalog = parse_catalog(text).unwrap();
+    assert_eq!(catalog.entries.len(), 1);
+    assert_eq!(
+        catalog.mcp,
+        vec![thrust_core::setup::McpEntry {
+            name: "db".into(),
+            description: "the repo's database server".into(),
+        }]
+    );
+    refused(
+        "[[mcp]]\nname = \"db\"\nwhen = \"always\"",
+        3,
+        "not a key of an `[[mcp]]`",
+    );
+    refused(
+        "[[mcp]]\nname = \"db\"",
+        1,
+        "missing required key `description`",
+    );
+    refused(
+        "[[mcp]]\nname = \"a\"\ndescription = \"d\"\n[[mcp]]\nname = \"a\"\ndescription = \"d\"",
+        5,
+        "duplicate MCP server name `a`",
+    );
+    // The shipped catalog approves no repo server unless it lists one.
+    let (ok, out) = thrust_core::setup::worker::approved_mcp(
+        Some(r#"{"mcpServers": {"db": {"command": "x"}, "other": {"command": "y"}}}"#),
+        &catalog,
+    );
+    assert_eq!(ok.keys().collect::<Vec<_>>(), ["db"]);
+    assert_eq!(out, ["other"]);
+}
+
+#[test]
 fn bad_entries_are_refused_with_their_line() {
     // Unknown, duplicate and malformed keys.
     refused(&with_line(3, "color = \"red\""), 3, "unknown key `color`");

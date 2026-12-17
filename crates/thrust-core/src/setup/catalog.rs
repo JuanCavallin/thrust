@@ -9,9 +9,11 @@
 
 use std::collections::HashSet;
 
-use super::{Catalog, CatalogEntry, CatalogError, Recommendation, SetupReport, When};
+use super::{Catalog, CatalogEntry, CatalogError, McpEntry, Recommendation, SetupReport, When};
 
 const HEADER: &str = "[[plugin]]";
+/// A repo MCP server the worker profile may carry (`name` and `description` only).
+const MCP_HEADER: &str = "[[mcp]]";
 const INSTALL_PREFIX: [&str; 3] = ["claude", "plugin", "install"];
 const KEYS: [&str; 5] = ["name", "description", "install", "when", "warn"];
 const NAME: usize = 0;
@@ -26,10 +28,33 @@ enum Value {
     Array(Vec<String>),
 }
 
-/// One `[[plugin]]` entry being read: its header line and each key's line and value.
+/// One `[[plugin]]` or `[[mcp]]` entry being read: its header line, kind and each key's line
+/// and value.
 struct Pending {
     header: usize,
+    mcp: bool,
     fields: [Option<(usize, Value)>; 5],
+}
+
+/// What has been read so far, with the names seen of each kind.
+#[derive(Default)]
+struct Parsed {
+    catalog: Catalog,
+    names: HashSet<String>,
+    mcp_names: HashSet<String>,
+}
+
+impl Parsed {
+    fn close(&mut self, p: Pending) -> Result<(), CatalogError> {
+        if p.mcp {
+            let e = finish_mcp(p, &mut self.mcp_names)?;
+            self.catalog.mcp.push(e);
+        } else {
+            let e = finish(p, &mut self.names)?;
+            self.catalog.entries.push(e);
+        }
+        Ok(())
+    }
 }
 
 fn err(line: usize, message: impl Into<String>) -> CatalogError {
@@ -42,8 +67,7 @@ fn err(line: usize, message: impl Into<String>) -> CatalogError {
 /// Parse the catalog text (format: `docs/setup.md`). An empty file is a catalog with no entries.
 pub fn parse_catalog(text: &str) -> Result<Catalog, CatalogError> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut entries = Vec::new();
-    let mut names = HashSet::new();
+    let mut parsed = Parsed::default();
     let mut current: Option<Pending> = None;
     for (i, raw) in text.lines().enumerate() {
         let n = i + 1;
@@ -51,18 +75,22 @@ pub fn parse_catalog(text: &str) -> Result<Catalog, CatalogError> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if line == HEADER {
+        if line == HEADER || line == MCP_HEADER {
             if let Some(p) = current.take() {
-                entries.push(finish(p, &mut names)?);
+                parsed.close(p)?;
             }
             current = Some(Pending {
                 header: n,
+                mcp: line == MCP_HEADER,
                 fields: Default::default(),
             });
             continue;
         }
         if line.starts_with('[') {
-            return Err(err(n, "only `[[plugin]]` headers are allowed"));
+            return Err(err(
+                n,
+                "only `[[plugin]]` headers (and `[[mcp]]`) are allowed",
+            ));
         }
         let (key, value) = parse_pair(line, n)?;
         let Some(p) = current.as_mut() else {
@@ -71,9 +99,9 @@ pub fn parse_catalog(text: &str) -> Result<Catalog, CatalogError> {
         set(p, key, value, n)?;
     }
     if let Some(p) = current.take() {
-        entries.push(finish(p, &mut names)?);
+        parsed.close(p)?;
     }
-    Ok(Catalog { entries })
+    Ok(parsed.catalog)
 }
 
 /// Split `key = value` and parse both halves.
@@ -174,6 +202,12 @@ fn set(p: &mut Pending, key: &str, value: Value, n: usize) -> Result<(), Catalog
     let Some(k) = KEYS.iter().position(|known| *known == key) else {
         return Err(err(n, format!("unknown key `{key}`")));
     };
+    if p.mcp && k != NAME && k != DESCRIPTION {
+        return Err(err(
+            n,
+            format!("`{key}` is not a key of an `[[mcp]]` entry (name, description)"),
+        ));
+    }
     if p.fields[k].is_some() {
         return Err(err(n, format!("duplicate key `{key}`")));
     }
@@ -313,6 +347,25 @@ fn finish(p: Pending, names: &mut HashSet<String>) -> Result<CatalogEntry, Catal
         install,
         when,
     })
+}
+
+/// Close an `[[mcp]]` entry: `name` and `description` required, the name unique among them.
+fn finish_mcp(p: Pending, names: &mut HashSet<String>) -> Result<McpEntry, CatalogError> {
+    let [name, description, ..] = p.fields;
+    let missing = |key: &str| err(p.header, format!("missing required key `{key}`"));
+    let Some((name_line, Value::Str(name))) = name else {
+        return Err(missing("name"));
+    };
+    let Some((_, Value::Str(description))) = description else {
+        return Err(missing("description"));
+    };
+    if !names.insert(name.clone()) {
+        return Err(err(
+            name_line,
+            format!("duplicate MCP server name `{name}`"),
+        ));
+    }
+    Ok(McpEntry { name, description })
 }
 
 /// The entries for this report, in catalog order: every `always` and `warn` entry, and each
