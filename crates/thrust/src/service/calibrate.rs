@@ -520,6 +520,9 @@ pub fn admission_workers() -> u32 {
         // Plenty of work, so the cap does not depend on the plan.
         ready: usize::MAX / 2,
         active: 0,
+        // An idle machine: no other board's sessions, none warming up.
+        others: 0,
+        warming: 0,
     };
     let max = DEFAULT_MAX_WORKERS as usize;
     let n = match decide(Workers::Auto { max }, &inputs) {

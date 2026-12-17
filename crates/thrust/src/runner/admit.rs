@@ -1,17 +1,20 @@
 //! Admission policy: how many sessions may start now (runner resilience spec §2). Pure: the
-//! runner supplies live [`Inputs`] and acts on the [`Decision`].
+//! runner supplies live [`Inputs`] and acts on the [`Decision`]. Admission is machine-wide:
+//! `others` counts the open sessions of every other live run, whatever its board.
 //!
 //! - `floor = reserve` (default [`DEFAULT_RESERVE`]); `critical = reserve / 2`.
-//! - Limit: `Fixed(n)` is n. `Auto { max }` is `max(1, min(max, cpus / 2, ready + active,
-//!   1 + (available - floor) / per_session))` with known memory, `min(max, 2)` without.
+//! - `effective = available - warming * per_session`: sessions younger than [`WARMUP`] do not
+//!   show in free memory yet. Everything but the step-down uses `effective`.
+//! - Limit: `Fixed(n)` is n (per run). `Auto { max }` shares the machine-wide cap
+//!   `min(max, cpus / 2)` (`min(max, 2)` with unknown memory) with the other runs: its share is
+//!   `cap - others`, then `min(share, ready + active, 1 + (effective - floor) / per_session)`,
+//!   at least 1 when nothing runs elsewhere. A share of 0 waits for a slot.
 //! - Memory gate (both modes): each more session needs `per_session` above the floor. With
-//!   nothing active the first session is always allowed, so a board makes progress.
-//! - `StepDown` when `available < critical` and at least two sessions run.
-
-// The runner wires this in separately; until then only the tests use it.
-#![allow(dead_code)]
+//!   nothing running anywhere the first session is always allowed, so a board makes progress.
+//! - `StepDown` when `available < critical` and at least two of this run's sessions run.
 
 use std::fmt;
+use std::time::Duration;
 
 use crate::proc::MemInfo;
 
@@ -23,8 +26,11 @@ const GIB: u64 = 1 << 30;
 pub const DEFAULT_RESERVE: u64 = 2 * GIB;
 /// `--workers auto` without a number.
 pub const DEFAULT_AUTO_MAX: usize = 4;
-/// Workers allowed with unknown memory in auto mode.
+/// Workers allowed with unknown memory in auto mode, machine-wide.
 const UNKNOWN_MEM_WORKERS: usize = 2;
+/// How long a new session's memory is charged up front: until then free memory does not show
+/// it yet.
+pub const WARMUP: Duration = Duration::from_secs(90);
 
 /// `--workers N | auto | auto:N`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,8 +136,13 @@ pub struct Inputs {
     pub cpus: usize,
     /// Claimable tasks.
     pub ready: usize,
-    /// Sessions running now.
+    /// Sessions this run has running now.
     pub active: usize,
+    /// Open sessions of the other live runs on the machine (every board).
+    pub others: usize,
+    /// Open sessions of live runs, this one included, younger than [`WARMUP`]: their memory
+    /// does not show in `available` yet.
+    pub warming: usize,
 }
 
 impl Inputs {
@@ -167,21 +178,50 @@ pub fn decide(w: Workers, i: &Inputs) -> Decision {
         ));
     }
 
+    // This run's share of a machine-wide auto cap; `None` when every slot is taken elsewhere.
+    let share = |cap: usize| match cap.saturating_sub(i.others) {
+        0 if i.others > 0 => None,
+        n => Some(n),
+    };
+    let slot_wait = || {
+        if i.ready == 0 {
+            // Nothing to start: nothing to wait for.
+            return Decision::Claim(0);
+        }
+        Decision::Wait(format!(
+            "waiting for a slot: {} sessions run on other boards",
+            i.others
+        ))
+    };
+
     let Some(m) = i.mem else {
         let limit = match w {
             Workers::Fixed(n) => n,
-            Workers::Auto { max } => max.min(UNKNOWN_MEM_WORKERS),
+            Workers::Auto { max } => match share(max.min(UNKNOWN_MEM_WORKERS)) {
+                Some(n) => n,
+                None => return slot_wait(),
+            },
         };
         return Decision::Claim(limit.saturating_sub(i.active));
     };
+    // Sessions still warming up are charged before their memory shows.
+    let available = m
+        .available
+        .saturating_sub(per_session.saturating_mul(i.warming as u64));
 
     // The limit without its memory term: what would start if memory were plentiful.
     let (unbounded, by_mem) = match w {
         Workers::Fixed(n) => (n, usize::MAX),
         Workers::Auto { max } => {
-            let by_mem = 1 + m.available.saturating_sub(floor) / per_session;
-            let others = max.min(i.cpus / 2).min(i.ready.saturating_add(i.active));
-            (others.max(1), usize::try_from(by_mem).unwrap_or(usize::MAX))
+            let Some(share) = share(max.min(i.cpus / 2)) else {
+                return slot_wait();
+            };
+            let by_mem = 1 + available.saturating_sub(floor) / per_session;
+            let mut limit = share.min(i.ready.saturating_add(i.active));
+            if i.others == 0 {
+                limit = limit.max(1);
+            }
+            (limit, usize::try_from(by_mem).unwrap_or(usize::MAX))
         }
     };
     if unbounded <= i.active {
@@ -190,9 +230,9 @@ pub fn decide(w: Workers, i: &Inputs) -> Decision {
     let want = unbounded.min(by_mem).max(1).saturating_sub(i.active);
 
     // Each new session needs `per_session` above the floor.
-    let fit = m.available.saturating_sub(floor) / per_session;
+    let fit = available.saturating_sub(floor) / per_session;
     let mut fit = usize::try_from(fit).unwrap_or(usize::MAX);
-    if i.active == 0 {
+    if i.active + i.others == 0 {
         fit = fit.max(1);
     }
     match want.min(fit) {
@@ -273,6 +313,8 @@ mod tests {
             cpus: 16,
             ready: 10,
             active: 0,
+            others: 0,
+            warming: 0,
         }
     }
 
@@ -547,6 +589,70 @@ mod tests {
             ..base()
         };
         assert_eq!(decide(auto(4), &i), Decision::Claim(4));
+    }
+
+    /// The defaults of the machine-wide cases: 2 GiB reserve, 1 GiB per session, 8 CPUs.
+    fn machine(available: Option<u64>, ready: usize, others: usize) -> Inputs {
+        Inputs {
+            mem: available.and_then(mem),
+            reserve: 2 * G,
+            per_session: G,
+            cpus: 8,
+            ready,
+            active: 0,
+            others,
+            warming: 0,
+        }
+    }
+
+    fn assert_wait(d: Decision, part: &str) {
+        match d {
+            Decision::Wait(r) => assert!(r.contains(part), "{r}"),
+            other => panic!("expected a wait containing {part:?}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn auto_cap_counts_other_boards() {
+        let i = machine(Some(12 * G), 5, 3);
+        assert_eq!(decide(auto(4), &i), Decision::Claim(1));
+    }
+
+    #[test]
+    fn other_boards_at_cap_wait() {
+        let i = machine(Some(12 * G), 5, 4);
+        assert_wait(decide(auto(4), &i), "4 sessions run on other boards");
+    }
+
+    #[test]
+    fn floor_bypass_needs_an_idle_machine() {
+        let i = machine(Some(G), 2, 1);
+        assert_wait(decide(auto(4), &i), "waiting for memory");
+        let idle = Inputs { others: 0, ..i };
+        assert_eq!(decide(auto(4), &idle), Decision::Claim(1));
+    }
+
+    #[test]
+    fn warming_sessions_reserve_memory() {
+        let i = Inputs {
+            warming: 1,
+            ..machine(Some(4 * G + G / 2), 3, 0)
+        };
+        assert_eq!(decide(auto(3), &i), Decision::Claim(1));
+        let cold = Inputs { warming: 0, ..i };
+        assert_eq!(decide(auto(3), &cold), Decision::Claim(2));
+    }
+
+    #[test]
+    fn fixed_ignores_other_boards_in_its_limit() {
+        let i = machine(Some(12 * G), 3, 5);
+        assert_eq!(decide(Workers::Fixed(3), &i), Decision::Claim(3));
+    }
+
+    #[test]
+    fn unknown_memory_cap_counts_other_boards() {
+        let i = machine(None, 3, 1);
+        assert_eq!(decide(auto(4), &i), Decision::Claim(1));
     }
 
     #[test]

@@ -18,7 +18,7 @@ use thrust_board::proc::MemInfo;
 use thrust_board::runner::admit::Workers;
 use thrust_board::runner::recover::{self, RecoverAction};
 use thrust_board::runner::spawn::{self, SessionConfig};
-use thrust_board::runner::{Machine, RunOptions, run};
+use thrust_board::runner::{AdmitLock, Machine, RunOptions, run};
 use thrust_board::service::{BoardMode, Service, Task};
 use thrust_core::state::TaskStatus;
 use thrust_store::rusqlite::{OptionalExtension, params};
@@ -623,13 +623,39 @@ fn insert_run(
     ended: bool,
     interruptions: i64,
 ) {
+    insert_run_on(
+        env,
+        &env.board,
+        sid,
+        task,
+        worktree,
+        pid,
+        started,
+        ended,
+        interruptions,
+    );
+}
+
+/// [`insert_run`] on any board of the env's DB.
+#[allow(clippy::too_many_arguments)]
+fn insert_run_on(
+    env: &Env,
+    board: &str,
+    sid: &str,
+    task: &Task,
+    worktree: &Path,
+    pid: u32,
+    started: &str,
+    ended: bool,
+    interruptions: i64,
+) {
     let run_id = uuid::Uuid::new_v4().to_string();
     env.store
         .write(|tx| {
             tx.execute(
                 "INSERT INTO runs (id, board_id, pid, started_at, workers)
                  VALUES (?1, ?2, ?3, '2026-01-01T00:00:00.000Z', 1)",
-                params![run_id, env.board, pid],
+                params![run_id, board, pid],
             )?;
             tx.execute(
                 "INSERT INTO run_sessions (id, run_id, task_id, pid, worktree, started_at,
@@ -924,6 +950,235 @@ fn auto_workers_wait_below_the_floor_and_claim_above_it() {
         let est = high.session_mem_meta().expect("estimate saved");
         let est: u64 = est.parse().unwrap();
         assert!((256 << 20..GIB).contains(&est), "{est}");
+    }
+}
+
+/// A second board in `env`'s DB (its own repo) with two tasks, each with an open session of a
+/// run whose runner is `pid`, started 10 minutes ago. Returns the repo (keep it alive) and the
+/// board id.
+fn other_board(env: &Env, pid: u32) -> (Repo, String) {
+    let repo = Repo::new();
+    let board = gitrepo::board(
+        &env.svc(),
+        &repo,
+        BoardMode::Worktree,
+        Some("main"),
+        &[("x", "src/x/**"), ("y", "src/y/**")],
+        None,
+    );
+    let started = clock::iso(clock::Clock::now() - jiff::SignedDuration::from_mins(10));
+    for key in ["x", "y"] {
+        let task = task_by_key(&env.svc(), &board, key);
+        let sid = format!("other-{key}-{}", rand_suffix());
+        insert_run_on(
+            env, &board, &sid, &task, &repo.root, pid, &started, false, 0,
+        );
+    }
+    (repo, board)
+}
+
+/// The id of `board`'s open run, once its runner has registered it.
+fn open_run_of(store: &Store, board: &str) -> Option<String> {
+    store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT id FROM runs WHERE board_id = ?1 AND ended_at IS NULL",
+                [board],
+                |r| r.get(0),
+            )
+            .optional()?)
+        })
+        .unwrap()
+}
+
+const SHARE_TASKS: [(&str, &str); 3] = [("a", "src/a/**"), ("b", "src/b/**"), ("c", "src/c/**")];
+
+fn share_mem() -> String {
+    format!("{},{}", 12 * GIB, 16 * GIB)
+}
+
+#[test]
+fn auto_workers_share_the_machine_with_other_boards() {
+    // Two sessions run on another board: auto:3 on 8 CPUs leaves this board one slot.
+    let env = Env::new(&SHARE_TASKS);
+    let (_other_repo, _) = other_board(&env, std::process::id());
+    let dir = env.p("live");
+    let script =
+        format!("init\nenter {dir}\nawait {dir} 2 1500\nleave {dir}\n{WORK}done\nresult\n");
+    let out = env
+        .command(&script, &["--workers", "auto:3"])
+        .env("THRUST_TEST_MEM", share_mem())
+        .env("THRUST_TEST_CPUS", "8")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert_eq!(env.counts("live"), [1, 1, 1], "{}", text(&out));
+    for k in ["a", "b", "c"] {
+        assert_eq!(env.task(k).status, TaskStatus::Done, "{k}\n{}", text(&out));
+    }
+
+    // auto:2: the other board fills the machine, so this one waits until its sessions end.
+    let env = Env::new(&SHARE_TASKS);
+    let (_other_repo, other) = other_board(&env, std::process::id());
+    let dir = env.p("live");
+    let script = format!("init\nenter {dir}\nleave {dir}\n{WORK}done\nresult\n");
+    let mut child = env
+        .command(&script, &["--workers", "auto:2"])
+        .env("THRUST_TEST_MEM", share_mem())
+        .env("THRUST_TEST_CPUS", "8")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The runner's stderr, line by line, so the test can wait for its first admission tick.
+    let stderr = child.stderr.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let reader = std::thread::spawn(move || {
+        use std::io::BufRead;
+        for line in std::io::BufReader::new(stderr).lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut err = String::new();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(line) => {
+                err.push_str(&line);
+                err.push('\n');
+                if line.contains("waiting for a slot") {
+                    break;
+                }
+            }
+            Err(e) => panic!("no `waiting for a slot` line ({e:?})\nstderr: {err}"),
+        }
+    }
+    assert_eq!(
+        session_count(&env.store),
+        2,
+        "nothing claimed while the machine is full"
+    );
+    env.store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE run_sessions SET ended_at = ?2, outcome = 'done'
+                  WHERE run_id IN (SELECT id FROM runs WHERE board_id = ?1)",
+                params![other, clock::iso(clock::Clock::now())],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let mut out = child.wait_with_output().unwrap();
+    reader.join().unwrap();
+    for line in rx.try_iter() {
+        err.push_str(&line);
+        err.push('\n');
+    }
+    out.stderr = err.clone().into_bytes();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert_eq!(
+        err.matches("waiting for a slot").count(),
+        1,
+        "logged once\n{}",
+        text(&out)
+    );
+    assert!(
+        err.contains("waiting for a slot: 2 sessions run on other boards"),
+        "{}",
+        text(&out)
+    );
+    for k in ["a", "b", "c"] {
+        assert_eq!(env.task(k).status, TaskStatus::Done, "{k}\n{}", text(&out));
+    }
+}
+
+#[test]
+fn dead_runs_do_not_count_against_admission() {
+    // A crashed runner left its run and sessions open: they must not hold slots.
+    let env = Env::new(&SHARE_TASKS);
+    let (_other_repo, _) = other_board(&env, dead_pid());
+    let dir = env.p("live");
+    let script =
+        format!("init\nenter {dir}\nawait {dir} 3 8000\nleave {dir}\n{WORK}done\nresult\n");
+    let out = env
+        .command(&script, &["--workers", "auto:3"])
+        .env("THRUST_TEST_MEM", share_mem())
+        .env("THRUST_TEST_CPUS", "8")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let peak = env.counts("live").into_iter().max();
+    assert_eq!(peak, Some(3), "{}", text(&out));
+    for k in ["a", "b", "c"] {
+        assert_eq!(env.task(k).status, TaskStatus::Done, "{k}\n{}", text(&out));
+    }
+}
+
+#[test]
+fn unusable_admit_lock_does_not_stall_the_board() {
+    // A directory where admit.lock belongs cannot be opened as the lock: the runner logs it once
+    // and admits without the lock.
+    let env = Env::new(&SHARE_TASKS);
+    std::fs::create_dir(thrust_board::runner::admit_lock_path(&env.db)).unwrap();
+    let dir = env.p("live");
+    let script = format!("init\nenter {dir}\nleave {dir}\n{WORK}done\nresult\n");
+    let out = env
+        .command(&script, &["--workers", "auto:3"])
+        .env("THRUST_TEST_MEM", share_mem())
+        .env("THRUST_TEST_CPUS", "8")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    for k in ["a", "b", "c"] {
+        assert_eq!(env.task(k).status, TaskStatus::Done, "{k}\n{}", text(&out));
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        err.matches("could not take the admit lock").count(),
+        1,
+        "logged once\n{}",
+        text(&out)
+    );
+}
+
+#[test]
+fn busy_admit_lock_skips_the_tick() {
+    let env = Env::new(&SHARE_TASKS);
+    let lock = AdmitLock::try_acquire(&env.db)
+        .unwrap()
+        .expect("the admit lock is free");
+    let dir = env.p("live");
+    let script = format!("init\nenter {dir}\nleave {dir}\n{WORK}done\nresult\n");
+    let mut child = env
+        .command(&script, &["--workers", "auto:3"])
+        .env("THRUST_TEST_MEM", share_mem())
+        .env("THRUST_TEST_CPUS", "8")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    wait_until(deadline, "the run to start", || {
+        open_run_of(&env.store, &env.board).is_some()
+    });
+    // The runner ticks every 200 ms while idle: give it several ticks against the held lock.
+    std::thread::sleep(Duration::from_secs(1));
+    let live = env.path("live.count");
+    assert!(!live.exists(), "a session started while the lock was held");
+    assert_eq!(
+        session_count(&env.store),
+        0,
+        "claimed while the lock was held"
+    );
+    drop(lock);
+    let st = wait_exit(&mut child, 120);
+    assert!(st.success(), "{st:?}");
+    for k in ["a", "b", "c"] {
+        assert_eq!(env.task(k).status, TaskStatus::Done, "{k}");
     }
 }
 

@@ -19,7 +19,8 @@ Merge queue:
 Unattended runs: `thrust run --board <id> [--workers N|auto|auto:N] [--reserve 2G]` starts
 headless claude sessions on the user's own plan, never an API key (worktree boards only; default
 2 workers). Ask the user first. `--workers auto` (or `auto:<max>`, default max 4) sizes
-concurrency from free memory, CPUs and ready tasks. `--reserve <size>` (env THRUST_RUN_RESERVE,
+concurrency from free memory, CPUs and ready tasks, and shares the machine with other boards'
+runs (their sessions count against the cap). `--reserve <size>` (env THRUST_RUN_RESERVE,
 default 2G) is memory kept free: no session starts below it, and when memory gets critically low
 the newest session stops and its task is requeued without counting an attempt.
 

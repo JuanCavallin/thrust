@@ -1,22 +1,63 @@
-//! Windows companion. The only connection to Claude is the inherited pipes of
-//! $.process.open. No socket, credentials, named shared files or second agent.
+//! Windows companion, one process. Claude starts it with piped stdin and stdout (the inherited
+//! pipes of $.process.open are its only connection: no socket, credentials, named shared files
+//! or second agent). It swaps its hidden console for a new visible window and ends when stdin
+//! closes, `/close` is typed, or the process that opened it dies. The opener is watched on a
+//! thread because the pipes alone do not end it: other processes can hold copies of the write ends.
 use std::fs::OpenOptions;
 use std::io::{self, BufRead, Write};
-use std::os::windows::process::CommandExt;
-use std::process::{Command, Stdio};
 
 pub(super) fn run(argv: &[String]) -> i32 {
-    if argv.len() == 2 {
-        return match launch() {
-            Ok(code) => code,
-            Err(e) => {
-                eprintln!("viewer: {e}");
-                1
-            }
-        };
-    }
-    if argv.get(2).map(String::as_str) != Some("console") {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_CHAR, FILE_TYPE_PIPE, GetFileType};
+    use windows_sys::Win32::System::Console::{
+        AllocConsole, FreeConsole, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
+        STD_OUTPUT_HANDLE, SetStdHandle,
+    };
+    use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+
+    if argv.len() != 2 {
         return 2;
+    }
+    // Swapping consoles would cut a terminal-started viewer off from its own output.
+    // SAFETY: plain queries of this process's standard output handle.
+    if unsafe { GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)) } != FILE_TYPE_PIPE {
+        eprintln!("viewer: stdout must be a pipe");
+        return 2;
+    }
+    let opener = match opener() {
+        Opener::Gone => return 0,
+        Opener::Watch(h) => Some(h),
+        Opener::Unknown => None,
+    };
+    // AllocConsole points the standard handles at the new window, so the pipes are put back.
+    // Handles that are consoles die with the old one and are left to the new one; they are
+    // told apart now, as a dead console handle no longer reads as one after the swap.
+    let std_handles = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|id| {
+        // SAFETY: plain queries of this process's standard handles.
+        let h = unsafe { GetStdHandle(id) };
+        (id, h, unsafe { GetFileType(h) } != FILE_TYPE_CHAR)
+    });
+    // A process started without a console (DETACHED_PROCESS) has none to free, so only a
+    // failed AllocConsole is fatal.
+    // SAFETY: no console handle is held across the swap.
+    unsafe { FreeConsole() };
+    // SAFETY: called with no console attached.
+    if unsafe { AllocConsole() } == 0 {
+        eprintln!("viewer: {}", io::Error::last_os_error());
+        return 1;
+    }
+    for (id, h, keep) in std_handles {
+        if keep {
+            // SAFETY: `h` is a valid non-console handle of this process, which survives the swap.
+            unsafe { SetStdHandle(id, h) };
+        }
+    }
+    if let Some(h) = opener {
+        let h = h as usize;
+        std::thread::spawn(move || {
+            // SAFETY: the handle was opened with SYNCHRONIZE and lives as long as the process.
+            unsafe { WaitForSingleObject(h as _, INFINITE) };
+            std::process::exit(0);
+        });
     }
     match console() {
         Ok(()) => 0,
@@ -26,47 +67,11 @@ pub(super) fn run(argv: &[String]) -> i32 {
         }
     }
 }
-/// Starts the console window and waits for it. If the process that opened the viewer (the
-/// Claude session) dies first, the window is closed: its pipes alone do not end it, because
-/// other processes can hold copies of the write ends.
-fn launch() -> io::Result<i32> {
-    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
-    use windows_sys::Win32::System::Threading::WaitForSingleObject;
-
-    let opener = match opener() {
-        Opener::Gone => return Ok(0),
-        Opener::Watch(h) => Some(h),
-        Opener::Unknown => None,
-    };
-    let mut child = Command::new(std::env::current_exe()?)
-        .args(["ui", "viewer", "console"])
-        .creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_CONSOLE)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .spawn()?;
-    let Some(opener) = opener else {
-        return Ok(child.wait()?.code().unwrap_or(1));
-    };
-    let code = loop {
-        if let Some(status) = child.try_wait()? {
-            break status.code().unwrap_or(1);
-        }
-        // SAFETY: `opener` is a valid handle opened with SYNCHRONIZE and closed below.
-        if unsafe { WaitForSingleObject(opener, 250) } == WAIT_OBJECT_0 {
-            let _ = child.kill();
-            let _ = child.wait();
-            break 0;
-        }
-    };
-    // SAFETY: closed exactly once.
-    unsafe { CloseHandle(opener) };
-    Ok(code)
-}
 
 /// This process's parent, the viewer's opener.
 enum Opener {
-    /// A waitable handle to it, which the caller closes.
+    /// A waitable handle to it, kept open for the life of the process by the thread that
+    /// watches it.
     Watch(windows_sys::Win32::Foundation::HANDLE),
     /// It has already exited: no such process, or its pid now names a newer process.
     Gone,
