@@ -115,12 +115,12 @@ fn targets(input: &PreToolUse<'_>, held: &[HeldTask]) -> Result<Touched, String>
         "NotebookEdit" => one("notebook_path"),
         "Bash" | "PowerShell" => {
             let cmd = field("command").ok_or("shell input has no command")?;
+            let ids: Vec<&str> = held.iter().map(|h| h.task.id.as_str()).collect();
             let d = if input.tool_name == "Bash" {
                 Dialect::Bash
             } else {
                 Dialect::PowerShell
             };
-            let ids: Vec<&str> = held.iter().map(|h| h.task.id.as_str()).collect();
             let verdict = match std::env::current_exe() {
                 Ok(exe) => write_targets_own(
                     &cmd,
@@ -148,8 +148,10 @@ fn targets(input: &PreToolUse<'_>, held: &[HeldTask]) -> Result<Touched, String>
                     Ok(out)
                 }
                 ShellVerdict::Unknown => Err(format!(
-                    "cannot tell which files this command writes: {}",
-                    crate::cli::output::slice_utf16(&cmd, 200)
+                    "cannot tell which files this command writes: {}. Run plain commands the gate can read (no `-c`/`eval`/scripts, no variables or temp-file redirects in a writer). Allowed: cargo build/test/clippy/fmt, rustfmt, read-only git, `git add <paths in scope>`, `git commit -m`, ls/cat/grep/wc, `thrust task ...` on your own task. For anything else: `thrust task propose --update {} --scope \"<paths>\" --reason \"<why>\"` or `thrust task block {} \"<why>\"`",
+                    crate::cli::output::slice_utf16(&cmd, 200),
+                    ids.first().copied().unwrap_or("<id>"),
+                    ids.first().copied().unwrap_or("<id>"),
                 )),
             }
         }
@@ -306,7 +308,7 @@ pub fn decide(input: &PreToolUse<'_>, ctx: &GateCtx) -> Decision {
             Ok(_) => {}
             Err(contain::Refusal::Deny(_)) => {
                 return Decision::Deny(format!(
-                    "thrust gate: {raw} is outside the worktree {}: a runner, formatter or `cd` may only be pointed inside it",
+                    "thrust gate: {raw} is outside the worktree {}: a runner, formatter or `cd` may only be pointed inside it; run it from inside the worktree",
                     root.display()
                 ));
             }
@@ -320,7 +322,12 @@ pub fn decide(input: &PreToolUse<'_>, ctx: &GateCtx) -> Decision {
         match contain::check(&root, input.cwd, raw, ctx.fold_case) {
             Ok(p) => paths.push((raw.as_str(), p)),
             Err(contain::Refusal::Deny(why)) => {
-                return Decision::Deny(format!("thrust gate: {why}"));
+                let hint = if why.contains("outside the worktree") {
+                    ". Write only inside the worktree; to see command output pipe it (`| tail -n 50`, `| grep ...`) instead of redirecting it to a file there"
+                } else {
+                    ""
+                };
+                return Decision::Deny(format!("thrust gate: {why}{hint}"));
             }
             Err(contain::Refusal::Error(why)) => return Decision::Unsure(why),
         }
@@ -356,16 +363,16 @@ pub fn decide(input: &PreToolUse<'_>, ctx: &GateCtx) -> Decision {
             }
             if !scope.matches(f) {
                 return Decision::Deny(format!(
-                    "thrust gate: {raw} is outside the writeScope of task {} ({shown})",
-                    task.task.id
+                    "thrust gate: {raw} is outside the writeScope of task {id} ({shown}). To change it, ask for the scope: `thrust task propose --update {id} --scope \"<paths>\" --reason \"<why>\"`; to keep command output, pipe it (`| tail -n 50`) instead of writing a file",
+                    id = task.task.id
                 ));
             }
             if hot::is_hot(f.as_str()) {
                 let exists = root.join(f.as_str()).exists();
                 if !hot::granted(&scope, f, exists) {
                     return Decision::Deny(format!(
-                        "thrust gate: {raw} is a shared manifest or lockfile; only a task whose writeScope names it literally may change it (task {} has {shown})",
-                        task.task.id
+                        "thrust gate: {raw} is a shared manifest or lockfile; only a task whose writeScope names it literally may change it (task {id} has {shown}). Ask for it: `thrust task propose --update {id} --scope \"<path>\" --reason \"<why>\"`",
+                        id = task.task.id
                     ));
                 }
             }

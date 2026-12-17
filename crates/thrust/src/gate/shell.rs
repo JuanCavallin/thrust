@@ -13,8 +13,10 @@
 //!
 //! Anything it cannot resolve is [`ShellVerdict::Unknown`]: command substitution, arithmetic,
 //! variables (except as arguments of a command that only prints or reads), `eval`, `bash -c`,
-//! `python -c`, `node -e`, `find -exec`, `xargs`, encoded PowerShell, heredocs, brace and tilde
-//! expansion, and every command not on its lists. Unknown is never a pass: an interactive
+//! `python -c`, `node -e`, `find -exec`, `xargs`, encoded PowerShell, heredocs with an unquoted
+//! delimiter, brace and tilde expansion, and every command not on its lists. A `$(cmd)` whose
+//! command is itself read-only, and a heredoc with a quoted delimiter (`<<'EOF'`, PowerShell's
+//! `@'...'@`), only supply words and stdin text and are read. Unknown is never a pass: an interactive
 //! session falls back to the normal permission flow, a headless worker is denied.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +107,8 @@ fn posix_tokens(s: &str) -> Toks {
     let mut out = Vec::new();
     let mut i = 0;
     let mut cur: Option<Word> = None;
+    // Heredoc delimiters read on this line: their bodies start after its newline.
+    let mut heredocs: Vec<(String, bool)> = Vec::new();
     let flush = |cur: &mut Option<Word>, out: &mut Vec<Tok>| {
         if let Some(w) = cur.take() {
             out.push(Tok::Word(w));
@@ -121,6 +125,11 @@ fn posix_tokens(s: &str) -> Toks {
                 flush(&mut cur, &mut out);
                 out.push(Tok::Op(Join::Seq));
                 i += 1;
+                if ch == '\n' {
+                    for (delim, strip) in heredocs.drain(..) {
+                        i = heredoc_end(&c, i, &delim, strip)?;
+                    }
+                }
             }
             '&' | '|' => {
                 // `&>file` writes; `&&`, `||`, `|`, `&` separate.
@@ -156,7 +165,15 @@ fn posix_tokens(s: &str) -> Toks {
                     flush(&mut cur, &mut out);
                 }
                 if ch == '<' {
-                    // `<<` heredocs and `<(...)` process substitution are out of reach.
+                    // `<<'EOF'` heredocs with a quoted delimiter are read as stdin; the
+                    // rest (`<<<`, `<(...)`) is out of reach.
+                    if c.get(i + 1) == Some(&'<') && c.get(i + 2) != Some(&'<') {
+                        let (delim, strip, end) = heredoc_open(&c, i + 2)?;
+                        heredocs.push((delim, strip));
+                        out.push(Tok::Dup);
+                        i = end;
+                        continue;
+                    }
                     if matches!(c.get(i + 1), Some('<' | '(')) {
                         return Err(Unresolvable);
                     }
@@ -200,6 +217,9 @@ fn posix_tokens(s: &str) -> Toks {
                 let w = cur.get_or_insert_with(empty_word);
                 i += 1;
                 while i < c.len() && c[i] != '\'' {
+                    if c[i] == '\n' && !heredocs.is_empty() {
+                        return Err(Unresolvable);
+                    }
                     w.text.push(c[i]);
                     i += 1;
                 }
@@ -214,10 +234,11 @@ fn posix_tokens(s: &str) -> Toks {
                 while i < c.len() && c[i] != '"' {
                     match c[i] {
                         '`' => return Err(Unresolvable),
+                        '\n' if !heredocs.is_empty() => return Err(Unresolvable),
                         '$' => {
                             let end = dollar(&c, i)?;
                             w.text.extend(&c[i..end]);
-                            w.expands = true;
+                            w.expands |= dollar_expands(&c, i, true);
                             i = end;
                         }
                         '\\' if matches!(c.get(i + 1), Some('"' | '\\' | '$' | '`')) => {
@@ -239,6 +260,7 @@ fn posix_tokens(s: &str) -> Toks {
             '\\' => {
                 i += 1;
                 match c.get(i) {
+                    Some('\n') if !heredocs.is_empty() => return Err(Unresolvable),
                     Some('\n') => i += 1,
                     Some(&x) => {
                         cur.get_or_insert_with(empty_word).text.push(x);
@@ -258,7 +280,7 @@ fn posix_tokens(s: &str) -> Toks {
                 let end = dollar(&c, i)?;
                 let w = cur.get_or_insert_with(empty_word);
                 w.text.extend(&c[i..end]);
-                w.expands = true;
+                w.expands |= dollar_expands(&c, i, false);
                 i = end;
             }
             x => {
@@ -274,8 +296,85 @@ fn posix_tokens(s: &str) -> Toks {
             }
         }
     }
+    if !heredocs.is_empty() {
+        return Err(Unresolvable);
+    }
     flush(&mut cur, &mut out);
     Ok(out)
+}
+
+/// A heredoc's operator at `i` (just after `<<`): its delimiter, whether `<<-` strips leading
+/// tabs, and the index after the delimiter. Only a quoted delimiter (`<<'EOF'`): its body is
+/// literal text, never expanded.
+fn heredoc_open(c: &[char], mut i: usize) -> Result<(String, bool, usize), Unresolvable> {
+    let strip = c.get(i) == Some(&'-');
+    if strip {
+        i += 1;
+    }
+    while matches!(c.get(i), Some(' ' | '\t')) {
+        i += 1;
+    }
+    let Some(&q) = c.get(i).filter(|q| matches!(q, '\'' | '"')) else {
+        return Err(Unresolvable);
+    };
+    let start = i + 1;
+    let mut j = start;
+    while c
+        .get(j)
+        .is_some_and(|x| x.is_ascii_alphanumeric() || *x == '_')
+    {
+        j += 1;
+    }
+    if j == start || c.get(j) != Some(&q) {
+        return Err(Unresolvable);
+    }
+    // `<<'EOF'x` names the delimiter `EOFx`: the word must end at the closing quote.
+    if !c
+        .get(j + 1)
+        .is_none_or(|x| matches!(x, ' ' | '\t' | '\n' | ';' | '|' | '&'))
+    {
+        return Err(Unresolvable);
+    }
+    Ok((c[start..j].iter().collect(), strip, j + 1))
+}
+
+/// The index after a heredoc body that starts at `i` and ends at a line holding only `delim`.
+fn heredoc_end(c: &[char], mut i: usize, delim: &str, strip: bool) -> Result<usize, Unresolvable> {
+    while i < c.len() {
+        let eol = c[i..]
+            .iter()
+            .position(|x| *x == '\n')
+            .map_or(c.len(), |p| i + p);
+        let line: String = c[i..eol].iter().collect();
+        let line = if strip {
+            line.trim_start_matches('\t')
+        } else {
+            &line
+        };
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        i = (eol + 1).min(c.len());
+        if line == delim {
+            return Ok(i);
+        }
+    }
+    Err(Unresolvable)
+}
+
+/// Whether the `$` at `i` starts an expansion whose value the gate cannot see (a variable, a
+/// substitution); a `$` before a space, a closing quote, `|` or the end is a literal dollar
+/// (`grep -v "ok$"`).
+fn dollar_expands(c: &[char], i: usize, in_quotes: bool) -> bool {
+    match c.get(i + 1) {
+        None => false,
+        Some('"' | '\'') => !in_quotes,
+        Some(x) => {
+            x.is_alphanumeric()
+                || matches!(
+                    x,
+                    '_' | '{' | '(' | '[' | '?' | '$' | '!' | '#' | '*' | '@' | '-'
+                )
+        }
+    }
 }
 
 /// A `$` at `i`, quoted or not: the end of what the tokenizer keeps of it. A plain parameter
@@ -285,9 +384,30 @@ fn posix_tokens(s: &str) -> Toks {
 /// evaluates a variable's value as an expression there, and `a[$(cmd)]` in it runs `cmd`).
 fn dollar(c: &[char], i: usize) -> Result<usize, Unresolvable> {
     match c.get(i + 1) {
+        Some('(') if c.get(i + 2) != Some(&'(') => substitution(c, i + 2),
         Some('(' | '[') => Err(Unresolvable),
         Some('{') => braced(c, i + 2),
         _ => Ok(i + 1),
+    }
+}
+
+/// The end of `$(cmd)` whose body starts at `start`, when `cmd` is a plain read-only command:
+/// its output only becomes words, and the words of an expansion are never trusted. The first `)`
+/// ends it; a nested substitution, or a `)` inside quotes, leaves the body unbalanced and is
+/// refused.
+fn substitution(c: &[char], start: usize) -> Result<usize, Unresolvable> {
+    let end = c[start..]
+        .iter()
+        .position(|x| *x == ')')
+        .map(|p| start + p)
+        .ok_or(Unresolvable)?;
+    let inner: String = c[start..end].iter().collect();
+    if inner.trim().is_empty() {
+        return Err(Unresolvable);
+    }
+    match write_targets_on(&inner, Dialect::Bash, false, None) {
+        ShellVerdict::ReadOnly => Ok(end + 1),
+        _ => Err(Unresolvable),
     }
 }
 
@@ -402,6 +522,8 @@ fn powershell_tokens(s: &str) -> Toks {
     let mut out = Vec::new();
     let mut i = 0;
     let mut cur: Option<Word> = None;
+    // Open `if (...) {` blocks: each `}` closes one.
+    let mut blocks = 0usize;
     let flush = |cur: &mut Option<Word>, out: &mut Vec<Tok>| {
         if let Some(w) = cur.take() {
             out.push(Tok::Word(w));
@@ -492,7 +614,29 @@ fn powershell_tokens(s: &str) -> Toks {
                         None => return Err(Unresolvable),
                         // A lone `$` is text; a variable expands to its value (`"$x.y"` is `$x`
                         // then `.y`); `$(...)` and `${...}` are out of reach.
-                        Some('$') if matches!(c.get(i + 1), Some(' ' | '\t' | '"')) => {
+                        Some('$')
+                            if matches!(
+                                c.get(i + 1),
+                                Some(
+                                    ' ' | '\t'
+                                        | '"'
+                                        | '|'
+                                        | ')'
+                                        | '.'
+                                        | ','
+                                        | ';'
+                                        | '\\'
+                                        | '/'
+                                        | '\''
+                                        | '*'
+                                        | '+'
+                                        | ']'
+                                        | '>'
+                                        | '<'
+                                        | '&'
+                                )
+                            ) =>
+                        {
                             w.text.push('$');
                             i += 1;
                         }
@@ -518,6 +662,54 @@ fn powershell_tokens(s: &str) -> Toks {
                             i += 1;
                         }
                     }
+                }
+            }
+            // `if ($?) {` / `if ($LASTEXITCODE -eq 0) {` after a command: what follows runs
+            // only when the command before succeeded (`-ne 0`: failed), like `&&` / `||`.
+            'i' | 'I'
+                if cur.is_none()
+                    && matches!(out.last(), None | Some(Tok::Op(Join::Seq | Join::And)))
+                    && ps_if_open(&c, i).is_some() =>
+            {
+                let (end, join) = ps_if_open(&c, i).expect("checked");
+                out.push(Tok::Op(join));
+                blocks += 1;
+                i = end;
+            }
+            '}' if blocks > 0 && cur.is_none() => {
+                out.push(Tok::Op(Join::Seq));
+                blocks -= 1;
+                i += 1;
+            }
+            // A single-quoted here-string `@'` newline ... newline `'@`: literal text.
+            '@' if cur.is_none() && c.get(i + 1) == Some(&'\'') => {
+                let mut j = i + 2;
+                while matches!(c.get(j), Some(' ' | '\t' | '\r')) {
+                    j += 1;
+                }
+                if c.get(j) != Some(&'\n') {
+                    return Err(Unresolvable);
+                }
+                let body_start = j + 1;
+                let mut line = body_start;
+                let (body_end, end) = loop {
+                    if c.get(line..).is_some_and(|r| r.starts_with(&['\'', '@'])) {
+                        break (line.saturating_sub(1).max(body_start), line + 2);
+                    }
+                    match c[line.min(c.len())..].iter().position(|x| *x == '\n') {
+                        Some(p) => line += p + 1,
+                        None => return Err(Unresolvable),
+                    }
+                };
+                let w = cur.get_or_insert_with(quoted_word);
+                w.text.extend(&c[body_start..body_end]);
+                i = end;
+                // Whatever follows must end the word.
+                if !c
+                    .get(i)
+                    .is_none_or(|x| matches!(x, ' ' | '\t' | '\r' | '\n' | ';' | '|'))
+                {
+                    return Err(Unresolvable);
                 }
             }
             // `$null` is the one variable we know: the discard sink.
@@ -569,8 +761,33 @@ fn powershell_tokens(s: &str) -> Toks {
             }
         }
     }
+    if blocks > 0 {
+        return Err(Unresolvable);
+    }
     flush(&mut cur, &mut out);
     Ok(out)
+}
+
+/// `if ($?) {`, `if ($LASTEXITCODE -eq 0) {` (and `-ne 0`) at `i`: the index after the `{` and
+/// how the block's commands follow the one before.
+fn ps_if_open(c: &[char], i: usize) -> Option<(usize, Join)> {
+    let head: String = c[i..c.len().min(i + 48)].iter().collect();
+    let lower = head.to_ascii_lowercase();
+    for (cond, join) in [
+        ("if ($?)", Join::And),
+        ("if ($lastexitcode -eq 0)", Join::And),
+        ("if ($lastexitcode -ne 0)", Join::Or),
+    ] {
+        if let Some(rest) = lower.strip_prefix(cond) {
+            let trimmed = rest.trim_start_matches([' ', '\t']);
+            if trimmed.starts_with('{') {
+                // Byte lengths equal char counts: the condition is ASCII.
+                let skipped = cond.len() + (rest.len() - trimmed.len()) + 1;
+                return Some((i + skipped, join));
+            }
+        }
+    }
+    None
 }
 
 /// Files that are not files: writing them changes nothing in the worktree.
@@ -763,7 +980,34 @@ fn opts_ok(args: &[&str], o: &Opts) -> bool {
 /// Commands that never write a file whatever their arguments, variables included.
 const HARMLESS: &[&str] = &[
     "echo", "printf", "pwd", "true", "false", "test", "[", "exit", "sleep", "which", "type",
-    "basename", "dirname", "whoami", "id", "printenv",
+    "basename", "dirname", "whoami", "id", "printenv", "seq", "break", "continue",
+];
+
+/// Read-only commands with no option that writes a file or runs a program: a variable or `~`
+/// among their arguments cannot make them write.
+const NO_WRITE_OPTS: &[&str] = &[
+    "ls",
+    "cat",
+    "head",
+    "tail",
+    "wc",
+    "stat",
+    "du",
+    "df",
+    "grep",
+    "egrep",
+    "fgrep",
+    "cut",
+    "diff",
+    "cmp",
+    "nl",
+    "od",
+    "hexdump",
+    "sha256sum",
+    "sha1sum",
+    "md5sum",
+    "realpath",
+    "readlink",
 ];
 
 /// Commands that never write a file, with the only options they may take.
@@ -1299,6 +1543,17 @@ fn runner(words: &[&str]) -> Option<One> {
         }
         "cargo" if sub == "fmt" => cargo_fmt(rest),
         "rustfmt" => rustfmt(&words[1..]),
+        // The project's own `xtask ci` (the repo's check script): its checks only build and test.
+        "cargo" if sub == "xtask" => (rest == ["ci"]).then_some(One::ReadOnly),
+        "cargo" if sub == "run" => {
+            let args: Vec<&str> = rest
+                .iter()
+                .copied()
+                .filter(|a| !matches!(*a, "-q" | "--quiet"))
+                .collect();
+            (args == ["-p", "xtask", "--", "ci"] || args == ["--package", "xtask", "--", "ci"])
+                .then_some(One::ReadOnly)
+        }
         "cargo" => {
             if !matches!(
                 sub,
@@ -1363,6 +1618,7 @@ fn runner(words: &[&str]) -> Option<One> {
                     "invert",
                     "prefix",
                     "color",
+                    "manifest-path",
                 ],
                 ..Opts::default()
             };
@@ -1390,7 +1646,16 @@ fn runner(words: &[&str]) -> Option<One> {
                 }
                 _ => after.is_empty(),
             };
-            after_ok.then_some(One::ReadOnly)
+            if !after_ok {
+                return None;
+            }
+            // Another project's manifest builds code elsewhere: it must be inside the worktree.
+            let manifests = long_values(before, "manifest-path");
+            Some(if manifests.is_empty() {
+                One::ReadOnly
+            } else {
+                within(&manifests)
+            })
         }
         // Arguments after the script name go to the script: none allowed.
         "npm" | "pnpm" | "yarn" | "bun" => ((matches!(sub, "test" | "t") && rest.is_empty())
@@ -1927,6 +2192,7 @@ fn git_read_opts(sub: &str) -> Option<Opts> {
             short: "omdcsziktv",
             short_val: "xX",
             long: &[
+                "eol",
                 "others",
                 "modified",
                 "deleted",
@@ -1998,28 +2264,6 @@ fn git_read_opts(sub: &str) -> Option<Opts> {
             ..Opts::default()
         },
         "--version" | "version" => Opts::default(),
-        // Index and history, never worktree files.
-        "add" => Opts {
-            short: "AuNvn",
-            long: &["all", "update", "intent-to-add", "verbose", "dry-run"],
-            ..Opts::default()
-        },
-        "commit" => Opts {
-            short: "aqsvn",
-            short_val: "mF",
-            long: &[
-                "all",
-                "amend",
-                "no-edit",
-                "quiet",
-                "allow-empty",
-                "signoff",
-                "no-verify",
-                "verbose",
-            ],
-            long_val: &["message", "file", "author", "date"],
-            ..Opts::default()
-        },
         _ => return None,
     };
     Some(o)
@@ -2060,16 +2304,95 @@ fn git(words: &[&str]) -> One {
         }
     };
     match sub {
-        // Only the path form: `git checkout [opts] -- <paths>`.
-        "checkout" => match rest.iter().position(|w| *w == "--") {
-            Some(i) if rest[..i].iter().all(|w| w.starts_with('-')) => path_cmd(
-                Opts {
-                    short: "qf",
-                    long: &["quiet", "force", "ours", "theirs"],
+        // Stages the named paths (never `-A`/`-u`/`.`-style sweeps of what the gate cannot
+        // list): judged like a write to each, so an out-of-scope file cannot be committed.
+        "add" => path_cmd(
+            Opts {
+                short: "Nvn",
+                long: &["intent-to-add", "verbose", "dry-run"],
+                ..Opts::default()
+            },
+            &operands(rest),
+        ),
+        // Not `-a`/`--all` (every tracked change, in scope or not) or `--amend` (rewrites
+        // history); `<paths>` after the message commit only those paths.
+        "commit" => {
+            let Some(ops) = parse_opts(
+                rest,
+                &Opts {
+                    short: "qsvn",
+                    short_val: "mF",
+                    long: &["quiet", "allow-empty", "signoff", "no-verify", "verbose"],
+                    long_val: &["message", "file", "author", "date"],
                     ..Opts::default()
                 },
-                &rest[i + 1..],
-            ),
+            ) else {
+                return One::Unknown;
+            };
+            if ops.iter().any(|p| pathspec_magic(p)) {
+                One::Unknown
+            } else if ops.is_empty() {
+                One::ReadOnly
+            } else {
+                One::Writes(paths(&ops))
+            }
+        }
+        // Listing only: a name creates, renames or deletes a branch.
+        "branch" => {
+            let mut o = Opts {
+                short: "avrl",
+                long: &["all", "remotes", "verbose", "list", "show-current"],
+                long_val: &[
+                    "merged",
+                    "no-merged",
+                    "contains",
+                    "no-contains",
+                    "format",
+                    "sort",
+                ],
+                ..Opts::default()
+            };
+            o.long_eq = o.long_val;
+            o.long_val = &[];
+            match parse_opts(rest, &o) {
+                Some(ops)
+                    if ops.is_empty() || rest.iter().any(|w| matches!(*w, "--list" | "-l")) =>
+                {
+                    One::ReadOnly
+                }
+                _ => One::Unknown,
+            }
+        }
+        // `git stash list` only: `apply`/`pop` rewrite the worktree.
+        "stash" => match (rest.first(), git_read_opts("log")) {
+            (Some(&"list"), Some(mut o)) => {
+                o.long_eq = o.long_val;
+                o.long_val = &[];
+                if opts_ok(&rest[1..], &o) {
+                    One::ReadOnly
+                } else {
+                    One::Unknown
+                }
+            }
+            _ => One::Unknown,
+        },
+        // The path form `git checkout [opts] [<tree-ish>] -- <paths>`.
+        "checkout" => match rest.iter().position(|w| *w == "--") {
+            Some(i)
+                if rest[..i]
+                    .iter()
+                    .all(|w| w.starts_with('-') || is_tree_ish(w))
+                    && rest[..i].iter().filter(|w| !w.starts_with('-')).count() <= 1 =>
+            {
+                path_cmd(
+                    Opts {
+                        short: "qf",
+                        long: &["quiet", "force", "ours", "theirs"],
+                        ..Opts::default()
+                    },
+                    &rest[i + 1..],
+                )
+            }
             _ => One::Unknown,
         },
         "restore" => path_cmd(
@@ -2097,6 +2420,14 @@ fn git(words: &[&str]) -> One {
         ),
         _ => One::Unknown,
     }
+}
+
+/// A revision name: `HEAD~1`, `main`, a hash, `origin/main`, `v1.2^`. No `-`, no `:`, no `@{`.
+fn is_tree_ish(w: &str) -> bool {
+    !w.is_empty()
+        && !w.starts_with('-')
+        && w.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '~' | '^' | '-'))
 }
 
 fn paths_or_readonly(p: &[&str]) -> One {
@@ -2424,7 +2755,50 @@ fn posix_one(words: &[&str]) -> One {
             paths_or_readonly(&rest)
         }
         "sed" => sed(args),
+        "sqlite3" => sqlite3(args),
         _ => One::Unknown,
+    }
+}
+
+/// `sqlite3 -readonly <db> "<one SELECT>"`: the database is opened read-only and the statement
+/// is a single query. Not a dot-command (`.shell`, `.output`), not `ATTACH`, `PRAGMA`, the shell's
+/// file functions (`writefile`, `readfile`, `edit`) or `load_extension`; output modes only.
+fn sqlite3(args: &[&str]) -> One {
+    let Some(ops) = parse_opts(
+        args,
+        &Opts {
+            long: &[
+                "readonly", "json", "csv", "header", "noheader", "column", "line", "list",
+                "markdown", "table", "box", "batch",
+            ],
+            go: true,
+            ..Opts::default()
+        },
+    ) else {
+        return One::Unknown;
+    };
+    let [_db, sql] = ops.as_slice() else {
+        return One::Unknown;
+    };
+    if !args.contains(&"-readonly") {
+        return One::Unknown;
+    }
+    let q = sql.trim().trim_end_matches(';').trim_end();
+    let lower = q.to_ascii_lowercase();
+    let single_select = lower.starts_with("select") && !q.contains(';');
+    let banned = [
+        "attach",
+        "pragma",
+        "writefile",
+        "readfile",
+        "edit(",
+        "load_extension",
+        "fts3_tokenizer",
+    ];
+    if single_select && !banned.iter().any(|b| lower.contains(b)) {
+        One::ReadOnly
+    } else {
+        One::Unknown
     }
 }
 
@@ -2438,7 +2812,7 @@ fn ps_canonical(name: &str) -> &'static str {
         | "measure" | "resolve-path" | "rvpa" | "select-object" | "select" | "sort-object"
         | "sort" | "get-filehash" | "get-command" | "gcm" | "format-list" | "fl"
         | "format-table" | "ft" | "out-string" | "compare-object" | "get-date" | "split-path"
-        | "join-path" | "where" | "exit" => "ro",
+        | "join-path" | "where" | "where-object" | "exit" => "ro",
         "remove-item" | "rm" | "del" | "erase" | "ri" | "rmdir" | "rd" => "remove-item",
         "set-content" | "sc" => "set-content",
         "add-content" | "ac" => "set-content",
@@ -2756,6 +3130,8 @@ const SAFE_ENV: &[&str] = &[
     "CARGO_TERM_QUIET",
     "CARGO_INCREMENTAL",
     "CARGO_BUILD_JOBS",
+    // The board's own test knob: how much free memory a run reserves.
+    "THRUST_RUN_RESERVE",
 ];
 
 /// Whether `key` is on [`SAFE_ENV`]; `fold`: compared as Windows does (PowerShell's `$env:`).
@@ -2853,29 +3229,43 @@ pub struct Own<'a> {
 
 /// Whether `words` call this very binary (the same file: a script a worker wrote and named
 /// `thrust` is not) on the session's own task: `task done|show <id>`, `task note|block <id>
-/// <text>`, `task propose ...` or `task related ...`, with only the flags each takes and no
-/// expansion or glob. They write only the board DB: the runner tells a worker to run `task
-/// done`; the others read its task, record a note, block it, or propose follow-up work.
+/// <text>`, `task propose ...` (`--update` only its own id) or `task related ...`, with only the
+/// flags each takes and no expansion or glob. They write only the board DB: the runner tells a
+/// worker to run `task done`; the others read its task, record a note, block it, or propose
+/// follow-up work. Also the board's read-only views (`board show`, `task proposals`, `gate
+/// refusals`), `memory propose <own id>`, and usage (`help`, `--help`).
 fn own_task_call(words: &[&Word], own: &Own<'_>) -> bool {
     if words.iter().any(|w| w.expands || w.glob) {
         return false;
     }
     let t: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
-    let [prog, "task", sub, args @ ..] = t.as_slice() else {
+    let Some((&prog, args)) = t.split_first() else {
+        return false;
+    };
+    // Usage text is printed before anything runs, and a bare `thrust` on PATH is the installed
+    // one: nothing a worker wrote.
+    if help_only(args) && (prog == "thrust" || same_file(prog, own.exe)) {
+        return true;
+    }
+    let [group, sub, args @ ..] = args else {
         return false;
     };
     // Value flags besides `--session`; how many own task ids lead the operands; whether free
     // text follows them.
-    let (flags, ids, text): (&[&str], usize, bool) = match *sub {
-        "done" | "show" => (&[], 1, false),
-        "note" => (&[], 1, true),
-        "block" => (&["until"], 1, true),
-        "propose" => (
+    let (flags, ids, text): (&[&str], usize, bool) = match (*group, *sub) {
+        ("task", "done" | "show") => (&[], 1, false),
+        ("task", "note") => (&[], 1, true),
+        ("task", "block") => (&["until"], 1, true),
+        ("task", "propose") => (
             &["title", "acceptance", "scope", "after", "reason", "update"],
             0,
             false,
         ),
-        "related" => (&["text", "paths", "symbols"], 0, false),
+        ("task", "related") => (&["text", "paths", "symbols"], 0, false),
+        ("task", "proposals") => (&["status"], 0, false),
+        ("board", "show") => (&[], 0, false),
+        ("gate", "refusals") => (&["since"], 0, false),
+        ("memory", "propose") => (&["kind", "title", "body", "paths"], 1, false),
         _ => return false,
     };
     let mut pos: Vec<&str> = Vec::new();
@@ -2885,7 +3275,11 @@ fn own_task_call(words: &[&Word], own: &Own<'_>) -> bool {
             Some("json") => {}
             // The CLI takes the next word as the value, whatever it looks like.
             Some(f) if f == "session" || flags.contains(&f) => {
-                if it.next().is_none() {
+                let Some(v) = it.next() else {
+                    return false;
+                };
+                // A proposal may change only the session's own task.
+                if f == "update" && !own.tasks.contains(v) {
                     return false;
                 }
             }
@@ -2899,6 +3293,38 @@ fn own_task_call(words: &[&Word], own: &Own<'_>) -> bool {
         pos.len() == ids
     };
     count_ok && pos[..ids].iter().all(|id| own.tasks.contains(id)) && same_file(prog, own.exe)
+}
+
+/// Usage only: `help [topic]`, or plain subcommand words with `--help` (or `-h` among the first
+/// three words) that is not the value of `--session`. The CLI prints usage before it parses
+/// anything else, so what else is on the line is never run.
+fn help_only(args: &[&str]) -> bool {
+    let is_word = |w: &str| {
+        w.starts_with(|c: char| c.is_ascii_lowercase())
+            && w.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+    };
+    if args.first() == Some(&"help") {
+        return args.len() <= 2 && args[1..].iter().all(|w| is_word(w));
+    }
+    let mut pos = 0;
+    let mut help = false;
+    let mut it = args.iter();
+    while let Some(&a) = it.next() {
+        match a {
+            "--help" => help = true,
+            "-h" if pos < 3 => help = true,
+            "--json" => {}
+            "--session" => {
+                // Its value is a word, never a flag.
+                if it.next().is_none_or(|v| v.starts_with('-')) {
+                    return false;
+                }
+            }
+            w if is_word(w) => pos += 1,
+            _ => return false,
+        }
+    }
+    help
 }
 
 fn same_file(prog: &str, exe: &std::path::Path) -> bool {
@@ -2936,6 +3362,8 @@ fn write_targets_on(
     // Where a command may run, relative to the session's cwd (`None`: the cwd itself). A `cd`
     // adds or replaces entries; every relative target is judged from each.
     let mut dirs: Vec<Option<String>> = vec![None];
+    // Open `for`/`while`/`until` loops (bash): a body repeats, so it may not `cd`.
+    let mut loops = 0usize;
     for (n, c) in cmds.iter().enumerate() {
         for r in &c.redirects {
             if r.expands || r.glob {
@@ -2965,6 +3393,64 @@ fn write_targets_on(
         }
         if words.is_empty() {
             continue;
+        }
+        if dialect == Dialect::Bash && !words[0].quoted && !words[0].expands {
+            // Shell keywords: a loop or `if` only runs the commands inside it (judged one by
+            // one), over words that are data.
+            match words[0].text.as_str() {
+                "for" => {
+                    let ok = words.len() >= 3
+                        && words[2].text == "in"
+                        && !words[1].text.is_empty()
+                        && words[1]
+                            .text
+                            .chars()
+                            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                        && !words[1].text.starts_with(|ch: char| ch.is_ascii_digit());
+                    if !ok {
+                        return ShellVerdict::Unknown;
+                    }
+                    loops += 1;
+                    continue;
+                }
+                "done" => {
+                    if words.len() != 1 || loops == 0 {
+                        return ShellVerdict::Unknown;
+                    }
+                    loops -= 1;
+                    continue;
+                }
+                "fi" => {
+                    if words.len() != 1 {
+                        return ShellVerdict::Unknown;
+                    }
+                    continue;
+                }
+                kw @ ("while" | "until" | "do" | "then" | "elif" | "else" | "if") => {
+                    if matches!(kw, "while" | "until") {
+                        loops += 1;
+                    }
+                    words.remove(0);
+                    if words.is_empty() {
+                        continue;
+                    }
+                }
+                // `env K=v cmd`: the same safe assignments as a prefix; bare `env` prints.
+                "env" => {
+                    let n = words[1..]
+                        .iter()
+                        .take_while(|w| assign_key(&w.text).is_some_and(|k| safe_env(k, false)))
+                        .count();
+                    if words.get(n + 1).is_some_and(|w| w.text.starts_with('-')) {
+                        return ShellVerdict::Unknown;
+                    }
+                    words.drain(..=n);
+                    if words.is_empty() {
+                        continue;
+                    }
+                }
+                _ => {}
+            }
         }
         let texts: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
         // PowerShell's `& <program>`: only this binary, on the session's own task.
@@ -2996,7 +3482,7 @@ fn write_targets_on(
         let prints_only = !words[0].expands
             && !words[0].quoted
             && match dialect {
-                Dialect::Bash => HARMLESS.contains(&texts[0]),
+                Dialect::Bash => HARMLESS.contains(&texts[0]) || NO_WRITE_OPTS.contains(&texts[0]),
                 Dialect::PowerShell => ps_prints_only(texts[0], windows),
             };
         if !prints_only && words.iter().any(|w| w.expands) {
@@ -3011,6 +3497,9 @@ fn write_targets_on(
             let Some(dir) = cd_dir(&texts, dialect) else {
                 return ShellVerdict::Unknown;
             };
+            if loops > 0 {
+                return ShellVerdict::Unknown;
+            }
             // In a pipeline or in the background, `cd` runs in a subshell and moves nothing.
             let next = cmds.get(n + 1).map(|c| c.joined);
             if words.iter().any(|w| w.glob)
@@ -3332,7 +3821,10 @@ mod tests {
             ("echo \"${x@P}\"", B, Unknown),
             ("echo ${x:-`rm y`}", B, Unknown),
             ("sort $OPT a", B, Unknown),
-            ("cat \"$F\"", B, Unknown),
+            // A reader with no writing option takes variables and `~`: they only name what it reads.
+            ("cat \"$F\"", B, ReadOnly),
+            ("ls ~/.thrust/", B, ReadOnly),
+            ("sort -o \"$F\" a", B, Unknown),
             ("cargo test $ARGS", B, Unknown),
             ("$CMD x", B, Unknown),
             ("echo x > \"$OUT\"", B, Unknown),
@@ -3498,7 +3990,10 @@ mod tests {
             ("git log --oneline -5", B, ReadOnly),
             ("git diff HEAD~1", B, ReadOnly),
             ("git show HEAD:src/a.ts", B, ReadOnly),
-            ("git add -A && git commit -m 'fix > tests'", B, ReadOnly),
+            ("git commit -m 'fix > tests'", B, ReadOnly),
+            ("git add -A && git commit -m 'fix > tests'", B, Unknown),
+            ("git commit -am x", B, Unknown),
+            ("git commit --amend -m x", B, Unknown),
             ("cargo test -p x", B, ReadOnly),
             ("cargo build --release", B, ReadOnly),
             ("npm test", B, ReadOnly),
@@ -3939,8 +4434,9 @@ mod tests {
                 B,
                 inside(&["../../other"]),
             ),
+            ("cd ../../other && git commit -am x", B, Unknown),
             (
-                "cd ../../other && git commit -am x",
+                "cd ../../other && git commit -m x",
                 B,
                 inside(&["../../other"]),
             ),

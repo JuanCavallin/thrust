@@ -344,7 +344,7 @@ fn env_prefixes_and_printed_variables() {
             "echo \"$(rm README.md)\"",
             "echo $[RUST_LOG]",
             "echo \"${PIPESTATUS[RUST_LOG]}\"",
-            "cat \"$F\"",
+            "sort -o \"$F\" a",
         ]),
     );
     env.expect(
@@ -356,5 +356,130 @@ fn env_prefixes_and_printed_variables() {
             "Write-Output \"$(Remove-Item README.md)\"",
             "Remove-Item $env:TEMP",
         ]),
+    );
+}
+
+#[test]
+fn commits_help_loops_and_reads_the_denied_run_needed() {
+    let env = Env::new(&[("a", &["src/**"]), ("b", &["docs/**"])]);
+    let (a, b) = (env.id("a"), env.id("b"));
+    let exe = env!("CARGO_BIN_EXE_thrust").replace('\\', "/");
+    let db = env.db.display().to_string().replace('\\', "/");
+    let mut ok = all(&[
+        // Staging and committing what the scope covers.
+        "git add src/a.rs && git commit -q -m 'fix: a'",
+        "git add -N src/a.rs; git status --short; git commit -m x -- src/a.rs",
+        "git add src/a.rs && git commit -q -F - <<'EOF'\nfeat: a\n\nbody with $(rm README.md) and `x`\nEOF\ngit log --oneline -1",
+        "git checkout HEAD~1 -- src/a.rs",
+        "git branch -a --list 'feat/*'",
+        "git stash list --format='%H %gs' | grep -i x",
+        // Loops over read-only commands and sleep; a literal `$` ends a pattern.
+        "for i in $(seq 1 5); do [ -s src/a.rs ] && break; sleep 5; done; echo waited",
+        "until grep -qE \"error$|^done\" src/a.rs; do sleep 15; done",
+        "for i in 1 2 3; do cargo test -p thrust-core 2>&1 | grep -E \"FAILED|panicked\" | head -30; echo \"--- iter $i\"; done",
+        "cargo test -p thrust-core 2>&1 | grep -vE \"^test .* ok$\" | tail -80",
+        "echo \"$(git rev-parse --short HEAD)\"",
+        // Environment and home reads.
+        "env | grep CARGO",
+        "env THRUST_RUN_RESERVE=1M cargo test -p thrust-core",
+        "ls ~/.thrust/ && wc -l ~/.thrust/gate-refusals.jsonl",
+        "sqlite3 -readonly \"DBPATH\" \"SELECT id FROM tasks LIMIT 3\"",
+        "cargo xtask ci",
+        "cargo run -q -p xtask -- ci",
+        "cargo clippy --manifest-path src/Cargo.toml --all-targets -- -D warnings",
+    ]);
+    ok.iter_mut().for_each(|c| *c = c.replace("DBPATH", &db));
+    ok.extend([
+        // This binary: usage by path or by name, the board's reads, a proposal on its own task.
+        format!("\"{exe}\" task propose --help"),
+        format!("\"{exe}\" task --help --session w1"),
+        format!("\"{exe}\" help task 2>&1 | head -60"),
+        "thrust task propose --help".to_owned(),
+        format!("\"{exe}\" board show --json --session w1 | head -c 1500"),
+        format!("\"{exe}\" task proposals --session w1"),
+        format!("\"{exe}\" task propose --update {a} --scope \"docs/**\" --reason \"x\" --session w1"),
+        format!("\"{exe}\" memory propose {a} --kind gotcha --title t --body b --paths src/a.rs --session w1"),
+    ]);
+    env.expect("Bash", "allow", &ok);
+    env.expect(
+        "PowerShell",
+        "allow",
+        &[
+            format!("& \"{exe}\" task propose --help"),
+            "cargo clippy --all-targets -- -D warnings; if ($?) { cargo test --workspace 2>&1 | Select-String -Pattern \"FAILED$|panicked\" }".to_owned(),
+            "git add src/a.rs; git commit -q -m @'\nfeat: a\n\nbody with \"$x\" and $(y)\n'@; git log --oneline -1".to_owned(),
+            "Test-Path target; Get-ChildItem src | Where-Object Name -like 'a*'".to_owned(),
+        ],
+    );
+    env.expect(
+        "Bash",
+        "deny",
+        &[
+            // Out of scope, sweeping or history-rewriting git.
+            "git add README.md".to_owned(),
+            "git add -A".to_owned(),
+            "git add .".to_owned(),
+            "git add src/a.rs README.md".to_owned(),
+            "git commit -am x".to_owned(),
+            "git commit --amend -m x".to_owned(),
+            "git commit -m x README.md".to_owned(),
+            "git checkout HEAD~1 -- README.md".to_owned(),
+            "git push".to_owned(),
+            "git reset --hard".to_owned(),
+            "git clean -fd".to_owned(),
+            "git checkout -- .".to_owned(),
+            "git merge feat/x".to_owned(),
+            "git stash apply".to_owned(),
+            "git branch newbranch".to_owned(),
+            "git -C ../other status".to_owned(),
+            // A heredoc whose delimiter hides its end, or expands.
+            "git commit -F - <<EOF\nm $(rm README.md)\nEOF".to_owned(),
+            "cat <<'EOF'x\nhi\nEOF\nx\nrm README.md".to_owned(),
+            "git commit -m x <<'EOF'\nhi".to_owned(),
+            // Substitutions and loops that write, or move.
+            "echo \"$(rm README.md)\"".to_owned(),
+            "for i in $(rm README.md); do echo $i; done".to_owned(),
+            "for i in 1 2; do rm README.md; done".to_owned(),
+            "for i in 1 2; do cd src; ls; done".to_owned(),
+            "for f in a b; do rm \"$f\"; done".to_owned(),
+            "while true; do echo x > README.md; done".to_owned(),
+            // sqlite3 that is not one read-only SELECT.
+            "sqlite3 ~/.thrust/board.sqlite \"SELECT 1\"".to_owned(),
+            "sqlite3 -readonly ~/.thrust/board.sqlite \".shell rm README.md\"".to_owned(),
+            "sqlite3 -readonly ~/.thrust/board.sqlite \"SELECT writefile('x','y')\"".to_owned(),
+            "sqlite3 -readonly ~/.thrust/board.sqlite \"SELECT 1; DELETE FROM tasks\"".to_owned(),
+            "sqlite3 -readonly -cmd \".shell id\" ~/.thrust/board.sqlite \"SELECT 1\"".to_owned(),
+            // A runner pointed away, or at the project's file-writing task.
+            "cargo clippy --manifest-path ../other/Cargo.toml".to_owned(),
+            "cargo xtask sync-skills".to_owned(),
+            "cargo run -p xtask -- sync-skills".to_owned(),
+            "env GIT_DIR=../other git status".to_owned(),
+            "env -i git status".to_owned(),
+            // Redirects out of the scope or worktree stay denied.
+            "cargo test > wait.log 2>&1".to_owned(),
+            "cargo test > ../out.log 2>&1".to_owned(),
+            // This binary on another task, or not for usage.
+            format!("\"{exe}\" task propose --update {b} --scope x --session w1"),
+            format!("\"{exe}\" memory propose {b} --kind gotcha --title t --body b --paths x --session w1"),
+            format!("\"{exe}\" task propose --title x --help --session w1 --board other"),
+            format!("\"{exe}\" task claim {b} --help; rm README.md"),
+            "thrust task propose --title x --acceptance y --scope z --reason w".to_owned(),
+            "thrust task done x".to_owned(),
+        ],
+    );
+    env.expect(
+        "PowerShell",
+        "deny",
+        &[
+            "git add README.md; git commit -m x".to_owned(),
+            "git commit -q -m @\"\nx\n\"@".to_owned(),
+            "git commit -q -m @'\nx\n'@x".to_owned(),
+            "git commit -q -m @'\nx".to_owned(),
+            "cargo fmt --all; if ($?) { Remove-Item README.md }".to_owned(),
+            "cargo fmt --all; if ($?) { cargo test".to_owned(),
+            "if ($env:X) { Remove-Item README.md }".to_owned(),
+            format!("& \"{exe}\" task note {b} hi --session w1"),
+            format!("& \"{exe}\" task propose --update {b} --scope x"),
+        ],
     );
 }
