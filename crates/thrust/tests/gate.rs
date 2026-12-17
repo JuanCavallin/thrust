@@ -1223,8 +1223,13 @@ fn refusals_are_recorded_and_grouped() {
     // Outside scope, interactive and headless.
     env.pre("w1", "Edit", edit("src/b.ts"), &[]);
     env.pre("w1", "Edit", edit("src/b.ts"), HEADLESS);
-    // A directory change: undecided, so denied headless.
-    let (code, _) = env.pre("w1", "Bash", json!({"command": "cd src && ls"}), HEADLESS);
+    // A directory stack change: undecided, so denied headless.
+    let (code, _) = env.pre(
+        "w1",
+        "Bash",
+        json!({"command": "pushd src && ls"}),
+        HEADLESS,
+    );
     assert_eq!(code, 2);
 
     let file = env.root.join("gate-refusals.jsonl");
@@ -1238,7 +1243,7 @@ fn refusals_are_recorded_and_grouped() {
     assert_eq!(lines[0]["headless"], false);
     assert_eq!(lines[0]["tasks"], json!(["a"]));
     assert_eq!(lines[2]["tool"], "Bash");
-    assert_eq!(lines[2]["input"], "cd src && ls");
+    assert_eq!(lines[2]["input"], "pushd src && ls");
 
     let v: Value = serde_json::from_str(&thrust(&env, &["gate", "refusals", "--json"])).unwrap();
     assert_eq!(
@@ -1249,12 +1254,12 @@ fn refusals_are_recorded_and_grouped() {
     assert_eq!(groups.len(), 2, "{v}");
     assert_eq!(groups[0]["program"], "Edit");
     assert_eq!(groups[0]["count"], 2);
-    assert_eq!(groups[1]["program"], "cd");
+    assert_eq!(groups[1]["program"], "pushd");
 
     // The text form keeps inputs inside the untrusted block.
     let text = thrust(&env, &["gate", "refusals"]);
     let open = text.find("<untrusted-board-content>").expect(&text);
-    assert!(text.find("cd src").unwrap() > open, "{text}");
+    assert!(text.find("pushd src").unwrap() > open, "{text}");
     assert!(
         text.starts_with("gate refusals in the last 7d: 3 (2 headless)"),
         "{text}"

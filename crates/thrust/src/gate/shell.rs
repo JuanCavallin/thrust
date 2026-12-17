@@ -7,10 +7,15 @@
 //! - writers whose targets it can name (`>`/`>>`, `tee`, `rm`, `mv`, `cp`, `sed -i`, `touch`,
 //!   `mkdir`, `git checkout -- <path>`, `Remove-Item`, `Set-Content`, `Out-File`, `New-Item`, ...).
 //!
-//! Anything it cannot resolve is [`ShellVerdict::Unknown`]: command substitution, variables,
-//! `eval`, `bash -c`, `python -c`, `node -e`, `find -exec`, `xargs`, encoded PowerShell, heredocs,
-//! brace and tilde expansion, and every command not on its lists. Unknown is never a pass: an
-//! interactive session falls back to the normal permission flow, a headless worker is denied.
+//! It follows `cd <dir>` (the directory must stay inside the worktree, and later relative
+//! targets are judged from it), safe environment assignments (`K=v cmd`, `export K=v`,
+//! `$env:K = 'v'`), and calls of this binary on the session's own task.
+//!
+//! Anything it cannot resolve is [`ShellVerdict::Unknown`]: command substitution, arithmetic,
+//! variables (except as arguments of a command that only prints or reads), `eval`, `bash -c`,
+//! `python -c`, `node -e`, `find -exec`, `xargs`, encoded PowerShell, heredocs, brace and tilde
+//! expansion, and every command not on its lists. Unknown is never a pass: an interactive
+//! session falls back to the normal permission flow, a headless worker is denied.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dialect {
@@ -22,8 +27,9 @@ pub enum Dialect {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
     Path(String),
-    /// A runner's file or directory operand: read, not written, but it must resolve inside
-    /// the worktree, so the runner cannot be pointed at another project.
+    /// A runner's file or directory operand, a formatter's file or project, or a `cd`'s
+    /// directory: it must resolve inside the worktree, so the command cannot be pointed at
+    /// another project. Not judged against the task's scope.
     Within(String),
     /// `cp`/`mv` into `dest`: when `dest` is a directory (or ends with a separator), each
     /// `dest/<name>`; else `dest` itself.
@@ -56,13 +62,31 @@ struct Word {
     quoted: bool,
 }
 
+/// What joins a command to the one before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Join {
+    /// The first command.
+    #[default]
+    Start,
+    /// `;` or a newline: it runs whatever the one before did.
+    Seq,
+    /// `&&`: it runs only when the one before succeeded.
+    And,
+    /// `||`: it runs only when the one before failed.
+    Or,
+    /// `&`: the one before runs in the background.
+    Bg,
+    /// `|`: it reads the one before's output.
+    Pipe,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Tok {
     Word(Word),
-    /// `;`, `&&`, `||`, `&`, newline.
-    Sep,
-    /// `|`: the next command reads this one's output.
-    Pipe,
+    /// A separator or a pipe.
+    Op(Join),
+    /// PowerShell's call operator `&` before a command name.
+    Call,
     /// An output redirection (`>`, `>>`, `>|`, `&>`, `2>`, `>&file`, `<>`); the next word is its
     /// file.
     RedirOut,
@@ -95,7 +119,7 @@ fn posix_tokens(s: &str) -> Toks {
             }
             '\n' | ';' => {
                 flush(&mut cur, &mut out);
-                out.push(Tok::Sep);
+                out.push(Tok::Op(Join::Seq));
                 i += 1;
             }
             '&' | '|' => {
@@ -113,11 +137,12 @@ fn posix_tokens(s: &str) -> Toks {
                 let double = c.get(i + 1) == Some(&ch);
                 // `|&` pipes stderr too.
                 let pipe_amp = ch == '|' && c.get(i + 1) == Some(&'&');
-                out.push(if ch == '|' && !double {
-                    Tok::Pipe
-                } else {
-                    Tok::Sep
-                });
+                out.push(Tok::Op(match (ch, double) {
+                    ('|', false) => Join::Pipe,
+                    ('|', true) => Join::Or,
+                    ('&', true) => Join::And,
+                    _ => Join::Bg,
+                }));
                 i += if double || pipe_amp { 2 } else { 1 };
             }
             '>' | '<' => {
@@ -188,7 +213,13 @@ fn posix_tokens(s: &str) -> Toks {
                 i += 1;
                 while i < c.len() && c[i] != '"' {
                     match c[i] {
-                        '$' | '`' => return Err(Unresolvable),
+                        '`' => return Err(Unresolvable),
+                        '$' => {
+                            let end = dollar(&c, i)?;
+                            w.text.extend(&c[i..end]);
+                            w.expands = true;
+                            i = end;
+                        }
                         '\\' if matches!(c.get(i + 1), Some('"' | '\\' | '$' | '`')) => {
                             w.text.push(c[i + 1]);
                             i += 2;
@@ -223,9 +254,16 @@ fn posix_tokens(s: &str) -> Toks {
                     i += 1;
                 }
             }
+            '$' => {
+                let end = dollar(&c, i)?;
+                let w = cur.get_or_insert_with(empty_word);
+                w.text.extend(&c[i..end]);
+                w.expands = true;
+                i = end;
+            }
             x => {
                 let w = cur.get_or_insert_with(empty_word);
-                if x == '$' || x == '{' || (x == '~' && w.text.is_empty()) {
+                if x == '{' || (x == '~' && w.text.is_empty()) {
                     w.expands = true;
                 }
                 if matches!(x, '*' | '?' | '[') {
@@ -238,6 +276,93 @@ fn posix_tokens(s: &str) -> Toks {
     }
     flush(&mut cur, &mut out);
     Ok(out)
+}
+
+/// A `$` at `i`, quoted or not: the end of what the tokenizer keeps of it. A plain parameter
+/// (`$x`, `$?`: the `$` alone, its name follows as text) or a braced one (`${x}`, `${x:-d}`,
+/// `${a[0]}`) only expands to text. Unresolvable: command substitution and arithmetic (`$(`,
+/// `$[`), and every braced form that evaluates arithmetic or names another variable (bash
+/// evaluates a variable's value as an expression there, and `a[$(cmd)]` in it runs `cmd`).
+fn dollar(c: &[char], i: usize) -> Result<usize, Unresolvable> {
+    match c.get(i + 1) {
+        Some('(' | '[') => Err(Unresolvable),
+        Some('{') => braced(c, i + 2),
+        _ => Ok(i + 1),
+    }
+}
+
+/// The end of `${...}` whose body starts at `start`. Its name, an optional digit subscript,
+/// then any operator but substring (`:` not followed by `-=?+`), with no `$`, backtick,
+/// parenthesis, brace, quote, backslash, `[` or `@` (`${x@P}` expands prompt escapes).
+fn braced(c: &[char], start: usize) -> Result<usize, Unresolvable> {
+    let mut j = start;
+    if c.get(j) == Some(&'#') {
+        j += 1;
+    }
+    let name = j;
+    while c
+        .get(j)
+        .is_some_and(|x| x.is_ascii_alphanumeric() || *x == '_')
+    {
+        j += 1;
+    }
+    if j == name {
+        if c.get(j) != Some(&'?') {
+            return Err(Unresolvable);
+        }
+        j += 1;
+    }
+    if c.get(j) == Some(&'[') {
+        let digits = j + 1;
+        j = digits;
+        while c.get(j).is_some_and(char::is_ascii_digit) {
+            j += 1;
+        }
+        if j == digits || c.get(j) != Some(&']') {
+            return Err(Unresolvable);
+        }
+        j += 1;
+    }
+    if c.get(j) == Some(&':') && !matches!(c.get(j + 1), Some('-' | '=' | '?' | '+')) {
+        return Err(Unresolvable);
+    }
+    while let Some(&x) = c.get(j) {
+        match x {
+            '}' => return Ok(j + 1),
+            '$' | '`' | '(' | ')' | '{' | '\'' | '"' | '\\' | '[' | '@' | '\n' => {
+                return Err(Unresolvable);
+            }
+            _ => j += 1,
+        }
+    }
+    Err(Unresolvable)
+}
+
+/// A PowerShell variable at `i` (`$name`, `$env:NAME`, `$?`): the index after it, and whether
+/// it is an environment variable. Unresolvable: `${...}`, `$(...)`, scoped and provider names.
+fn ps_var(c: &[char], i: usize) -> Result<(usize, bool), Unresolvable> {
+    let mut j = i + 1;
+    let env = c.len() >= j + 4
+        && c[j..j + 4]
+            .iter()
+            .collect::<String>()
+            .eq_ignore_ascii_case("env:");
+    if env {
+        j += 4;
+    } else if c.get(j) == Some(&'?') {
+        return Ok((j + 1, false));
+    }
+    let name = j;
+    while c
+        .get(j)
+        .is_some_and(|x| x.is_ascii_alphanumeric() || *x == '_')
+    {
+        j += 1;
+    }
+    if j == name || c.get(j) == Some(&':') {
+        return Err(Unresolvable);
+    }
+    Ok((j, env))
 }
 
 /// After `>&` / `<&` at `start`: the end of an fd number or `-` when that is the whole
@@ -292,19 +417,23 @@ fn powershell_tokens(s: &str) -> Toks {
             '\n' | ';' | '|' => {
                 flush(&mut cur, &mut out);
                 if ch == '|' && c.get(i + 1) == Some(&'|') {
-                    out.push(Tok::Sep);
+                    out.push(Tok::Op(Join::Or));
                     i += 2;
                 } else {
-                    out.push(if ch == '|' { Tok::Pipe } else { Tok::Sep });
+                    out.push(Tok::Op(if ch == '|' { Join::Pipe } else { Join::Seq }));
                     i += 1;
                 }
             }
             '&' => {
-                // `&&` separates; a lone `&` is the call operator or a background job.
+                // `&&` separates; a lone `&` starting a command is the call operator, anywhere
+                // else a background job.
+                flush(&mut cur, &mut out);
                 if c.get(i + 1) == Some(&'&') {
-                    flush(&mut cur, &mut out);
-                    out.push(Tok::Sep);
+                    out.push(Tok::Op(Join::And));
                     i += 2;
+                } else if matches!(out.last(), None | Some(Tok::Op(_))) {
+                    out.push(Tok::Call);
+                    i += 1;
                 } else {
                     return Err(Unresolvable);
                 }
@@ -361,7 +490,18 @@ fn powershell_tokens(s: &str) -> Toks {
                 loop {
                     match c.get(i) {
                         None => return Err(Unresolvable),
-                        Some('$') => return Err(Unresolvable),
+                        // A lone `$` is text; a variable expands to its value (`"$x.y"` is `$x`
+                        // then `.y`); `$(...)` and `${...}` are out of reach.
+                        Some('$') if matches!(c.get(i + 1), Some(' ' | '\t' | '"')) => {
+                            w.text.push('$');
+                            i += 1;
+                        }
+                        Some('$') => {
+                            let (end, _) = ps_var(&c, i)?;
+                            w.text.extend(&c[i..end]);
+                            w.expands = true;
+                            i = end;
+                        }
                         Some('`') => {
                             let Some(&x) = c.get(i + 1) else {
                                 return Err(Unresolvable);
@@ -395,6 +535,22 @@ fn powershell_tokens(s: &str) -> Toks {
                     ..empty_word()
                 }));
                 i += 5;
+            }
+            // A variable as a whole word (`$LASTEXITCODE`, `$env:X`), or `$env:X=` assigning.
+            // Member access, indexing and anything glued after it are out of reach.
+            '$' if cur.is_none() => {
+                let (end, env) = ps_var(&c, i)?;
+                let w = Word {
+                    text: c[i..end].iter().collect(),
+                    expands: true,
+                    ..empty_word()
+                };
+                match c.get(end) {
+                    None | Some(' ' | '\t' | '\r' | '\n' | ';' | '|') => out.push(Tok::Word(w)),
+                    Some('=') if env => cur = Some(w),
+                    _ => return Err(Unresolvable),
+                }
+                i = end;
             }
             // Subexpressions, script blocks, arrays, splatting and escapes are out of reach.
             '$' | '`' | '(' | ')' | '{' | '}' | '@' => return Err(Unresolvable),
@@ -432,8 +588,11 @@ fn is_sink(target: &str, d: Dialect) -> bool {
 struct Cmd {
     words: Vec<Word>,
     redirects: Vec<Word>,
-    /// It reads the previous command's output (`a | b`): PowerShell binds paths from it.
-    piped: bool,
+    /// How it follows the previous command. `Pipe`: it reads that one's output, and
+    /// PowerShell binds paths from it.
+    joined: Join,
+    /// PowerShell's `& <program> ...`.
+    call: bool,
 }
 
 fn split(toks: Vec<Tok>) -> Result<Vec<Cmd>, Unresolvable> {
@@ -443,11 +602,24 @@ fn split(toks: Vec<Tok>) -> Result<Vec<Cmd>, Unresolvable> {
     while let Some(t) = it.next() {
         match t {
             Tok::Word(w) => cur.words.push(w),
-            Tok::Sep | Tok::Pipe => {
+            Tok::Op(j) => {
                 if !cur.words.is_empty() || !cur.redirects.is_empty() {
                     cmds.push(std::mem::take(&mut cur));
+                    cur.joined = j;
+                } else if cur.call {
+                    return Err(Unresolvable);
+                } else if !(j == Join::Seq
+                    && matches!(cur.joined, Join::And | Join::Or | Join::Pipe))
+                {
+                    // A newline after `&&`, `||` or `|` continues the list.
+                    cur.joined = j;
                 }
-                cur.piped = t == Tok::Pipe;
+            }
+            Tok::Call => {
+                if cur.call || !cur.words.is_empty() {
+                    return Err(Unresolvable);
+                }
+                cur.call = true;
             }
             Tok::RedirOut => match it.next() {
                 Some(Tok::Word(w)) => cur.redirects.push(w),
@@ -460,6 +632,9 @@ fn split(toks: Vec<Tok>) -> Result<Vec<Cmd>, Unresolvable> {
             }
             Tok::Dup => {}
         }
+    }
+    if cur.call && cur.words.is_empty() {
+        return Err(Unresolvable);
     }
     if !cur.words.is_empty() || !cur.redirects.is_empty() {
         cmds.push(cur);
@@ -585,10 +760,10 @@ fn opts_ok(args: &[&str], o: &Opts) -> bool {
     parse_opts(args, o).is_some()
 }
 
-/// Commands that never write a file whatever their arguments.
+/// Commands that never write a file whatever their arguments, variables included.
 const HARMLESS: &[&str] = &[
     "echo", "printf", "pwd", "true", "false", "test", "[", "exit", "sleep", "which", "type",
-    "basename", "dirname", "whoami", "id",
+    "basename", "dirname", "whoami", "id", "printenv",
 ];
 
 /// Commands that never write a file, with the only options they may take.
@@ -656,6 +831,7 @@ fn read_only_opts(w0: &str) -> Option<Opts> {
                 "before-context",
                 "max-count",
             ],
+            long_eq: &["color", "colour"],
             ..Opts::default()
         },
         // Not `--pre` (runs a program per file).
@@ -708,6 +884,7 @@ fn read_only_opts(w0: &str) -> Option<Opts> {
                 "sortr",
                 "max-columns",
                 "max-filesize",
+                "color",
             ],
             ..Opts::default()
         },
@@ -1120,6 +1297,8 @@ fn runner(words: &[&str]) -> Option<One> {
             }
             runner(inner)
         }
+        "cargo" if sub == "fmt" => cargo_fmt(rest),
+        "rustfmt" => rustfmt(&words[1..]),
         "cargo" => {
             if !matches!(
                 sub,
@@ -1436,6 +1615,84 @@ fn runner(words: &[&str]) -> Option<One> {
         }
         _ => None,
     }
+}
+
+/// rustfmt options that neither load config nor write elsewhere: not `--config`,
+/// `--config-path`, `--print-config`, nor an `--emit` other than `stdout`.
+const RUSTFMT: Opts = Opts {
+    short: "lqv",
+    short_val: "",
+    short_eq: "",
+    long: &["check", "files-with-diff", "quiet", "verbose"],
+    long_val: &["edition", "emit"],
+    long_eq: &[],
+    digits: false,
+    go: false,
+};
+
+/// Every value `args` give the long option `name` (`--name v` or `--name=v`).
+fn long_values<'a>(args: &[&'a str], name: &str) -> Vec<&'a str> {
+    let flag = format!("--{name}");
+    let mut out = Vec::new();
+    for (i, a) in args.iter().enumerate() {
+        if *a == flag {
+            out.extend(args.get(i + 1).copied());
+        } else if let Some(v) = a
+            .strip_prefix(flag.as_str())
+            .and_then(|r| r.strip_prefix('='))
+        {
+            out.push(v);
+        }
+    }
+    out
+}
+
+/// `cargo fmt`: with `--check` it only reads. Without, it rewrites the sources of the workspace
+/// (or `-p`'s packages) its cwd is in, which must be inside the worktree. Not `--manifest-path`
+/// (another project); after `--`, only `--check`, `--edition` and `-l`.
+fn cargo_fmt(args: &[&str]) -> Option<One> {
+    let (before, after) = at_dashdash(args);
+    let ops = parse_opts(
+        before,
+        &Opts {
+            short: "qv",
+            short_val: "p",
+            long: &["all", "check", "quiet", "verbose"],
+            long_val: &["package", "message-format"],
+            ..Opts::default()
+        },
+    )?;
+    let passed = parse_opts(
+        after,
+        &Opts {
+            short: "l",
+            long: &["check", "files-with-diff"],
+            long_val: &["edition"],
+            ..Opts::default()
+        },
+    )?;
+    if !ops.is_empty() || !passed.is_empty() {
+        return None;
+    }
+    Some(if args.contains(&"--check") {
+        One::ReadOnly
+    } else {
+        One::Writes(vec![Target::Within(".".into())])
+    })
+}
+
+/// `rustfmt`: `--check`, `--emit stdout` and stdin only read. Formatting files rewrites them
+/// and the module files they declare, so each must be inside the worktree.
+fn rustfmt(args: &[&str]) -> Option<One> {
+    let ops = parse_opts(args, &RUSTFMT)?;
+    let emit = long_values(args, "emit");
+    if emit.iter().any(|v| *v != "stdout") {
+        return None;
+    }
+    if ops.is_empty() || !emit.is_empty() || args.contains(&"--check") {
+        return Some(One::ReadOnly);
+    }
+    Some(within(&ops))
 }
 
 fn vitest(args: &[&str]) -> Option<One> {
@@ -2270,20 +2527,36 @@ fn ps_params(
     }
 }
 
+/// Aliases PowerShell drops off Windows, where the native programs of the same name run with
+/// POSIX arguments (`sort -o out`). Case-insensitive file systems (macOS) find `/usr/bin/sort`
+/// for `Sort` too.
+const PS_NATIVE_OFF_WINDOWS: &[&str] = &[
+    "cat", "cp", "diff", "ls", "mv", "rm", "rmdir", "sleep", "sort", "tee",
+];
+/// Dropped aliases whose native namesakes the gate does not know.
+const PS_UNKNOWN_OFF_WINDOWS: &[&str] = &[
+    "ac", "clear", "compare", "cpp", "kill", "man", "mount", "ps", "start", "write",
+];
+
+/// A PowerShell command that only reads or prints, whatever its arguments: a variable among
+/// them cannot make it write (PowerShell never reads a variable's value as a parameter name).
+fn ps_prints_only(name: &str, windows: bool) -> bool {
+    let lw = name.to_ascii_lowercase();
+    ps_canonical(&lw) == "ro"
+        && (windows
+            || !PS_NATIVE_OFF_WINDOWS.contains(&lw.as_str())
+                && !PS_UNKNOWN_OFF_WINDOWS.contains(&lw.as_str()))
+}
+
 fn ps_one(words: &[&str], piped: bool, windows: bool) -> One {
     let w0 = words[0];
     let lw = w0.to_ascii_lowercase();
-    // Off Windows, PowerShell drops these aliases and the native programs run, with POSIX
-    // arguments (`sort -o out`).
     if !windows {
-        // Case-insensitive file systems (macOS) find `/usr/bin/sort` for `Sort` too.
-        match lw.as_str() {
-            "cat" | "cp" | "diff" | "ls" | "mv" | "rm" | "rmdir" | "sleep" | "sort" | "tee" => {
-                return posix_one(words);
-            }
-            "ac" | "clear" | "compare" | "cpp" | "kill" | "man" | "mount" | "ps" | "start"
-            | "write" => return One::Unknown,
-            _ => {}
+        if PS_NATIVE_OFF_WINDOWS.contains(&lw.as_str()) {
+            return posix_one(words);
+        }
+        if PS_UNKNOWN_OFF_WINDOWS.contains(&lw.as_str()) {
+            return One::Unknown;
         }
     }
     // Another PowerShell or a shell with a command string: encoded or not, out of reach.
@@ -2475,63 +2748,183 @@ const SAFE_ENV: &[&str] = &[
     "DEBUG",
     "PYTHONUNBUFFERED",
     "PYTHONDONTWRITEBYTECODE",
+    "PYTHONIOENCODING",
+    "RUST_LIB_BACKTRACE",
+    "RUST_TEST_THREADS",
+    "RUST_MIN_STACK",
+    "CARGO_TERM_VERBOSE",
+    "CARGO_TERM_QUIET",
+    "CARGO_INCREMENTAL",
+    "CARGO_BUILD_JOBS",
 ];
 
-/// Whether `cmd` is exactly one call of this very binary finishing a task:
-/// `<exe> task done <id> [--session <sid>]`. The runner's prompt tells a worker to run it, and it
-/// writes only the board DB, never a file in the worktree. The program must be the same file as
-/// `exe` (a script a worker wrote and named `thrust` is not), with no redirect, pipe, glob or
-/// expansion, and only plain ids.
-pub fn is_own_task_done(cmd: &str, dialect: Dialect, exe: &std::path::Path) -> bool {
-    // PowerShell's call operator (`& "path" ...`): the tokenizer refuses a lone `&`, so one
-    // leading operator is dropped here and any other `&` still fails to tokenize.
-    let cmd = match dialect {
-        Dialect::PowerShell => cmd
-            .trim_start()
-            .strip_prefix('&')
-            .map_or(cmd, str::trim_start),
-        Dialect::Bash => cmd,
-    };
-    let toks = match dialect {
-        Dialect::Bash => posix_tokens(cmd),
-        Dialect::PowerShell => powershell_tokens(cmd),
-    };
-    let Ok(cmds) = toks.and_then(split) else {
-        return false;
-    };
-    let [c] = cmds.as_slice() else {
-        return false;
-    };
-    if c.piped || !c.redirects.is_empty() || c.words.iter().any(|w| w.expands || w.glob) {
-        return false;
+/// Whether `key` is on [`SAFE_ENV`]; `fold`: compared as Windows does (PowerShell's `$env:`).
+fn safe_env(key: &str, fold: bool) -> bool {
+    SAFE_ENV
+        .iter()
+        .any(|k| *k == key || (fold && k.eq_ignore_ascii_case(key)))
+}
+
+/// The variable a `KEY=value` word assigns.
+fn assign_key(text: &str) -> Option<&str> {
+    text.split_once('=')
+        .map(|(k, _)| k)
+        .filter(|k| !k.is_empty() && k.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_'))
+}
+
+/// An environment assignment on its own (`export K=v ...`, `$env:K = 'v'`): `Some(true)` when
+/// every key is on [`SAFE_ENV`], `Some(false)` when one is not (or the form is not one the gate
+/// reads), `None` when it is no assignment.
+fn env_assignment(words: &[&Word], d: Dialect) -> Option<bool> {
+    let t: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+    if d == Dialect::Bash {
+        return (t[0] == "export").then(|| {
+            t.len() > 1
+                && t[1..]
+                    .iter()
+                    .all(|w| assign_key(w).is_some_and(|k| safe_env(k, false)))
+        });
     }
-    let t: Vec<&str> = c.words.iter().map(|w| w.text.as_str()).collect();
-    let id = |s: &str| {
-        !s.is_empty()
-            && s.chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+    // Only the tokenizer's `$env:` word: a quoted `'$env:X=1'` is a string.
+    let body = t[0]
+        .get(..5)
+        .filter(|p| p.eq_ignore_ascii_case("$env:") && words[0].expands && !words[0].quoted)
+        .map(|_| &t[0][5..])?;
+    let key = match (body.split_once('='), &t[1..]) {
+        // `$env:X` alone: its value, printed.
+        (None, []) => return None,
+        (Some((k, v)), []) if !v.is_empty() => k,
+        (Some((k, "")), [_]) => k,
+        (None, [v]) if v.len() > 1 && v.starts_with('=') => body,
+        (None, ["=", _]) => body,
+        _ => return Some(false),
     };
-    let same_file = |prog: &str| match (std::fs::canonicalize(prog), std::fs::canonicalize(exe)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    };
-    match t.as_slice() {
-        [prog, "task", "done", rest @ ..] if same_file(prog) => match rest {
-            [task] => id(task),
-            [task, "--session", sid] => id(task) && id(sid),
-            _ => false,
+    Some(safe_env(key, true))
+}
+
+/// The directory a `cd` moves to, when the gate can follow it: bash `cd [--] <dir>`, PowerShell
+/// `cd|sl|chdir|Set-Location [-Path|-LiteralPath] <dir>`. Not `pushd`/`popd`, `cd -`, `cd` alone
+/// (home) or other options; not PowerShell wildcards or provider paths (`env:`). Bash's
+/// `CDPATH` comes from the runner: a worker cannot set it (it is not on [`SAFE_ENV`]).
+fn cd_dir<'a>(texts: &[&'a str], d: Dialect) -> Option<&'a str> {
+    let name = texts[0].to_ascii_lowercase();
+    let dir = match d {
+        Dialect::Bash => match texts {
+            ["cd", dir] | ["cd", "--", dir] => *dir,
+            _ => return None,
         },
-        _ => false,
+        Dialect::PowerShell => {
+            if !matches!(name.as_str(), "cd" | "sl" | "chdir" | "set-location") {
+                return None;
+            }
+            let (dir, literal) = match texts {
+                [_, dir] => (*dir, false),
+                [_, p, dir] if p.eq_ignore_ascii_case("-path") => (*dir, false),
+                [_, p, dir] if p.eq_ignore_ascii_case("-literalpath") => (*dir, true),
+                _ => return None,
+            };
+            if (!literal && dir.contains(['*', '?', '[']))
+                || dir.char_indices().any(|(i, c)| c == ':' && i != 1)
+            {
+                return None;
+            }
+            dir
+        }
+    };
+    (!dir.is_empty() && !dir.starts_with('-')).then_some(dir)
+}
+
+/// `p` as the session's cwd sees it when it is written in `dir` (`None`: the cwd itself).
+fn rebase(dir: Option<&str>, p: &str) -> String {
+    let b = p.as_bytes();
+    let absolute =
+        p.starts_with(['/', '\\']) || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':');
+    match dir {
+        Some(d) if !absolute => format!("{}/{p}", d.trim_end_matches(['/', '\\'])),
+        _ => p.to_owned(),
     }
+}
+
+/// This binary and the running tasks the session holds.
+pub struct Own<'a> {
+    pub exe: &'a std::path::Path,
+    pub tasks: &'a [&'a str],
+}
+
+/// Whether `words` call this very binary (the same file: a script a worker wrote and named
+/// `thrust` is not) on the session's own task: `task done|show <id>`, `task note|block <id>
+/// <text>`, `task propose ...` or `task related ...`, with only the flags each takes and no
+/// expansion or glob. They write only the board DB: the runner tells a worker to run `task
+/// done`; the others read its task, record a note, block it, or propose follow-up work.
+fn own_task_call(words: &[&Word], own: &Own<'_>) -> bool {
+    if words.iter().any(|w| w.expands || w.glob) {
+        return false;
+    }
+    let t: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+    let [prog, "task", sub, args @ ..] = t.as_slice() else {
+        return false;
+    };
+    // Value flags besides `--session`; how many own task ids lead the operands; whether free
+    // text follows them.
+    let (flags, ids, text): (&[&str], usize, bool) = match *sub {
+        "done" | "show" => (&[], 1, false),
+        "note" => (&[], 1, true),
+        "block" => (&["until"], 1, true),
+        "propose" => (
+            &["title", "acceptance", "scope", "after", "reason", "update"],
+            0,
+            false,
+        ),
+        "related" => (&["text", "paths", "symbols"], 0, false),
+        _ => return false,
+    };
+    let mut pos: Vec<&str> = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.strip_prefix("--") {
+            Some("json") => {}
+            // The CLI takes the next word as the value, whatever it looks like.
+            Some(f) if f == "session" || flags.contains(&f) => {
+                if it.next().is_none() {
+                    return false;
+                }
+            }
+            Some(_) => return false,
+            None => pos.push(a),
+        }
+    }
+    let count_ok = if text {
+        pos.len() > ids
+    } else {
+        pos.len() == ids
+    };
+    count_ok && pos[..ids].iter().all(|id| own.tasks.contains(id)) && same_file(prog, own.exe)
+}
+
+fn same_file(prog: &str, exe: &std::path::Path) -> bool {
+    matches!(
+        (std::fs::canonicalize(prog), std::fs::canonicalize(exe)),
+        (Ok(a), Ok(b)) if a == b
+    )
 }
 
 /// Classifies `cmd`. See the module docs.
 pub fn write_targets(cmd: &str, dialect: Dialect) -> ShellVerdict {
-    write_targets_on(cmd, dialect, cfg!(windows))
+    write_targets_on(cmd, dialect, cfg!(windows), None)
+}
+
+/// [`write_targets`], where calls of this binary on the session's own tasks write nothing.
+pub fn write_targets_own(cmd: &str, dialect: Dialect, own: &Own<'_>) -> ShellVerdict {
+    write_targets_on(cmd, dialect, cfg!(windows), Some(own))
 }
 
 /// [`write_targets`] as PowerShell on Windows (`windows`) or elsewhere would run it.
-fn write_targets_on(cmd: &str, dialect: Dialect, windows: bool) -> ShellVerdict {
+fn write_targets_on(
+    cmd: &str,
+    dialect: Dialect,
+    windows: bool,
+    own: Option<&Own<'_>>,
+) -> ShellVerdict {
     let toks = match dialect {
         Dialect::Bash => posix_tokens(cmd),
         Dialect::PowerShell => powershell_tokens(cmd),
@@ -2540,62 +2933,142 @@ fn write_targets_on(cmd: &str, dialect: Dialect, windows: bool) -> ShellVerdict 
         return ShellVerdict::Unknown;
     };
     let mut writes: Vec<Target> = Vec::new();
-    for c in cmds {
+    // Where a command may run, relative to the session's cwd (`None`: the cwd itself). A `cd`
+    // adds or replaces entries; every relative target is judged from each.
+    let mut dirs: Vec<Option<String>> = vec![None];
+    for (n, c) in cmds.iter().enumerate() {
         for r in &c.redirects {
             if r.expands || r.glob {
                 return ShellVerdict::Unknown;
             }
             if !is_sink(&r.text, dialect) {
-                writes.push(Target::Path(r.text.clone()));
+                writes.extend(
+                    dirs.iter()
+                        .map(|d| Target::Path(rebase(d.as_deref(), &r.text))),
+                );
             }
         }
         // `VAR=value cmd`: only variables that cannot redirect a program (`GIT_DIR`,
         // `LD_PRELOAD`, `PATH`, `GIT_CONFIG_*` all can) are skipped.
         let mut words: Vec<&Word> = Vec::new();
         for w in &c.words {
-            let assign = dialect == Dialect::Bash
-                && words.is_empty()
-                && w.text.split_once('=').is_some_and(|(k, _)| {
-                    !k.is_empty() && k.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-                });
-            if !assign {
-                words.push(w);
-                continue;
-            }
-            let key = w.text.split_once('=').map_or("", |(k, _)| k);
-            if !SAFE_ENV.contains(&key) {
-                return ShellVerdict::Unknown;
+            let key = if dialect == Dialect::Bash && words.is_empty() {
+                assign_key(&w.text)
+            } else {
+                None
+            };
+            match key {
+                None => words.push(w),
+                Some(k) if safe_env(k, false) => {}
+                Some(_) => return ShellVerdict::Unknown,
             }
         }
         if words.is_empty() {
             continue;
         }
-        // `@file`: a response file of more arguments, out of reach.
-        if words.iter().any(|w| w.expands || w.text.starts_with('@')) {
+        let texts: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+        // PowerShell's `& <program>`: only this binary, on the session's own task.
+        if c.call {
+            if own.is_some_and(|o| own_task_call(&words, o)) {
+                continue;
+            }
             return ShellVerdict::Unknown;
         }
-        let texts: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
-        // `'text' | Out-File f`: a lone string is a value, not a command.
-        if dialect == Dialect::PowerShell && words.len() == 1 && words[0].quoted {
+        match env_assignment(&words, dialect) {
+            Some(true) => continue,
+            Some(false) => return ShellVerdict::Unknown,
+            None => {}
+        }
+        // A lone value (`'text' | Out-File f`, `"exit: $LASTEXITCODE"`, `$env:X`) is printed or
+        // piped, not run.
+        if dialect == Dialect::PowerShell
+            && words.len() == 1
+            && (words[0].quoted || words[0].text.starts_with('$'))
+        {
             continue;
         }
-        // A directory change anywhere makes the whole command unknown: every relative
-        // path after it, and the project a runner builds, are no longer the ones checked.
-        if is_cd(texts[0], dialect) {
+        // `@file`: a response file of more arguments, out of reach.
+        if words.iter().any(|w| w.text.starts_with('@')) {
             return ShellVerdict::Unknown;
+        }
+        // A variable may hold an option or a path the gate cannot see: only commands that
+        // print or read whatever their arguments may take one.
+        let prints_only = !words[0].expands
+            && !words[0].quoted
+            && match dialect {
+                Dialect::Bash => HARMLESS.contains(&texts[0]),
+                Dialect::PowerShell => ps_prints_only(texts[0], windows),
+            };
+        if !prints_only && words.iter().any(|w| w.expands) {
+            return ShellVerdict::Unknown;
+        }
+        if (dialect == Dialect::Bash || !words[0].quoted)
+            && own.is_some_and(|o| own_task_call(&words, o))
+        {
+            continue;
+        }
+        if is_cd(texts[0], dialect) {
+            let Some(dir) = cd_dir(&texts, dialect) else {
+                return ShellVerdict::Unknown;
+            };
+            // In a pipeline or in the background, `cd` runs in a subshell and moves nothing.
+            let next = cmds.get(n + 1).map(|c| c.joined);
+            if words.iter().any(|w| w.glob)
+                || c.joined == Join::Pipe
+                || matches!(next, Some(Join::Pipe | Join::Bg))
+            {
+                return ShellVerdict::Unknown;
+            }
+            let moved: Vec<Option<String>> = dirs
+                .iter()
+                .map(|d| Some(rebase(d.as_deref(), dir)))
+                .collect();
+            // The directory must be inside the worktree, from wherever the `cd` runs: so are
+            // the project a runner builds there and the files a formatter rewrites.
+            writes.extend(moved.iter().flatten().map(|d| Target::Within(d.clone())));
+            // Later commands run in `dir` for certain when the `cd` runs whenever the commands
+            // before it do (it comes first, or after `;` or `&&`) and each later one runs only
+            // after the one before it succeeded (`&&`, `|`). Otherwise one may run where the
+            // shell was, or where a failed `cd` left it (PowerShell goes on after a failed
+            // `Set-Location; ...`): it is judged from both.
+            let certain = matches!(c.joined, Join::Start | Join::Seq | Join::And)
+                && cmds[n + 1..]
+                    .iter()
+                    .all(|c| matches!(c.joined, Join::And | Join::Pipe));
+            if certain {
+                dirs = moved;
+            } else {
+                for m in moved {
+                    if !dirs.contains(&m) {
+                        dirs.push(m);
+                    }
+                }
+            }
+            continue;
         }
         let one = match dialect {
             Dialect::Bash => posix_one(&texts),
-            Dialect::PowerShell => ps_one(&texts, c.piped, windows),
+            Dialect::PowerShell => ps_one(&texts, c.joined == Join::Pipe, windows),
         };
         match one {
             One::ReadOnly => {}
             // A glob names files the gate cannot list.
             One::Writes(_) if words.iter().any(|w| w.glob) => return ShellVerdict::Unknown,
-            One::Writes(w) => writes.extend(
-                w.into_iter()
-                    .filter(|t| !matches!(t, Target::Path(p) if is_sink(p, dialect))),
-            ),
+            One::Writes(w) => {
+                for t in w {
+                    for d in dirs.iter().map(Option::as_deref) {
+                        writes.push(match &t {
+                            Target::Path(p) if is_sink(p, dialect) => continue,
+                            Target::Path(p) => Target::Path(rebase(d, p)),
+                            Target::Within(p) => Target::Within(rebase(d, p)),
+                            Target::Into { dest, names } => Target::Into {
+                                dest: rebase(d, dest),
+                                names: names.clone(),
+                            },
+                        });
+                    }
+                }
+            }
             One::Unknown => return ShellVerdict::Unknown,
         }
     }
@@ -2626,7 +3099,7 @@ mod tests {
     #[test]
     fn powershell_off_windows_runs_native_tools() {
         use Dialect::PowerShell as P;
-        let off = |c: &str| write_targets_on(c, P, false);
+        let off = |c: &str| write_targets_on(c, P, false, None);
         assert_eq!(off("sort -o ../../x a"), Unknown);
         assert_eq!(off("ls -la"), ReadOnly);
         assert_eq!(off("cp -r ../x src/"), Unknown);
@@ -2638,37 +3111,89 @@ mod tests {
         assert_eq!(off("Rm -rf src/old"), Unknown);
         assert_eq!(off("Get-ChildItem -Recurse"), ReadOnly);
         // On Windows the same words are PowerShell's aliases.
-        assert_eq!(write_targets_on("sort a", P, true), ReadOnly);
+        assert_eq!(write_targets_on("sort a", P, true, None), ReadOnly);
     }
 
-    /// The runner tells a worker to run `<thrust> task done`; only that exact call passes.
+    /// The session's own board commands, through this very binary, write nothing; they compose
+    /// like any read-only command, and anything riding on them is judged on its own.
     #[test]
-    fn own_task_done_is_recognized_and_nothing_else() {
+    fn own_task_commands_are_recognized_and_nothing_else() {
         let exe = std::env::current_exe().unwrap();
         let p = exe.to_string_lossy().replace('\\', "/");
-        let ok = |c: &str, d| is_own_task_done(c, d, &exe);
+        let own = Own {
+            exe: &exe,
+            tasks: &["t_1"],
+        };
+        let v = |c: &str, d| write_targets_on(c, d, cfg!(windows), Some(&own));
         use Dialect::{Bash as B, PowerShell as P};
-        assert!(ok(&format!("\"{p}\" task done t_1 --session s-1"), B));
-        assert!(ok(&format!("& \"{p}\" task done t_1 --session s-1"), P));
-        assert!(ok(&format!("\"{p}\" task done t_1"), B));
-        // Anything extra, chained, redirected or substituted is not it.
+        for ok in [
+            format!("\"{p}\" task done t_1 --session s-1"),
+            format!("\"{p}\" task done t_1"),
+            format!("\"{p}\" task show t_1 --session s-1 --json"),
+            format!("\"{p}\" task show t_1 --session s-1 2>&1 | head -80"),
+            format!("\"{p}\" task note t_1 \"red: 3 asserts > scope\" --session s"),
+            format!(
+                "\"{p}\" task block t_1 \"needs out-of-scope edits\" --until after:30m --session s"
+            ),
+            format!(
+                "\"{p}\" task propose --title \"Gate: x\" --acceptance \"a; b\" --scope a.rs,b.rs --reason \"why\" --session s"
+            ),
+            format!("\"{p}\" task related --text \"cargo fmt\" --paths src/a.rs --session s"),
+            format!("cargo test && \"{p}\" task done t_1 --session s"),
+        ] {
+            assert_eq!(v(&ok, B), ReadOnly, "{ok}");
+        }
+        for ok in [
+            format!("& \"{p}\" task done t_1 --session s-1"),
+            format!("& \"{p}\" task show t_1 --session s 2>&1 | Select-Object -First 40"),
+            format!("git status; & \"{p}\" task note t_1 'done: all green' --session s"),
+        ] {
+            assert_eq!(v(&ok, P), ReadOnly, "{ok}");
+        }
+        // What rides along is judged on its own.
+        assert_eq!(
+            v(&format!("\"{p}\" task done t_1 > out.txt"), B),
+            w(&["out.txt"])
+        );
+        assert_eq!(
+            v(&format!("\"{p}\" task done t_1; rm -rf src"), B),
+            w(&["src"])
+        );
+        assert_eq!(v(&format!("\"{p}\" task done t_1 | tee x"), B), w(&["x"]));
         for bad in [
-            format!("\"{p}\" task done t_1; rm -rf src"),
-            format!("\"{p}\" task done t_1 && rm -rf src"),
-            format!("\"{p}\" task done t_1 > out.txt"),
-            format!("\"{p}\" task done t_1 | tee x"),
+            // Another task, a substituted or globbed id, unknown flags or subcommands.
+            format!("\"{p}\" task done t_2"),
+            format!("\"{p}\" task note t_2 hi"),
+            format!("\"{p}\" task show t_1 t_2"),
             format!("\"{p}\" task done $(id)"),
+            format!("\"{p}\" task done $ID"),
             format!("\"{p}\" task done t_*"),
             format!("\"{p}\" task done t_1 --session s --board b"),
+            format!("\"{p}\" task note t_1"),
+            format!("\"{p}\" task note t_1 --cwd ../x"),
+            format!("\"{p}\" task propose t_1 --title x"),
             format!("\"{p}\" task claim t_1"),
+            format!("\"{p}\" task cancel t_1"),
             format!("\"{p}\" board cancel"),
+            // Another program.
             "thrust task done t_1 --session s".to_owned(),
             "./thrust task done t_1 --session s".to_owned(),
             "\"C:/nowhere/thrust.exe\" task done t_1".to_owned(),
         ] {
-            assert!(!ok(&bad, B), "{bad}");
+            assert_eq!(v(&bad, B), Unknown, "{bad}");
         }
-        assert!(!ok(&format!("& \"{p}\" task done t_1; Remove-Item x"), P));
+        for bad in [
+            format!("& \"{p}\" task done t_1; Remove-Item x"),
+            format!("& \"{p}\" task claim t_1"),
+            "& ./build.ps1".to_owned(),
+            format!("\"{p}\" task done t_1"),
+            format!("git status & \"{p}\" task done t_1"),
+            "&".to_owned(),
+        ] {
+            assert_ne!(v(&bad, P), ReadOnly, "{bad}");
+        }
+        // Without the session's tasks, none of it passes.
+        assert_eq!(write_targets(&format!("\"{p}\" task done t_1"), B), Unknown);
     }
 
     fn w(paths: &[&str]) -> ShellVerdict {
@@ -2686,6 +3211,277 @@ mod tests {
             names: names.iter().map(|s| s.to_string()).collect(),
         });
         ShellVerdict::Writes(t)
+    }
+
+    fn mixed(t: &[Target]) -> ShellVerdict {
+        ShellVerdict::Writes(t.to_vec())
+    }
+
+    fn within_t(p: &str) -> Target {
+        Target::Within(p.to_owned())
+    }
+
+    fn path_t(p: &str) -> Target {
+        Target::Path(p.to_owned())
+    }
+
+    /// The read-only groups of `thrust gate refusals` (headless workers, Dec 2026), as workers
+    /// wrote them, and the bypasses each new form must still refuse.
+    #[test]
+    fn headless_refusal_groups() {
+        use Dialect::{Bash as B, PowerShell as P};
+        let wt = "C:/Users/x/Local Development/thrust/.thrust/worktrees/contracts";
+        let cd_wt = format!(
+            "cd \"{wt}\" && git show --stat HEAD | head -60 && echo \"TARGET=$CARGO_TARGET_DIR\" && git log --oneline -3"
+        );
+        let cd_wt_seq = format!("cd \"{wt}\"; ls docs crates/thrust-core/src; wc -l crates/a.rs");
+        let rows: Vec<(&str, Dialect, ShellVerdict)> = vec![
+            // Formatting: checks read, formatting writes inside the worktree.
+            ("cargo fmt --check", B, ReadOnly),
+            ("cargo fmt --all --check", B, ReadOnly),
+            ("cargo fmt --all -- --check", B, ReadOnly),
+            ("cargo fmt --check -p thrust-core", P, ReadOnly),
+            (
+                "cargo fmt -p thrust-core -- --check --edition 2024",
+                B,
+                ReadOnly,
+            ),
+            (
+                "cargo fmt --all --check 2>&1 | Select-Object -First 40",
+                P,
+                ReadOnly,
+            ),
+            ("cargo fmt --check 2>&1 | head -30", B, ReadOnly),
+            ("cargo fmt --all", P, inside(&["."])),
+            ("cargo fmt -p thrust-core", P, inside(&["."])),
+            (
+                "cargo fmt; cargo test -p thrust-board --lib runner::admit 2>&1 | Select-Object -Last 25",
+                P,
+                inside(&["."]),
+            ),
+            ("cargo fmt --manifest-path ../x/Cargo.toml", B, Unknown),
+            ("cargo fmt -- --config-path ../x", B, Unknown),
+            ("cargo fmt -- --emit files", B, Unknown),
+            ("cargo fmt -- src/a.rs", B, Unknown),
+            ("cargo fmt x", B, Unknown),
+            (
+                "rustfmt --check --edition 2024 crates/thrust/src/cli/mod.rs",
+                B,
+                ReadOnly,
+            ),
+            (
+                "rustfmt --edition 2024 --check crates/a.rs crates/b.rs 2>&1 | head -60",
+                B,
+                ReadOnly,
+            ),
+            (
+                "rustfmt --edition 2024 --emit stdout crates/a.rs | diff crates/a.rs - | head -50",
+                B,
+                ReadOnly,
+            ),
+            (
+                "rustfmt --edition 2024 --emit stdout < crates/a.rs",
+                B,
+                ReadOnly,
+            ),
+            (
+                "rustfmt --edition 2024 crates/a.rs crates/b.rs",
+                P,
+                inside(&["crates/a.rs", "crates/b.rs"]),
+            ),
+            ("rustfmt --emit files a.rs", B, Unknown),
+            ("rustfmt --config-path ../x a.rs", B, Unknown),
+            ("rustfmt --config max_width=1 a.rs", B, Unknown),
+            (
+                "rustfmt --edition 2024 --emit stdout a.rs > ../x.rs",
+                B,
+                w(&["../x.rs"]),
+            ),
+            // Printing variables.
+            ("echo \"$CARGO_TARGET_DIR\"", B, ReadOnly),
+            ("echo \"TD=$CARGO_TARGET_DIR\" ${HOME} $?", B, ReadOnly),
+            (
+                "git status --short; echo \"TARGET=$CARGO_TARGET_DIR\"",
+                B,
+                ReadOnly,
+            ),
+            ("echo \"exit ${PIPESTATUS[0]}\"", B, ReadOnly),
+            ("printenv CARGO_TARGET_DIR", B, ReadOnly),
+            ("Write-Output $env:CARGO_TARGET_DIR", P, ReadOnly),
+            (
+                "$env:CARGO_TARGET_DIR; cargo fmt --check 2>&1 | Select-Object -First 30",
+                P,
+                ReadOnly,
+            ),
+            ("git show --stat HEAD; $env:CARGO_TARGET_DIR", P, ReadOnly),
+            (
+                "cargo fmt --check 2>&1 | Select-Object -First 40; \"FMT EXIT $LASTEXITCODE\"",
+                P,
+                ReadOnly,
+            ),
+            ("Write-Output \"exit: $LASTEXITCODE $?\"", P, ReadOnly),
+            ("Get-Content $env:FILE", P, ReadOnly),
+            // ... but never anything that runs code, evaluates arithmetic or hides an option.
+            ("echo \"$(rm x)\"", B, Unknown),
+            ("echo \"${x:-$(rm x)}\"", B, Unknown),
+            ("echo $[RUST_LOG]", B, Unknown),
+            ("echo $((RUST_LOG))", B, Unknown),
+            ("echo \"${PIPESTATUS[RUST_LOG]}\"", B, Unknown),
+            ("echo ${PATH:RUST_LOG}", B, Unknown),
+            ("echo ${!x}", B, Unknown),
+            ("echo \"${x@P}\"", B, Unknown),
+            ("echo ${x:-`rm y`}", B, Unknown),
+            ("sort $OPT a", B, Unknown),
+            ("cat \"$F\"", B, Unknown),
+            ("cargo test $ARGS", B, Unknown),
+            ("$CMD x", B, Unknown),
+            ("echo x > \"$OUT\"", B, Unknown),
+            ("Write-Output \"$(Remove-Item x)\"", P, Unknown),
+            ("Write-Output \"${x}\"", P, Unknown),
+            ("Write-Output $x.Delete()", P, Unknown),
+            ("Write-Output $x[0]", P, Unknown),
+            ("Write-Output \"$function:x\"", P, Unknown),
+            ("Remove-Item $env:TEMP", P, Unknown),
+            ("cargo test $env:ARGS", P, Unknown),
+            ("$x = 1", P, Unknown),
+            ("$cmd x", P, Unknown),
+            // Environment prefixes, in each form, only for keys that cannot redirect a program.
+            ("export RUST_BACKTRACE=1 && cargo test", B, ReadOnly),
+            ("export RUST_LOG=debug CI=1; cargo test", B, ReadOnly),
+            ("RUST_TEST_THREADS=1 cargo test -p x", B, ReadOnly),
+            ("$env:RUST_BACKTRACE=1; cargo test", P, ReadOnly),
+            ("$env:RUST_BACKTRACE = '1'; cargo test", P, ReadOnly),
+            ("$env:rust_log=\"debug\"; cargo test", P, ReadOnly),
+            ("export GIT_DIR=../x && git status", B, Unknown),
+            ("export PATH=.:$PATH; ls", B, Unknown),
+            ("export CARGO_TARGET_DIR=src && cargo build", B, Unknown),
+            ("export -n RUST_LOG", B, Unknown),
+            ("export", B, Unknown),
+            ("CARGO_TARGET_DIR=target cargo test", B, Unknown),
+            ("$env:CARGO_TARGET_DIR='../x'; cargo build", P, Unknown),
+            ("$env:PATH += ';x'; ls", P, Unknown),
+            ("$env:GIT_DIR = '../x'; git status", P, Unknown),
+            ("'$env:PATH=x'", P, ReadOnly),
+            // `cd` into the worktree, then allowed commands.
+            (cd_wt.as_str(), B, inside(&[wt])),
+            (cd_wt_seq.as_str(), B, inside(&[wt])),
+            (
+                "cd crates/thrust && cargo test --lib",
+                B,
+                inside(&["crates/thrust"]),
+            ),
+            (
+                "cd src && rm old.ts",
+                B,
+                mixed(&[within_t("src"), path_t("src/old.ts")]),
+            ),
+            (
+                "cd src && echo x > a.ts && cp a.ts ../lib/",
+                B,
+                mixed(&[
+                    within_t("src"),
+                    path_t("src/a.ts"),
+                    Target::Into {
+                        dest: "src/../lib/".into(),
+                        names: vec!["a.ts".into()],
+                    },
+                ]),
+            ),
+            (
+                "cd src && cd x && rm a",
+                B,
+                mixed(&[within_t("src"), within_t("src/x"), path_t("src/x/a")]),
+            ),
+            (
+                "cd src && rm /abs/a",
+                B,
+                mixed(&[within_t("src"), path_t("/abs/a")]),
+            ),
+            ("cd src && cat a > $null", P, inside(&["src"])),
+            // When a later command may run without the `cd` (`;`, `||`, a `cd` after `||`),
+            // its paths are judged from both places.
+            (
+                "cd src; rm a",
+                B,
+                mixed(&[within_t("src"), path_t("a"), path_t("src/a")]),
+            ),
+            (
+                "cd src && ls || rm a",
+                B,
+                mixed(&[within_t("src"), path_t("a"), path_t("src/a")]),
+            ),
+            (
+                "false || cd src && rm a",
+                B,
+                mixed(&[within_t("src"), path_t("a"), path_t("src/a")]),
+            ),
+            (
+                "Set-Location src; Remove-Item a",
+                P,
+                mixed(&[within_t("src"), path_t("a"), path_t("src/a")]),
+            ),
+            (
+                "cd src && Remove-Item a",
+                P,
+                mixed(&[within_t("src"), path_t("src/a")]),
+            ),
+            (
+                "Set-Location -LiteralPath 'src' && Remove-Item a",
+                P,
+                mixed(&[within_t("src"), path_t("src/a")]),
+            ),
+            // A `cd` the gate cannot follow.
+            ("cd", B, Unknown),
+            ("cd -", B, Unknown),
+            ("cd ~", B, Unknown),
+            ("cd $D && rm a", B, Unknown),
+            ("cd sr* && rm a", B, Unknown),
+            ("cd -P src && rm a", B, Unknown),
+            ("cd a b", B, Unknown),
+            ("ls | cd src && rm a", B, Unknown),
+            ("cd src | rm a", B, Unknown),
+            ("cd src & rm a", B, Unknown),
+            ("pushd src && rm a", B, Unknown),
+            ("Set-Location s* ; Remove-Item a", P, Unknown),
+            ("cd env: ; Remove-Item a", P, Unknown),
+            ("Push-Location src; Remove-Item a", P, Unknown),
+            ("Set-Location -Path src -PassThru", P, Unknown),
+            // Pipelines ending in a filter.
+            (
+                "git diff | grep \"^[-+]\" | grep -v \"^+++\" | head -12",
+                B,
+                ReadOnly,
+            ),
+            (
+                "cargo clippy --all-targets -- -D warnings 2>&1 | grep --color=never -E 'error|warning' | tail -n 20",
+                B,
+                ReadOnly,
+            ),
+            (
+                "cargo test --workspace 2>&1 | Select-String -Pattern \"^test result|FAILED|panicked\" | Select-Object -Last 30",
+                P,
+                ReadOnly,
+            ),
+            (
+                "cargo build --workspace --all-targets 2>&1 | Select-String -Pattern \"^(error|warning)\" -Context 0,6 | Select-Object -First 40; \"exit: $LASTEXITCODE\"",
+                P,
+                ReadOnly,
+            ),
+            ("cargo test | tee out.txt | tail", B, w(&["out.txt"])),
+        ];
+        let bad: Vec<String> = rows
+            .iter()
+            .filter_map(|(cmd, d, want)| {
+                let got = write_targets_on(cmd, *d, true, None);
+                (got != *want).then(|| format!("{d:?}: {cmd}\n  got {got:?}\n  want {want:?}"))
+            })
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "{} rows differ:\n{}",
+            bad.len(),
+            bad.join("\n")
+        );
     }
 
     #[test]
@@ -2782,12 +3578,13 @@ mod tests {
             ("cat <<EOF > f\nx\nEOF", B, Unknown),
             ("rm ~/x", B, Unknown),
             ("touch src/{a,b}.ts", B, Unknown),
-            ("cd .. && rm x", B, Unknown),
+            // A `cd` is followed: its directory must stay inside, later paths are from it.
+            ("cd .. && rm x", B, mixed(&[within_t(".."), path_t("../x")])),
             ("git checkout main", B, Unknown),
             ("git reset --hard", B, Unknown),
             ("git stash", B, Unknown),
             ("npm install left-pad", B, Unknown),
-            ("cargo fmt", B, Unknown),
+            ("cargo fmt", B, inside(&["."])),
             ("sudo rm x", B, Unknown),
             ("(rm x)", B, Unknown),
             ("echo 'unterminated", B, Unknown),
@@ -2836,7 +3633,11 @@ mod tests {
                 Unknown,
             ),
             ("& ./build.ps1", P, Unknown),
-            ("Set-Location ..; Remove-Item x", P, Unknown),
+            (
+                "Set-Location ..; Remove-Item x",
+                P,
+                mixed(&[within_t(".."), path_t("x"), path_t("../x")]),
+            ),
             ("New-Item -Name x.ts", P, Unknown),
             ("Remove-Item -Bogus x", P, Unknown),
             ("cmd /c del x", P, Unknown),
@@ -3122,19 +3923,36 @@ mod tests {
             ("npx eslint --format=../x.js src", B, Unknown),
             ("npx eslint --format json src", B, inside(&["src"])),
             // Review round 4 (u10-findings-r4.md): each bypass, as reported.
-            // 1. A directory change anywhere makes the whole command unknown.
-            ("cd ../../other && pytest", B, Unknown),
-            ("cd ../../other && cargo test", B, Unknown),
-            ("cd ../../other && npm test", B, Unknown),
-            ("cd ../../other && mvn test", B, Unknown),
-            ("cd ../../other && go test ./...", B, Unknown),
-            ("cd ../../other && tsc --noEmit", B, Unknown),
-            ("cd ../../other && git commit -am x", B, Unknown),
+            // 1. A directory change is followed (it used to make the command unknown): its
+            // directory must stay inside the worktree, so these are denied by the gate.
+            ("cd ../../other && pytest", B, inside(&["../../other"])),
+            ("cd ../../other && cargo test", B, inside(&["../../other"])),
+            ("cd ../../other && npm test", B, inside(&["../../other"])),
+            ("cd ../../other && mvn test", B, inside(&["../../other"])),
+            (
+                "cd ../../other && go test ./...",
+                B,
+                inside(&["../../other", "../../other/."]),
+            ),
+            (
+                "cd ../../other && tsc --noEmit",
+                B,
+                inside(&["../../other"]),
+            ),
+            (
+                "cd ../../other && git commit -am x",
+                B,
+                inside(&["../../other"]),
+            ),
             ("pushd ../../other; pytest; popd", B, Unknown),
-            ("cd src", B, Unknown),
-            ("Set-Location ..\\..\\other; cargo test", P, Unknown),
-            ("sl ..; npm test", P, Unknown),
-            ("chdir ..; git status", P, Unknown),
+            ("cd src", B, inside(&["src"])),
+            (
+                "Set-Location ..\\..\\other; cargo test",
+                P,
+                inside(&["..\\..\\other"]),
+            ),
+            ("sl ..; npm test", P, inside(&[".."])),
+            ("chdir ..; git status", P, inside(&[".."])),
             // 2 and 5. No `--` passthrough for runners but cargo's libtest; no `=` or `-`
             // operands.
             (

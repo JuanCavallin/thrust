@@ -22,7 +22,7 @@ use serde_json::Value;
 use thrust_core::scope::{RepoPath, Scope, to_repo_path};
 
 use crate::service::Task;
-use shell::{Dialect, ShellVerdict, Target, is_own_task_done, write_targets};
+use shell::{Dialect, Own, ShellVerdict, Target, write_targets, write_targets_own};
 
 /// A PreToolUse call as the gate reads it.
 #[derive(Debug, Clone)]
@@ -83,16 +83,17 @@ pub const GATED_TOOLS: [&str; 6] = [
     "PowerShell",
 ];
 
-/// What a call touches: the paths it writes, and the paths a runner reads that must stay
-/// inside the worktree.
+/// What a call touches: the paths it writes, and the paths that must stay inside the worktree
+/// (a runner's operands, a formatter's files, a `cd`'s directory).
 #[derive(Default)]
 struct Touched {
     writes: Vec<String>,
     within: Vec<String>,
 }
 
-/// What a call touches; `Err` when the gate cannot tell.
-fn targets(input: &PreToolUse<'_>) -> Result<Touched, String> {
+/// What a call touches; `Err` when the gate cannot tell. `held`: the session's running tasks,
+/// whose own board commands (`<thrust> task done|note|... <id>`) write only the board DB.
+fn targets(input: &PreToolUse<'_>, held: &[HeldTask]) -> Result<Touched, String> {
     let field = |k: &str| {
         input
             .tool_input
@@ -119,11 +120,19 @@ fn targets(input: &PreToolUse<'_>) -> Result<Touched, String> {
             } else {
                 Dialect::PowerShell
             };
-            // The runner's own "run `<thrust> task done`" instruction writes only the board DB.
-            if std::env::current_exe().is_ok_and(|exe| is_own_task_done(&cmd, d, &exe)) {
-                return Ok(Touched::default());
-            }
-            match write_targets(&cmd, d) {
+            let ids: Vec<&str> = held.iter().map(|h| h.task.id.as_str()).collect();
+            let verdict = match std::env::current_exe() {
+                Ok(exe) => write_targets_own(
+                    &cmd,
+                    d,
+                    &Own {
+                        exe: &exe,
+                        tasks: &ids,
+                    },
+                ),
+                Err(_) => write_targets(&cmd, d),
+            };
+            match verdict {
                 ShellVerdict::ReadOnly => Ok(Touched::default()),
                 ShellVerdict::Writes(w) => {
                     let mut out = Touched::default();
@@ -214,7 +223,7 @@ pub fn decide(input: &PreToolUse<'_>, ctx: &GateCtx) -> Decision {
             ))
         };
     }
-    let touched = match targets(input) {
+    let touched = match targets(input, &ctx.held) {
         Ok(t) if t.writes.is_empty() && t.within.is_empty() => {
             return pass("a command that writes no file");
         }
@@ -297,7 +306,7 @@ pub fn decide(input: &PreToolUse<'_>, ctx: &GateCtx) -> Decision {
             Ok(_) => {}
             Err(contain::Refusal::Deny(_)) => {
                 return Decision::Deny(format!(
-                    "thrust gate: {raw} is outside the worktree {}: a runner may only be pointed inside it",
+                    "thrust gate: {raw} is outside the worktree {}: a runner, formatter or `cd` may only be pointed inside it",
                     root.display()
                 ));
             }
