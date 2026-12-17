@@ -82,6 +82,7 @@ impl Cx {
             body: self.a.nonempty("body").unwrap_or_default().trim(),
             approval: self.a.nonempty("approval"),
             fix_limit: self.a.nonempty("fix-limit"),
+            workers: self.a.nonempty("workers"),
         };
         svc.tx(|tx| act.run(tx, cmd))?;
         Ok((r#"{"ok":true}"#.into(), 0))
@@ -99,6 +100,7 @@ struct Act<'a> {
     body: &'a str,
     approval: Option<&'a str>,
     fix_limit: Option<&'a str>,
+    workers: Option<&'a str>,
 }
 
 fn stale() -> BoardError {
@@ -130,6 +132,7 @@ impl Act<'_> {
             "approve" | "reject" | "retry" => self.review(tx, cmd),
             "stop" => self.stop(tx),
             "set" => self.set(tx, &b),
+            "resolve" => self.resolve(tx),
             _ => Err(BoardError::new(Code::Invalid, "Unknown UI command")),
         }
     }
@@ -200,10 +203,14 @@ impl Act<'_> {
                     .ok_or_else(|| BoardError::new(Code::Invalid, "--fix-limit takes 0 to 3"))
             })
             .transpose()?;
-        if self.approval.is_none() && limit.is_none() {
+        let workers = self
+            .workers
+            .map(|v| crate::runner::cap::parse(v).map_err(|e| BoardError::new(Code::Invalid, e)))
+            .transpose()?;
+        if self.approval.is_none() && limit.is_none() && workers.is_none() {
             return Err(BoardError::new(
                 Code::Invalid,
-                "Give --approval or --fix-limit",
+                "Give --approval, --fix-limit or --workers",
             ));
         }
         if self.approval.is_some() && b.mode != service::BoardMode::Worktree {
@@ -221,6 +228,62 @@ impl Act<'_> {
                 [format!("ui.fix_limit:{}", self.board), n.to_string()],
             )?;
         }
+        if let Some(w) = workers {
+            crate::runner::cap::set(tx, self.board, w)?;
+        }
+        Ok(())
+    }
+
+    /// `resolve`: takes a problem the person dealt with elsewhere out of the inbox. A question
+    /// closes without a reply; a proposal is dismissed (the body, else "Resolved", is the
+    /// reason); a task's problem (a failure, a block, a held merge) is hidden at the revision the
+    /// person saw, so anything new on that task brings it back.
+    fn resolve(&self, tx: &Tx) -> service::Result<()> {
+        let mut qs = questions(tx, self.board)?;
+        if let Some(pos) = qs.iter().position(|q| q["id"] == self.key) {
+            qs.remove(pos);
+            return save(tx, self.board, qs);
+        }
+        let open = self
+            .svc
+            .proposals(self.board, Some(ProposalStatus::Proposed))?;
+        if open.iter().any(|p| p.id == self.key) {
+            let why = if self.body.is_empty() {
+                "Resolved"
+            } else {
+                self.body
+            };
+            self.svc
+                .dismiss_proposal(self.key, Some(&self.sid), Some(why))?;
+            return Ok(());
+        }
+        let t = self.svc.get_task(self.key)?.ok_or_else(stale)?;
+        let m = merge::queue::latest_for_task(tx, self.key)?;
+        let rev = revision(tx, &t, m.as_ref())?;
+        if t.board_id != self.board || self.rev != Some(rev.as_str()) {
+            return Err(stale());
+        }
+        let mut hidden = resolved(tx, self.board)?;
+        // An entry whose task moved on hides nothing any more: drop it.
+        let mut keep = serde_json::Map::new();
+        for (id, seen) in hidden.iter() {
+            let Some(other) = self.svc.get_task(id)? else {
+                continue;
+            };
+            let m = merge::queue::latest_for_task(tx, id)?;
+            if seen.as_str() == Some(revision(tx, &other, m.as_ref())?.as_str()) {
+                keep.insert(id.clone(), seen.clone());
+            }
+        }
+        hidden = keep;
+        hidden.insert(t.id.clone(), Value::String(rev));
+        tx.execute(
+            "INSERT OR REPLACE INTO meta(key,value) VALUES(?1,?2)",
+            [
+                format!("ui.resolved:{}", self.board),
+                Value::Object(hidden).to_string(),
+            ],
+        )?;
         Ok(())
     }
 
@@ -309,6 +372,24 @@ fn questions(c: &Conn, bid: &str) -> service::Result<Vec<Value>> {
         .optional()?;
     serde_json::from_str(raw.as_deref().unwrap_or("[]"))
         .map_err(|_| BoardError::new(Code::Invalid, "Invalid question record"))
+}
+
+/// Task problems the person resolved: task id to the revision they resolved it at.
+fn resolved(c: &Conn, bid: &str) -> service::Result<serde_json::Map<String, Value>> {
+    let raw: Option<String> = c
+        .query_row(
+            "SELECT value FROM meta WHERE key=?1",
+            [format!("ui.resolved:{bid}")],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(raw
+        .and_then(|v| serde_json::from_str::<Value>(&v).ok())
+        .and_then(|v| match v {
+            Value::Object(m) => Some(m),
+            _ => None,
+        })
+        .unwrap_or_default())
 }
 
 fn save(c: &Conn, bid: &str, qs: Vec<Value>) -> service::Result<()> {
@@ -540,6 +621,19 @@ fn snapshot(
         .iter()
         .map(|t| row(c, t, conditions.get(&t.id), attempt_of(&v.tasks, &t.key)))
         .collect::<service::Result<Vec<_>>>()?;
+    // Task problems resolved at the revision they still have; a later change shows them again.
+    let hidden = resolved(c, &b.id)?;
+    let resolved: Vec<&str> = rows
+        .iter()
+        .filter(|r| {
+            r["id"]
+                .as_str()
+                .and_then(|id| hidden.get(id))
+                .is_some_and(|seen| *seen == r["rev"])
+        })
+        .filter_map(|r| r["id"].as_str())
+        .collect();
+    let workers = crate::runner::cap::get(c, &b.id)?.map(|w| w.to_string());
     let role = sid
         .map(|s| svc.role_of(s, Some(repo)))
         .transpose()?
@@ -561,6 +655,9 @@ fn snapshot(
         "mode": b.mode,
         "approval": b.merge_approval,
         "fix_limit": merge::runner::fix_limit(c, &b.id),
+        // The live worker cap a person set (`ui set --workers`); null: each run's `--workers`.
+        "workers": workers,
+        "resolved": resolved,
         "target": (b.mode == service::BoardMode::Worktree)
             .then_some(b.target_ref.as_deref())
             .flatten(),

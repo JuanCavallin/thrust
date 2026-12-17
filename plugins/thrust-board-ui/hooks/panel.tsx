@@ -38,6 +38,7 @@ const names: Record<string, string> = {
   accept: 'Accept proposal',
   dismiss: 'Dismiss proposal',
   answer: 'Reply & resolve',
+  resolve: 'Mark resolved',
 }
 // The mockups' palette: coral headings and active tabs, cyan agent ids, theme colors for status.
 const CORAL = 'claude'
@@ -403,7 +404,8 @@ export class Panel {
     await this.run(host, args)
     this.fields.reply = ''
     await this.move(host, 'Inbox')
-    this.notice = action === 'approve' ? 'Queued for revalidation' : 'Decision recorded'
+    this.notice =
+      action === 'approve' ? 'Queued for revalidation' : action === 'resolve' ? 'Marked resolved' : 'Decision recorded'
     await host.refresh()
   }
   /** Ends a task's automatic recovery after a confirm, against the revision the person saw. */
@@ -418,9 +420,14 @@ export class Panel {
     await host.refresh()
   }
   /** Options that change the board: merge approval and fix attempts (`thrust ui set`). */
-  private async setOption(host: Host, flag: '--approval' | '--fix-limit', value: string) {
+  private async setOption(host: Host, flag: '--approval' | '--fix-limit' | '--workers', value: string) {
     await this.run(host, ['ui', 'set', flag, value])
-    this.notice = flag === '--approval' ? 'Verified merges · ' + value : 'Recovery attempts · ' + value
+    this.notice =
+      flag === '--approval'
+        ? 'Verified merges · ' + value
+        : flag === '--workers'
+          ? 'Workers · ' + (value === 'run' ? "each run's --workers" : value)
+          : 'Recovery attempts · ' + value
     await host.refresh()
   }
   private async forkInput(host: Host, d: Issue, key: string, line: string) {
@@ -1164,6 +1171,12 @@ export class Panel {
         </Box>
       )
       const limitNow = m.ui.fix_limit ?? 2
+      // The live worker cap cycles run → 1 … 6 → run; a running `thrust run` picks it up.
+      const capNow = m.ui.workers ?? null
+      const capNext = (c: string | null) => {
+        const n = c && /^\d+$/.test(c) ? Number(c) : 0
+        return n >= 6 ? 'run' : String(n + 1)
+      }
       body = (
         <Box flexDirection="column">
           {heading('Display')}
@@ -1196,6 +1209,12 @@ export class Panel {
             toggle('fix-limit', 'Recovery attempts', limitNow + ' ↻', () => {
               if (!planner) throw Error('Only the planner changes this')
               return this.setOption(host, '--fix-limit', String((limitNow + 1) % 4))
+            })}
+          {m.ui.mode === 'worktree' &&
+            m.ui.workers !== undefined &&
+            toggle('workers', 'Workers', capNow ? capNow + ' ↻' : "Run's own ↻", () => {
+              if (!planner) throw Error('Only the planner changes this')
+              return this.setOption(host, '--workers', capNext(capNow))
             })}
           <Text dimColor>Explicit approvals always stay in the inbox. Independent work continues.</Text>
           {heading('Boards')}

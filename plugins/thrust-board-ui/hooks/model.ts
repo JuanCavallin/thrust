@@ -32,7 +32,13 @@ export type Issue = {
 export const issues = memo(function issues(m: Board): Issue[] {
   const out: Issue[] = []
   for (const q of m.ui.questions)
-    out.push({ id: q.id, revision: q.id, title: 'Question · ' + q.from, detail: q.body, actions: ['answer'] })
+    out.push({
+      id: q.id,
+      revision: q.id,
+      title: 'Question · ' + q.from,
+      detail: q.body,
+      actions: ['answer', 'resolve'],
+    })
   for (const p of m.ui.proposals)
     out.push({
       id: p.id,
@@ -50,7 +56,10 @@ export const issues = memo(function issues(m: Board): Issue[] {
       actions: ['accept', 'dismiss'],
     })
   let baseShown = false
+  // Problems the person marked resolved at the revision they still have.
+  const resolved = new Set(m.ui.resolved ?? [])
   for (const t of tasks(m)) {
+    if (resolved.has(t.id)) continue
     let actions: string[] = [],
       title = ''
     if (t.status === 'review' && ['awaiting_approval', 'held', 'stale'].includes(t.merge || '')) {
@@ -59,10 +68,10 @@ export const issues = memo(function issues(m: Board): Issue[] {
         baseShown = true
       }
       title = t.merge === 'awaiting_approval' ? 'Merge approval' : 'Merge held'
-      actions = ['approve', 'reject']
+      actions = ['approve', 'reject', 'resolve']
     } else if ((t.status === 'failed' || t.status === 'blocked') && !t.fix && !t.until) {
       title = t.status === 'failed' ? 'Failure' : 'Blocked'
-      actions = ['retry']
+      actions = ['retry', 'resolve']
     } else continue
     out.push({
       id: t.id,

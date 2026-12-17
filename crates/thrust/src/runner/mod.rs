@@ -52,6 +52,7 @@
 //! anything, and the run closed. Sessions never outlive the runner unsupervised.
 
 pub mod admit;
+pub mod cap;
 pub mod claude;
 pub mod limits;
 mod pattern;
@@ -607,6 +608,9 @@ struct Runner<'s> {
     mem_at: Option<Instant>,
     /// The `Wait` reason last logged, so a reason is logged once per change.
     last_wait: Option<String>,
+    /// The worker cap the last admission used: `--workers`, or the board's live cap
+    /// ([`cap`]), logged once per change.
+    workers: Workers,
     /// The last machine-load (or admit lock) failure logged, so it is logged once per change.
     last_load_error: Option<String>,
     /// No claims before this (set by a step-down).
@@ -730,6 +734,7 @@ pub fn run(
         opts.machine.cpus,
         human_size(session_mem.bytes())
     ));
+    let start_workers = opts.workers;
     let mut r = Runner {
         svc,
         store,
@@ -751,6 +756,7 @@ pub fn run(
         mem: None,
         mem_at: None,
         last_wait: None,
+        workers: start_workers,
         last_load_error: None,
         claim_after: None,
         priors,
@@ -1066,7 +1072,8 @@ impl Runner<'_> {
             others: load.others,
             warming: load.warming,
         };
-        match admit::decide(self.opts.workers, &inputs) {
+        let workers = self.workers(log);
+        match admit::decide(workers, &inputs) {
             Decision::StepDown(reason) => self.step_down(&reason, inputs.mem, log),
             Decision::Wait(reason) if claiming => {
                 if self.last_wait.as_ref() != Some(&reason) {
@@ -1092,6 +1099,24 @@ impl Runner<'_> {
             Decision::Wait(_) | Decision::Claim(_) => {}
         }
         Ok(())
+    }
+
+    /// The worker cap for this tick: the board's live cap when a person set one
+    /// (`thrust ui set --workers`), else the run's `--workers`. A read error keeps the last cap.
+    fn workers(&mut self, log: &mut dyn FnMut(&str)) -> Workers {
+        let board = self.board_id.clone();
+        let w = match self.svc.read(|c| Ok(cap::get(c, &board)?)) {
+            Ok(set) => set.unwrap_or(self.opts.workers),
+            Err(e) => {
+                self.log_load_error(&format!("could not read the board's worker cap: {e}"), log);
+                return self.workers;
+            }
+        };
+        if w != self.workers {
+            log(&format!("workers {} -> {w} (board cap)", self.workers));
+            self.workers = w;
+        }
+        w
     }
 
     fn log_load_error(&mut self, msg: &str, log: &mut dyn FnMut(&str)) {

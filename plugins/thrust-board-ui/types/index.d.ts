@@ -89,6 +89,10 @@ export type Snapshot = {
   target?: string | null
   /** Fix generations the merge queue tries before it stops; absent from older binaries. */
   fix_limit?: number
+  /** The live worker cap a planner set (`ui set --workers`), null for each run's own; absent from older binaries. */
+  workers?: string | null
+  /** Task ids whose problem the person marked resolved at their current revision; absent from older binaries. */
+  resolved?: string[]
 }
 /** One tool step of a headless run, as the runner recorded it. Every string is untrusted. */
 export type RunStep = { at: string; tool: string; summary: string; result: string | null }

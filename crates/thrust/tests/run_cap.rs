@@ -1,0 +1,140 @@
+//! The live worker cap (`thrust ui set --workers`): a running `thrust run` admits by the board's
+//! cap when one is set, over its own `--workers`, with the fake `claude` (never the real one).
+
+#[path = "common/fake_claude.rs"]
+mod fake_claude;
+mod gitrepo;
+
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+
+use gitrepo::*;
+use thrust_board::clock;
+use thrust_board::runner::admit::Workers;
+use thrust_board::runner::cap;
+use thrust_board::service::{BoardMode, Service};
+use thrust_core::state::TaskStatus;
+use thrust_store::{OpenMode, Store};
+
+const GIB: u64 = 1 << 30;
+const WORK: &str = "commit src\n";
+
+struct Env {
+    repo: Repo,
+    db: PathBuf,
+    store: Store,
+    board: String,
+}
+
+impl Env {
+    fn new(tasks: &[(&str, &str)]) -> Env {
+        let repo = Repo::new();
+        let db = repo.dir.path().join("board.sqlite");
+        let mut store = Store::open(&db, OpenMode::ReadWrite).unwrap();
+        clock::install(&mut store);
+        let board = {
+            let svc = Service::new(&store, repo.id().fold_case);
+            gitrepo::board(
+                &svc,
+                &repo,
+                BoardMode::Worktree,
+                Some("main"),
+                tasks,
+                Some(&["git", "--version"]),
+            )
+        };
+        Env {
+            repo,
+            db,
+            store,
+            board,
+        }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.repo.dir.path().join(name)
+    }
+
+    fn p(&self, name: &str) -> String {
+        self.path(name).display().to_string().replace('\\', "/")
+    }
+
+    fn status(&self, key: &str) -> TaskStatus {
+        let svc = Service::new(&self.store, self.repo.id().fold_case);
+        svc.show(&self.board)
+            .unwrap()
+            .tasks
+            .into_iter()
+            .find(|t| t.key == key)
+            .unwrap()
+            .status
+    }
+
+    fn set_cap(&self, w: Option<Workers>) {
+        self.store
+            .write(|tx| Ok(cap::set(tx, &self.board, w)?))
+            .unwrap();
+    }
+
+    fn run(&self, script: &str, args: &[&str]) -> Output {
+        let script_path = self.path("script.txt");
+        std::fs::write(&script_path, script).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_thrust"))
+            .arg("run")
+            .args(["--board", &self.board])
+            .args(args)
+            .current_dir(&self.repo.root)
+            .env("THRUST_BOARD_DB", &self.db)
+            .env("THRUST_CLAUDE_BIN", fake_claude::fake_claude())
+            .env("FAKE_CLAUDE_SCRIPT", &script_path)
+            .env("THRUST_TEST_MEM", format!("{},{}", 64 * GIB, 64 * GIB))
+            .env("THRUST_TEST_CPUS", "8")
+            .env_remove("THRUST_RUN_RESERVE")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    }
+
+    /// The peak-concurrency readings `enter <name>` appended.
+    fn counts(&self, name: &str) -> Vec<usize> {
+        std::fs::read_to_string(self.path(&format!("{name}.count")))
+            .unwrap()
+            .lines()
+            .map(|l| l.parse().unwrap())
+            .collect()
+    }
+}
+
+fn text(o: &Output) -> String {
+    format!(
+        "exit {:?}\nstdout: {}\nstderr: {}",
+        o.status.code(),
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+}
+
+#[test]
+fn board_cap_overrides_the_runs_workers() {
+    let env = Env::new(&[("a", "src/a/**"), ("b", "src/b/**"), ("c", "src/c/**")]);
+    env.set_cap(Some(Workers::Fixed(1)));
+    let dir = env.p("live");
+    // Each session stays long enough that a second admitted one would overlap it.
+    let out = env.run(
+        &format!("init\nenter {dir}\nsleep 1500\nleave {dir}\n{WORK}done\nresult\n"),
+        &["--workers", "3"],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let counts = env.counts("live");
+    assert_eq!(counts.len(), 3, "three sessions: {}", text(&out));
+    assert_eq!(
+        counts.iter().max(),
+        Some(&1),
+        "the board cap of 1 holds over --workers 3: {counts:?}"
+    );
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(log.contains("workers 3 -> 1 (board cap)"), "{log}");
+    for k in ["a", "b", "c"] {
+        assert_eq!(env.status(k), TaskStatus::Done, "{k}\n{}", text(&out));
+    }
+}

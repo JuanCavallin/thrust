@@ -104,7 +104,10 @@ pub const USAGE: &str = "usage: thrust <command> [--json] [--session <id>] [--bo
   ui answer --board <id> --key <questionId> --body <reply> | accept|dismiss --key <proposalId>
   ui approve|reject|retry --board <id> --key <taskId> --rev <revision> [--body <reason>]
   ui stop --board <id> --key <taskId> --rev <revision>   (end a task's fix chain; its merge stays held)
-  ui set --board <id> [--approval auto|manual] [--fix-limit 0..3]   (planner only)
+  ui set --board <id> [--approval auto|manual] [--fix-limit 0..3]
+         [--workers N|auto|auto:N|run]   (planner only; --workers changes a running run's cap)
+  ui resolve --board <id> --key <questionId|proposalId|taskId> [--rev <revision>] [--body <why>]
+             (takes a resolved problem out of the inbox; a task's comes back when it changes)
   ui activity --board <id> --task <taskId>   (a task's session: spend, last words, tool steps)
   ui changes --board <id> --task <taskId>    (files changed in the task's worktree; read-only)
   ui session --board <id> --task <taskId>    (a window on a fork of the task's headless session)
