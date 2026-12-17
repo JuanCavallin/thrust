@@ -7,6 +7,7 @@
 
 pub mod adapter;
 mod audit;
+pub mod channel;
 pub mod context;
 pub mod evidence;
 pub mod guard;
@@ -433,10 +434,46 @@ impl Hook<'_> {
             None
         };
         let o = self.handle_event(input, raw)?;
-        Ok(match note {
+        let o = match note {
             Some(n) => add_context(o, self.event, &n),
             None => o,
-        })
+        };
+        Ok(self.deliver_messages(input, o))
+    }
+
+    /// PostToolUse and PostToolUseFailure: the session's unread board messages
+    /// ([`channel::deliver`]) merged into `o`'s context. Skipped for a subagent's call (its
+    /// session's main thread reads them), for an answer that is not a context answer (the
+    /// session stopping after `task done`), and with no DB. An error is logged and delivers
+    /// nothing, so the messages stay unread.
+    fn deliver_messages(&self, input: &Value, o: Outcome) -> Outcome {
+        if !matches!(self.event, "PostToolUse" | "PostToolUseFailure")
+            || str_field(input, "agent_id").is_some()
+            || !(o.stdout.is_empty() || o.stdout.contains("\"hookSpecificOutput\""))
+        {
+            return o;
+        }
+        let Some(session) = str_field(input, "session_id") else {
+            return o;
+        };
+        let store = match open_store(&self.env.db) {
+            Ok(Some(s)) => s,
+            Ok(None) => return o,
+            Err(e) => {
+                self.log(&format!("channel: {e}"));
+                return o;
+            }
+        };
+        // Folding only matters for paths; the channel compares ids.
+        let svc = Service::new(&store, false);
+        match channel::deliver(&svc, session) {
+            Ok(Some(text)) => add_context(o, self.event, &text),
+            Ok(None) => o,
+            Err(e) => {
+                self.log(&format!("channel: {e}"));
+                o
+            }
+        }
     }
 
     /// A headless deny's text: escalated after repeated denials ([`guard::deny_text`]).
