@@ -15,8 +15,10 @@
 //! The session spin-up the cost model charges per task (the route's startup floor, the
 //! optimizer's merge savings, lint's smallest task) comes from the done tasks that ran in exactly
 //! one finished headless session: the time to the session's first tool step and its tokens'
-//! spin-up share (`Priors::with_spinup`). Once the repo has `MIN_BLEND_SAMPLES` history samples
-//! a planner's own estimate is blended toward the calibrated prior, and lint compares the two.
+//! spin-up share (`Priors::with_spinup`). The merge gate (how long one merge holds the queue)
+//! comes the same way from the repo's landed merges (`Priors::with_merge_gate`). Once the repo
+//! has `MIN_BLEND_SAMPLES` history samples a planner's own estimate is blended toward the
+//! calibrated prior, and lint compares the two.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -54,7 +56,29 @@ impl Service<'_> {
     /// single-session tasks; empty priors and the cost model's spin-up without history.
     pub fn calibrate_priors(&self, repo_key: &str) -> Result<Priors> {
         Ok(estimate::calibrate(&self.task_history(repo_key)?)
-            .with_spinup(&self.single_sessions(repo_key)?))
+            .with_spinup(&self.single_sessions(repo_key)?)
+            .with_merge_gate(&self.merge_minutes(repo_key)?))
+    }
+
+    /// Minutes from start to landing of every landed merge of the repo's boards.
+    pub fn merge_minutes(&self, repo_key: &str) -> Result<Vec<f64>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT m.started_at, m.updated_at FROM merge_items m
+                 JOIN boards b ON b.id = m.board_id
+                 WHERE b.repo_root = ?1 AND m.state = 'landed' AND m.started_at IS NOT NULL
+                 ORDER BY m.id",
+            )?;
+            let rows = st.query_map(rusqlite::params![repo_key], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (start, end) = row?;
+                out.extend(minutes_between(&start, &end));
+            }
+            Ok(out)
+        })
     }
 
     /// The finished session of every done task of the repo that ran in exactly one session.
@@ -758,10 +782,14 @@ mod tests {
         };
         let out = route_out(&p, &RepoFacts::default(), &slow, opts, false).unwrap();
         // One task, one worker: P50 = spin-up + 10 + merge gate.
-        assert_eq!(out.report.single.p50 - base.report.single.p50, 9.0 - 4.0);
+        let c = thrust_core::sim::CostModel::default();
+        assert_eq!(
+            out.report.single.p50 - base.report.single.p50,
+            9.0 - c.spinup_min
+        );
         assert_eq!(
             base.report.single.tokens - out.report.single.tokens,
-            80_000 - 1
+            c.spinup_tokens - 1
         );
         assert_eq!(out.priors.spinup_min, 9.0);
     }

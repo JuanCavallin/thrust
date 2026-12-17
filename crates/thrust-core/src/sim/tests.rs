@@ -335,7 +335,8 @@ fn route_with_heavy_coupling_is_single() {
 
 #[test]
 fn route_tiny_work_and_empty_plans_are_single() {
-    let tiny: Vec<SimTask> = (0..4).map(|i| task(&format!("t{i}"), &[], 2.0)).collect();
+    // 4 min of work, under 3 x 0.5 min spin-up x 4 tasks.
+    let tiny: Vec<SimTask> = (0..4).map(|i| task(&format!("t{i}"), &[], 1.0)).collect();
     let r = route_of(&tiny, &[], 0);
     assert_eq!(r.route, Route::Single);
     assert!(
@@ -371,7 +372,7 @@ fn route_startup_floor_follows_the_calibrated_spinup() {
     };
     let constant = floor_reason(CostModel::default());
     assert!(
-        constant.contains("at least 3 x 4.0 min spin-up x 6 tasks = 72 min"),
+        constant.contains("3 x 0.5 min spin-up x 6 tasks = 9 min"),
         "{constant}"
     );
     let calibrated = crate::sim::estimate::Priors::default()

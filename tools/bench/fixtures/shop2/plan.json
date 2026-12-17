@@ -1,0 +1,69 @@
+{
+  "verify": [
+    "python",
+    "check.py"
+  ],
+  "constraints": [
+    "Standard library only: Python 3.10+, Node 18+, no npm packages.",
+    "CONTRACT.md is fixed: both sides follow it exactly and neither edits it.",
+    "review: tax rounds half up and SAVE10 rounds down (api-1).",
+    "review: validateQuote reports errors in the documented order (web-1)."
+  ],
+  "request": "Implement the shop: a Python pricing API under api/ and a JavaScript web client under web/ meeting at CONTRACT.md; done when python check.py passes.",
+  "tasks": [
+    {
+      "key": "api",
+      "title": "Shop pricing API in api/",
+      "acceptance": "Implement SPEC.md items 1-3 (catalog.py, pricing.py, api.py) under api/shop/, following CONTRACT.md exactly, with pytest tests in api/tests/. Another task writes web/ (items 4-6) at the same time. Done when python -m pytest -q api passes.",
+      "writeScope": [
+        "api/**"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "api-1",
+          "text": "pricing, coupons, tax and the handle routes",
+          "test": "python -m pytest -q api"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "shop.api.handle(method: str, path: str, body: str | None = None) -> tuple[int, str]"
+        ]
+      },
+      "estimate": {
+        "low": 5,
+        "mode": 8,
+        "high": 15
+      }
+    },
+    {
+      "key": "web",
+      "title": "Shop web client in web/",
+      "acceptance": "Implement SPEC.md items 4-6 (format.mjs, validate.mjs, client.mjs) under web/, following CONTRACT.md exactly, with tests as web/*.test.mjs. Another task writes api/ (items 1-3) at the same time. Done when node --test \"web/*.test.mjs\" passes.",
+      "writeScope": [
+        "web/**"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "web-1",
+          "text": "formatCents, renderQuote, validateQuote and buildQuoteRequest",
+          "test": "node --test \"web/*.test.mjs\""
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": []
+      },
+      "estimate": {
+        "low": 5,
+        "mode": 8,
+        "high": 15
+      }
+    }
+  ]
+}

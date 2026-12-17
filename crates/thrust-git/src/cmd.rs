@@ -2,7 +2,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{OnceLock, mpsc};
+use std::sync::{Mutex, OnceLock, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -84,19 +84,41 @@ impl Git {
         if args.first() != Some(&"worktree") {
             return self.run(args);
         }
-        let common = self
-            .run(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?
-            .text();
-        // Git < 2.31 echoes `--path-format=absolute` instead of a path.
-        let common = crate::repo::absolute_or_too_old(common.trim())?;
-        let lock = lock_file(&common.join("thrust-worktree.lock"))?;
+        let lock = lock_file(&self.common_dir()?.join("thrust-worktree.lock"))?;
         let out = self.run(args);
         drop(lock);
         out
     }
 
+    /// The repository's common git directory (`rev-parse --git-common-dir`), absolute. Asked of
+    /// git once per directory and process: it never changes while the directory exists, and a
+    /// merge asks for it several times per item, at one process start each.
+    pub fn common_dir(&self) -> Result<PathBuf, GitError> {
+        static CACHE: Mutex<Vec<(PathBuf, PathBuf)>> = Mutex::new(Vec::new());
+        let cached = |cwd: &Path| {
+            CACHE
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .find(|(k, _)| k == cwd)
+                .map(|(_, v)| v.clone())
+        };
+        if let Some(c) = cached(&self.cwd).filter(|c| c.is_dir()) {
+            return Ok(c);
+        }
+        let common = self
+            .run(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?
+            .text();
+        // Git < 2.31 echoes `--path-format=absolute` instead of a path.
+        let common = crate::repo::absolute_or_too_old(common.trim())?;
+        let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        cache.retain(|(k, _)| k != &self.cwd);
+        cache.push((self.cwd.clone(), common.clone()));
+        Ok(common)
+    }
+
     fn run_once(&self, args: &[&str]) -> Result<Output, GitError> {
-        let mut cmd = Command::new("git");
+        let mut cmd = Command::new(git_program());
         cmd.arg("-c").arg(hooks_path_option()?).args([
             "-c",
             "core.autocrlf=false",
@@ -121,16 +143,21 @@ impl Git {
 
         let mut child = cmd.spawn().map_err(GitError::Spawn)?;
         // Drain both pipes on threads so a chatty git never blocks on a full pipe while we wait.
-        let out_reader = drain(child.stdout.take());
-        let err_reader = drain(child.stderr.take());
+        let (closed_tx, closed_rx) = mpsc::channel::<()>();
+        let out_reader = drain(child.stdout.take(), Some(closed_tx));
+        let err_reader = drain(child.stderr.take(), None);
 
         let start = Instant::now();
         let mut poll = Duration::from_millis(1);
+        // Until git closes stdout, wait on that (it wakes us the moment git exits) instead of
+        // sleeping a whole poll interval; after it, git is exiting: poll at 1 ms.
+        let mut stdout_open = true;
         let status = loop {
             if let Some(status) = child.try_wait()? {
                 break status;
             }
-            if start.elapsed() >= self.timeout {
+            let elapsed = start.elapsed();
+            if elapsed >= self.timeout {
                 // TODO: this kills only git, not the children it started (sh, ssh, helpers);
                 // the process-tree kill (Job Object / process group) lives in `thrust::proc`.
                 let _ = child.kill();
@@ -142,8 +169,17 @@ impl Git {
                     after: self.timeout,
                 });
             }
-            thread::sleep(poll);
-            poll = (poll * 2).min(Duration::from_millis(20));
+            let wait = poll.min(self.timeout - elapsed);
+            if stdout_open {
+                if let Err(mpsc::RecvTimeoutError::Disconnected) = closed_rx.recv_timeout(wait) {
+                    stdout_open = false;
+                    poll = Duration::from_millis(1);
+                    continue;
+                }
+                poll = (poll * 2).min(Duration::from_millis(20));
+            } else {
+                thread::sleep(wait);
+            }
         };
 
         // git has exited, but a background child it started (fsmonitor, a credential helper,
@@ -193,9 +229,12 @@ impl Drain {
     }
 }
 
-fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> Drain {
+/// Reads `pipe` to its end on a thread. `closed` is dropped when the thread ends, so its
+/// receiver learns the pipe closed (git exited, or closed its output) without polling.
+fn drain<R: Read + Send + 'static>(pipe: Option<R>, closed: Option<mpsc::Sender<()>>) -> Drain {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
+        let _closed = closed;
         let Some(mut p) = pipe else { return };
         let mut chunk = [0u8; 8192];
         loop {
@@ -231,6 +270,45 @@ fn hide_window(cmd: &mut Command) {
 
 #[cfg(not(windows))]
 fn hide_window(_: &mut Command) {}
+
+/// The git binary to start. On Windows, Git for Windows puts a launcher on PATH
+/// (`<prefix>\cmd\git.exe`) that starts the real `<prefix>\mingw64\bin\git.exe` as a second
+/// process: about 13 ms more per call, and a merge makes ~30 calls per task. When PATH leads
+/// to that launcher and the real binary sits beside it, thrust starts the real one. Thrust runs
+/// no network git command, so the PATH entries the launcher adds for ssh and credential helpers
+/// are not needed. Found by looking at files only: no process is started to find it.
+fn git_program() -> &'static std::ffi::OsStr {
+    static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
+    PROGRAM
+        .get_or_init(|| {
+            if cfg!(windows) {
+                std::env::var_os("PATH")
+                    .and_then(|p| real_git_beside_launcher(std::env::split_paths(&p)))
+                    .unwrap_or_else(|| PathBuf::from("git"))
+            } else {
+                PathBuf::from("git")
+            }
+        })
+        .as_os_str()
+}
+
+/// The first `git.exe` along `dirs`; when it is Git for Windows' launcher in `<prefix>\cmd` or
+/// `<prefix>\bin`, the real `<prefix>\mingw64\bin\git.exe` (or `clangarm64`, `mingw32`) if
+/// present. `None` when the first `git.exe` is not a launcher, or git is not on PATH.
+fn real_git_beside_launcher(dirs: impl Iterator<Item = PathBuf>) -> Option<PathBuf> {
+    let first = dirs.map(|d| d.join("git.exe")).find(|f| f.is_file())?;
+    let dir = first.parent()?;
+    let name = dir.file_name()?.to_str()?.to_ascii_lowercase();
+    if name != "cmd" && name != "bin" {
+        return None;
+    }
+    let prefix = dir.parent()?;
+    // `<prefix>\bin` is a launcher only in the Git for Windows layout, next to `mingw64` etc.
+    ["mingw64", "clangarm64", "mingw32"]
+        .iter()
+        .map(|m| prefix.join(m).join("bin").join("git.exe"))
+        .find(|real| real.is_file() && real != &first)
+}
 
 static HOOKS_DIR: OnceLock<Result<PathBuf, String>> = OnceLock::new();
 
@@ -280,5 +358,54 @@ fn make_empty_dir() -> io::Result<PathBuf> {
 pub fn cleanup() {
     if let Some(Ok(dir)) = HOOKS_DIR.get() {
         let _ = fs::remove_dir(dir);
+    }
+}
+
+#[cfg(test)]
+mod git_program_tests {
+    use super::*;
+
+    #[test]
+    fn the_real_git_replaces_the_git_for_windows_launcher() {
+        let t = tempfile::tempdir().unwrap();
+        let mk = |rel: &str| {
+            let p = t.path().join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"").unwrap();
+            p
+        };
+        let launcher = mk("Git/cmd/git.exe");
+        let real = mk("Git/mingw64/bin/git.exe");
+        let other = mk("other/git.exe");
+        let none = t.path().join("empty");
+        let found = |ds: &[&Path]| {
+            real_git_beside_launcher(
+                ds.iter()
+                    .map(|d| d.to_path_buf())
+                    .collect::<Vec<_>>()
+                    .into_iter(),
+            )
+        };
+        assert_eq!(
+            found(&[&none, launcher.parent().unwrap()]),
+            Some(real.clone())
+        );
+        // The first git on PATH wins: a git that is not a launcher is used as it is.
+        assert_eq!(
+            found(&[other.parent().unwrap(), launcher.parent().unwrap()]),
+            None
+        );
+        assert_eq!(
+            found(&[real.parent().unwrap()]),
+            None,
+            "already the real binary"
+        );
+        assert_eq!(found(&[&none]), None, "no git on PATH");
+        std::fs::remove_file(&real).unwrap();
+        assert_eq!(
+            found(&[launcher.parent().unwrap()]),
+            None,
+            "launcher alone stays"
+        );
     }
 }

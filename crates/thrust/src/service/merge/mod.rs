@@ -7,6 +7,7 @@ pub mod classify;
 pub mod conflict;
 pub mod gate;
 pub mod lock;
+pub mod prefetch;
 pub mod queue;
 pub mod recover;
 pub mod runner;
@@ -14,6 +15,7 @@ pub mod slots;
 pub mod trigger;
 
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use thrust_git::{Git, GitError, worktree};
 use thrust_store::rusqlite;
@@ -52,23 +54,35 @@ pub fn is_thrust_branch(branch: &str) -> bool {
     branch.starts_with("thrust/")
 }
 
-/// The main worktree of the repo `git` runs in (entry 0 of `worktree list`).
+/// The main worktree of the repo `git` runs in (entry 0 of `worktree list`). Listed once per
+/// repository and process: git cannot move a main worktree, and the merge runner asks for it
+/// several times per task. A cached path that no longer exists is listed again.
 pub(crate) fn main_worktree(git: &Git) -> Result<PathBuf> {
-    worktree::list(git)
+    static CACHE: Mutex<Vec<(PathBuf, PathBuf)>> = Mutex::new(Vec::new());
+    let common = git.common_dir().map_err(git_err)?;
+    let cache = || CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, main)) = cache().iter().find(|(c, m)| c == &common && m.is_dir()) {
+        return Ok(main.clone());
+    }
+    let main = worktree::list(git)
         .map_err(git_err)?
         .into_iter()
         .next()
         .map(|w| w.path)
-        .ok_or_else(|| BoardError::new(Code::Unavailable, "git listed no worktrees"))
+        .ok_or_else(|| BoardError::new(Code::Unavailable, "git listed no worktrees"))?;
+    let mut c = cache();
+    c.retain(|(k, _)| k != &common);
+    c.push((common, main.clone()));
+    Ok(main)
 }
 
 /// `<common-dir>/info/exclude`.
 fn exclude_file(git: &Git) -> Result<PathBuf> {
-    let common = git
-        .run(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
+    Ok(git
+        .common_dir()
         .map_err(git_err)?
-        .text();
-    Ok(PathBuf::from(common.trim()).join("info").join("exclude"))
+        .join("info")
+        .join("exclude"))
 }
 
 /// Appends each of `patterns` missing from `info/exclude`. The file is shared by every worktree
@@ -229,10 +243,20 @@ pub(crate) fn commit_of(git: &Git, rev: &str) -> Result<String> {
 }
 
 /// `-c user.name=thrust -c user.email=...` when the repo has no identity, so thrust's own commits
-/// (leftovers, staged conflicts, rebases) never fail on a machine without one.
+/// (leftovers, staged conflicts, rebases) never fail on a machine without one. An identity once
+/// found is remembered for the directory for the rest of the process (a merge rebases on every
+/// item); a missing one is asked again.
 pub(crate) fn ident(git: &Git) -> Vec<&'static str> {
+    static HAS_IDENT: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    let known = || HAS_IDENT.lock().unwrap_or_else(PoisonError::into_inner);
+    if known().iter().any(|d| d == git.cwd()) {
+        return Vec::new();
+    }
     match git.run(&["config", "--get", "user.email"]) {
-        Ok(_) => Vec::new(),
+        Ok(_) => {
+            known().push(git.cwd().to_path_buf());
+            Vec::new()
+        }
         Err(_) => vec![
             "-c",
             "user.name=thrust",

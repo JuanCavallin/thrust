@@ -216,6 +216,10 @@ fn own_task_board_commands_allowed_others_denied() {
         format!("\"{exe}\" task related --text \"gate\" --session w1"),
         format!("\"{exe}\" task done {a} --session w1"),
         format!("git status --short && \"{exe}\" task done {a} --session w1"),
+        // The finish the runner's prompt asks for: tests, commit and done in one command.
+        format!(
+            "python -m pytest -q 2>&1 | tail -3 && git add src/a.py && git commit -q -m \"a: done\" && \"{exe}\" task done {a} --session w1"
+        ),
     ];
     env.expect("Bash", "allow", &ok);
     env.expect(

@@ -406,6 +406,59 @@ fn session_start_reports_a_dead_run() {
 }
 
 #[test]
+fn headless_session_start_names_the_held_task_without_the_card() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    git_repo(&repo);
+    let db = tmp.path().join("board.sqlite");
+    let plan = serde_json::json!({
+        "request": "p", "tasks": [
+            {"key": "a", "title": "Do A", "acceptance": "ok",
+             "writeScope": ["src/a.rs"], "dependsOnKeys": [], "workflowId": "default"},
+        ],
+    });
+    std::fs::write(tmp.path().join("plan.json"), plan.to_string()).unwrap();
+    let thrust = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_thrust"))
+            .args(args)
+            .current_dir(&repo)
+            .env("THRUST_BOARD_DB", &db)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    thrust(&["board", "create", "../plan.json", "--session", "p"]);
+    thrust(&["board", "start", "--session", "p"]);
+    let task = thrust(&["task", "claim", "--session", "w", "--json"]);
+    let task: serde_json::Value = serde_json::from_str(&task).unwrap();
+    let id = task["id"]
+        .as_str()
+        .unwrap_or_else(|| task["task"]["id"].as_str().unwrap());
+    let start = |extra: &[(&str, &str)]| -> String {
+        let stdin = serde_json::json!({
+            "session_id": "w", "cwd": repo.display().to_string(),
+            "hook_event_name": "SessionStart",
+        })
+        .to_string();
+        let out = hook("SessionStart", &stdin, &db, &repo, extra);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        v["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let interactive = start(&[]);
+    assert!(interactive.contains("Thrust card"), "{interactive}");
+    let headless = start(&[("THRUST_HEADLESS", "1")]);
+    assert!(headless.contains(&format!("you hold {id}")), "{headless}");
+    assert!(!headless.contains("Thrust card"), "{headless}");
+    assert!(!headless.contains("planner"), "{headless}");
+}
+
+#[test]
 fn first_prompt_after_claim_gets_repo_memory_once() {
     use thrust_board::service::{BoardMode, MemoryKind, NewMemory, ProposeOutcome, Service};
     use thrust_store::{OpenMode, Store};
@@ -481,4 +534,87 @@ fn first_prompt_after_claim_gets_repo_memory_once() {
     assert!(first.contains("[gotcha] Lexer quirk"), "{first}");
     let second = prompt();
     assert!(!second.contains("Repo memory"), "{second}");
+}
+
+/// Headless, the PostToolUse after a `task done` the board recorded stops the session: no
+/// further model call. Before it succeeds, interactive, or another command: no stop.
+#[test]
+fn headless_post_tool_stops_the_session_after_a_recorded_task_done() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    git_repo(&repo);
+    let db = tmp.path().join("board.sqlite");
+    let plan = serde_json::json!({
+        "request": "p", "tasks": [
+            {"key": "a", "title": "Do A", "acceptance": "ok",
+             "writeScope": ["src/a.rs"], "dependsOnKeys": [], "workflowId": "default"},
+        ],
+    });
+    std::fs::write(tmp.path().join("plan.json"), plan.to_string()).unwrap();
+    let thrust = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_thrust"))
+            .args(args)
+            .current_dir(&repo)
+            .env("THRUST_BOARD_DB", &db)
+            .output()
+            .unwrap()
+    };
+    assert!(
+        thrust(&["board", "create", "../plan.json", "--session", "p"])
+            .status
+            .success()
+    );
+    assert!(
+        thrust(&["board", "start", "--session", "p"])
+            .status
+            .success()
+    );
+    let claimed = thrust(&["task", "claim", "--session", "w", "--json"]);
+    let task: serde_json::Value = serde_json::from_slice(&claimed.stdout).unwrap();
+    let id = task["id"]
+        .as_str()
+        .unwrap_or_else(|| task["task"]["id"].as_str().unwrap())
+        .to_owned();
+    let post = |tool: &str, input: serde_json::Value, extra: &[(&str, &str)]| -> String {
+        let stdin = serde_json::json!({
+            "session_id": "w", "cwd": repo.display().to_string(),
+            "hook_event_name": "PostToolUse", "tool_name": tool, "tool_input": input,
+        })
+        .to_string();
+        let out = hook("PostToolUse", &stdin, &db, &repo, extra);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let headless = [("THRUST_HEADLESS", "1")];
+    let done_cmd = serde_json::json!({"command": format!("thrust task done {id} --session w")});
+    let stops = |out: &str| out.contains("\"continue\":false");
+
+    assert!(
+        !stops(&post("Bash", done_cmd.clone(), &headless)),
+        "not done yet"
+    );
+    assert!(
+        thrust(&["task", "done", &id, "--session", "w"])
+            .status
+            .success()
+    );
+    assert!(stops(&post("Bash", done_cmd.clone(), &headless)));
+    assert!(stops(&post(
+        "mcp__thrust__task_done",
+        serde_json::json!({}),
+        &headless
+    )));
+    assert!(
+        !stops(&post("Bash", done_cmd, &[])),
+        "interactive sessions go on"
+    );
+    assert!(
+        !stops(&post(
+            "Bash",
+            serde_json::json!({"command": "git status"}),
+            &headless
+        )),
+        "only a task done command stops"
+    );
 }

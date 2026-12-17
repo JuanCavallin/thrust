@@ -818,6 +818,13 @@ impl Hook<'_> {
 
     fn post_tool(&self, cx: &Cx<'_>) -> R<Outcome> {
         let tool = str_field(cx.input, "tool_name");
+        if self.env.headless && self.event == "PostToolUse" && self.done_recorded(cx, tool)? {
+            // The worker's job ends with `task done`: stop here, so Claude Code makes no further
+            // model call (a whole context re-read) just to say so.
+            return Ok(Outcome::out(
+                json!({"continue": false, "stopReason": "thrust: task done recorded"}).to_string(),
+            ));
+        }
         if tool != Some("Bash") && self.event == "PostToolUse" {
             return self.adapt(cx);
         }
@@ -866,6 +873,37 @@ impl Hook<'_> {
                 .map_err(be)?;
         }
         Ok(Outcome::default())
+    }
+
+    /// Whether this tool call ran `task done` (the CLI in Bash, or the MCP tool) and the
+    /// session's task really moved on from running: the board recorded it, so a failed or
+    /// refused `task done` never ends the session.
+    fn done_recorded(&self, cx: &Cx<'_>, tool: Option<&str>) -> R<bool> {
+        let ran_done = match tool {
+            Some("Bash") => cx
+                .input
+                .get("tool_input")
+                .and_then(|t| str_field(t, "command"))
+                .is_some_and(|c| c.contains(" task done ")),
+            Some(t) => t.ends_with("__task_done"),
+            None => false,
+        };
+        if !ran_done {
+            return Ok(false);
+        }
+        cx.svc
+            .read(|c| {
+                c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM events WHERE session_id = ?1
+                       AND type = 'task.status'
+                       AND json_extract(data_json, '$.from') = 'running'
+                       AND json_extract(data_json, '$.to') IN ('review', 'done'))",
+                    [cx.session],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(Into::into)
+            })
+            .map_err(be)
     }
 
     fn prompt(&self, cx: &Cx<'_>) -> R<Outcome> {
@@ -935,7 +973,9 @@ impl Hook<'_> {
             } else {
                 String::new()
             }
-        } else if is_start || first_sight {
+        } else if (is_start || first_sight) && !self.env.headless {
+            // A headless worker's prompt already says what its task is and how to finish it;
+            // the card and board state are for interactive sessions (and call it the planner).
             let role = svc.role_of(cx.session, Some(cx.key)).map_err(be)?;
             let modes = allowed_modes(&role, &mode_state(&views, &role.own_tasks));
             let state = StateInfo {

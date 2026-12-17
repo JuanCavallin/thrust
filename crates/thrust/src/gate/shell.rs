@@ -39,6 +39,9 @@ pub enum Target {
         dest: String,
         names: Vec<String>,
     },
+    /// A directory `mkdir` makes: it must stay inside the worktree and out of protected
+    /// directories, but is not judged against the scope (an empty directory never lands).
+    MkDir(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1396,6 +1399,17 @@ fn find_ok(args: &[&str]) -> bool {
 fn posix_read_only(w0: &str, args: &[&str]) -> Option<One> {
     let ok = match w0 {
         _ if HARMLESS.contains(&w0) => true,
+        // `set -euo pipefail`: shell options only, nothing is written.
+        "set" => args.iter().all(|a| {
+            matches!(
+                *a,
+                "pipefail" | "errexit" | "nounset" | "xtrace" | "verbose"
+            ) || (a.len() > 1
+                && (a.starts_with('-') || a.starts_with('+'))
+                && a[1..]
+                    .chars()
+                    .all(|c| matches!(c, 'e' | 'u' | 'x' | 'v' | 'o')))
+        }),
         "find" => find_ok(args),
         // `uniq in out` writes `out`.
         "uniq" => {
@@ -2703,11 +2717,21 @@ fn posix_one(words: &[&str]) -> One {
             long: &["parents", "ignore-fail-on-non-empty", "verbose"],
             ..Opts::default()
         }),
-        "mkdir" => named(Opts {
+        "mkdir" => match named(Opts {
             short: "pv",
             long: &["parents", "verbose"],
             ..Opts::default()
-        }),
+        }) {
+            One::Writes(w) => One::Writes(
+                w.into_iter()
+                    .map(|t| match t {
+                        Target::Path(p) => Target::MkDir(p),
+                        t => t,
+                    })
+                    .collect(),
+            ),
+            o => o,
+        },
         "touch" => named(Opts {
             short: "ac",
             long: &["no-create"],
@@ -3550,6 +3574,7 @@ fn write_targets_on(
                             Target::Path(p) if is_sink(p, dialect) => continue,
                             Target::Path(p) => Target::Path(rebase(d, p)),
                             Target::Within(p) => Target::Within(rebase(d, p)),
+                            Target::MkDir(p) => Target::MkDir(rebase(d, p)),
                             Target::Into { dest, names } => Target::Into {
                                 dest: rebase(d, dest),
                                 names: names.clone(),
@@ -3839,6 +3864,11 @@ mod tests {
             ("$cmd x", P, Unknown),
             // Environment prefixes, in each form, only for keys that cannot redirect a program.
             ("export RUST_BACKTRACE=1 && cargo test", B, ReadOnly),
+            ("set -o pipefail; cargo test 2>&1 | tail -20", B, ReadOnly),
+            ("set -euo pipefail && cargo test", B, ReadOnly),
+            ("set +e; cargo test", B, ReadOnly),
+            ("set -- a b; cargo test", B, Unknown),
+            ("set -o pipefail x; cargo test", B, Unknown),
             ("export RUST_LOG=debug CI=1; cargo test", B, ReadOnly),
             ("RUST_TEST_THREADS=1 cargo test -p x", B, ReadOnly),
             ("$env:RUST_BACKTRACE=1; cargo test", P, ReadOnly),
@@ -4039,7 +4069,11 @@ mod tests {
             ),
             ("cp src/a.ts lib/a.ts", B, into(&[], "lib/a.ts", &["a.ts"])),
             ("touch src/new.ts", B, w(&["src/new.ts"])),
-            ("mkdir -p src/x/y", B, w(&["src/x/y"])),
+            (
+                "mkdir -p src/x/y",
+                B,
+                ShellVerdict::Writes(vec![Target::MkDir("src/x/y".into())]),
+            ),
             ("sed -i 's/a/b/' src/a.ts", B, w(&["src/a.ts"])),
             (
                 "sed -i -e 's/a/b/' src/a.ts src/b.ts",

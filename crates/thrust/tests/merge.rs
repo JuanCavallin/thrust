@@ -1790,3 +1790,73 @@ fn fix_resubmit_is_allowed_after_a_commit_or_with_uncommitted_edits() {
     svc2.mark_review(&fix2, "s2", Some(&info(&wt2))).unwrap();
     assert_eq!(status(&svc2, &fix2).0, TaskStatus::Review);
 }
+
+/// Runs the two-task board `verify` drains with prefetch on: the gate's own verify (counted in
+/// `calls`) and the queue's items after it.
+fn prefetch_two(verify: &[&str]) -> (Calls, Vec<ItemState>, PathBuf, usize) {
+    let repo = Repo::new();
+    git(&repo.root, &["checkout", "-q", "--detach"]);
+    let f = setup();
+    let svc = f.svc();
+    let b = board(
+        &svc,
+        &repo,
+        BoardMode::Worktree,
+        Some("main"),
+        &[("a", "src/a/**"), ("b", "src/b/**")],
+        Some(verify),
+    );
+    let (a, _) = done(&svc, &repo, &b, "a", "s1", |wt| {
+        add_commit(wt, "src/a/new.txt", "new\n");
+    });
+    let (bt, _) = done(&svc, &repo, &b, "b", "s2", |wt| {
+        add_commit(wt, "src/b/new.txt", "new\n");
+    });
+    let calls: Calls = Rc::new(RefCell::new(Vec::new()));
+    let mut o = opts(red_file_verify(&calls));
+    o.prefetch = true;
+    run(&svc, &f, o);
+    let states = vec![item(&svc, &a).state, item(&svc, &bt).state];
+    let cached: i64 = rusqlite::Connection::open(f.path())
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM gate_steps WHERE cached = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let cached = usize::try_from(cached).unwrap();
+    (calls, states, repo.root.clone(), cached)
+}
+
+/// The item behind the one merging is verified ahead of time on the tree it lands with, so its
+/// own gate is answered from the cache; no scratch worktree is left.
+#[test]
+fn prefetch_answers_the_next_gate_from_the_cache() {
+    let (calls, states, root, cached) = prefetch_two(&["git", "--version"]);
+    assert_eq!(states, vec![ItemState::Landed, ItemState::Landed]);
+    assert_eq!(
+        calls.borrow().len(),
+        1,
+        "only the first item ran its verify"
+    );
+    assert_eq!(cached, 1, "the second gate was the prefetched green");
+    let left: Vec<_> = std::fs::read_dir(root.join(".thrust").join("worktrees"))
+        .map(|d| d.flatten().map(|e| e.file_name()).collect())
+        .unwrap_or_default();
+    assert!(
+        !left
+            .iter()
+            .any(|n| n.to_string_lossy().starts_with(".prefetch")),
+        "{left:?}"
+    );
+}
+
+/// A red prefetch is never kept: the next item's own gate verifies it, and green there lands.
+#[test]
+fn a_red_prefetch_leaves_the_gate_to_the_item() {
+    let (calls, states, _, cached) = prefetch_two(&["git", "show", "HEAD:no-such-file"]);
+    assert_eq!(states, vec![ItemState::Landed, ItemState::Landed]);
+    assert_eq!(calls.borrow().len(), 2, "both items ran their own verify");
+    assert_eq!(cached, 0);
+}

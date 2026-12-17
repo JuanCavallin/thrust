@@ -1,0 +1,6 @@
+{
+  "hiddenCount": 11,
+  "own": ["cargo", "test", "-q"],
+  "hidden": ["cargo", "test", "-q", "--test", "hidden"],
+  "parse": "cargo"
+}

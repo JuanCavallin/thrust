@@ -1,0 +1,239 @@
+{
+  "request": "Implement the kit package per tools/bench/fixtures/kit/request.md: six independent modules, then a CLI over them; done when python -m pytest -q passes.",
+  "verify": [
+    "python",
+    "-m",
+    "pytest",
+    "-q"
+  ],
+  "constraints": [
+    "Standard library only; Python 3.10+.",
+    "Every error is a ValueError."
+  ],
+  "tasks": [
+    {
+      "key": "slug",
+      "title": "slugify in src/kit/slug.py",
+      "acceptance": "`slugify(text: str) -> str`. Normalize with `unicodedata.normalize(\"NFKD\")`, drop non-ASCII characters, lower-case, replace every run of characters other than `a-z0-9` with one `-`, and strip `-` from both ends. `slugify(\"Héllo, Wörld!\") == \"hello-world\"`. Every error is a ValueError. Tests in tests/test_slug.py.",
+      "writeScope": [
+        "src/kit/slug.py",
+        "tests/test_slug.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "slug-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "python -m pytest -q tests/test_slug.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "kit.slug.slugify(text: str) -> str"
+        ]
+      },
+      "estimate": {
+        "low": 5,
+        "mode": 7,
+        "high": 15
+      }
+    },
+    {
+      "key": "roman",
+      "title": "to_roman and from_roman in src/kit/roman.py",
+      "acceptance": "`to_roman(n: int) -> str` for 1 to 3999 in standard subtractive form (`1994 -> \"MCMXCIV\"`), an error outside that range. `from_roman(s: str) -> int` accepts only the canonical upper-case form: `s` is an error unless `to_roman(value) == s` for some value. Every error is a ValueError. Tests in tests/test_roman.py.",
+      "writeScope": [
+        "src/kit/roman.py",
+        "tests/test_roman.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "roman-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "python -m pytest -q tests/test_roman.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "kit.roman.to_roman(n: int) -> str",
+          "kit.roman.from_roman(s: str) -> int"
+        ]
+      },
+      "estimate": {
+        "low": 5,
+        "mode": 7,
+        "high": 15
+      }
+    },
+    {
+      "key": "wrap",
+      "title": "wrap in src/kit/wrap.py",
+      "acceptance": "`wrap(text: str, width: int) -> list[str]`. Words are `text.split()`. Greedy: a word joins the current line (with one space) while the line stays at most `width` long; a word longer than `width` sits alone on its own line, unbroken. No words gives `[]`; `width < 1` is an error. Every error is a ValueError. Tests in tests/test_wrap.py.",
+      "writeScope": [
+        "src/kit/wrap.py",
+        "tests/test_wrap.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "wrap-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "python -m pytest -q tests/test_wrap.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "kit.wrap.wrap(text: str, width: int) -> list[str]"
+        ]
+      },
+      "estimate": {
+        "low": 5,
+        "mode": 7,
+        "high": 15
+      }
+    },
+    {
+      "key": "csvline",
+      "title": "parse_line in src/kit/csvline.py",
+      "acceptance": "`parse_line(line: str) -> list[str]`. Fields are separated by `,`. A field that starts with `\"` is quoted: inside it `\"\"` is one `\"` and `,` is literal; the closing quote must be followed by `,` or the end of the line. Whitespace is kept. Errors: an unterminated quote, text after a closing quote, or a `\"` inside an unquoted field. `parse_line(\"\") == [\"\"]`, `parse_line('a,\"b,\"\"c\"\"\",') == [\"a\", 'b,\"c\"', \"\"]`. Every error is a ValueError. Tests in tests/test_csvline.py.",
+      "writeScope": [
+        "src/kit/csvline.py",
+        "tests/test_csvline.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "csvline-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "python -m pytest -q tests/test_csvline.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "kit.csvline.parse_line(line: str) -> list[str]"
+        ]
+      },
+      "estimate": {
+        "low": 5,
+        "mode": 7,
+        "high": 15
+      }
+    },
+    {
+      "key": "duration",
+      "title": "parse_duration and format_duration in src/kit/duration.py",
+      "acceptance": "`parse_duration(s: str) -> int` (seconds): one or more parts `<digits><unit>` with units `d`, `h`, `m`, `s` (86400, 3600, 60, 1), each unit at most once and in that order, no spaces; anything else is an error (`\"\"`, `\"1x\"`, `\"30m1h\"`, `\"1h1h\"`, `\"h\"`). `format_duration(seconds: int) -> str`: the canonical form, largest unit first, zero parts left out (`3661 -> \"1h1m1s\"`), `0 -> \"0s\"`, negative is an error. Every error is a ValueError. Tests in tests/test_duration.py.",
+      "writeScope": [
+        "src/kit/duration.py",
+        "tests/test_duration.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "duration-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "python -m pytest -q tests/test_duration.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "kit.duration.parse_duration(s: str) -> int",
+          "kit.duration.format_duration(seconds: int) -> str"
+        ]
+      },
+      "estimate": {
+        "low": 5,
+        "mode": 7,
+        "high": 15
+      }
+    },
+    {
+      "key": "bases",
+      "title": "to_base and from_base in src/kit/bases.py",
+      "acceptance": "`to_base(n: int, base: int) -> str` with digits `0-9a-z`, a leading `-` for negatives, `0 -> \"0\"`. `from_base(s: str, base: int) -> int`: an optional leading `-`, then one or more digits below `base`, case-insensitive. `base` outside 2..36 is an error in both; so is a bad digit or an empty number. Every error is a ValueError. Tests in tests/test_bases.py.",
+      "writeScope": [
+        "src/kit/bases.py",
+        "tests/test_bases.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "bases-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "python -m pytest -q tests/test_bases.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "kit.bases.to_base(n: int, base: int) -> str",
+          "kit.bases.from_base(s: str, base: int) -> int"
+        ]
+      },
+      "estimate": {
+        "low": 5,
+        "mode": 7,
+        "high": 15
+      }
+    },
+    {
+      "key": "cli",
+      "title": "kit CLI in src/kit/cli.py and __main__.py",
+      "acceptance": "`src/kit/cli.py` with `main(argv: list[str] | None = None) -> int`, and `src/kit/__main__.py` running `sys.exit(main())`. Subcommands (argparse): - `slug TEXT...`: prints `slugify` of the words joined by one space. - `roman X`: prints `to_roman(int(X))` when X is all digits, else `from_roman(X)`. - `wrap WIDTH TEXT...`: prints each line of `wrap` of the joined words. - `duration X`: prints `format_duration(int(X))` when X is all digits, else `parse_duration(X)`. - `base N FROM TO`: prints `to_base(from_base(N, FROM), TO)`. `WIDTH`, `FROM` and `TO` are argparse `int` arguments, so a non-integer is a usage error. Each result line goes to stdout with a newline; returns 0. A `ValueError` prints `error: <message>` to stderr and returns 1. Argparse usage errors exit 2. Every error is a ValueError. Tests in tests/test_cli.py.",
+      "writeScope": [
+        "src/kit/cli.py",
+        "src/kit/__main__.py",
+        "tests/test_cli.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [
+        "slug",
+        "roman",
+        "wrap",
+        "csvline",
+        "duration",
+        "bases"
+      ],
+      "criteria": [
+        {
+          "id": "cli-1",
+          "text": "each subcommand, ValueError to stderr with exit 1, usage errors exit 2",
+          "test": "python -m pytest -q tests/test_cli.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [
+          "kit.slug.slugify(text: str) -> str",
+          "kit.roman.to_roman(n: int) -> str",
+          "kit.roman.from_roman(s: str) -> int",
+          "kit.wrap.wrap(text: str, width: int) -> list[str]",
+          "kit.csvline.parse_line(line: str) -> list[str]",
+          "kit.duration.parse_duration(s: str) -> int",
+          "kit.duration.format_duration(seconds: int) -> str",
+          "kit.bases.to_base(n: int, base: int) -> str",
+          "kit.bases.from_base(s: str, base: int) -> int"
+        ],
+        "produces": [
+          "kit.cli.main(argv: list[str] | None = None) -> int"
+        ]
+      },
+      "estimate": {
+        "low": 5,
+        "mode": 10,
+        "high": 20
+      }
+    }
+  ]
+}

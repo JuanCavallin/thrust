@@ -1,0 +1,80 @@
+{
+  "request": "Implement the textstats package per tools/bench/fixtures/textstats/request.md: tokenize, top_words, readability (sentences, syllables, flesch) and a JSON CLI, each with tests; done when python -m pytest -q passes.",
+  "verify": ["python", "-m", "pytest", "-q"],
+  "constraints": [
+    "Standard library only; Python 3.10+.",
+    "review: tokenize keeps inner apostrophes and treats non-ASCII letters as separators (tokens-1).",
+    "review: flesch returns all zeros with flesch 0.0 when there are no words or no sentences (read-1).",
+    "review: the CLI returns 2 with 'error: <FILE>: not found' on stderr for a missing file (cli-1)."
+  ],
+  "tasks": [
+    {
+      "key": "tokens",
+      "title": "tokenize in src/textstats/tokens.py",
+      "acceptance": "tokenize(text: str) -> list[str] lower-cases the text and returns every match of the regex [a-z0-9]+(?:'[a-z0-9]+)* in order; non-ASCII letters are separators. tokenize(\"Don't STOP, it's 2 late!\") == [\"don't\", \"stop\", \"it's\", \"2\", \"late\"]. Tests in tests/test_tokens.py.",
+      "writeScope": ["src/textstats/tokens.py", "tests/test_tokens.py"],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {"id": "tokens-1", "text": "the documented example and non-ASCII separators", "test": "python -m pytest -q tests/test_tokens.py"}
+      ],
+      "interfaces": {"consumes": [], "produces": ["textstats.tokens.tokenize(text: str) -> list[str]"]},
+      "estimate": {"low": 5, "mode": 6, "high": 12}
+    },
+    {
+      "key": "freq",
+      "title": "top_words in src/textstats/freq.py",
+      "acceptance": "top_words(text: str, n: int, stopwords=None) -> list[tuple[str, int]] counts the tokens of tokenize(text), leaving out tokens in stopwords (an iterable of strings compared after lower-casing them), and returns the n most frequent as (word, count) tuples sorted by count descending then word ascending; n <= 0 returns []. Tests in tests/test_freq.py.",
+      "writeScope": ["src/textstats/freq.py", "tests/test_freq.py"],
+      "workflowId": "default",
+      "dependsOnKeys": ["tokens"],
+      "criteria": [
+        {"id": "freq-1", "text": "ordering, ties, stopwords and n <= 0", "test": "python -m pytest -q tests/test_freq.py"}
+      ],
+      "interfaces": {
+        "consumes": ["textstats.tokens.tokenize(text: str) -> list[str]"],
+        "produces": ["textstats.freq.top_words(text: str, n: int, stopwords=None) -> list[tuple[str, int]]"]
+      },
+      "estimate": {"low": 5, "mode": 6, "high": 12}
+    },
+    {
+      "key": "read",
+      "title": "sentences, syllables and flesch in src/textstats/readability.py",
+      "acceptance": "sentences(text) splits on runs of . ! or ? (the run stays with the sentence before it), strips each piece and drops empty pieces and pieces with no token: sentences(\"Hi there. How are you?? Fine\") == [\"Hi there.\", \"How are you??\", \"Fine\"]. syllables(word) lower-cases the word, counts groups of consecutive vowels (aeiouy), subtracts 1 if the word ends in e and the count is above 1, and returns at least 1: make 1, table 1, rhythm 1. flesch(text) returns {\"sentences\": S, \"words\": W, \"syllables\": Y, \"flesch\": F} with W = len(tokenize(text)), Y = sum of syllables over those tokens, S = len(sentences(text)), F = round(206.835 - 1.015 * W / S - 84.6 * Y / W, 2); when W == 0 or S == 0 every value is 0 and flesch is 0.0. Tests in tests/test_readability.py.",
+      "writeScope": ["src/textstats/readability.py", "tests/test_readability.py"],
+      "workflowId": "default",
+      "dependsOnKeys": ["tokens"],
+      "criteria": [
+        {"id": "read-1", "text": "the documented examples and the empty case", "test": "python -m pytest -q tests/test_readability.py"}
+      ],
+      "interfaces": {
+        "consumes": ["textstats.tokens.tokenize(text: str) -> list[str]"],
+        "produces": [
+          "textstats.readability.sentences(text: str) -> list[str]",
+          "textstats.readability.syllables(word: str) -> int",
+          "textstats.readability.flesch(text: str) -> dict"
+        ]
+      },
+      "estimate": {"low": 5, "mode": 8, "high": 15}
+    },
+    {
+      "key": "cli",
+      "title": "JSON CLI in src/textstats/cli.py and __main__.py",
+      "acceptance": "main(argv: list[str] | None = None) -> int in src/textstats/cli.py and src/textstats/__main__.py running sys.exit(main()). Usage: python -m textstats [--top N] [--readability] [FILE]. Reads FILE as UTF-8, or stdin when FILE is missing or -. --top N adds \"top\": [[word, count], ...] from top_words(text, N); --readability adds \"readability\": flesch(text); with neither flag both are added with N = 10. Prints json.dumps(result, sort_keys=True) and one newline, returns 0. A FILE that does not exist prints 'error: <FILE>: not found' to stderr and returns 2. A non-integer N is an argparse usage error (exit 2). Tests in tests/test_cli.py.",
+      "writeScope": ["src/textstats/cli.py", "src/textstats/__main__.py", "tests/test_cli.py"],
+      "workflowId": "default",
+      "dependsOnKeys": ["freq", "read"],
+      "criteria": [
+        {"id": "cli-1", "text": "flags, stdin, missing file and usage errors", "test": "python -m pytest -q tests/test_cli.py"}
+      ],
+      "interfaces": {
+        "consumes": [
+          "textstats.freq.top_words(text: str, n: int, stopwords=None) -> list[tuple[str, int]]",
+          "textstats.readability.flesch(text: str) -> dict"
+        ],
+        "produces": ["textstats.cli.main(argv: list[str] | None = None) -> int"]
+      },
+      "estimate": {"low": 5, "mode": 8, "high": 15}
+    }
+  ]
+}

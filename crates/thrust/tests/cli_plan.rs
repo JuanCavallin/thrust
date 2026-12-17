@@ -511,9 +511,14 @@ fn route_calibrates_estimates_from_the_repo_history() {
         "{lint}"
     );
     // Two samples: the spin-up is still the cost model's constant and nothing is blended.
-    assert_eq!(v["priors"]["spinup_min"], 4.0, "{}", v["priors"]);
-    assert_eq!(v["priors"]["spinup_tokens"], 80_000);
+    assert_eq!(v["priors"]["spinup_min"], 0.5, "{}", v["priors"]);
+    assert_eq!(v["priors"]["spinup_tokens"], 20_000);
     assert_eq!(v["priors"]["spinup_samples"], 0);
+    assert_eq!(
+        v["priors"]["merge_gate_min"], 3.0,
+        "no landed merge: the constant"
+    );
+    assert_eq!(v["priors"]["merge_samples"], 0);
     assert!(!codes(&lint).contains(&"ESTIMATE_GAP".to_owned()), "{lint}");
 }
 
@@ -577,6 +582,29 @@ fn route_takes_the_spinup_from_single_session_tasks_and_blends_plan_estimates() 
     session("g2", "g", 8, 20, 10, (900_000, 100_000));
     conn.execute("UPDATE tasks SET status = 'done'", [])
         .unwrap();
+    // Three merges landed in 20, 30 and 40 seconds; a failed one is not a merge gate sample.
+    for (i, (secs, state)) in [
+        (20, "landed"),
+        (30, "landed"),
+        (40, "landed"),
+        (900, "failed"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        conn.execute(
+            "INSERT INTO merge_items (id, board_id, task_id, claim_token, branch, head_sha, state,
+                                      started_at, updated_at)
+             VALUES (?1, ?2, 't', 1, 'b', 'h', ?3, '2026-02-01T10:00:00.000Z', ?4)",
+            params![
+                format!("m{i}"),
+                board,
+                state,
+                format!("2026-02-01T10:{:02}:{:02}.000Z", secs / 60, secs % 60)
+            ],
+        )
+        .unwrap();
+    }
     drop(conn);
 
     let plan = write_plan(
@@ -592,6 +620,8 @@ fn route_takes_the_spinup_from_single_session_tasks_and_blends_plan_estimates() 
     assert_eq!(p["samples"], 7, "{p}");
     assert_eq!(p["median_by_criteria"], json!({"1": 40.0}));
     assert_eq!(p["spinup_samples"], 6, "{p}");
+    assert_eq!(p["merge_samples"], 3, "{p}");
+    assert_eq!(p["merge_gate_min"], 0.5, "the median landed merge, 30 s");
     assert_eq!(p["spinup_min"], 2.0);
     assert_eq!(
         p["spinup_tokens"], 20_000,

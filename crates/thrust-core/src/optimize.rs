@@ -628,7 +628,7 @@ mod tests {
 
     #[test]
     fn merges_a_small_task_on_a_chain() {
-        // Chain a(40) -> b(4) -> c(40): folding b into either neighbour saves one spin-up (4)
+        // Chain a(40) -> b(4) -> c(40): folding b into either neighbour saves one spin-up (0.5)
         // and one merge gate (3).
         let tasks = vec![
             task("a", &["src/a.rs"], &[], 40.0, 2),
@@ -638,7 +638,7 @@ mod tests {
         let want = |a: &str, b: &str| Suggestion::Merge {
             a: a.into(),
             b: b.into(),
-            gain_min: 7.0,
+            gain_min: 3.5,
         };
         assert_eq!(run(&tasks, 2), vec![want("a", "b"), want("b", "c")]);
     }

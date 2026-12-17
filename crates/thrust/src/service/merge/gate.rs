@@ -203,7 +203,7 @@ fn check_base(cx: &mut GateCx<'_, '_>, item: &MergeItem, repo_key: &str) -> Resu
 
 /// The cache key of the clean worktree `dir` at HEAD; `None` when it has changes outside HEAD
 /// (tracked or untracked) or git cannot say.
-fn worktree_key(git: &Git, dir: &Path, argv: &[String]) -> Option<CacheKey> {
+pub(crate) fn worktree_key(git: &Git, dir: &Path, argv: &[String]) -> Option<CacheKey> {
     let status = git
         .run(&["status", "--porcelain", "-z", "--untracked-files=normal"])
         .ok()?;

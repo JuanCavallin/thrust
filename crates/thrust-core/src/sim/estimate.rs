@@ -43,6 +43,10 @@ pub struct Priors {
     pub spinup_tokens: u64,
     /// Single-session tasks the spin-up was measured on; 0 when it is the constants.
     pub spinup_samples: u32,
+    /// Minutes one merge holds the merge queue (rebase, verify, land).
+    pub merge_gate_min: f64,
+    /// Landed merges the merge gate was measured on; 0 when it is the constant.
+    pub merge_samples: u32,
 }
 
 impl Default for Priors {
@@ -54,6 +58,8 @@ impl Default for Priors {
             spinup_min: c.spinup_min,
             spinup_tokens: c.spinup_tokens,
             spinup_samples: 0,
+            merge_gate_min: c.merge_gate_min,
+            merge_samples: 0,
         }
     }
 }
@@ -103,11 +109,28 @@ impl Priors {
         self
     }
 
-    /// The cost model with this repo's spin-up.
+    /// The priors with the merge gate measured on landed merges: the median of their minutes
+    /// from the merge starting to landing. Needs [`MIN_SPINUP_SAMPLES`] usable samples (finite
+    /// and positive), else it keeps the cost model's constant.
+    pub fn with_merge_gate(mut self, minutes: &[f64]) -> Priors {
+        let usable: Vec<f64> = minutes
+            .iter()
+            .copied()
+            .filter(|m| m.is_finite() && *m > 0.0)
+            .collect();
+        if usable.len() >= MIN_SPINUP_SAMPLES as usize {
+            self.merge_samples = u32::try_from(usable.len()).unwrap_or(u32::MAX);
+            self.merge_gate_min = median(usable);
+        }
+        self
+    }
+
+    /// The cost model with this repo's spin-up and merge gate.
     pub fn cost_model(&self) -> CostModel {
         CostModel {
             spinup_min: self.spinup_min,
             spinup_tokens: self.spinup_tokens,
+            merge_gate_min: self.merge_gate_min,
             ..CostModel::default()
         }
     }
@@ -275,6 +298,21 @@ mod tests {
             startup_min,
             tokens,
         }
+    }
+
+    #[test]
+    fn merge_gate_is_the_median_of_landed_merges_from_three_samples() {
+        let c = CostModel::default();
+        let two = Priors::default().with_merge_gate(&[0.05, 0.03, f64::NAN, 0.0, -1.0]);
+        assert_eq!(
+            (two.merge_gate_min, two.merge_samples),
+            (c.merge_gate_min, 0)
+        );
+        assert_eq!(two.cost_model(), c);
+        let p = Priors::default().with_merge_gate(&[0.05, 0.03, 0.04, f64::INFINITY]);
+        assert_eq!((p.merge_gate_min, p.merge_samples), (0.04, 3));
+        assert_eq!(p.cost_model().merge_gate_min, 0.04);
+        assert_eq!(p.cost_model().spinup_min, c.spinup_min);
     }
 
     #[test]

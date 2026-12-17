@@ -38,8 +38,8 @@ const REQUEST_CAP: usize = 4000;
 /// The rules every plan meets. The first is the one the others serve.
 pub(in crate::cli) const RULES: [&str; 11] = [
     "One agent is the default, and a board must beat it. `plan route` simulates one session \
-     against 1 to N workers (each task costs about 4 minutes of spin-up, 80k tokens and a turn \
-     in the serial merge queue); only a `board` or `skeleton` route justifies several tasks. \
+     against 1 to N workers (each task costs a session spin-up, its own context's tokens and a \
+     turn in the serial merge queue, calibrated from the repo's runs); only a `board` or `skeleton` route justifies several tasks. \
      When the route is one session, `plan apply` creates one task. Never split work to look \
      thorough.",
     "Contracts first, with exact interfaces. Every type, schema, trait, endpoint, command shape \

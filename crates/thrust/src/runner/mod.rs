@@ -472,6 +472,7 @@ fn spawn_merge(
         let svc = Service::new(&store, fold_case);
         let mut o = crate::service::merge::runner::DrainOptions::new(true);
         o.board = Some(board_id);
+        o.prefetch = true;
         o.stop = Some(stop.clone());
         let plain_stop = stop.clone();
         o.verify = Box::new(move |argv, cwd| {
@@ -927,12 +928,19 @@ impl Runner<'_> {
                 String::new()
             }
         };
+        let verify = self.board().ok().and_then(|b| b.verify_argv());
+        let files = spawn::files_line(&thrust_git::Git::new(&wt.path));
+        let context = [spawn::verify_line(verify.as_deref()), files, memory]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
         let budget = task_budget(self.opts.session.timeout, &task, &self.priors);
         let cfg = SessionConfig {
             timeout: budget,
             ..self.opts.session.clone()
         };
-        let session = match spawn::claude_session(&cfg, &task, &wt.path, &sid, &memory) {
+        let session = match spawn::claude_session(&cfg, &task, &wt.path, &sid, &context) {
             Ok(s) => s,
             Err(e) => {
                 // Not the task's fault: give it back and stop trying it in this run.
@@ -1480,12 +1488,33 @@ mod tests {
 
     #[test]
     fn settings_route_every_hook_to_thrust() {
-        let v = spawn::settings_json(Path::new(r"C:\bin\thrust.exe"));
+        let wt = Path::new("/home/u/repo/.thrust/worktrees/a");
+        let v = spawn::settings_json(Path::new(r"C:\bin\thrust.exe"), wt);
         let cmd = v["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
             .as_str()
             .unwrap();
         assert_eq!(cmd, "\"C:/bin/thrust.exe\" hook PreToolUse");
         assert_eq!(v["hooks"]["PreToolUse"][0]["matcher"], "");
         assert!(v["hooks"]["Stop"].is_array());
+        assert_eq!(v["autoMemoryEnabled"], false);
+        // Every ancestor's CLAUDE.md, never the worktree's own.
+        let ex: Vec<&str> = v["claudeMdExcludes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_str().unwrap())
+            .collect();
+        for want in [
+            "/home/u/repo/.thrust/worktrees/CLAUDE.md",
+            "/home/u/repo/CLAUDE.md",
+            "/home/u/.claude/CLAUDE.md",
+            "/home/u/CLAUDE.local.md",
+        ] {
+            assert!(ex.contains(&want), "{want}: {ex:?}");
+        }
+        assert!(
+            !ex.iter()
+                .any(|x| x.starts_with("/home/u/repo/.thrust/worktrees/a/"))
+        );
     }
 }

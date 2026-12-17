@@ -83,12 +83,14 @@ pub const GATED_TOOLS: [&str; 6] = [
     "PowerShell",
 ];
 
-/// What a call touches: the paths it writes, and the paths that must stay inside the worktree
-/// (a runner's operands, a formatter's files, a `cd`'s directory).
+/// What a call touches: the paths it writes, the paths that must stay inside the worktree
+/// (a runner's operands, a formatter's files, a `cd`'s directory), and the directories `mkdir`
+/// makes.
 #[derive(Default)]
 struct Touched {
     writes: Vec<String>,
     within: Vec<String>,
+    mkdirs: Vec<String>,
 }
 
 /// What a call touches; `Err` when the gate cannot tell. `held`: the session's running tasks,
@@ -106,7 +108,7 @@ fn targets(input: &PreToolUse<'_>, held: &[HeldTask]) -> Result<Touched, String>
         field(k)
             .map(|p| Touched {
                 writes: vec![p],
-                within: Vec::new(),
+                ..Touched::default()
             })
             .ok_or_else(|| format!("{} input has no {k}", input.tool_name))
     };
@@ -140,6 +142,7 @@ fn targets(input: &PreToolUse<'_>, held: &[HeldTask]) -> Result<Touched, String>
                         match t {
                             Target::Path(p) => out.writes.push(p),
                             Target::Within(p) => out.within.push(p),
+                            Target::MkDir(p) => out.mkdirs.push(p),
                             Target::Into { dest, names } => {
                                 out.writes.extend(into_targets(input.cwd, &dest, &names)?)
                             }
@@ -226,7 +229,7 @@ pub fn decide(input: &PreToolUse<'_>, ctx: &GateCtx) -> Decision {
         };
     }
     let touched = match targets(input, &ctx.held) {
-        Ok(t) if t.writes.is_empty() && t.within.is_empty() => {
+        Ok(t) if t.writes.is_empty() && t.within.is_empty() && t.mkdirs.is_empty() => {
             return pass("a command that writes no file");
         }
         Ok(t) => t,
@@ -311,6 +314,23 @@ pub fn decide(input: &PreToolUse<'_>, ctx: &GateCtx) -> Decision {
                     "thrust gate: {raw} is outside the worktree {}: a runner, formatter or `cd` may only be pointed inside it; run it from inside the worktree",
                     root.display()
                 ));
+            }
+            Err(contain::Refusal::Error(why)) => return Decision::Unsure(why),
+        }
+    }
+    // `mkdir` inside the worktree: an empty directory never lands (git tracks files only), and
+    // what is later written into it is judged on its own. Protected directories stay denied.
+    for raw in &touched.mkdirs {
+        match contain::check(&root, input.cwd, raw, ctx.fold_case) {
+            Ok(p) => {
+                if let Some(seg) = contain::protected_segment(p.as_str(), ctx.fold_case) {
+                    return Decision::Deny(format!(
+                        "thrust gate: {raw} is protected ({seg}): no worker may create it"
+                    ));
+                }
+            }
+            Err(contain::Refusal::Deny(why)) => {
+                return Decision::Deny(format!("thrust gate: {why}"));
             }
             Err(contain::Refusal::Error(why)) => return Decision::Unsure(why),
         }
@@ -456,6 +476,12 @@ const BOARD_MCP_TOOLS: &[&str] = &[
 
 /// The exact MCP server names thrust's board server runs under.
 const BOARD_MCP_SERVERS: &[&str] = &["thrust", "plugin_thrust-board_thrust"];
+
+/// Whether a headless session may call the board MCP tool `name` (the bare name, without the
+/// `mcp__<server>__` prefix). The MCP server lists only these to a headless session.
+pub fn headless_board_tool(name: &str) -> bool {
+    BOARD_MCP_TOOLS.contains(&name)
+}
 
 fn headless_safe(tool: &str) -> bool {
     if HEADLESS_SAFE.contains(&tool) {

@@ -209,6 +209,43 @@ fn gate_denies_outside_scope() {
     assert_eq!((code, decision(&out).as_deref()), (2, Some("deny")));
 }
 
+/// Benchmark runs' denials: `mkdir -p <dir>` before writing a file. An empty directory never
+/// lands, so only containment and protected names apply; the file written after is judged.
+#[test]
+fn mkdir_inside_the_worktree_is_allowed_headless() {
+    let env = Env::new(&[("a", &["src/a.ts", "lib/new/b.ts"])], "planner");
+    env.claim("w1", "a");
+    for cmd in [
+        "mkdir -p src && cat > src/a.ts <<'EOF'\nx\nEOF",
+        "mkdir -p lib/new",
+        "mkdir lib",
+        "mkdir -p src lib/new",
+        "mkdir -p x && cat > src/a.ts <<'EOF'\nx\nEOF",
+        "mkdir -p other/deep",
+    ] {
+        let (code, out) = env.pre("w1", "Bash", json!({ "command": cmd }), HEADLESS);
+        assert_eq!(
+            (code, decision(&out).as_deref()),
+            (0, Some("allow")),
+            "{cmd}: {out}"
+        );
+    }
+    for cmd in [
+        "mkdir -p x && cat > src/b.ts <<'EOF'\nx\nEOF",
+        "mkdir -p ../outside",
+        "mkdir -p .git/hooks",
+        "mkdir -p .claude/x",
+        "mkdir CLAUDE.md",
+    ] {
+        let (code, out) = env.pre("w1", "Bash", json!({ "command": cmd }), HEADLESS);
+        assert_eq!(
+            (code, decision(&out).as_deref()),
+            (2, Some("deny")),
+            "{cmd}: {out}"
+        );
+    }
+}
+
 #[test]
 fn gate_allows_inside_scope_noopinion_interactive() {
     let env = Env::new(&[("a", &["src/**"])], "planner");

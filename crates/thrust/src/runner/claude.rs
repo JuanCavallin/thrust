@@ -528,6 +528,19 @@ pub const NAME_MAX: usize = 64;
 /// Skills read from one plan; the plan check allows no more.
 pub const SKILLS_MAX: usize = 20;
 
+/// The built-in tools every headless worker gets with `--tools`: a shell, files and search. Git
+/// Bash is the shell on Windows too (the hooks already need it), so no PowerShell tool, whose
+/// definition alone is about 4k prompt tokens.
+pub const WORKER_TOOLS: &[&str] = &["Bash", "Read", "Edit", "Write", "Glob", "Grep"];
+
+/// Tools a worker gets only when its task needs them, since each adds to every turn's prompt:
+/// `Skill` (with its listing) when the repo has skills, `Agent` when the plan lists subagents.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExtraTools {
+    pub skill: bool,
+    pub agent: bool,
+}
+
 /// What the installed `claude` lists in its `--help`: a plan's per-task options are passed only
 /// as flags it lists.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -577,6 +590,38 @@ impl CliSupport {
 
     pub fn has(&self, flag: &str) -> bool {
         self.flags.iter().any(|f| f == flag)
+    }
+
+    /// The flags that start a headless worker with the repo's setup and thrust's own, not the
+    /// person's: no other MCP server, no user settings (their plugins, hooks and CLAUDE.md), the
+    /// per-machine prompt sections out of the cached system prompt (each worktree has its own
+    /// cwd), and only the built-in tools a worker uses. Each one only when `--help` lists it.
+    /// Together they cut a session's fixed prompt by about half, which every turn re-reads.
+    pub fn isolation_args(&self, extra: ExtraTools) -> Vec<String> {
+        let mut args = Vec::new();
+        if self.error.is_some() {
+            return args;
+        }
+        if self.has("--strict-mcp-config") {
+            args.push("--strict-mcp-config".to_owned());
+        }
+        if self.has("--setting-sources") {
+            args.extend(["--setting-sources".to_owned(), "project,local".to_owned()]);
+        }
+        if self.has("--exclude-dynamic-system-prompt-sections") {
+            args.push("--exclude-dynamic-system-prompt-sections".to_owned());
+        }
+        if self.has("--tools") {
+            let mut tools = WORKER_TOOLS.to_vec();
+            if extra.skill {
+                tools.push("Skill");
+            }
+            if extra.agent {
+                tools.push("Agent");
+            }
+            args.extend(["--tools".to_owned(), tools.join(",")]);
+        }
+        args
     }
 
     /// Why an option that needs `flag` is skipped, or `None` when the flag is listed.
@@ -1412,5 +1457,46 @@ Options:
             w[0].detail
                 .contains("could not read `claude --help` (exited with 1)")
         );
+    }
+
+    #[test]
+    fn isolation_flags_are_passed_only_when_help_lists_them() {
+        let help = "  --strict-mcp-config                   Only use MCP servers from --mcp-config,
+                                        ignoring all other MCP configurations
+  --setting-sources <sources>           Comma-separated list of setting sources
+  --exclude-dynamic-system-prompt-sections
+      Move per-machine sections (cwd, env info, memory paths, git status) from
+  --tools <tools...>                    Built-in tools to make available
+";
+        let s = CliSupport::from_help(help);
+        let args = s.isolation_args(ExtraTools::default());
+        assert_eq!(
+            args,
+            [
+                "--strict-mcp-config".to_owned(),
+                "--setting-sources".into(),
+                "project,local".into(),
+                "--exclude-dynamic-system-prompt-sections".into(),
+                "--tools".into(),
+                WORKER_TOOLS.join(","),
+            ]
+        );
+        assert!(WORKER_TOOLS.contains(&"Bash") && WORKER_TOOLS.contains(&"Edit"));
+        let both = s.isolation_args(ExtraTools {
+            skill: true,
+            agent: true,
+        });
+        assert_eq!(
+            both.last().unwrap(),
+            &format!("{},Skill,Agent", WORKER_TOOLS.join(","))
+        );
+        assert_eq!(
+            CliSupport::from_help("  --tools <tools...>  Built-in tools\n")
+                .isolation_args(ExtraTools::default()),
+            ["--tools".to_owned(), WORKER_TOOLS.join(",")]
+        );
+        let none = ExtraTools::default();
+        assert!(CliSupport::from_help(HELP).isolation_args(none).is_empty());
+        assert!(CliSupport::unreadable("t").isolation_args(none).is_empty());
     }
 }

@@ -29,6 +29,7 @@ use super::advance::{AdvanceError, Advanced, advance};
 use super::classify::{Infra, Verdict, classify, failing_test_files, signature};
 use super::gate::{GateCx, GateOutcome, RUNNER_SESSION, tail_chars};
 use super::lock::{self, LockState, MergeLock};
+use super::prefetch;
 use super::queue::{self, fix_reason};
 use super::recover::{Recovered, recover_running};
 use super::{
@@ -80,6 +81,9 @@ pub struct DrainOptions<'a> {
     pub poll: Duration,
     /// Set by the caller to stop: the drain ends before its next item (`thrust run` stopping).
     pub stop: Option<Arc<AtomicBool>>,
+    /// Verify the item queued behind the one merging ahead of time ([`super::prefetch`]). Off
+    /// unless a caller turns it on: it runs the real verify, whatever `verify` stands in for.
+    pub prefetch: bool,
 }
 
 impl DrainOptions<'_> {
@@ -95,6 +99,7 @@ impl DrainOptions<'_> {
             fail_at: test_fault(),
             poll: Duration::from_secs(3),
             stop: None,
+            prefetch: false,
         }
     }
 }
@@ -234,6 +239,7 @@ pub fn drain_with(
     }
     let mut base_cache: HashMap<String, bool> = HashMap::new();
     let mut skip: Vec<String> = Vec::new();
+    let mut pending: Option<prefetch::Pending> = None;
     loop {
         lock.beat();
         if o.stop.as_ref().is_some_and(|s| s.load(Ordering::SeqCst)) {
@@ -272,6 +278,18 @@ pub fn drain_with(
             // The target moved: someone may have fixed the base.
             svc.tx(|tx| set_paused(tx, &board.id, None))?;
         }
+        // The prefetch made for this item lands in the cache before its gate; one made for
+        // another item (the queue changed) is waited out and dropped.
+        if let Some(p) = pending.take() {
+            if p.item_id == it.id {
+                prefetch::finish(svc, &board.repo_root, p)?;
+            } else {
+                prefetch::abandon(p);
+            }
+        }
+        if o.prefetch {
+            pending = start_prefetch(svc, &board, &repo, &it)?;
+        }
         let mut run = Run {
             svc,
             lock,
@@ -298,7 +316,52 @@ pub fn drain_with(
             }
         }
     }
+    // Its scratch worktree goes with it: never leave one behind.
+    if let Some(p) = pending.take() {
+        prefetch::abandon(p);
+    }
     Ok(rep)
+}
+
+/// A prefetch for the item queued right behind `it` on its board, when there is one.
+fn start_prefetch(
+    svc: &Service<'_>,
+    board: &Board,
+    repo: &Git,
+    it: &MergeItem,
+) -> Result<Option<prefetch::Pending>> {
+    let (Some(argv), Some(target)) = (board.verify_argv(), board.target_ref.as_deref()) else {
+        return Ok(None);
+    };
+    let Some(next) = svc
+        .read(|c| queue::list_in(c, Some(&board.id), Some(ItemState::Queued)))?
+        .into_iter()
+        .find(|i| i.id != it.id)
+    else {
+        return Ok(None);
+    };
+    let Some(t0) = branch_sha(repo, target)? else {
+        return Ok(None);
+    };
+    let side = |i: &MergeItem| -> Result<Option<prefetch::Side>> {
+        let t = svc.read(|c| must_task(c, &i.task_id))?;
+        Ok(t.review_worktree.map(|w| prefetch::Side {
+            worktree: PathBuf::from(w),
+            branch: i.branch.clone(),
+        }))
+    };
+    let (Some(cur), Some(nxt)) = (side(it)?, side(&next)?) else {
+        return Ok(None);
+    };
+    Ok(prefetch::start(
+        repo,
+        svc.store().path(),
+        &argv,
+        &t0,
+        cur,
+        nxt,
+        &next.id,
+    ))
 }
 
 fn any_open_worktree_board(svc: &Service<'_>, board: Option<&str>) -> Result<bool> {
@@ -522,10 +585,12 @@ impl Run<'_, '_, '_> {
 
     /// Whether the branch tip still holds `sha` (equal, or more commits on top).
     fn holds(wg: &Git, branch: &str, sha: &str) -> Result<bool> {
-        let Some(tip) = branch_sha(wg, branch)? else {
-            return Ok(false);
-        };
-        Ok(tip == sha || worktree::is_ancestor(wg, sha, &tip).unwrap_or(false))
+        Ok(Self::tip_holds(wg, branch_sha(wg, branch)?.as_deref(), sha))
+    }
+
+    /// Whether `tip`, one read of the branch, holds `sha`.
+    fn tip_holds(wg: &Git, tip: Option<&str>, sha: &str) -> bool {
+        tip.is_some_and(|tip| tip == sha || worktree::is_ancestor(wg, sha, tip).unwrap_or(false))
     }
 
     /// A person's checkout of the target that is dirty: found before any rebase or verify, so
@@ -687,8 +752,9 @@ impl Run<'_, '_, '_> {
             if let Some(why) = self.claim_check(it)? {
                 return Ok(End::Stale(why));
             }
-            let tip = branch_sha(&wg, &it.branch)?.unwrap_or_default();
-            if !Self::holds(&wg, &it.branch, &gate)? {
+            // One read of the branch: the tip the note names is the tip that was judged.
+            let tip = branch_sha(&wg, &it.branch)?;
+            if !Self::tip_holds(&wg, tip.as_deref(), &gate) {
                 return Ok(End::Stale(
                     "the branch was rewritten after the gate: what was tested is not its work"
                         .into(),
@@ -696,7 +762,8 @@ impl Run<'_, '_, '_> {
             }
             let moved = match advance(&self.repo, &target, &t0, &gate) {
                 Ok(adv) => {
-                    let mut note = landed_note(&adv, &tip, &gate, &it.branch);
+                    let mut note =
+                        landed_note(&adv, tip.as_deref().unwrap_or_default(), &gate, &it.branch);
                     if flaky {
                         note.push("flaky: verify was green only on the rerun".into());
                     }

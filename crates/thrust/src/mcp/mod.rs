@@ -52,6 +52,7 @@ pub fn run(args: &[String]) -> i32 {
         cwd,
         session,
         max_line: MAX_LINE,
+        headless: std::env::var("THRUST_HEADLESS").is_ok_and(|v| v == "1"),
     };
     server.serve(std::io::stdin().lock(), std::io::stdout().lock());
     0
@@ -62,7 +63,21 @@ pub struct Server {
     pub session: Option<String>,
     /// The longest message accepted, in bytes; [`MAX_LINE`] in `thrust mcp`.
     pub max_line: usize,
+    /// A headless worker's server (`THRUST_HEADLESS=1`): `tools/list` names only
+    /// [`WORKER_TOOLS`], as every listed tool costs prompt tokens on every turn.
+    pub headless: bool,
 }
+
+/// The board tools a headless worker is shown: finish, note, ask for more scope, record a
+/// memory, message the planner. Its task is already claimed and its prompt holds the task, so
+/// reads of the board are left out (the gate still allows them).
+pub const WORKER_TOOLS: &[&str] = &[
+    "task_done",
+    "task_note",
+    "task_propose",
+    "memory_propose",
+    "msg_send",
+];
 
 /// No tool takes more than a few KB of arguments; a client that sends more is broken or
 /// hostile, and buffering it all would let it take the machine's memory.
@@ -202,7 +217,18 @@ impl Server {
         Some(match method {
             "initialize" => ok(id, initialize(&params)),
             "ping" => ok(id, json!({})),
-            "tools/list" => ok(id, json!({"tools": tools::list()})),
+            "tools/list" => {
+                let tools: Vec<Value> = tools::list()
+                    .into_iter()
+                    .filter(|t| {
+                        !self.headless
+                            || t["name"]
+                                .as_str()
+                                .is_some_and(|n| WORKER_TOOLS.contains(&n))
+                    })
+                    .collect();
+                ok(id, json!({ "tools": tools }))
+            }
             "tools/call" => match self.call(&params) {
                 Ok(r) => ok(id, r),
                 Err(msg) => error(id, INVALID_PARAMS, &msg),
@@ -295,7 +321,44 @@ mod tests {
             cwd: std::env::temp_dir(),
             session: None,
             max_line: MAX_LINE,
+            headless: false,
         }
+    }
+
+    fn listed(server: &Server) -> Vec<String> {
+        let mut out = Vec::new();
+        server.serve(
+            &b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n"[..],
+            &mut out,
+        );
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        v["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_headless_server_lists_only_the_worker_tools() {
+        let all = listed(&server());
+        assert!(all.iter().any(|n| n == "plan_apply"), "{all:?}");
+        let headless = listed(&Server {
+            headless: true,
+            ..server()
+        });
+        // Every worker tool exists (in the server's order) and is one the headless gate allows.
+        let mut sorted = headless.clone();
+        sorted.sort();
+        let mut want = WORKER_TOOLS.to_vec();
+        want.sort();
+        assert_eq!(sorted, want, "{all:?}");
+        assert!(
+            WORKER_TOOLS
+                .iter()
+                .all(|n| crate::gate::headless_board_tool(n))
+        );
     }
 
     #[test]

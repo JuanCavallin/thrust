@@ -1,0 +1,86 @@
+{
+  "request": "Implement the rpn crate per tools/bench/fixtures/rpn/request.md: lexer, RPN evaluator, number formatting and the rpn binary, each with tests; done when cargo test passes.",
+  "verify": ["cargo", "test"],
+  "check": ["cargo", "check", "--all-targets"],
+  "constraints": [
+    "No dependencies in Cargo.toml.",
+    "review: lex rejects inf, NaN and overflowing numbers as bad tokens (lexer-1).",
+    "review: eval reports division by zero for -0 as well as 0 (eval-1).",
+    "review: format_number never prints -0 (format-1)."
+  ],
+  "tasks": [
+    {
+      "key": "lexer",
+      "title": "Crate skeleton and the lexer",
+      "acceptance": "src/lib.rs declares pub mod lexer; pub mod eval; pub mod format;. src/lexer.rs has #[derive(Debug, Clone, PartialEq)] pub enum Token { Num(f64), Op(char) } and pub fn lex(input: &str) -> Result<Vec<Token>, String>: split on ASCII whitespace; a word that is exactly one of + - * / ^ is Op; any other word that str::parse::<f64> accepts and that is finite is Num; anything else is Err(format!(\"bad token: {word}\")) for the first such word; empty input is Ok(vec![]). src/eval.rs has pub fn eval(tokens: &[Token]) -> Result<f64, String> and src/format.rs has pub fn format_number(x: f64) -> String, both as todo!() stubs for the next tasks. Unit tests for lex in src/lexer.rs.",
+      "writeScope": ["src/lib.rs", "src/lexer.rs", "src/eval.rs", "src/format.rs"],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {"id": "lexer-1", "text": "operators, numbers, whitespace, and bad tokens including inf, NaN and 1e999", "test": "cargo test lexer"}
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "rpn::lexer::Token { Num(f64), Op(char) } (Debug, Clone, PartialEq)",
+          "rpn::lexer::lex(input: &str) -> Result<Vec<Token>, String>",
+          "rpn::eval::eval(tokens: &[Token]) -> Result<f64, String>",
+          "rpn::format::format_number(x: f64) -> String"
+        ]
+      },
+      "estimate": {"low": 5, "mode": 8, "high": 15}
+    },
+    {
+      "key": "eval",
+      "title": "RPN evaluation in src/eval.rs",
+      "acceptance": "eval(tokens) evaluates in reverse Polish order with a stack: Num pushes; Op pops b then a and pushes a op b, where ^ is a.powf(b). Popping an empty stack is Err(\"stack underflow\"); / with b == 0.0 is Err(\"division by zero\"); a result that is not finite is Err(\"not finite\"); at the end the stack must hold exactly one value, else Err(format!(\"expected 1 value, found {n}\")) with n the stack's length. Unit tests in src/eval.rs.",
+      "writeScope": ["src/eval.rs"],
+      "workflowId": "default",
+      "dependsOnKeys": ["lexer"],
+      "criteria": [
+        {"id": "eval-1", "text": "each operator, each error, -0 divisor and the final stack check", "test": "cargo test eval"}
+      ],
+      "interfaces": {
+        "consumes": ["rpn::lexer::Token { Num(f64), Op(char) } (Debug, Clone, PartialEq)"],
+        "produces": ["rpn::eval::eval(tokens: &[Token]) -> Result<f64, String>"]
+      },
+      "estimate": {"low": 5, "mode": 8, "high": 15}
+    },
+    {
+      "key": "format",
+      "title": "Number formatting in src/format.rs",
+      "acceptance": "format_number(x): when x has no fractional part and x.abs() < 1e15, print it as an integer (3, -12; negative zero is 0). Otherwise print it with 6 decimal places, then remove trailing zeros and a trailing . (0.5, 0.333333, -2.25); if that leaves -0, print 0. Unit tests in src/format.rs.",
+      "writeScope": ["src/format.rs"],
+      "workflowId": "default",
+      "dependsOnKeys": ["lexer"],
+      "criteria": [
+        {"id": "format-1", "text": "integers, fractions, rounding to 6 places, never -0", "test": "cargo test format"}
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": ["rpn::format::format_number(x: f64) -> String"]
+      },
+      "estimate": {"low": 5, "mode": 6, "high": 12}
+    },
+    {
+      "key": "cli",
+      "title": "The rpn binary in src/main.rs",
+      "acceptance": "With command-line arguments, join them with spaces and evaluate that one expression; otherwise evaluate each line of standard input that is not empty after trimming. For each expression print format_number(result) and a newline to stdout, or error: <message> and a newline to stderr for a lex or eval error, and go on. Exit with code 0 when every expression succeeded, else 1. Integration tests in tests/cli.rs run the binary.",
+      "writeScope": ["src/main.rs", "tests/cli.rs"],
+      "workflowId": "default",
+      "dependsOnKeys": ["eval", "format"],
+      "criteria": [
+        {"id": "cli-1", "text": "arguments, stdin lines, errors on stderr, exit codes", "test": "cargo test --test cli"}
+      ],
+      "interfaces": {
+        "consumes": [
+          "rpn::lexer::lex(input: &str) -> Result<Vec<Token>, String>",
+          "rpn::eval::eval(tokens: &[Token]) -> Result<f64, String>",
+          "rpn::format::format_number(x: f64) -> String"
+        ],
+        "produces": []
+      },
+      "estimate": {"low": 5, "mode": 8, "high": 15}
+    }
+  ]
+}

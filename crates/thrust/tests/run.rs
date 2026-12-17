@@ -753,7 +753,7 @@ fn workers_cap_respected() {
         .lines()
         .map(|l| l.parse().unwrap())
         .collect();
-    assert_eq!(counts.len(), 3, "three sessions");
+    assert_eq!(counts.len(), 3, "three sessions: {}", text(&out));
     assert_eq!(
         counts.iter().max(),
         Some(&2),

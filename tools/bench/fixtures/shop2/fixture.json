@@ -1,0 +1,6 @@
+{
+  "hiddenCount": 45,
+  "own": ["python", "check.py"],
+  "hidden": ["python", "-m", "pytest", "-q", "-p", "no:cacheprovider", "--junitxml=hidden-junit.xml", "tests/test_hidden.py"],
+  "parse": "junit"
+}

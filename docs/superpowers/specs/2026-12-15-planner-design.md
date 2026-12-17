@@ -179,7 +179,7 @@ pub struct SimTask { pub key: String, pub deps: Vec<String>, pub est: Estimate, 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct CostModel { pub spinup_min: f64, pub spinup_tokens: u64, pub tokens_per_min: u64,
     pub merge_gate_min: f64, pub rework_frac: f64, pub lambda_min_per_mtok: f64 }
-impl Default for CostModel; // 4.0, 80_000, 6_000, 3.0, 0.5, 10.0
+impl Default for CostModel; // 0.5, 20_000, 6_000, 3.0, 0.5, 10.0 (spin-up measured Dec 2026)
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum SimError { #[error("cycle through {0}")] Cycle(String),
     #[error("unknown dependency {0}")] UnknownDep(String) }

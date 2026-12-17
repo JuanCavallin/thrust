@@ -329,7 +329,7 @@ fn has_pair(argv: &[String], flag: &str, value: &str) -> bool {
 }
 
 /// C1: the plan's agent and effort reach the fake as `--agent` / `--effort`, its `--help` read
-/// once for both sessions; a task without options never probes it.
+/// once for every session of the run (the isolation flags need it even without options).
 #[test]
 fn task_options_reach_the_fake_claude() {
     let s = Sessions::new();
@@ -337,7 +337,7 @@ fn task_options_reach_the_fake_claude() {
     let (end, warnings) = s.session(&cfg, "s-none", json!({}));
     assert_eq!(end, End::Done);
     assert!(warnings.is_empty());
-    assert_eq!(s.help_probes(), 0, "no options, no probe");
+    assert_eq!(s.help_probes(), 1, "isolation flags read help once");
     let argv = s.session_argv("s-none");
     assert!(!argv.iter().any(|a| a == "--agent" || a == "--effort"));
 

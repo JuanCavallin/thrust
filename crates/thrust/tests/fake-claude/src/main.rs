@@ -243,13 +243,15 @@ impl Fake {
         }
     }
 
-    /// `done`: the prompt's `When you are finished, run: <command>` line, run without a shell.
+    /// `done`: the `task done` command in the prompt's `..., then <command>, chained with &&.`
+    /// finish line, run without a shell.
     fn done(&self) {
-        let Some(cmd) = self
-            .prompt
-            .lines()
-            .find_map(|l| l.split_once("When you are finished, run: ").map(|(_, c)| c))
-        else {
+        let Some(cmd) = self.prompt.lines().find_map(|l| {
+            let (_, rest) = l.split_once(" task done ")?;
+            let start = l[..l.len() - rest.len()].rfind(", then ")? + ", then ".len();
+            let end = l.find(", chained with &&")?;
+            l.get(start..end)
+        }) else {
             eprintln!("fake-claude: no task done command in the prompt");
             return;
         };

@@ -45,8 +45,11 @@ pub struct CostModel {
 impl Default for CostModel {
     fn default() -> Self {
         CostModel {
-            spinup_min: 4.0,
-            spinup_tokens: 80_000,
+            // Until a repo's own runs calibrate them (`Priors::with_spinup`): measured on
+            // isolated headless workers (tools/bench, Dec 2026) at 2-6 s to the first tool step
+            // and ~7k first-turn tokens, with margin for larger repos.
+            spinup_min: 0.5,
+            spinup_tokens: 20_000,
             tokens_per_min: 6_000,
             merge_gate_min: 3.0,
             rework_frac: 0.5,

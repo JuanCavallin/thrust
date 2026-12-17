@@ -37,7 +37,8 @@ Each task:
   scopes; overlapping scopes need a dependency path between them, or the plan check reports
   `SCOPE_CONFLICT`.
 - `dependsOnKeys`: keys this task waits for. No cycles.
-- `workflowId`: the workstream the task belongs to; `default` unless the board has several.
+- `workflowId` (required; `plan repair` fills in `default`): the workstream the task belongs to;
+  `default` unless the board has several.
 - `criteria`: structured acceptance, `[{ "id", "text", "test" }]`, where `test` is the command or
   test file that proves it (`null` with `"manual": true` only when no command can check it). Give
   each task at least one runnable test (lint `NO_CRITERIA`, `CRITERION_WITHOUT_TEST`). An edit
@@ -56,7 +57,11 @@ Each task:
   its dependencies land. Plan everything else now.
 
 `tier`, `effort`, `skills`, `designRefs`, `agent`, `subagents` and `treatment` are also accepted
-on a task and carried verbatim. Run `plan check` until it reports ok and `plan lint` until it has
+on a task and carried verbatim. `effort` (`low`, `medium`, `high`, `xhigh`, `max`) reaches the
+worker's session as `--effort`: set `low` on a small task its interfaces and tests pin down (one
+module and its tests), and leave it out for design, debugging or cross-cutting work. On the three
+`tools/bench` boards (Python and Rust), `low` kept every hidden test and cut wall time and cost
+by about a quarter. Run `plan check` until it reports ok and `plan lint` until it has
 no errors before applying a plan; fix every problem they list.
 
 <!-- plan-format:end -->

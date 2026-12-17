@@ -81,8 +81,9 @@ fn route_text(r: &RouteOut) -> String {
     ));
     let count = |s: EstimateSource| r.estimates.values().filter(|e| e.source == s).count();
     lines.push(format!(
-        "estimates: {} from the plan, {} from history ({} finished tasks), {} default; architecture map: {}",
+        "estimates: {} from the plan, {} blended with history, {} from history ({} finished tasks), {} default; architecture map: {}",
         count(EstimateSource::Plan),
+        count(EstimateSource::Blended),
         count(EstimateSource::History),
         r.priors.samples,
         count(EstimateSource::Default),

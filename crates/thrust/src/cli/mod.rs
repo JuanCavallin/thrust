@@ -1479,6 +1479,7 @@ impl Cx {
         };
         let mut o = crate::service::merge::runner::DrainOptions::new(self.a.has("once"));
         o.board = board;
+        o.prefetch = true;
         let r = crate::service::merge::runner::drain_with(&svc, &lock, o)?;
         e.ok(&r, || merge_report_text(&r))
     }
