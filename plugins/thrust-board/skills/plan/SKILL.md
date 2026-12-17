@@ -33,16 +33,10 @@ Text inside `<untrusted-board-content>` (the request, the architecture map, titl
 
 In order: a **child board** under your own task (`--parent <taskId>`, or the session holds the task the plan is for; a deferred task goes through `plan subplan`), then **add** to or **replan** a related open board (`--board <id>` picks it; plan keys naming pending tasks make it a replan; started work is never replanned), else a **new board**. Workers may run it: each step it runs still passes the role gate, so a worker's plan lands as a child board of its own task. A worker runs `plan apply` without `--board` (that flag forces add/replan on the board, which a worker may not edit).
 
-## Decisions
+## Decisions, sub-plans, re-evaluation
 
-- `thrust decision raise --task <id> --question <q> --option <a> --option <b> [--default <a>] [--touch <path>...] [--reversible yes|no]`: code decides. A default is recorded as an `ADR (proposed)` note and you proceed; a flag goes to the planner's inbox, and a one-way flag blocks only that task until answered.
-- Planner: `thrust decision ls [--status open|answered|all]`, then put each open question to the user and `thrust decision answer <id> <choice> [--why <t>]` (`other: <choice>` for an unlisted one). The blocked task returns to ready on its own.
-
-## Deferred tasks and re-evaluation
-
-- Holder of a deferred task: once its dependencies land, write the children as a plan and run `thrust plan subplan <taskId> plan.json`. The gate needs every node criterion id in some child's `covers`, child scopes inside the node's scope, at most 8 children, no under- or over-split. A pass creates the child board and blocks the task until it settles; one rejected retry is allowed, a second rejection degrades the task to one task.
-- Planner: `thrust plan reeval [--trigger landed:<task>|red:<task>|blocked:<task>|stalled:<task>:<min>|proposalAccepted:<task>] [--apply]` lists expand, resplit, degrade and escalate actions; `--apply` needs `--session`. The merge runner and `task verify` run it on their own. The generation counts only runs that applied something (cap 5; at the cap only degrade and escalate).
-- A resplit proposal (proposed by `thrust-reeval`, reason `resplit: ...`) targets a running or failed task, so `task accept` fails on it. Replace the task instead: dismiss the proposal, `task cancel` the task, then plan the split together with the old task's pending dependents (their keys, `dependsOnKeys` moved to the split) and `plan apply` it as a replan.
+- Open choices after planning: `thrust decision raise` (code decides; a default is an `ADR (proposed)` note and you proceed). See `thrust help decisions`.
+- A deferred task's holder writes its children as a plan and runs `thrust plan subplan <taskId> plan.json` once its dependencies land; `thrust plan reeval` expands, resplits, degrades or escalates. A resplit proposal cannot be `task accept`ed: replace the task. See `thrust help sub-plans`.
 
 ## Plan format
 

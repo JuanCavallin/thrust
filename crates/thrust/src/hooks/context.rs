@@ -14,7 +14,25 @@ pub const ITEM_CAPS: [usize; 4] = [500, 300, 150, 80];
 pub const MAX_CONTEXT: usize = 9000;
 const MAX_BOARDS: usize = 5;
 
-pub const WORKER_RULES: &str = "Rules: claim a task before working on it; stay inside the task writeScope; run `task done <id>` when finished; never claim done without passing tests (verification runs the board command, your word does not count).";
+/// `docs/card.md`, the single source of the session card; [`card`] is what sessions see.
+const CARD_SOURCE: &str = include_str!("../../../../docs/card.md");
+/// The card's budget: 400 tokens at 4 chars each.
+pub const CARD_MAX_CHARS: usize = 1600;
+/// Marks the worker part of the card; `cargo xtask sync-skills` copies it into the
+/// board-worker skill, which dispatched subagents load without any SessionStart context.
+pub const CARD_WORKER_BEGIN: &str = "<!-- worker:begin -->";
+pub const CARD_WORKER_END: &str = "<!-- worker:end -->";
+
+/// The session card: the rules every board session follows and the `thrust help` topics behind
+/// them. SessionStart adds it; `thrust help card` prints it. `docs/card.md` without its
+/// comment lines.
+pub fn card() -> String {
+    CARD_SOURCE
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("<!--"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 
 /// Role and modes for the SessionStart state line.
 #[derive(Debug, Clone)]
@@ -192,7 +210,7 @@ pub fn session_context(
                 format!(
                     "Board CLI: {cli} <command>. Add `--session {session}` to every task command, e.g. `{cli} task claim <taskId> --session {session}`."
                 ),
-                WORKER_RULES.to_owned(),
+                card(),
             ]
         };
         if let Some(s) = state {
@@ -325,10 +343,11 @@ mod tests {
             .collect()
     }
 
-    /// The longest item line in the output.
+    /// The longest item line in the output, not counting the card's own list.
     fn longest_item(out: &str) -> usize {
+        let card = card();
         out.lines()
-            .filter(|l| l.starts_with("- "))
+            .filter(|l| l.starts_with("- ") && !card.lines().any(|c| c == *l))
             .map(|l| l.chars().count() - 2)
             .max()
             .unwrap_or(0)
@@ -372,7 +391,31 @@ mod tests {
         let huge_cli = "c".repeat(4000);
         let out = session_context(&[view(12, 600)], "s1", &msgs(10, 600), &huge_cli, None);
         assert!(!out.contains("<untrusted-board-content>"));
-        assert!(out.contains("Rules: claim a task"));
+        assert!(out.starts_with("Thrust board b (running)"), "{out}");
         assert!(utf16_len(&out) <= MAX_CONTEXT);
+    }
+
+    #[test]
+    fn session_start_carries_the_card_within_its_budget() {
+        let card = card();
+        assert!(
+            card.chars().count() <= CARD_MAX_CHARS,
+            "card is {} chars, over {CARD_MAX_CHARS}",
+            card.chars().count()
+        );
+        assert!(!card.contains("<!--"), "{card}");
+        assert!(card.contains("Worker:") && card.contains("targeted tests"));
+        let out = session_context(&[view(2, 20)], "s1", &[], "thrust", None);
+        assert!(out.contains(&card), "{out}");
+        // A board managed on a server is not worked here: no card.
+        let mut managed = view(2, 20);
+        managed.board.remote = Some(serde_json::json!(
+            {"url": "http://x", "boardId": "r1", "started": true}
+        ));
+        let out = session_context(&[managed], "s1", &[], "thrust", None);
+        assert!(
+            out.contains("managed on server") && !out.contains(&card),
+            "{out}"
+        );
     }
 }
