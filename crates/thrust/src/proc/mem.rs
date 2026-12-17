@@ -50,6 +50,7 @@ pub fn fresh_path() -> Option<OsString> {
 }
 
 /// `available,total` in bytes, as `THRUST_TEST_MEM` carries it.
+#[cfg(any(debug_assertions, test))]
 fn parse_test_mem(text: &str) -> Option<MemInfo> {
     let (available, total) = text.split_once(',')?;
     Some(MemInfo {

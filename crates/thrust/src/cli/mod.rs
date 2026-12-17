@@ -97,7 +97,8 @@ pub const USAGE: &str = "usage: thrust <command> [--json] [--session <id>] [--bo
   memory ls [--status <s>] [--board <id>] | show <id> | reject <id> [<reason>] | restore <id>
   msg send [--to <sessionId>] <text> | inbox
   merge run [--board <id>] [--once] | status [--json] | approve <taskId> | reject <taskId> <reason>
-  run --board <id> [--workers N|auto|auto:N] [--reserve <size>] [--turn-cap N] [--timeout 30m]
+  run --board <id> [--workers N|auto|auto:N] [--reserve <size>] [--session-mem <size>]
+      [--turn-cap N] [--timeout 30m]
       [--json]   (headless claude sessions)
   ui snapshot [--board <id>]        (the Claude Code pane's read model; never creates the DB)
   ui ask --board <id> --body <question>   (a question for the person; any session)
@@ -105,7 +106,9 @@ pub const USAGE: &str = "usage: thrust <command> [--json] [--session <id>] [--bo
   ui approve|reject|retry --board <id> --key <taskId> --rev <revision> [--body <reason>]
   ui stop --board <id> --key <taskId> --rev <revision>   (end a task's fix chain; its merge stays held)
   ui set --board <id> [--approval auto|manual] [--fix-limit 0..3]
-         [--workers N|auto|auto:N|run]   (planner only; --workers changes a running run's cap)
+         [--workers N|auto|auto:N|run] [--session-mem <size>|learn]
+         (planner only; both change a running run: its worker cap and the memory it charges
+          each session, below the real peak to overlap sessions)
   ui resolve --board <id> --key <questionId|proposalId|taskId> [--rev <revision>] [--body <why>]
              (takes a resolved problem out of the inbox; a task's comes back when it changes)
   ui activity --board <id> --task <taskId>   (a task's session: spend, last words, tool steps)

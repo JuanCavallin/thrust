@@ -678,6 +678,19 @@ fn start(
         ("THRUST_PORT_BASE".into(), ports.base.to_string().into()),
         ("THRUST_PORTS".into(), ports.range().into()),
     ]);
+    // A Rust repo builds in its slot's warm target dir, not a cold one in the new worktree.
+    if !super::cargo_env::is_set(&extra, "CARGO_TARGET_DIR") {
+        let slot = (ports.base - PORT_START) / PORT_BLOCK;
+        if let Some(target) = super::cargo_env::slot_target(worktree, slot) {
+            match super::cargo_env::prepare(&target, worktree) {
+                Ok(()) => extra.push(("CARGO_TARGET_DIR".into(), target.into_os_string())),
+                Err(e) => warnings.push(OptionWarning {
+                    option: "target",
+                    detail: format!("the warm target dir is not used: {e}"),
+                }),
+            }
+        }
+    }
     // Before the spawn: anything different at the end is the session's doing.
     let start_state = WorkState::read(worktree);
     let mut child = match spawn_tree(&argv, worktree, &EnvPolicy::StripBilling, &extra) {

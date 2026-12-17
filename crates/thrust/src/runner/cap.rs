@@ -44,6 +44,44 @@ pub fn parse(s: &str) -> Result<Option<Workers>, String> {
     Workers::parse(s).map(Some)
 }
 
+fn mem_key(board: &str) -> String {
+    format!("ui.session_mem:{board}")
+}
+
+/// The memory a person set to charge each session of `board` (`ui set --session-mem`), if any.
+/// Below a session's real peak it deliberately overlaps sessions: their peaks rarely coincide,
+/// and the step-down still stops the newest session when memory really runs low.
+pub fn get_session_mem(c: &Conn, board: &str) -> rusqlite::Result<Option<u64>> {
+    let raw: Option<String> = c
+        .query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            [mem_key(board)],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(raw.and_then(|v| v.parse::<u64>().ok()).filter(|n| *n > 0))
+}
+
+/// Sets the per-session charge for `board`, or clears it with `None` (learned again).
+pub fn set_session_mem(tx: &Tx, board: &str, bytes: Option<u64>) -> rusqlite::Result<()> {
+    match bytes {
+        Some(n) => tx.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
+            [mem_key(board), n.to_string()],
+        )?,
+        None => tx.execute("DELETE FROM meta WHERE key = ?1", [mem_key(board)])?,
+    };
+    Ok(())
+}
+
+/// Parses a `--session-mem` value for [`set_session_mem`]: a size (`1G`, `1500M`) or `learn`.
+pub fn parse_session_mem(s: &str) -> Result<Option<u64>, String> {
+    if s.trim() == "learn" {
+        return Ok(None);
+    }
+    super::admit::parse_size(s).map(Some)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -58,5 +96,12 @@ mod tests {
         assert_eq!(parse("run"), Ok(None));
         assert!(parse("0").is_err());
         assert!(parse("many").is_err());
+    }
+
+    #[test]
+    fn session_mem_parses_sizes_and_learn() {
+        assert_eq!(parse_session_mem("1G"), Ok(Some(1 << 30)));
+        assert_eq!(parse_session_mem("learn"), Ok(None));
+        assert!(parse_session_mem("lots").is_err());
     }
 }

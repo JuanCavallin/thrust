@@ -257,3 +257,31 @@ fn set_workers_round_trips_and_clears() {
     assert_eq!(set("p", "run").0, 0);
     assert_eq!(snapshot(c, db)["ui"]["workers"], Value::Null);
 }
+
+#[test]
+fn set_session_mem_round_trips_and_learns_again() {
+    let (d, db, bid) = board();
+    let (c, db) = (d.path(), db.as_path());
+    let set = |v: &str| {
+        thrust(
+            c,
+            db,
+            &[
+                "ui",
+                "set",
+                "--board",
+                &bid,
+                "--session",
+                "p",
+                "--session-mem",
+                v,
+            ],
+        )
+    };
+    assert_eq!(snapshot(c, db)["ui"]["session_mem"], Value::Null);
+    assert_eq!(set("1G").0, 0);
+    assert_eq!(snapshot(c, db)["ui"]["session_mem"], json!(1u64 << 30));
+    assert!(set("lots").2.contains("--session-mem"));
+    assert_eq!(set("learn").0, 0);
+    assert_eq!(snapshot(c, db)["ui"]["session_mem"], Value::Null);
+}

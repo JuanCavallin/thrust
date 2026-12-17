@@ -56,6 +56,7 @@ const VALUE_FLAGS: &[&str] = &[
     "why",
     // setup (an intake answer; `run` parses its own)
     "workers",
+    "session-mem",
     // checks and scope requests (schema v11)
     "filter",
     "failure",

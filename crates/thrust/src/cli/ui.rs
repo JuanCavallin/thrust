@@ -83,6 +83,7 @@ impl Cx {
             approval: self.a.nonempty("approval"),
             fix_limit: self.a.nonempty("fix-limit"),
             workers: self.a.nonempty("workers"),
+            session_mem: self.a.nonempty("session-mem"),
         };
         svc.tx(|tx| act.run(tx, cmd))?;
         Ok((r#"{"ok":true}"#.into(), 0))
@@ -101,6 +102,7 @@ struct Act<'a> {
     approval: Option<&'a str>,
     fix_limit: Option<&'a str>,
     workers: Option<&'a str>,
+    session_mem: Option<&'a str>,
 }
 
 fn stale() -> BoardError {
@@ -207,10 +209,18 @@ impl Act<'_> {
             .workers
             .map(|v| crate::runner::cap::parse(v).map_err(|e| BoardError::new(Code::Invalid, e)))
             .transpose()?;
-        if self.approval.is_none() && limit.is_none() && workers.is_none() {
+        let session_mem = self
+            .session_mem
+            .map(|v| {
+                crate::runner::cap::parse_session_mem(v)
+                    .map_err(|e| BoardError::new(Code::Invalid, format!("--session-mem: {e}")))
+            })
+            .transpose()?;
+        if self.approval.is_none() && limit.is_none() && workers.is_none() && session_mem.is_none()
+        {
             return Err(BoardError::new(
                 Code::Invalid,
-                "Give --approval, --fix-limit or --workers",
+                "Give --approval, --fix-limit, --workers or --session-mem",
             ));
         }
         if self.approval.is_some() && b.mode != service::BoardMode::Worktree {
@@ -230,6 +240,9 @@ impl Act<'_> {
         }
         if let Some(w) = workers {
             crate::runner::cap::set(tx, self.board, w)?;
+        }
+        if let Some(m) = session_mem {
+            crate::runner::cap::set_session_mem(tx, self.board, m)?;
         }
         Ok(())
     }
@@ -634,6 +647,7 @@ fn snapshot(
         .filter_map(|r| r["id"].as_str())
         .collect();
     let workers = crate::runner::cap::get(c, &b.id)?.map(|w| w.to_string());
+    let session_mem = crate::runner::cap::get_session_mem(c, &b.id)?;
     let role = sid
         .map(|s| svc.role_of(s, Some(repo)))
         .transpose()?
@@ -657,6 +671,8 @@ fn snapshot(
         "fix_limit": merge::runner::fix_limit(c, &b.id),
         // The live worker cap a person set (`ui set --workers`); null: each run's `--workers`.
         "workers": workers,
+        // The live per-session memory charge in bytes (`ui set --session-mem`); null: learned.
+        "session_mem": session_mem,
         "resolved": resolved,
         "target": (b.mode == service::BoardMode::Worktree)
             .then_some(b.target_ref.as_deref())

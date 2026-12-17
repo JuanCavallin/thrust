@@ -53,6 +53,7 @@
 
 pub mod admit;
 pub mod cap;
+pub mod cargo_env;
 pub mod claude;
 pub mod limits;
 mod pattern;
@@ -179,6 +180,9 @@ pub struct RunOptions {
     pub workers: Workers,
     /// Memory kept free for the rest of the machine (the admission floor).
     pub reserve: u64,
+    /// `--session-mem`: the memory one session is charged, fixed for the run; `None` learns it
+    /// from ended sessions ([`SessionMem`]).
+    pub session_mem: Option<u64>,
     pub session: SessionConfig,
     /// A checkout of the board's repo (task worktrees are made from it).
     pub cwd: PathBuf,
@@ -200,6 +204,7 @@ impl RunOptions {
             board,
             workers: Workers::Fixed(2),
             reserve: admit::DEFAULT_RESERVE,
+            session_mem: None,
             session,
             cwd,
             stop: Arc::new(AtomicBool::new(false)),
@@ -611,6 +616,8 @@ struct Runner<'s> {
     /// The worker cap the last admission used: `--workers`, or the board's live cap
     /// ([`cap`]), logged once per change.
     workers: Workers,
+    /// The per-session memory charge the last admission used ([`Runner::session_charge`]).
+    charge: u64,
     /// The last machine-load (or admit lock) failure logged, so it is logged once per change.
     last_load_error: Option<String>,
     /// No claims before this (set by a step-down).
@@ -721,7 +728,10 @@ pub fn run(
             Ok(())
         })
         .map_err(failed)?;
-    let session_mem = read_session_mem(store);
+    let session_mem = match opts.session_mem {
+        Some(n) => SessionMem::from_meta(Some(&n.to_string())),
+        None => read_session_mem(store),
+    };
     // Without history the budgets just use the plan's own estimates.
     let priors = svc.calibrate_priors(&board.repo_root).unwrap_or_else(|e| {
         log(&format!("could not read estimate history: {e}"));
@@ -735,6 +745,7 @@ pub fn run(
         human_size(session_mem.bytes())
     ));
     let start_workers = opts.workers;
+    let start_charge = session_mem.bytes();
     let mut r = Runner {
         svc,
         store,
@@ -757,6 +768,7 @@ pub fn run(
         mem_at: None,
         last_wait: None,
         workers: start_workers,
+        charge: start_charge,
         last_load_error: None,
         claim_after: None,
         priors,
@@ -1065,7 +1077,7 @@ impl Runner<'_> {
         let inputs = Inputs {
             mem: self.memory(),
             reserve: self.opts.reserve,
-            per_session: self.session_mem.bytes(),
+            per_session: self.session_charge(log),
             cpus: self.opts.machine.cpus,
             ready: ready.len(),
             active: self.active.len(),
@@ -1099,6 +1111,36 @@ impl Runner<'_> {
             Decision::Wait(_) | Decision::Claim(_) => {}
         }
         Ok(())
+    }
+
+    /// The memory one session is charged this tick: the board's live `--session-mem` when a
+    /// person set one, else the run's (fixed or learned). Logged once per change.
+    fn session_charge(&mut self, log: &mut dyn FnMut(&str)) -> u64 {
+        let board = self.board_id.clone();
+        let set = match self.svc.read(|c| Ok(cap::get_session_mem(c, &board)?)) {
+            Ok(v) => v,
+            Err(e) => {
+                self.log_load_error(
+                    &format!("could not read the board's session memory: {e}"),
+                    log,
+                );
+                None
+            }
+        };
+        let charge = set.unwrap_or_else(|| self.session_mem.bytes());
+        if charge != self.charge {
+            log(&format!(
+                "charging {} per session{}",
+                human_size(charge),
+                if set.is_some() {
+                    " (board setting)"
+                } else {
+                    ""
+                }
+            ));
+            self.charge = charge;
+        }
+        charge
     }
 
     /// The worker cap for this tick: the board's live cap when a person set one
@@ -1195,6 +1237,10 @@ impl Runner<'_> {
 
     /// Folds an ending session's tree memory into [`SessionMem`] and persists it.
     fn observe_memory(&mut self, s: &Session, log: &mut dyn FnMut(&str)) {
+        // A fixed `--session-mem` is the person's call: nothing is learned over it.
+        if self.opts.session_mem.is_some() {
+            return;
+        }
         let Some(peak) = s.memory_bytes() else {
             return;
         };
@@ -1239,11 +1285,20 @@ impl Runner<'_> {
             self.opts.session.turn_cap,
             u32::try_from(crate::hooks::stopcheck::MAX_CHECK_BLOCKS).unwrap_or(0),
         );
-        let cfg = SessionConfig {
+        let mut cfg = SessionConfig {
             timeout: budget,
             turn_cap,
             ..self.opts.session.clone()
         };
+        // A share of the machine's build jobs: split by the worker cap (or the sessions already
+        // running, if more), so the first session of a wide run does not take every CPU and
+        // keep it while later ones start.
+        if !cargo_env::is_set(&cfg.env, "CARGO_BUILD_JOBS") {
+            let sharers = self.active.len().max(self.workers.max().saturating_sub(1));
+            let jobs = cargo_env::build_jobs(self.opts.machine.cpus, sharers);
+            cfg.env
+                .push(("CARGO_BUILD_JOBS".into(), jobs.to_string().into()));
+        }
         let session = match spawn::claude_session(&cfg, &task, &wt.path, &sid, &context) {
             Ok(s) => s,
             Err(e) => {
@@ -1652,7 +1707,7 @@ fn install_stop_handlers() -> Vec<String> {
 
 const USAGE: &str = concat!(
     "usage: thrust run --board <id> [--workers N|auto|auto:N] [--reserve <size>]",
-    " [--turn-cap N] [--timeout 30m] [--json]",
+    " [--session-mem <size>] [--turn-cap N] [--timeout 30m] [--json]",
 );
 
 /// `thrust run ...`: exit 0 when the run ends, 1 when it is refused or aborted, 2 on usage.
@@ -1660,6 +1715,7 @@ pub fn cli(argv: &[String]) -> i32 {
     let mut board = None;
     let mut workers = Workers::Fixed(2);
     let mut reserve = None;
+    let mut session_mem = None;
     let mut turn_cap = None;
     let mut timeout = Duration::from_secs(30 * 60);
     let mut json = false;
@@ -1677,6 +1733,10 @@ pub fn cli(argv: &[String]) -> i32 {
             },
             "--reserve" => match admit::parse_size(it.next().map_or("", String::as_str)) {
                 Ok(n) => reserve = Some(n),
+                Err(e) => return usage(&e),
+            },
+            "--session-mem" => match admit::parse_size(it.next().map_or("", String::as_str)) {
+                Ok(n) => session_mem = Some(n),
                 Err(e) => return usage(&e),
             },
             "--turn-cap" => match it.next().and_then(|v| v.parse::<u32>().ok()) {
@@ -1758,6 +1818,7 @@ pub fn cli(argv: &[String]) -> i32 {
     );
     opts.workers = workers;
     opts.reserve = reserve;
+    opts.session_mem = session_mem;
     let mut log = |line: &str| say_err!("thrust run: {line}");
     for h in install_stop_handlers() {
         log(&format!(

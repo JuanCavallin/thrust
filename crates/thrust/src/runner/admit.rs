@@ -345,7 +345,10 @@ pub const SESSION_MEM_KEY: &str = "runner.sessionMem";
 /// Seed with no stored value.
 pub const SESSION_MEM_SEED: u64 = GIB;
 pub const SESSION_MEM_MIN: u64 = 256 * MIB;
-pub const SESSION_MEM_MAX: u64 = 8 * GIB;
+/// The most one session is charged. The estimate is the tree's peak committed memory (a build's
+/// short link spike included), which overstates what a session holds most of its life; the
+/// step-down still stops the newest session if memory really runs low.
+pub const SESSION_MEM_MAX: u64 = 3 * GIB;
 /// Weight of a new reading in the exponential mean.
 const ALPHA: f64 = 0.3;
 
@@ -757,7 +760,7 @@ mod tests {
         assert_eq!(SessionMem::from_meta(Some("1")).bytes(), 256 * M);
         assert_eq!(
             SessionMem::from_meta(Some(&u64::MAX.to_string())).bytes(),
-            8 * G
+            3 * G
         );
         let s = SessionMem::from_meta(Some("1610612736"));
         assert_eq!(SessionMem::from_meta(Some(&s.to_meta())), s);
@@ -775,7 +778,7 @@ mod tests {
         for _ in 0..50 {
             s.observe(Some(64 * G));
         }
-        assert_eq!(s.bytes(), 8 * G);
+        assert_eq!(s.bytes(), 3 * G);
         for _ in 0..50 {
             s.observe(Some(0));
         }
