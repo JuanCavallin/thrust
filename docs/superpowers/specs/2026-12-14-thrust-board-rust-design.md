@@ -203,6 +203,13 @@ so the normal permission flow runs, and the error is logged. In a headless sessi
 set only by `thrust run`), the gate is the only control: `unknown`, an `ask`, a parse failure, any
 internal error and a missing DB all **deny**, and only an explicit allow exits 0 with an allow.
 
+**Tiered commands (T0-T4).** `unknown` is no longer always a deny for a worker. A task holder on
+a worktree board may run an unclassified command under check-and-revert inside its disposable
+worktree (T2): the gate snapshots the worktree, lets the command run, then audits every change
+against the task writeScope plus scratch (never a sub-scope) and reverts anything outside it.
+Other sessions keep the old rule. Switches `gate.contained` and `gate.interactive` turn this off.
+See [ADR 0001](../../adr/0001-tiered-command-gate.md).
+
 **Which task a call belongs to:** if the hook payload carries an agent id bound by the Agent
 hook, that agent's task; else if the session holds exactly one task, that one; else the task whose
 recorded worktree contains the target path; else deny (worker) with "ambiguous task". The first
@@ -342,7 +349,10 @@ Ported from the TS kernel inventory. Each one has a test in the plan.
 
 1. Merge pinned to the tested SHA; target moved → re-gate ≤2 then `stale`.
 2. Stale work never lands: claim token + review status re-checked before advancing.
-3. Headless fails closed everywhere: only an explicit allow allows.
+3. Headless fails closed everywhere: only an explicit allow allows. Check-and-revert inside a
+   disposable worktree (T2, task holders on worktree boards only, audited against the task
+   writeScope plus scratch) produces that explicit allow; see
+   [ADR 0001](../../adr/0001-tiered-command-gate.md).
 4. Zero-spend: billing env stripped case-insensitively; `apiKeySource ≠ none` kills the session.
 5. Crash anywhere is recoverable: mid-rebase abort; landed iff ancestor; running runner tasks
    stash-reset and re-queued without counting an attempt, blocked when interrupted more than 3
