@@ -151,7 +151,7 @@ fn headless_session_gets_the_board_mcp_server() {
     let propose = format!("mcp__{MCP_SERVER}__task_propose");
     let out = env
         .command(&format!(
-            "init\nmcp {mcp}\nargs {args}\ntool {propose} {{}}\ndone\nresult\n"
+            "init\nmcp {mcp}\nargs {args}\ntool {propose} {{}}\ncommit src/a\ndone\nresult\n"
         ))
         .env("FAKE_CLAUDE_HOOK_LOG", env.path("hooks.jsonl"))
         .output()

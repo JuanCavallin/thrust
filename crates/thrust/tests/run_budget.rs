@@ -136,7 +136,7 @@ fn a_tool_call_longer_than_the_budget_does_not_time_out() {
     let env = Env::new(None);
     // 3 s: over the 2 s budget, under the 6 s wall cap with room for startup and hooks.
     let (rep, log, took) = env.run(
-        "init\ntext building\nslowtool 3000 Bash {\"command\":\"cargo build\"}\ndone\nresult\n",
+        "init\ntext building\nslowtool 3000 Bash {\"command\":\"cargo build\"}\ncommit src/a\ndone\nresult\n",
     );
     let s = only_session(&rep, &log);
     assert_eq!(s.outcome, "done", "{s:?}\n{log}");
@@ -150,7 +150,7 @@ fn a_tool_call_longer_than_the_budget_does_not_time_out() {
 #[test]
 fn an_api_retry_wait_longer_than_the_budget_does_not_time_out() {
     let env = Env::new(None);
-    let (rep, log, _) = env.run("init\nretry 4000\ntext back\ndone\nresult\n");
+    let (rep, log, _) = env.run("init\nretry 4000\ntext back\ncommit src/a\ndone\nresult\n");
     let s = only_session(&rep, &log);
     assert_eq!(s.outcome, "done", "{s:?}\n{log}");
 }
@@ -211,7 +211,7 @@ fn a_high_estimate_over_the_timeout_gets_the_larger_budget() {
         task_budget(BUDGET, &env.task(), &Priors::default()),
         Duration::from_secs(6)
     );
-    let (rep, log, _) = env.run("init\ntext thinking\nsleep 3500\ndone\nresult\n");
+    let (rep, log, _) = env.run("init\ntext thinking\nsleep 3500\ncommit src/a\ndone\nresult\n");
     let s = only_session(&rep, &log);
     assert_eq!(s.outcome, "done", "{s:?}\n{log}");
     assert!(log.contains("(budget 6s active, 18s wall)"), "{log}");
