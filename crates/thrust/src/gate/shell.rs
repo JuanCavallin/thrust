@@ -16,8 +16,11 @@
 //! `python -c`, `node -e`, `find -exec`, `xargs`, encoded PowerShell, heredocs with an unquoted
 //! delimiter, brace and tilde expansion, and every command not on its lists. A `$(cmd)` whose
 //! command is itself read-only, and a heredoc with a quoted delimiter (`<<'EOF'`, PowerShell's
-//! `@'...'@`), only supply words and stdin text and are read. Unknown is never a pass: an interactive
-//! session falls back to the normal permission flow, a headless worker is denied.
+//! `@'...'@`), only supply words and stdin text and are read. Unknown is not a pass by itself:
+//! the tiers of ADR 0001 (`docs/adr/0001-tiered-command-gate.md`) decide what happens next. T1
+//! allows declared commands; T2 runs the command contained (check-and-revert inside the task's
+//! disposable worktree, see `gate::tiers` and `hooks::audit`); otherwise an interactive session
+//! falls back to the normal permission flow and a headless worker is denied.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dialect {
@@ -3424,6 +3427,54 @@ pub fn argv(s: &str) -> Option<Vec<String>> {
         }
     }
     (!out.is_empty()).then_some(out)
+}
+
+/// One simple command as the contained tier (T2) reads it: its words after quote removal and
+/// the files its output redirections name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Simple {
+    pub words: Vec<String>,
+    pub redirects: Vec<String>,
+}
+
+/// The simple commands of `cmd` for T2 ([`super::tiers::contained`]): `None` when the gate
+/// cannot split it (substitutions, subshells, an unquoted heredoc), a word may expand
+/// (variables, braces, `~`) or a command runs in the background (`&`).
+pub fn simple_commands(cmd: &str, dialect: Dialect) -> Option<Vec<Simple>> {
+    let toks = match dialect {
+        Dialect::Bash => posix_tokens(cmd),
+        Dialect::PowerShell => powershell_tokens(cmd),
+    }
+    .ok()?;
+    if toks.iter().any(|t| matches!(t, Tok::Op(Join::Bg))) {
+        return None;
+    }
+    let cmds = split(toks).ok()?;
+    let mut out = Vec::new();
+    for c in cmds {
+        if c.words
+            .iter()
+            .any(|w| w.expands || w.text.contains(['$', '`']))
+        {
+            return None;
+        }
+        if c.redirects
+            .iter()
+            .any(|w| w.expands || (w.text.contains('$') && !is_sink(&w.text, dialect)))
+        {
+            return None;
+        }
+        out.push(Simple {
+            words: c.words.into_iter().map(|w| w.text).collect(),
+            redirects: c
+                .redirects
+                .into_iter()
+                .map(|w| w.text)
+                .filter(|t| !is_sink(t, dialect))
+                .collect(),
+        });
+    }
+    Some(out)
 }
 
 /// The program word of each simple command in `cmd`, as far as the gate can split it.

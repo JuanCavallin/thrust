@@ -489,10 +489,28 @@ impl<'s> Service<'s> {
     ) -> Result<Task> {
         // Git runs outside the write transaction; the answer is used only once the enqueue checks
         // (worktree, branch, not the target) have passed, so their messages come first.
-        let target = self.read(|c| {
-            let b = must_board(c, &must_task(c, task_id)?.board_id)?;
-            Ok(b.target_ref.filter(|_| b.mode == BoardMode::Worktree))
+        let (target, scope) = self.read(|c| {
+            let t = must_task(c, task_id)?;
+            let b = must_board(c, &t.board_id)?;
+            Ok((
+                b.target_ref.filter(|_| b.mode == BoardMode::Worktree),
+                t.write_scope,
+            ))
         })?;
+        // With contained runs on (ADR 0001, T2), what a worker changed outside its scope must
+        // be gone before review: the same audit the Stop hook runs.
+        let left = match (target.as_deref(), wt) {
+            (Some(_), Some(w))
+                if !w.main && crate::gate::tiers::contained_on(Path::new(&w.worktree)) =>
+            {
+                Some(crate::gate::tiers::remaining(
+                    Path::new(&w.worktree),
+                    &scope,
+                    self.fold_case,
+                ))
+            }
+            _ => None,
+        };
         let changed = match (target.as_deref(), wt) {
             (Some(target), Some(w)) if !w.main => w
                 .head
@@ -511,6 +529,29 @@ impl<'s> Service<'s> {
                 let target = board.target_ref.as_deref().ok_or_else(|| {
                     BoardError::new(Code::Invalid, "the board has no target branch")
                 })?;
+                match &left {
+                    Some(Ok(paths)) if !paths.is_empty() => {
+                        let more = paths.len().saturating_sub(20);
+                        let mut shown = paths.iter().take(20).cloned().collect::<Vec<_>>().join(", ");
+                        if more > 0 {
+                            shown.push_str(&format!(" and {more} more"));
+                        }
+                        return err(
+                            Code::Conflict,
+                            format!(
+                                "task done refused: changes outside the writeScope remain in the worktree: {shown}. Revert them (restore a changed file from HEAD, delete a new one), or ask for the scope with `thrust task propose --update {id} --scope <globs> --reason <why>`",
+                                id = t.id
+                            ),
+                        );
+                    }
+                    Some(Err(e)) => {
+                        return err(
+                            Code::Conflict,
+                            format!("task done refused: could not audit the worktree: {e}"),
+                        );
+                    }
+                    _ => {}
+                }
                 merge::queue::enqueue(tx, &t, wt, target)?;
                 let short = target.strip_prefix("refs/heads/").unwrap_or(target);
                 match changed {
