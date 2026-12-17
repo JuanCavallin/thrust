@@ -388,7 +388,8 @@ enum Step {
 
 /// Where one item ends.
 enum End {
-    Landed(Vec<String>),
+    /// The landed note, and the target's tip before the landing.
+    Landed(Vec<String>, String),
     Stale(String),
     Held(String),
     Fix {
@@ -843,7 +844,7 @@ impl Run<'_, '_, '_> {
                                 .into(),
                         );
                     }
-                    return Ok(End::Landed(note));
+                    return Ok(End::Landed(note, t0));
                 }
                 Err(AdvanceError::Moved) => "the target moved",
                 Err(e @ (AdvanceError::TargetDirty(_) | AdvanceError::TargetMovedInWorktree)) => {
@@ -984,7 +985,7 @@ impl Run<'_, '_, '_> {
                 let now = self.svc.read(|c| queue::must(c, &it.id))?;
                 return Ok((report(&now, task, None), Step::Stop("stopped".into())));
             }
-            End::Landed(mut note) => {
+            End::Landed(mut note, t0) => {
                 // The worktree goes first, so its outcome is part of the landed record.
                 note.extend(self.cleanup(it, task));
                 let note = (!note.is_empty()).then(|| note.join("; "));
@@ -998,6 +999,10 @@ impl Run<'_, '_, '_> {
                         task: it.task_id.clone(),
                     },
                 );
+                // Queued tasks this landing already satisfied (`merge.closeSatisfied`).
+                if let Some(new) = after.gate_sha.as_deref() {
+                    super::satisfied::after_landing(self.svc, self.board, &t0, new);
+                }
                 (Step::Next, after)
             }
             End::Stale(why) => {
