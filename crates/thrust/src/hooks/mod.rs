@@ -9,6 +9,7 @@ pub mod adapter;
 mod audit;
 pub mod context;
 pub mod evidence;
+pub mod guard;
 pub mod refusals;
 pub mod stopcheck;
 mod trim;
@@ -316,6 +317,36 @@ fn context_out(event: &str, ctx: &str) -> Outcome {
     }))
 }
 
+/// `o` with `note` added to its `additionalContext`: a new context answer when `o` says nothing,
+/// appended on its own line to a `hookSpecificOutput` answer. Any other answer (the session
+/// stopping after `task done`) is kept as it is.
+fn add_context(o: Outcome, event: &str, note: &str) -> Outcome {
+    if o.stdout.is_empty() {
+        return Outcome {
+            stdout: context_out(event, note).stdout,
+            ..o
+        };
+    }
+    let Ok(mut v) = serde_json::from_str::<Value>(&o.stdout) else {
+        return o;
+    };
+    let Some(specific) = v
+        .get_mut("hookSpecificOutput")
+        .and_then(Value::as_object_mut)
+    else {
+        return o;
+    };
+    let ctx = match specific.get("additionalContext").and_then(Value::as_str) {
+        Some(c) if !c.is_empty() => format!("{c}\n{note}"),
+        _ => note.to_owned(),
+    };
+    specific.insert("additionalContext".to_owned(), json!(ctx));
+    Outcome {
+        stdout: v.to_string(),
+        ..o
+    }
+}
+
 /// One git value in `cwd`, or `None` when git could not say.
 fn git_out(cwd: &str, args: &[&str]) -> Option<String> {
     let out = Git::new(cwd)
@@ -389,7 +420,31 @@ impl Hook<'_> {
         );
     }
 
+    /// [`Self::handle_event`], with the stuck guard's note ([`guard::after_tool`]) added to a
+    /// headless worker's PostToolUse or PostToolUseFailure answer.
     fn handle(&self, input: &Value, raw: &str) -> R<Outcome> {
+        let note = if self.env.headless
+            && matches!(self.event, "PostToolUse" | "PostToolUseFailure")
+            && self.env.db.exists()
+        {
+            str_field(input, "session_id")
+                .and_then(|s| guard::after_tool(&self.env.db, s, self.event, input, &self.env.cli))
+        } else {
+            None
+        };
+        let o = self.handle_event(input, raw)?;
+        Ok(match note {
+            Some(n) => add_context(o, self.event, &n),
+            None => o,
+        })
+    }
+
+    /// A headless deny's text: escalated after repeated denials ([`guard::deny_text`]).
+    fn deny_text(&self, session: &str, why: &str) -> String {
+        guard::deny_text(&self.env.db, session, why, &self.env.cli)
+    }
+
+    fn handle_event(&self, input: &Value, raw: &str) -> R<Outcome> {
         let event = self.event;
         let session = str_field(input, "session_id")
             .ok_or("hook input has no session_id")?
@@ -514,6 +569,7 @@ impl Hook<'_> {
                 }
             }
             "SessionEnd" => {
+                guard::forget(&self.env.db, &session);
                 svc.release_session(&session).map_err(be)?;
                 if svc.get_session(&session).map_err(be)?.is_some() {
                     svc.end_session(&session).map_err(be)?;
@@ -607,7 +663,7 @@ impl Hook<'_> {
             return Ok(match decision {
                 // No task to contain the call in.
                 Decision::Deny(why) | Decision::Unsure(why) | Decision::Contained(why) => {
-                    deny_headless(&why)
+                    deny_headless(&self.deny_text(session, &why))
                 }
                 Decision::NoOpinion | Decision::Allow(_) => Outcome::default(),
             });
@@ -663,9 +719,15 @@ impl Hook<'_> {
             agent_id,
         };
         let keys: Vec<String> = tasks.iter().map(|t| t.task.key.clone()).collect();
+        // Declared commands only matter to a shell call: an edit reads no DB or commands.json.
+        let shell = matches!(call.tool_name, "Bash" | "PowerShell");
         let (declared, gate) = match &worktree {
             Some(w) => (
-                gate::tiers::declared(&svc, &tasks, &w.toplevel),
+                if shell {
+                    gate::tiers::declared(&svc, &tasks, &w.toplevel)
+                } else {
+                    Vec::new()
+                },
                 gate_settings(&w.toplevel),
             ),
             None => (Vec::new(), GateSettings::default()),
@@ -695,9 +757,11 @@ impl Hook<'_> {
                     Outcome::default()
                 }
             },
-            Decision::Deny(why) if headless => deny_headless(&why),
+            Decision::Deny(why) if headless => deny_headless(&self.deny_text(session, &why)),
             Decision::Deny(why) => Outcome::out(deny_json(&why)),
-            Decision::Unsure(why) if headless => deny_headless(&format!("thrust gate: {why}")),
+            Decision::Unsure(why) if headless => {
+                deny_headless(&self.deny_text(session, &format!("thrust gate: {why}")))
+            }
             // Interactive: Claude Code's own permission flow decides; the reason is logged.
             Decision::Unsure(why) => {
                 self.log(&format!("gate: no opinion: {why}"));
@@ -722,11 +786,11 @@ impl Hook<'_> {
                 continue;
             }
             if let Some(argv) = svc.board_check(&board.id).map_err(be)? {
-                found = Some((t, argv));
+                found = Some((t, argv, board.target_ref));
                 break;
             }
         }
-        let Some((task, argv)) = found else {
+        let Some((task, argv, target)) = found else {
             return Ok(Outcome::default());
         };
         let blocks = observed_count(svc, session, &task.id, stopcheck::STOP_CHECK_ACTION, None)?;
@@ -734,6 +798,8 @@ impl Hook<'_> {
             return Ok(Outcome::default());
         }
         let dir = gate::discover(cwd).map_or_else(|| cwd.to_path_buf(), |(w, _)| w.toplevel);
+        // A cargo check becomes clippy over the crates this worktree changed.
+        let argv = stopcheck::check_argv(&argv, &dir, target.as_deref());
         let r = stopcheck::run_check(&argv, &dir, stopcheck::CHECK_TIMEOUT);
         match stopcheck::judge(&r) {
             stopcheck::Verdict::Pass => Ok(Outcome::default()),
@@ -759,7 +825,7 @@ impl Hook<'_> {
                 })
                 .map_err(be)?;
                 Ok(Outcome::out(stopcheck::block_json(
-                    &stopcheck::fail_reason(&r, attempt),
+                    &stopcheck::fail_reason(&r, attempt, stopcheck::what_ran(&argv)),
                 )))
             }
         }
@@ -1182,7 +1248,7 @@ impl Hook<'_> {
                 Err(e) => self.log(&e),
             }
         }
-        match self.memory_blocks(cx) {
+        match self.memory_blocks(cx, is_start && self.env.headless) {
             Ok(b) if !b.is_empty() => {
                 ctx = if ctx.is_empty() {
                     b
@@ -1257,17 +1323,33 @@ impl Hook<'_> {
 
     /// Repo memory for each task the session holds that has not been shown any yet (the first
     /// prompt after a claim). Never runs in PreToolUse.
-    fn memory_blocks(&self, cx: &Cx<'_>) -> R<String> {
+    /// With `past` (a headless worker's SessionStart), each held task's past attempts follow
+    /// its memory, in what the memory left of the same [`crate::service::MAX_INJECT_CHARS`].
+    fn memory_blocks(&self, cx: &Cx<'_>, past: bool) -> R<String> {
+        let held = cx.held()?;
         let mut blocks = Vec::new();
-        for t in cx.held()? {
-            if cx.svc.memory_has_exposures(&t.id).map_err(be)? {
-                continue;
+        for t in &held {
+            let mut used = 0;
+            if !cx.svc.memory_has_exposures(&t.id).map_err(be)? {
+                let items =
+                    crate::service::memory_for_task(cx.svc, &Git::new(cx.cwd), t).map_err(be)?;
+                used = items
+                    .iter()
+                    .map(|i| i.title.chars().count() + i.body.chars().count())
+                    .sum();
+                let b = crate::service::memory_block(&items);
+                if !b.is_empty() {
+                    blocks.push(b);
+                }
             }
-            let items =
-                crate::service::memory_for_task(cx.svc, &Git::new(cx.cwd), &t).map_err(be)?;
-            let b = crate::service::memory_block(&items);
-            if !b.is_empty() {
-                blocks.push(b);
+            if past {
+                let budget = crate::service::MAX_INJECT_CHARS.saturating_sub(used);
+                // Advisory: a failed lookup only loses the block.
+                match past_attempts(cx, t, &held, budget) {
+                    Ok(b) if !b.is_empty() => blocks.push(b),
+                    Ok(_) => {}
+                    Err(e) => self.log(&e),
+                }
             }
         }
         Ok(blocks.join("\n"))
@@ -1601,6 +1683,61 @@ fn shown_related(svc: &Service<'_>, board_id: &str, session: &str) -> R<Vec<Stri
         Ok(ids)
     })
     .map_err(be)
+}
+
+/// The past-attempts block for `task`: up to [`context::MAX_PAST_ATTEMPTS`] done or failed tasks
+/// of its board that match its title, acceptance and scope, a failed one with the reason the
+/// merge gate recorded for it. Tasks this session holds or claimed (its own claims) and task
+/// notes (a worker's own account) are never shown.
+fn past_attempts(cx: &Cx<'_>, task: &Task, held: &[Task], budget: usize) -> R<String> {
+    use thrust_core::outcome::Outcome as TaskOutcome;
+    use thrust_core::state::TaskStatus;
+    let hits = cx
+        .svc
+        .related(
+            &task.board_id,
+            &RelatedQuery {
+                text: Some(format!("{} {}", task.title, task.acceptance)),
+                paths: task.write_scope.clone(),
+                symbols: Vec::new(),
+                exclude_task_ids: held.iter().map(|t| t.id.clone()).collect(),
+            },
+        )
+        .map_err(be)?;
+    let mut past = Vec::new();
+    for h in hits {
+        if past.len() == context::MAX_PAST_ATTEMPTS {
+            break;
+        }
+        if !matches!(h.status, TaskStatus::Done | TaskStatus::Failed)
+            || held.iter().any(|t| t.id == h.task_id)
+        {
+            continue;
+        }
+        let Some(t) = cx.svc.get_task(&h.task_id).map_err(be)? else {
+            continue;
+        };
+        if t.claimed_by.as_deref() == Some(cx.session) {
+            continue;
+        }
+        past.push(t);
+    }
+    if past.is_empty() {
+        return Ok(String::new());
+    }
+    let outcomes = cx.svc.outcomes(&task.board_id).map_err(be)?;
+    let items: Vec<(Task, Option<String>)> = past
+        .into_iter()
+        .map(|t| {
+            let red = outcomes
+                .iter()
+                .rev()
+                .find(|o| o.task_id == t.id && o.outcome == TaskOutcome::Failed)
+                .and_then(|o| o.reason.clone());
+            (t, red)
+        })
+        .collect();
+    Ok(context::past_attempts_block(&items, budget))
 }
 
 /// One hit as a line. The title and scope are another session's text: callers put the whole

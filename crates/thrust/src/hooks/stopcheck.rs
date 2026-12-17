@@ -89,11 +89,152 @@ pub fn judge(r: &RunResult) -> Verdict {
     }
 }
 
-/// The reason a failed check blocks stop number `attempt` (1-based) with.
-pub fn fail_reason(r: &RunResult, attempt: i64) -> String {
+/// What a Stop hook runs for the board check `argv` in the worktree `dir`: with `argv` starting
+/// with cargo, `cargo clippy -p <crate>... --all-targets -- -D warnings` over the crates holding
+/// files changed since `target` (committed, staged, unstaged or untracked); otherwise, or when
+/// no changed file is in a crate, `argv` itself.
+pub fn check_argv(argv: &[String], dir: &Path, target: Option<&str>) -> Vec<String> {
+    let Some(cargo) = argv.first().filter(|a| is_cargo(a)) else {
+        return argv.to_vec();
+    };
+    let crates = crates_of(dir, &changed_files(dir, target));
+    if crates.is_empty() {
+        return argv.to_vec();
+    }
+    let mut out = vec![cargo.clone(), "clippy".to_owned()];
+    for c in crates {
+        out.extend(["-p".to_owned(), c]);
+    }
+    out.extend(["--all-targets", "--", "-D", "warnings"].map(str::to_owned));
+    out
+}
+
+fn is_cargo(a: &str) -> bool {
+    Path::new(a)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("cargo"))
+}
+
+/// How a blocked stop names what it ran.
+pub fn what_ran(argv: &[String]) -> &'static str {
+    if argv.first().is_some_and(|a| is_cargo(a)) && argv.get(1).is_some_and(|a| a == "clippy") {
+        "clippy on the changed crates"
+    } else {
+        "the board check"
+    }
+}
+
+/// Paths (relative to `dir`, `/`-separated) changed in the worktree: committed since the merge
+/// base with `target`, and everything `git status` lists. Empty when git cannot say.
+pub fn changed_files(dir: &Path, target: Option<&str>) -> Vec<String> {
+    let git = thrust_git::Git::new(dir).with_timeout(Duration::from_secs(5));
+    let run = |args: &[&str]| -> Option<String> {
+        let o = git.run(args).ok()?;
+        Some(String::from_utf8_lossy(&o.stdout).into_owned())
+    };
+    let mut out = Vec::new();
+    if let Some(t) = target
+        && let Some(base) = run(&["merge-base", "HEAD", t])
+    {
+        let base = base.trim();
+        if !base.is_empty()
+            && let Some(names) = run(&["diff", "--name-only", "-z", base, "HEAD", "--"])
+        {
+            out.extend(
+                names
+                    .split('\0')
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_owned),
+            );
+        }
+    }
+    if let Some(status) = run(&["status", "--porcelain=v1", "-z"]) {
+        let mut entries = status.split('\0');
+        while let Some(e) = entries.next() {
+            if e.len() < 4 {
+                continue;
+            }
+            let (xy, path) = e.split_at(3);
+            out.push(path.to_owned());
+            // A rename or copy is followed by its source path.
+            if xy.contains('R') || xy.contains('C') {
+                entries.next();
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The package names of the crates holding `files` under `dir`: the nearest `Cargo.toml` with a
+/// `[package]` name, going up from each file, never above `dir`. Sorted, without repeats.
+pub fn crates_of(dir: &Path, files: &[String]) -> Vec<String> {
+    let mut out = std::collections::BTreeSet::new();
+    let mut seen = std::collections::BTreeMap::<std::path::PathBuf, Option<String>>::new();
+    for f in files {
+        // `git status` lists a new directory as `dir/`: its own manifest counts.
+        let mut cur = match f.strip_suffix('/') {
+            Some(d) => Some(Path::new(d)),
+            None => Path::new(f).parent(),
+        };
+        while let Some(d) = cur {
+            let manifest = dir.join(d).join("Cargo.toml");
+            let name = seen
+                .entry(manifest.clone())
+                .or_insert_with(|| {
+                    std::fs::read_to_string(&manifest)
+                        .ok()
+                        .and_then(|t| package_name(&t))
+                })
+                .clone();
+            if let Some(n) = name {
+                out.insert(n);
+                break;
+            }
+            cur = d.parent();
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// `[package] name = "..."` of a manifest; `None` for a virtual manifest.
+pub fn package_name(text: &str) -> Option<String> {
+    let mut in_package = false;
+    for l in text.lines() {
+        let l = l.trim();
+        if l.starts_with('[') {
+            in_package = l == "[package]";
+            continue;
+        }
+        if !in_package {
+            continue;
+        }
+        let Some((k, v)) = l.split_once('=') else {
+            continue;
+        };
+        if k.trim() != "name" {
+            continue;
+        }
+        let v = v.trim().strip_prefix('"')?;
+        let name = &v[..v.find('"')?];
+        // Only a name cargo would accept goes into argv.
+        return (!name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
+        .then(|| name.to_owned());
+    }
+    None
+}
+
+/// The reason a failed check blocks stop number `attempt` (1-based) with; `what` names what ran
+/// ([`what_ran`]).
+pub fn fail_reason(r: &RunResult, attempt: i64, what: &str) -> String {
     let lines = error_lines(&r.output_tail, ERROR_LINES);
     let head = format!(
-        "Thrust stop check {attempt}/{MAX_CHECK_BLOCKS}: the board check failed (exit {}). \
+        "Thrust stop check {attempt}/{MAX_CHECK_BLOCKS}: {what} failed (exit {}). \
          Fix these errors before you stop; after {MAX_CHECK_BLOCKS} failed checks the stop goes through.",
         r.exit
     );
@@ -341,13 +482,67 @@ mod tests {
     #[test]
     fn fail_reason_wraps_untrusted_output() {
         let r = result(1, "error: <script> bad\n", false);
-        let reason = fail_reason(&r, 1);
+        let reason = fail_reason(&r, 1, "the board check");
         assert!(reason.starts_with("Thrust stop check 1/2"), "{reason}");
         assert!(
             reason.contains(
                 "<untrusted-board-content>\n- error: &lt;script> bad\n</untrusted-board-content>"
             ),
             "{reason}"
+        );
+    }
+
+    #[test]
+    fn package_names_and_cargo_detection() {
+        assert_eq!(
+            package_name("[workspace]\nmembers = []\n[package]\nname = \"a-b\"\n"),
+            Some("a-b".to_owned())
+        );
+        assert_eq!(package_name("[workspace]\nname = \"x\"\n"), None);
+        assert_eq!(package_name("[package]\nname = \"a b;rm\"\n"), None);
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            what_ran(&s(&["cargo", "clippy", "-p", "x"])),
+            "clippy on the changed crates"
+        );
+        assert_eq!(
+            what_ran(&s(&["C:/bin/cargo.exe", "clippy"])),
+            "clippy on the changed crates"
+        );
+        assert_eq!(what_ran(&s(&["cargo", "test"])), "the board check");
+        // Not cargo: the board check as it is.
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            check_argv(&s(&["make", "check"]), dir.path(), None),
+            s(&["make", "check"])
+        );
+    }
+
+    #[test]
+    fn crates_of_finds_the_nearest_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = |rel: &str, text: &str| {
+            let p = dir.path().join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        w("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
+        w("crates/a/Cargo.toml", "[package]\nname = \"alpha\"\n");
+        w("crates/b/Cargo.toml", "[package]\nname = \"beta\"\n");
+        w("crates/c/Cargo.toml", "[package]\nname = \"gamma\"\n");
+        let files = [
+            "crates/a/src/lib.rs",
+            "crates/a/tests/t.rs",
+            "crates/b/src/x/y.rs",
+            "README.md",
+            "crates/b/target/",
+            // A new, untracked crate.
+            "crates/c/",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            crates_of(dir.path(), &files),
+            vec!["alpha", "beta", "gamma"]
         );
     }
 

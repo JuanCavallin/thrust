@@ -142,6 +142,47 @@ fn stop_check_missing_tool_lets_the_stop_through() {
     );
 }
 
+fn have_clippy() -> bool {
+    Command::new("cargo")
+        .args(["clippy", "--version"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+#[test]
+fn a_cargo_check_runs_clippy_on_the_changed_crates() {
+    if !have_clippy() {
+        eprintln!("skipped: no cargo clippy on PATH");
+        return;
+    }
+    // The board check itself always passes; only clippy -D warnings fails the crate below
+    // (clippy::ptr_arg).
+    let fx = Fx::new(BoardMode::Worktree, Some(&["cargo", "--version"]));
+    // No crate changed yet: the board check itself runs, and passes.
+    assert_eq!(fx.stop(true), "");
+    write(
+        &fx.cwd,
+        "Cargo.toml",
+        "[package]\nname = \"guardx\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+    );
+    write(
+        &fx.cwd,
+        "src/lib.rs",
+        "pub fn len(v: &Vec<i32>) -> usize {\n    v.len()\n}\n",
+    );
+    // Interactive: never checked.
+    assert_eq!(fx.stop(false), "");
+    let out = fx.stop(true);
+    let v: Value = serde_json::from_str(&out).unwrap_or_else(|_| panic!("{out} log: {}", fx.log()));
+    assert_eq!(v["decision"], "block", "{out}");
+    let reason = v["reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with("Thrust stop check 1/2: clippy on the changed crates failed"),
+        "{reason}"
+    );
+    assert!(reason.contains("Vec"), "{reason}");
+}
+
 fn have_rustfmt() -> bool {
     Command::new("rustfmt")
         .arg("--version")
