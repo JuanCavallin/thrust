@@ -1,0 +1,10 @@
+{
+  "request": "Orchestration bench: two ready tasks whose write scopes overlap",
+  "verify": ["git", "--version"],
+  "tasks": [
+    { "key": "x", "title": "Edit the shared file one way", "acceptance": "x lands",
+      "writeScope": ["src/shared/**"], "dependsOnKeys": [], "workflowId": "default" },
+    { "key": "y", "title": "Edit the shared file another way", "acceptance": "y lands",
+      "writeScope": ["src/shared/**"], "dependsOnKeys": [], "workflowId": "default" }
+  ]
+}

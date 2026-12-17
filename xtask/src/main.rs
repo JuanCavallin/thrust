@@ -1,6 +1,8 @@
 //! Release and fixture helpers. `golden` is the normalizer the golden-fixture harness uses;
 //! `sync-skills` copies the plan-format block into the skills; `ci` runs fmt, clippy and tests;
-//! `size` builds the release binary and checks it against the 6 MiB budget.
+//! `size` builds the release binary and checks it against the 6 MiB budget; `bench orch` runs the
+//! orchestration benchmark on the fake `claude` (`--check`: against the stored thresholds).
+mod bench_orch;
 mod golden;
 mod size;
 mod sync_skills;
@@ -15,8 +17,10 @@ fn main() -> anyhow::Result<()> {
         Some("sync-skills") => sync_skills::run(root, &args[1..]).map_err(anyhow::Error::msg),
         Some("ci") => ci(root),
         Some("size") => size::run(root, &args[1..]),
+        Some("bench") => bench_orch::run(root, &args[1..]),
         _ => anyhow::bail!(
-            "usage: cargo xtask sync-skills [--check] | cargo xtask ci | cargo xtask size"
+            "usage: cargo xtask sync-skills [--check] | cargo xtask ci | cargo xtask size \
+             | cargo xtask bench orch [--check] [--thresholds <file>]"
         ),
     }
 }

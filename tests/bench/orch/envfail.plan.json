@@ -1,0 +1,8 @@
+{
+  "request": "Orchestration bench: a session that dies before any output",
+  "verify": ["git", "--version"],
+  "tasks": [
+    { "key": "e", "title": "Survive an environment failure", "acceptance": "e lands",
+      "writeScope": ["src/e/**"], "dependsOnKeys": [], "workflowId": "default" }
+  ]
+}

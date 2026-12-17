@@ -1,0 +1,5 @@
+# A stall: s starts, then never answers again. The run's --timeout (2s here) must kill it;
+# stall detection time is how long past that deadline the run takes to end.
+init
+when s stamp start s
+hang

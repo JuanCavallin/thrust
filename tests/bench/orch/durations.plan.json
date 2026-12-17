@@ -1,0 +1,14 @@
+{
+  "request": "Orchestration bench: two chains of set durations on two workers",
+  "verify": ["git", "--version"],
+  "tasks": [
+    { "key": "a", "title": "Chain one, first", "acceptance": "a lands",
+      "writeScope": ["src/a/**"], "dependsOnKeys": [], "workflowId": "default" },
+    { "key": "b", "title": "Chain two, first", "acceptance": "b lands",
+      "writeScope": ["src/b/**"], "dependsOnKeys": [], "workflowId": "default" },
+    { "key": "c", "title": "Chain one, second", "acceptance": "c lands",
+      "writeScope": ["src/c/**"], "dependsOnKeys": ["a"], "workflowId": "default" },
+    { "key": "d", "title": "Chain two, second", "acceptance": "d lands",
+      "writeScope": ["src/d/**"], "dependsOnKeys": ["b"], "workflowId": "default" }
+  ]
+}
