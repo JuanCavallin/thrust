@@ -162,16 +162,12 @@ pub(crate) fn ledger(c: &Conn, task: &Task) -> Result<Ledger> {
         l.events.insert(ty, count(n));
     }
 
-    let one = |sql: &str| -> Result<u32> {
-        Ok(count(c.query_row(sql, [&task.id], |r| r.get(0))?))
-    };
+    let one = |sql: &str| -> Result<u32> { Ok(count(c.query_row(sql, [&task.id], |r| r.get(0))?)) };
     l.task_proposals = one("SELECT count(*) FROM task_proposals WHERE proposed_from_task = ?1")?;
     l.memory_proposals = one("SELECT count(*) FROM memory_items WHERE origin_task_id = ?1")?;
     l.merge_items = one("SELECT count(*) FROM merge_items WHERE task_id = ?1")?;
-    l.fix_tasks = one(
-        "SELECT count(DISTINCT task_id) FROM merge_items
-         WHERE fix_of = ?1 AND task_id <> ?1",
-    )?;
+    l.fix_tasks = one("SELECT count(DISTINCT task_id) FROM merge_items
+         WHERE fix_of = ?1 AND task_id <> ?1")?;
     Ok(l)
 }
 
