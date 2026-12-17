@@ -18,7 +18,11 @@ use thrust_store::{Conn, EventType, Tx, rusqlite};
 use super::{BoardError, Code, Result, Service, Task, bad_row, err, must_task};
 use crate::cli::output::{Cap, untrusted};
 
-pub const MAX_PER_SESSION: usize = 5;
+/// Items one session may propose for one bound task. Dispatched subagents share their
+/// planner's session, so the cap is per task, not per session.
+pub const MAX_PER_TASK: usize = 5;
+/// The session-wide ceiling over all its tasks.
+pub const MAX_PER_SESSION: usize = 20;
 pub const MAX_PER_BOARD: usize = 40;
 pub const MAX_TITLE_CHARS: usize = 120;
 pub const MAX_BODY_BYTES: usize = 1024;
@@ -248,6 +252,8 @@ impl Service<'_> {
         m: &NewMemory,
     ) -> Result<ProposeOutcome> {
         let paths = validate(m)?;
+        thrust_core::memguard::check(&m.title, &m.body, &paths)
+            .map_err(|why| BoardError::new(Code::Invalid, why))?;
         self.tx(|tx| {
             let task = must_task(tx, task_id)?;
             if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
@@ -288,11 +294,21 @@ impl Service<'_> {
                 return Ok(ProposeOutcome::Reinforced { item: get_item(tx, &hit.task_id)? });
             }
 
-            let by_session: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM memory_items WHERE proposed_by = ?1",
-                [session],
-                |r| r.get(0),
+            let (by_session, for_task): (i64, i64) = tx.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(origin_task_id = ?2), 0) FROM memory_items \
+                 WHERE proposed_by = ?1",
+                [session, &task.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
+            if for_task as usize >= MAX_PER_TASK {
+                return err(
+                    Code::Conflict,
+                    format!(
+                        "session already proposed {MAX_PER_TASK} memory items for task {}",
+                        task.key
+                    ),
+                );
+            }
             if by_session as usize >= MAX_PER_SESSION {
                 return err(
                     Code::Conflict,
@@ -471,8 +487,9 @@ impl Service<'_> {
         })
     }
 
-    /// Active repo items, ranked: scope match first, then FTS5 bm25 on title+acceptance tokens,
-    /// then reinforced DESC, then landed exposures DESC, then id. At most `limit`.
+    /// Active repo items, ranked: scope match first, then the smoothed success rate
+    /// `(merged+1)/(decided+2)` DESC (see [`outcome_rate`]), then FTS5 bm25 on title+acceptance
+    /// tokens, then reinforced DESC, then id. At most `limit`.
     pub fn memory_candidates(&self, task: &Task, limit: usize) -> Result<Vec<MemoryItem>> {
         let scope = Scope::parse(&task.write_scope, self.fold_case).ok();
         let query = fts_query(&format!("{} {}", task.title, task.acceptance));
@@ -493,7 +510,7 @@ impl Service<'_> {
                     bm25.insert(id, score);
                 }
             }
-            let mut ranked: Vec<(bool, f64, i64, i64, MemoryItem)> = Vec::new();
+            let mut ranked: Vec<(bool, f64, f64, i64, MemoryItem)> = Vec::new();
             for item in query_items(c, "repo_root = ?1 AND status = 'active'", &[&repo_root])? {
                 let in_scope = scope.as_ref().is_some_and(|s| {
                     item.paths
@@ -504,16 +521,12 @@ impl Service<'_> {
                 if !in_scope && fts.is_none() {
                     continue;
                 }
-                let landed: i64 = c.query_row(
-                    "SELECT COUNT(*) FROM memory_exposures WHERE item_id = ?1 AND landed = 1",
-                    [&item.id],
-                    |r| r.get(0),
-                )?;
+                let rate = outcome_rate(c, &item.id)?;
                 ranked.push((
                     !in_scope,
+                    -rate,
                     fts.unwrap_or(f64::INFINITY),
                     -item.reinforced,
-                    -landed,
                     item,
                 ));
             }
@@ -570,6 +583,26 @@ impl Service<'_> {
             )?)
         })
     }
+}
+
+/// The smoothed rate `(merged+1)/(decided+2)` of the tasks an item was shown to: merged counts
+/// exposures whose task landed, decided adds one for each exposed task that went red at the gate
+/// or was blocked after the exposure. An item never decided sits at 0.5.
+pub(crate) fn outcome_rate(c: &Conn, item_id: &str) -> Result<f64> {
+    let (merged, against): (i64, i64) = c.query_row(
+        "SELECT COALESCE(SUM(e.landed), 0), COALESCE(SUM( \
+           EXISTS(SELECT 1 FROM merge_items m WHERE m.board_id = t.board_id \
+                  AND m.task_id = e.task_id AND m.state = 'red' AND m.updated_at >= e.at) \
+           OR EXISTS(SELECT 1 FROM events ev WHERE ev.board_id = t.board_id \
+                  AND ev.task_id = e.task_id \
+                  AND ev.type = 'task.status' AND ev.at >= e.at \
+                  AND json_valid(ev.data_json) \
+                  AND json_extract(ev.data_json, '$.to') = 'blocked')), 0) \
+         FROM memory_exposures e LEFT JOIN tasks t ON t.id = e.task_id WHERE e.item_id = ?1",
+        [item_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok((merged + 1) as f64 / (merged + against + 2) as f64)
 }
 
 /// FTS5 MATCH expression over the text's related tokens; `None` when no token survives. Tokens
