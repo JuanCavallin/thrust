@@ -84,6 +84,11 @@ impl Env {
             .env("THRUST_BOARD_DB", &self.db)
             .env("THRUST_CLAUDE_BIN", fake_claude::fake_claude())
             .env("FAKE_CLAUDE_SCRIPT", &script_path)
+            // The admission reads the host's free memory and CPUs; pin a roomy machine so a
+            // real run on the same box cannot change a test's worker count.
+            .env("THRUST_TEST_MEM", format!("{},{}", 64 * GIB, 64 * GIB))
+            .env("THRUST_TEST_CPUS", "8")
+            .env_remove("THRUST_RUN_RESERVE")
             .stdin(Stdio::null());
         c
     }
@@ -1361,6 +1366,40 @@ fn session_activity_and_spend_reach_the_board() {
     assert_eq!(run["cost"].as_f64(), Some(0.0125), "{row}");
     assert!(run["ended"].is_string(), "{row}");
     assert_eq!(run["step"]["tool"], "Write", "{row}");
+}
+
+#[test]
+fn a_real_cli_stream_is_stored_as_spend() {
+    let env = Env::new(&[("a", "src/a/**")]);
+    let fixture = slash(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/claude-stream-2.1.351.jsonl"),
+    );
+    let out = env.run(&format!("init\n{WORK}done\nreplay {fixture}\n"), &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let (tin, tout, cost): (i64, i64, f64) = env
+        .store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT tokens_in, tokens_out, cost_usd FROM run_sessions",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)
+        })
+        .unwrap();
+    // 2 fresh + 22434 cache written + 19939 cache read; the result line's cost.
+    assert_eq!((tin, tout), (42375, 4), "{}", text(&out));
+    assert!((cost - 0.1835478).abs() < 1e-9, "{cost}");
+    let id = env.task("a").id;
+    let act = ui(&env, &["activity", "--board", &env.board, "--task", &id]);
+    let run = &act["run"];
+    assert_eq!(run["tokens_in"].as_u64(), Some(42375), "{act}");
+    assert_eq!(run["tokens_out"].as_u64(), Some(4), "{act}");
+    assert!(
+        (run["cost"].as_f64().unwrap() - 0.1835478).abs() < 1e-9,
+        "{act}"
+    );
+    // The rate-limit line and the init are not activity.
+    assert_eq!(act["steps"].as_array().unwrap().len(), 0, "{act}");
 }
 
 #[test]

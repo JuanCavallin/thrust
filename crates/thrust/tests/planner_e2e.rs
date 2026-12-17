@@ -16,25 +16,28 @@ use gitrepo::{Repo, git};
 use serde_json::{Value, json};
 use thrust_store::rusqlite;
 
+/// Pins the machine the runner's admission reads: `plan route` caps workers at it, so a roomy
+/// fixed one (64 GiB free, 16 CPUs, default reserve) keeps results off the host's free memory
+/// and off any `thrust run` going on there.
+fn pin_machine(cmd: &mut Command) -> &mut Command {
+    cmd.env(
+        "THRUST_TEST_MEM",
+        format!("{},{}", 64u64 << 30, 64u64 << 30),
+    )
+    .env("THRUST_TEST_CPUS", "16")
+    .env_remove("THRUST_RUN_RESERVE")
+}
+
 /// Exit code, stdout and stderr of `thrust <args>` in `cwd` with the board DB `db`.
 fn thrust(cwd: &Path, db: &Path, args: &[&str]) -> (i32, String, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_thrust"))
-        .args(args)
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_thrust"));
+    cmd.args(args)
         .current_dir(cwd)
         .env("THRUST_BOARD_DB", db)
         .env_remove("THRUST_ASCII")
         .env_remove("THRUST_SESSION")
-        .env_remove("THRUST_HEADLESS")
-        // `plan route` caps workers at the runner's memory admission; pin a roomy machine
-        // (64 GiB free, 16 CPUs) so route fixtures do not depend on the host's free memory.
-        .env(
-            "THRUST_TEST_MEM",
-            format!("{},{}", 64u64 << 30, 64u64 << 30),
-        )
-        .env("THRUST_TEST_CPUS", "16")
-        .env_remove("THRUST_RUN_RESERVE")
-        .output()
-        .unwrap();
+        .env_remove("THRUST_HEADLESS");
+    let out = pin_machine(&mut cmd).output().unwrap();
     (
         out.status.code().unwrap_or(-1),
         String::from_utf8(out.stdout).unwrap(),
@@ -192,6 +195,43 @@ fn repair_brings_at_least_95_percent_of_the_broken_corpus_to_a_clean_check() {
 }
 
 // ---- route fixtures
+
+#[test]
+fn route_output_does_not_depend_on_the_hosts_admission_state() {
+    let dir = fixtures().join("route").join("independent-6x40.json");
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("board.sqlite");
+    let route = |ambient: Option<(&str, &str)>| -> Value {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_thrust"));
+        cmd.args([
+            "plan",
+            "route",
+            arg(&dir),
+            "--runs",
+            "100",
+            "--seed",
+            "7",
+            "--json",
+        ])
+        .current_dir(tmp.path())
+        .env("THRUST_BOARD_DB", &db)
+        .env_remove("THRUST_SESSION");
+        // The host as a busy box: 1 byte free, 2 CPUs, a huge reserve.
+        if let Some((mem, cpus)) = ambient {
+            cmd.env("THRUST_TEST_MEM", mem)
+                .env("THRUST_TEST_CPUS", cpus)
+                .env("THRUST_RUN_RESERVE", "1T");
+        }
+        let out = pin_machine(&mut cmd).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let quiet = route(None);
+    let busy = route(Some(("1,1", "2")));
+    assert_eq!(quiet, busy);
+    assert_eq!(quiet["workers_cap"], 4, "{quiet}");
+    assert_eq!(quiet["workers_cap_source"], "admission", "{quiet}");
+}
 
 #[test]
 fn route_fixtures_send_a_short_chain_to_one_session_and_independent_work_to_a_board() {

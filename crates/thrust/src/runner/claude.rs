@@ -844,6 +844,79 @@ mod tests {
         }
     }
 
+    /// A capture of a real `claude -p --output-format stream-json --verbose` run (Claude Code
+    /// 2.1.351): the parser's synthetic lines elsewhere do not prove the real shape is counted.
+    const REAL_STREAM: &str = include_str!("../../tests/fixtures/claude-stream-2.1.351.jsonl");
+
+    #[test]
+    fn a_real_cli_stream_is_counted() {
+        let events: Vec<Option<StreamEvent>> = REAL_STREAM
+            .lines()
+            .map(|l| parse_line_at(l, now(), &TimeZone::UTC))
+            .collect();
+        assert_eq!(events.len(), 3);
+        // assistant: its text and usage (2 fresh + 22434 cache written + 19939 cache read in).
+        let usage = Usage {
+            input: 2,
+            output: 4,
+            cache_read: 19939,
+            cache_creation: 22434,
+        };
+        assert_eq!(usage.tokens_in(), 42375);
+        assert_eq!(
+            events[0],
+            Some(StreamEvent::Assistant(vec![
+                Block::Text("ok".into()),
+                Block::Usage {
+                    id: Some("msg_011Ci6jbXQV6jCHPXXX86rzA".into()),
+                    usage
+                }
+            ]))
+        );
+        // An allowed rate-limit event is neither a limit nor activity.
+        assert_eq!(events[1], None);
+        match events[2].as_ref().unwrap() {
+            StreamEvent::Result {
+                outcome,
+                cost_usd,
+                usage: total,
+                num_turns,
+                text,
+                ..
+            } => {
+                assert_eq!(*outcome, Outcome::Done);
+                // (serde_json's fast float parse may differ from the literal in the last digit.)
+                assert!((cost_usd.unwrap() - 0.1835478).abs() < 1e-9, "{cost_usd:?}");
+                assert_eq!(*total, Some(usage));
+                assert_eq!((*num_turns, text.as_str()), (1, "ok"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_real_clis_other_system_events_are_ignored() {
+        for sub in [
+            "hook_started",
+            "hook_response",
+            "hook_progress",
+            "status",
+            "task_started",
+        ] {
+            let v = json!({"type": "system", "subtype": sub, "hook_name": "PreToolUse",
+                "output": "text that is not the agent's", "session_id": "s"});
+            assert_eq!(parse(v), None, "{sub}");
+        }
+        // A real init carries many more fields than the parser reads.
+        let init = parse(
+            json!({"type": "system", "subtype": "init", "session_id": "s",
+            "model": "claude-opus-5-5", "apiKeySource": "none", "tools": ["Bash"],
+            "mcp_servers": [], "permissionMode": "default", "slash_commands": []}),
+        )
+        .unwrap();
+        assert!(matches!(init, StreamEvent::Init { .. }));
+    }
+
     #[test]
     fn successful_tool_results_keep_their_last_nonblank_line() {
         let ev = parse(json!({"type": "user", "message": {"content": [
