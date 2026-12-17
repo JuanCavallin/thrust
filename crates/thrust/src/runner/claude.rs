@@ -8,11 +8,14 @@
 //! plan-limit text the CLI prints outside the stream.
 
 use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::io::{self, BufRead};
+use std::path::PathBuf;
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use serde_json::Value;
+use thrust_core::setup::{Settings, model_for_tier};
 
 use super::limits::{self, PlanLimit};
 
@@ -624,6 +627,46 @@ impl CliSupport {
         args
     }
 
+    /// The flags that shape a worker beyond isolation ([`Launch`]): the thrust-board plugin,
+    /// no web tools, the tier's model and its fallback, and the read-only searcher subagent.
+    /// Each one only when `--help` lists it (either spelling of a camelCase flag); the same
+    /// argv starts and resumes a session.
+    pub fn launch_args(&self, launch: &Launch) -> Vec<OsString> {
+        let mut args: Vec<OsString> = Vec::new();
+        if self.error.is_some() {
+            return args;
+        }
+        if let Some(dir) = &launch.plugin_dir
+            && self.has("--plugin-dir")
+        {
+            args.extend(["--plugin-dir".into(), dir.clone().into_os_string()]);
+        }
+        if let Some(flag) = self.spelled(&["--disallowedTools", "--disallowed-tools"]) {
+            args.extend([flag.into(), DISALLOWED_TOOLS.join(",").into()]);
+        }
+        if let Some(model) = &launch.model
+            && self.has("--model")
+        {
+            args.extend(["--model".into(), model.into()]);
+            if let Some(fallback) = &launch.fallback_model
+                && let Some(flag) = self.spelled(&["--fallback-model", "--fallbackModel"])
+            {
+                args.extend([flag.into(), fallback.into()]);
+            }
+        }
+        if let Some(agents) = &launch.agents
+            && self.has("--agents")
+        {
+            args.extend(["--agents".into(), agents.into()]);
+        }
+        args
+    }
+
+    /// The first of `names` that `--help` lists.
+    fn spelled(&self, names: &[&'static str]) -> Option<&'static str> {
+        names.iter().copied().find(|n| self.has(n))
+    }
+
     /// Why an option that needs `flag` is skipped, or `None` when the flag is listed.
     fn missing(&self, flag: &str) -> Option<String> {
         match &self.error {
@@ -798,6 +841,131 @@ impl TaskOptions {
             });
         }
         (args, warnings)
+    }
+}
+
+/// Tools no headless worker gets: a worker has no network (`--tools` already leaves them out;
+/// this also covers a plugin or settings that would add them back).
+pub const DISALLOWED_TOOLS: &[&str] = &["WebFetch", "WebSearch"];
+
+/// The plan's tiers, cheapest first (thrust-core's plan check allows exactly these). A tier's
+/// fallback model is the next tier up's.
+pub const TIER_ORDER: [&str; 4] = ["local", "cheap", "standard", "frontier"];
+
+/// Chars allowed in a model id from the settings.
+pub const MODEL_MAX: usize = 128;
+
+/// The read-only searcher subagent a worker may dispatch, as the plugin ships it.
+pub const SEARCHER_MD: &str = include_str!("../../../../plugins/thrust-board/agents/searcher.md");
+
+/// What [`CliSupport::launch_args`] passes beyond isolation: the same for a session's start
+/// and every resume of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Launch {
+    /// The thrust-board plugin's directory, for `--plugin-dir`.
+    pub plugin_dir: Option<PathBuf>,
+    /// The task tier's model, for `--model`.
+    pub model: Option<String>,
+    /// The next tier up's model, for `--fallback-model` (only with `model`).
+    pub fallback_model: Option<String>,
+    /// The `--agents` JSON ([`searcher_agents`]).
+    pub agents: Option<String>,
+}
+
+impl Launch {
+    /// A warning when the tier names a model the installed claude cannot take.
+    pub fn warnings(&self, support: &CliSupport) -> Vec<OptionWarning> {
+        let mut out = Vec::new();
+        if self.model.is_some()
+            && let Some(detail) = support.missing("--model")
+        {
+            out.push(OptionWarning {
+                option: "model",
+                detail,
+            });
+        }
+        out
+    }
+}
+
+/// A model id safe to pass as one argv element: 1..=[`MODEL_MAX`] chars of
+/// `[A-Za-z0-9._:/@\[\]-]`, starting with a letter or digit.
+pub fn safe_model(s: &str) -> bool {
+    s.len() <= MODEL_MAX
+        && s.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && s.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-' | '/' | '@' | '[' | ']')
+        })
+}
+
+/// The tier's model and its fallback, one tier up (the first higher tier whose model differs),
+/// from the settings' `tiers`. No fallback without a model; a value that is not a
+/// [`safe_model`] is treated as unset.
+pub fn tier_models(settings: &Settings, tier: &str) -> (Option<String>, Option<String>) {
+    let model_of = |t: &str| {
+        model_for_tier(settings, t)
+            .map(|m| m.model.trim().to_owned())
+            .filter(|m| safe_model(m))
+    };
+    let Some(model) = model_of(tier) else {
+        return (None, None);
+    };
+    let fallback = TIER_ORDER.iter().position(|t| *t == tier).and_then(|i| {
+        TIER_ORDER[i + 1..]
+            .iter()
+            .find_map(|t| model_of(t).filter(|m| *m != model))
+    });
+    (Some(model), fallback)
+}
+
+/// The `--agents` JSON that defines the searcher from [`SEARCHER_MD`]'s frontmatter (`name`,
+/// `description`, `tools`, `model`) and body (its prompt).
+pub fn searcher_agents() -> String {
+    let (front, body) = split_frontmatter(SEARCHER_MD);
+    let field = |k: &str| {
+        front.lines().find_map(|l| {
+            let (key, v) = l.split_once(':')?;
+            (key.trim() == k).then(|| v.trim().to_owned())
+        })
+    };
+    let name = field("name").unwrap_or_else(|| "searcher".to_owned());
+    let tools: Vec<String> = field("tools")
+        .unwrap_or_default()
+        .split(',')
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let mut def = serde_json::Map::new();
+    def.insert(
+        "description".into(),
+        Value::String(field("description").unwrap_or_default()),
+    );
+    def.insert("prompt".into(), Value::String(body.trim().to_owned()));
+    def.insert("tools".into(), serde_json::json!(tools));
+    if let Some(m) = field("model") {
+        def.insert("model".into(), Value::String(m));
+    }
+    let mut agents = serde_json::Map::new();
+    agents.insert(name, Value::Object(def));
+    Value::Object(agents).to_string()
+}
+
+/// A markdown file's `---` frontmatter and the body after it; no frontmatter gives `("", md)`.
+fn split_frontmatter(md: &str) -> (&str, &str) {
+    let md = md.strip_prefix('\u{feff}').unwrap_or(md);
+    let Some(rest) = md
+        .strip_prefix("---\n")
+        .or_else(|| md.strip_prefix("---\r\n"))
+    else {
+        return ("", md);
+    };
+    match rest.find("\n---") {
+        Some(i) => {
+            let after = &rest[i + 4..];
+            let body = after.split_once('\n').map_or("", |(_, b)| b);
+            (&rest[..i], body)
+        }
+        None => ("", md),
     }
 }
 
@@ -1457,6 +1625,69 @@ Options:
             w[0].detail
                 .contains("could not read `claude --help` (exited with 1)")
         );
+    }
+
+    #[test]
+    fn launch_flags_follow_help_and_tiers() {
+        let settings: Settings = serde_json::from_value(json!({"tiers": {
+            "local": {"model": "m-local"}, "cheap": {"model": "m-cheap"},
+            "standard": {"model": "m-cheap"}, "frontier": {"model": "m-top"}}}))
+        .unwrap();
+        assert_eq!(
+            tier_models(&settings, "cheap"),
+            (Some("m-cheap".into()), Some("m-top".into())),
+            "a tier up with the same model is skipped"
+        );
+        assert_eq!(
+            tier_models(&settings, "frontier"),
+            (Some("m-top".into()), None)
+        );
+        assert_eq!(tier_models(&settings, "nope"), (None, None));
+        let bad: Settings =
+            serde_json::from_value(json!({"tiers": {"cheap": {"model": "--evil"}}})).unwrap();
+        assert_eq!(tier_models(&bad, "cheap"), (None, None));
+        assert!(safe_model("claude-opus-5-5[1m]") && !safe_model("a b"));
+
+        let launch = Launch {
+            plugin_dir: Some(PathBuf::from("/p")),
+            model: Some("m".into()),
+            fallback_model: Some("f".into()),
+            agents: Some("{}".into()),
+        };
+        let help = "  --plugin-dir <paths...>  x\n  --disallowed-tools <tools...>  x\n\
+                    \x20 --model <model>  x\n  --fallback-model <model>  x\n  --agents <json>  x\n";
+        let args = CliSupport::from_help(help).launch_args(&launch);
+        let want: Vec<OsString> = [
+            "--plugin-dir",
+            "/p",
+            "--disallowed-tools",
+            "WebFetch,WebSearch",
+            "--model",
+            "m",
+            "--fallback-model",
+            "f",
+            "--agents",
+            "{}",
+        ]
+        .map(OsString::from)
+        .into();
+        assert_eq!(args, want);
+        let none = CliSupport::from_help("  -p, --print  x\n");
+        assert!(none.launch_args(&launch).is_empty());
+        assert_eq!(launch.warnings(&none)[0].option, "model");
+        assert!(CliSupport::unreadable("x").launch_args(&launch).is_empty());
+    }
+
+    #[test]
+    fn the_searcher_definition_is_read_only_haiku() {
+        let v: Value = serde_json::from_str(&searcher_agents()).unwrap();
+        let s = &v["searcher"];
+        assert_eq!(s["model"], "haiku");
+        assert_eq!(s["tools"], json!(["Read", "Grep", "Glob"]));
+        assert!(!s["description"].as_str().unwrap().is_empty());
+        let prompt = s["prompt"].as_str().unwrap();
+        assert!(!prompt.starts_with("---") && !prompt.contains("model: haiku"));
+        assert_eq!(split_frontmatter("no front"), ("", "no front"));
     }
 
     #[test]

@@ -24,6 +24,14 @@
 //! lists them ([`cli_support`]); each option the session starts without (`skills` always, as
 //! claude has no flag for them) is a warning on the [`Session`] and an event on the board.
 //!
+//! A worker also gets ([`Launch`], each flag only when `--help` lists it): the thrust-board
+//! plugin ([`plugin_dir`]), no web tools, its plan tier's model from the repo's settings with
+//! the next tier up as `--fallback-model`, and, when the plan sets `agent` or `subagents`, a
+//! read-only haiku `searcher` via `--agents`. The repo's `.thrust/worker/mcp.json` replaces the
+//! generated MCP config when it exists. [`claude_resume`] passes the same flags again. Each
+//! attempt has its own TMP/TEMP/TMPDIR in its settings dir and a [`PortBlock`] no other live
+//! session holds.
+//!
 //! The settings file decides which commands run as hooks, so it lives in a directory only the
 //! user can write: `<db dir>/run/<boardId>/<sessionId>/`, created `0700` on unix, refused when
 //! another user owns it (a shared temp dir would let them swap it).
@@ -48,9 +56,12 @@ use serde_json::{Value, json};
 use thrust_git::Git;
 use thrust_store::{EventType, OpenMode, Store};
 
+use thrust_core::setup::{Settings, WORKER_DIR};
+
 use super::claude::{
-    API_KEY_BILLING, Abort, Block, CliSupport, ExtraTools, MAX_LINE_BYTES, OptionWarning, Outcome,
-    ReadLine, Stream, StreamEvent, TaskOptions, line_abort, read_line_capped,
+    API_KEY_BILLING, Abort, Block, CliSupport, ExtraTools, Launch, MAX_LINE_BYTES, OptionWarning,
+    Outcome, ReadLine, Stream, StreamEvent, TaskOptions, line_abort, read_line_capped,
+    searcher_agents, tier_models,
 };
 use super::limits::PlanLimit;
 use crate::clock::Clock;
@@ -296,6 +307,10 @@ pub struct Session {
     limit: Option<PlanLimit>,
     exited: Option<(ExitStatus, Instant)>,
     settings_dir: PathBuf,
+    /// The session's own TMP/TEMP/TMPDIR, inside its settings dir (removed with it).
+    pub tmp_dir: PathBuf,
+    /// The session's ports (THRUST_PORT_BASE / THRUST_PORTS), released on drop.
+    pub ports: PortBlock,
     /// The plan's per-task options the session started without (also recorded on the board).
     pub warnings: Vec<OptionWarning>,
     /// The largest tree memory seen so far, and when it was last sampled.
@@ -415,15 +430,158 @@ pub fn claude_session(
     session_id: &str,
     context: &str,
 ) -> std::io::Result<Session> {
+    start(cfg, task, worktree, session_id, context, false)
+}
+
+/// Resumes session `session_id` on `task` (`--resume` in place of `--session-id`), with every
+/// flag its first launch had: the same isolation, plugin, model and agents.
+pub fn claude_resume(
+    cfg: &SessionConfig,
+    task: &Task,
+    worktree: &Path,
+    session_id: &str,
+) -> std::io::Result<Session> {
+    start(cfg, task, worktree, session_id, "", true)
+}
+
+/// The variable naming the thrust-board plugin's directory for `--plugin-dir` (in the
+/// session config's env or the runner's own); else the worktree's `plugins/thrust-board`.
+pub const PLUGIN_DIR_ENV: &str = "THRUST_PLUGIN_DIR";
+
+/// The thrust-board plugin for `--plugin-dir`: [`PLUGIN_DIR_ENV`], else the worktree's own
+/// `plugins/thrust-board`; a directory only counts with its `.claude-plugin/plugin.json`.
+pub fn plugin_dir(cfg: &SessionConfig, worktree: &Path) -> Option<PathBuf> {
+    let is_plugin = |d: &Path| d.join(".claude-plugin").join("plugin.json").is_file();
+    let from_env = cfg
+        .env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == PLUGIN_DIR_ENV)
+        .map(|(_, v)| v.clone())
+        .or_else(|| std::env::var_os(PLUGIN_DIR_ENV))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    from_env
+        .into_iter()
+        .chain([worktree.join("plugins").join("thrust-board")])
+        .find(|d| is_plugin(d))
+}
+
+/// The repo's `.thrust/settings.json` in the worktree; the defaults when missing or unreadable.
+fn repo_settings(worktree: &Path) -> Settings {
+    std::fs::read_to_string(worktree.join(crate::service::setup::SETTINGS_FILE))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Settings>(&t).ok())
+        .unwrap_or_default()
+}
+
+/// The first port of the first block, the ports in a block, and how many blocks there are:
+/// 20000..30000, below every OS's ephemeral range.
+pub const PORT_START: u16 = 20000;
+pub const PORT_BLOCK: u16 = 20;
+pub const PORT_SLOTS: u16 = 500;
+
+/// A session's ports: `count` from `base`, no other live session's. Handed to the session as
+/// `THRUST_PORT_BASE=<base>` and `THRUST_PORTS=<first>-<last>`.
+#[derive(Debug)]
+pub struct PortBlock {
+    pub base: u16,
+    pub count: u16,
+    /// `<db dir>/run/ports/slot-<n>`, holding the owner's session dir.
+    slot: PathBuf,
+    owner: PathBuf,
+}
+
+impl PortBlock {
+    /// `<first>-<last>`.
+    pub fn range(&self) -> String {
+        format!("{}-{}", self.base, self.base + self.count - 1)
+    }
+
+    fn release(&self) {
+        if std::fs::read(&self.slot).ok().as_deref() == Some(owner_bytes(&self.owner).as_slice()) {
+            let _ = std::fs::remove_file(&self.slot);
+        }
+    }
+}
+
+fn owner_bytes(owner: &Path) -> Vec<u8> {
+    owner.to_string_lossy().into_owned().into_bytes()
+}
+
+/// Claims the first free port block for the session whose dir is `owner`. A slot is free when
+/// no file holds it, or its owner's session dir is gone (a session that ended without its
+/// drop; [`sweep_settings`] removes the dirs). Slots live beside every board's sessions, so
+/// runners of different boards on one DB never share ports.
+pub fn claim_ports(db: &Path, owner: &Path) -> std::io::Result<PortBlock> {
+    let dir = db
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("run")
+        .join("ports");
+    private_dir(&dir)?;
+    let me = owner_bytes(owner);
+    for n in 0..PORT_SLOTS {
+        let slot = dir.join(format!("slot-{n}"));
+        for _ in 0..2 {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&slot)
+            {
+                Ok(mut f) => {
+                    f.write_all(&me)?;
+                    return Ok(PortBlock {
+                        base: PORT_START + n * PORT_BLOCK,
+                        count: PORT_BLOCK,
+                        slot,
+                        owner: owner.to_path_buf(),
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let held = std::fs::read(&slot).unwrap_or_default();
+                    let stale = held == me || !Path::new(&*String::from_utf8_lossy(&held)).is_dir();
+                    if !stale {
+                        break;
+                    }
+                    let _ = std::fs::remove_file(&slot);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Err(std::io::Error::other(format!(
+        "no free port block: {PORT_SLOTS} sessions hold one"
+    )))
+}
+
+fn start(
+    cfg: &SessionConfig,
+    task: &Task,
+    worktree: &Path,
+    session_id: &str,
+    context: &str,
+    resume: bool,
+) -> std::io::Result<Session> {
     let root = settings_root(&cfg.db, &task.board_id);
     private_dir(&root)?;
     let settings_dir = root.join(session_id);
     private_one(&settings_dir)?;
+    let tmp_dir = settings_dir.join("tmp");
+    private_one(&tmp_dir)?;
+    let ports = claim_ports(&cfg.db, &settings_dir)?;
     let settings = settings_dir.join("settings.json");
     std::fs::write(&settings, settings_json(&cfg.thrust, worktree).to_string())?;
-    let mcp = settings_dir.join("mcp.json");
-    let mcp_json = mcp_config_json(&cfg.thrust, session_id, &cfg.db);
-    std::fs::write(&mcp, mcp_json.to_string())?;
+    // The repo's worker MCP profile when it has one, else thrust's own server alone.
+    let profile = worktree.join(WORKER_DIR).join("mcp.json");
+    let mcp = if profile.is_file() {
+        profile
+    } else {
+        let mcp = settings_dir.join("mcp.json");
+        let mcp_json = mcp_config_json(&cfg.thrust, session_id, &cfg.db);
+        std::fs::write(&mcp, mcp_json.to_string())?;
+        mcp
+    };
 
     let mut argv: Vec<OsString> = [
         cfg.claude.clone(),
@@ -435,7 +593,7 @@ pub fn claude_session(
         settings.clone().into_os_string(),
         "--mcp-config".into(),
         mcp.into_os_string(),
-        "--session-id".into(),
+        if resume { "--resume" } else { "--session-id" }.into(),
         session_id.into(),
     ]
     .into();
@@ -447,16 +605,19 @@ pub fn claude_session(
         None => Default::default(),
     };
     let support = cli_support(cfg, worktree);
+    let subagents = task.plan.as_ref().is_some_and(|p| {
+        p.extra
+            .get("subagents")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+    });
+    // The searcher only for a task that dispatches agents: its definition costs every turn.
+    let agents = subagents || options.agent.is_some();
     let tools = ExtraTools {
         // Only the repo's own skills: the CLI's bundled ones are not a worker's, and the
         // `Skill` tool's listing costs every turn.
         skill: !options.skills.is_empty() || worktree.join(".claude").join("skills").is_dir(),
-        agent: task.plan.as_ref().is_some_and(|p| {
-            p.extra
-                .get("subagents")
-                .and_then(Value::as_array)
-                .is_some_and(|a| !a.is_empty())
-        }),
+        agent: agents,
     };
     argv.extend(
         support
@@ -464,6 +625,23 @@ pub fn claude_session(
             .into_iter()
             .map(OsString::from),
     );
+    let tier = task
+        .plan
+        .as_ref()
+        .and_then(|p| p.extra.get("tier"))
+        .and_then(Value::as_str);
+    let (model, fallback_model) = match tier {
+        Some(t) => tier_models(&repo_settings(worktree), t),
+        None => (None, None),
+    };
+    let launch = Launch {
+        plugin_dir: plugin_dir(cfg, worktree),
+        model,
+        fallback_model,
+        agents: agents.then(searcher_agents),
+    };
+    argv.extend(support.launch_args(&launch));
+    warnings.extend(launch.warnings(&support));
     if !options.is_empty() {
         let (args, skipped) = options.args(&support);
         argv.extend(args.into_iter().map(OsString::from));
@@ -474,12 +652,18 @@ pub fn claude_session(
         ("THRUST_HEADLESS".into(), "1".into()),
         ("THRUST_SESSION".into(), session_id.into()),
         ("THRUST_BOARD_DB".into(), cfg.db.clone().into_os_string()),
+        ("TMP".into(), tmp_dir.clone().into_os_string()),
+        ("TEMP".into(), tmp_dir.clone().into_os_string()),
+        ("TMPDIR".into(), tmp_dir.clone().into_os_string()),
+        ("THRUST_PORT_BASE".into(), ports.base.to_string().into()),
+        ("THRUST_PORTS".into(), ports.range().into()),
     ]);
     // Before the spawn: anything different at the end is the session's doing.
     let start_state = WorkState::read(worktree);
     let mut child = match spawn_tree(&argv, worktree, &EnvPolicy::StripBilling, &extra) {
         Ok(c) => c,
         Err(e) => {
+            ports.release();
             let _ = std::fs::remove_dir_all(&settings_dir);
             return Err(e);
         }
@@ -487,11 +671,16 @@ pub fn claude_session(
     let pid = child.child.id();
     record_warnings(&cfg.db, task, session_id, &warnings);
 
-    let hint = std::env::var(SUB_SCOPE_HINT_ENV).is_ok_and(|v| v.trim() == "1");
-    let mut prompt = prompt(task, worktree, session_id, &cfg.thrust, context);
-    if hint {
-        prompt.push_str(&sub_scope_hint(task));
-    }
+    let prompt = if resume {
+        resume_prompt(task)
+    } else {
+        let hint = std::env::var(SUB_SCOPE_HINT_ENV).is_ok_and(|v| v.trim() == "1");
+        let mut prompt = prompt(task, worktree, session_id, &cfg.thrust, context);
+        if hint {
+            prompt.push_str(&sub_scope_hint(task));
+        }
+        prompt
+    };
     if let Some(mut stdin) = child.child.stdin.take() {
         // A child that never reads stdin must not block the runner.
         std::thread::spawn(move || {
@@ -532,12 +721,23 @@ pub fn claude_session(
         limit: None,
         exited: None,
         settings_dir,
+        tmp_dir,
+        ports,
         peak_mem: None,
         mem_sampled: None,
         warnings,
         start_state,
         last_text: None,
     })
+}
+
+/// The prompt of a resumed session: its transcript already holds the task.
+pub fn resume_prompt(task: &Task) -> String {
+    format!(
+        "Resume task {key}: carry on from where you stopped, then finish as your first \
+         prompt says (tests, commit, task done).\n",
+        key = task.key
+    )
 }
 
 /// The `--mcp-config` file: this binary's `thrust mcp` as [`MCP_SERVER`], acting as the session.
@@ -585,6 +785,15 @@ pub fn cli_support(cfg: &SessionConfig, cwd: &Path) -> CliSupport {
     };
     cache.push((key, support.clone()));
     support
+}
+
+/// Records `support` as what `cfg`'s claude lists, so its sessions skip the `--help` read: for
+/// a caller that has already read it (and tests of flags the fake does not list).
+pub fn prime_cli_support(cfg: &SessionConfig, support: CliSupport) {
+    let key = (cfg.claude.clone(), cfg.env.clone());
+    let mut cache = SUPPORT.lock().unwrap_or_else(PoisonError::into_inner);
+    cache.retain(|(k, _)| *k != key);
+    cache.push((key, support));
 }
 
 /// Records each skipped option as an `observed` event `{action: "run-warning", option,
@@ -1079,6 +1288,7 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        self.ports.release();
         let _ = std::fs::remove_dir_all(&self.settings_dir);
     }
 }
