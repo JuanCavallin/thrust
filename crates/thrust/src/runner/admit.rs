@@ -12,6 +12,9 @@
 //! - Memory gate (both modes): each more session needs `per_session` above the floor. With
 //!   nothing running anywhere the first session is always allowed, so a board makes progress.
 //! - `StepDown` when `available < critical` and at least two of this run's sessions run.
+//!
+//! What starts first ([`order_ready`]): setup tasks, then the ready task with the longest
+//! remaining chain of estimated minutes, so the critical path is never left for last.
 
 use std::fmt;
 use std::time::Duration;
@@ -244,6 +247,97 @@ pub fn decide(w: Workers, i: &Inputs) -> Decision {
         )),
         k => Decision::Claim(k),
     }
+}
+
+/// Minutes a task without an estimate weighs in [`order_ready`].
+pub const DEFAULT_TASK_MINUTES: f64 = 15.0;
+
+/// One task of the board, as [`order_ready`] sees it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChainTask {
+    pub id: String,
+    pub key: String,
+    /// Task ids it depends on.
+    pub depends_on: Vec<String>,
+    /// Its estimate in minutes (the plan's most likely), when it has one.
+    pub minutes: Option<f64>,
+    /// Still to do: neither done nor cancelled.
+    pub open: bool,
+    /// Claimable now.
+    pub ready: bool,
+}
+
+/// Whether `key` names a setup task (`setup`, `setup-db`, `setupWorkspace`): the work every
+/// other task builds on, so it starts first.
+pub fn is_setup(key: &str) -> bool {
+    key.get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("setup"))
+}
+
+/// Each task's remaining chain weight: its own minutes (0 once it is closed) plus the heaviest
+/// remaining chain of the open tasks that depend on it. A dependency cycle counts once.
+pub fn chain_weights(tasks: &[ChainTask]) -> Vec<f64> {
+    let index: std::collections::HashMap<&str, usize> = tasks
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t.id.as_str(), i))
+        .collect();
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); tasks.len()];
+    for (i, t) in tasks.iter().enumerate() {
+        for d in &t.depends_on {
+            if let Some(&j) = index.get(d.as_str()) {
+                dependents[j].push(i);
+            }
+        }
+    }
+    // None: not computed; Some(None): on the stack.
+    let mut memo: Vec<Option<Option<f64>>> = vec![None; tasks.len()];
+    fn weigh(
+        i: usize,
+        tasks: &[ChainTask],
+        dependents: &[Vec<usize>],
+        memo: &mut [Option<Option<f64>>],
+    ) -> f64 {
+        match memo[i] {
+            Some(Some(w)) => return w,
+            Some(None) => return 0.0,
+            None => {}
+        }
+        memo[i] = Some(None);
+        let t = &tasks[i];
+        let own = if t.open {
+            t.minutes
+                .filter(|m| m.is_finite() && *m > 0.0)
+                .unwrap_or(DEFAULT_TASK_MINUTES)
+        } else {
+            0.0
+        };
+        let mut rest: f64 = 0.0;
+        for &j in &dependents[i] {
+            if tasks[j].open {
+                rest = rest.max(weigh(j, tasks, dependents, memo));
+            }
+        }
+        let w = own + rest;
+        memo[i] = Some(Some(w));
+        w
+    }
+    (0..tasks.len())
+        .map(|i| weigh(i, tasks, &dependents, &mut memo))
+        .collect()
+}
+
+/// The ready tasks' ids in the order to start them: setup tasks first, then the longest
+/// remaining chain ([`chain_weights`]) first, board order among equals.
+pub fn order_ready(tasks: &[ChainTask]) -> Vec<String> {
+    let weights = chain_weights(tasks);
+    let mut ready: Vec<usize> = (0..tasks.len()).filter(|&i| tasks[i].ready).collect();
+    ready.sort_by(|&a, &b| {
+        is_setup(&tasks[b].key)
+            .cmp(&is_setup(&tasks[a].key))
+            .then(weights[b].total_cmp(&weights[a]))
+    });
+    ready.into_iter().map(|i| tasks[i].id.clone()).collect()
 }
 
 /// The `meta` key holding [`SessionMem`] across runs.

@@ -31,6 +31,22 @@
 //! session that would do the same. A session that made progress gets
 //! [`MAX_NOT_DONE_RESPAWNS`] more session before the same block ([`NOT_DONE`]).
 //!
+//! Limits ([`limits`]): a session's `--max-turns` comes from its task's estimate (D8) with one
+//! spare turn per Stop block the stop check may make. A session that runs out of turns while
+//! making progress (new commits, a better test tally) gets one more session ([`TURNS_EXTENDED`]);
+//! the next one blocks the task as `MAX_TURNS`. Each tick checks every live session: over
+//! [`limits::MAX_SESSION_TOKENS`] cost-weighted tokens or [`limits::MAX_SESSION_TOOL_CALLS`]
+//! tool calls ends it (`TOKEN_CAP`, `TOOL_CAP`); at 85% of its time, turns or tokens, or 95% of
+//! the plan window (read from every `rate_limit_event`), its worker gets one inbox message to
+//! stop starting work and write a handoff. Above 95% of the plan window nothing new is
+//! admitted until the window resets. A session that died before the model said anything is
+//! relaunched up to [`MAX_LAUNCH_RELAUNCHES`] times without counting an attempt
+//! ([`LAUNCH_FAILED`]).
+//!
+//! Ready tasks start setup first, then by longest remaining chain ([`admit::order_ready`]).
+//! While sessions are live the run keeps Windows awake (`SetThreadExecutionState`; a no-op
+//! elsewhere).
+//!
 //! SIGINT, SIGTERM and SIGHUP (Ctrl-C, Ctrl-Break and console close on Windows) stop the run:
 //! every session's tree is killed, its worktree stash-reset, its task released without counting
 //! anything, and the run closed. Sessions never outlive the runner unsupervised.
@@ -63,11 +79,20 @@ use crate::clock::{self, Clock, iso};
 use crate::proc::MemInfo;
 use crate::service::{BoardMode, Service, Task};
 use admit::{Decision, Inputs, SessionMem, Workers, human_size};
-use limits::{GENERIC_RATE_LIMIT_BACKOFF, PlanLimit};
+use limits::{GENERIC_RATE_LIMIT_BACKOFF, PlanLimit, PlanWindow, SessionCaps};
 use spawn::{End, Session, SessionConfig};
 
 /// Plan-limit requeues a task may have; the next one blocks it as `plan_limit_misread`.
 pub const MAX_PLAN_LIMIT_REQUEUES: i64 = 5;
+/// Relaunches a task gets for sessions that died before any model output; the next such death
+/// blocks it.
+pub const MAX_LAUNCH_RELAUNCHES: i64 = 2;
+/// Outcome of a session that died before any model output and was relaunched.
+pub const LAUNCH_FAILED: &str = "LAUNCH_FAILED";
+/// Outcome of a session that ran out of turns while making progress: its task gets one more.
+pub const TURNS_EXTENDED: &str = "TURNS_EXTENDED";
+/// The sender of the runner's own inbox messages (wind-down).
+pub const RUN_SENDER: &str = "thrust-run";
 /// Sessions a task gets after one that made progress but never ran `task done`; the next such
 /// session blocks it.
 pub const MAX_NOT_DONE_RESPAWNS: i64 = 1;
@@ -163,6 +188,8 @@ pub struct RunOptions {
     pub step_down_wait: Duration,
     /// How often `--until` conditions are re-checked ([`UNBLOCK_EVERY`]).
     pub unblock_every: Duration,
+    /// The hard caps of every session (3M cost-weighted tokens, 300 tool calls).
+    pub caps: SessionCaps,
 }
 
 impl RunOptions {
@@ -178,6 +205,7 @@ impl RunOptions {
             machine: Machine::live(),
             step_down_wait: STEP_DOWN_WAIT,
             unblock_every: UNBLOCK_EVERY,
+            caps: SessionCaps::default(),
         }
     }
 }
@@ -215,8 +243,8 @@ pub struct SessionReport {
     pub task_id: String,
     pub task_key: String,
     /// `done`, `NO_PROGRESS`, `NOT_DONE`, `PLAN_LIMIT`, `API_KEY_BILLING`, `TIMEOUT`,
-    /// `MAX_TURNS`, `CLI_ERROR`, `SPAWN_ERROR`, `stopped` (the run stopped) or `stepped_down`
-    /// (low memory).
+    /// `MAX_TURNS`, `TURNS_EXTENDED`, `TOKEN_CAP`, `TOOL_CAP`, `CLI_ERROR`, `LAUNCH_FAILED`,
+    /// `SPAWN_ERROR`, `stopped` (the run stopped) or `stepped_down` (low memory).
     pub outcome: String,
     pub detail: String,
     /// The plan's per-task options the session started without (`[]` when none).
@@ -585,6 +613,47 @@ struct Runner<'s> {
     claim_after: Option<Instant>,
     /// The repo's estimate priors, read once per run, for [`task_budget`].
     priors: Priors,
+    /// The latest plan-window reading of any session, and until when it holds (its stated
+    /// reset, or [`GENERIC_RATE_LIMIT_BACKOFF`] after it was read when it states none).
+    window: Option<(PlanWindow, Timestamp)>,
+    /// Whether the closed plan window was logged (once per closing).
+    window_logged: bool,
+    awake: KeepAwake,
+}
+
+/// Keeps Windows from sleeping while sessions are live (`SetThreadExecutionState` on the
+/// runner's thread); a no-op elsewhere. Dropping it lets the machine sleep again.
+#[derive(Debug, Default)]
+struct KeepAwake {
+    on: bool,
+}
+
+impl KeepAwake {
+    fn set(&mut self, on: bool) {
+        if on == self.on {
+            return;
+        }
+        self.on = on;
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Power::{
+                ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+            };
+            let flags = if on {
+                ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+            } else {
+                ES_CONTINUOUS
+            };
+            // SAFETY: takes flags only; the state belongs to this thread, which runs the loop.
+            unsafe { SetThreadExecutionState(flags) };
+        }
+    }
+}
+
+impl Drop for KeepAwake {
+    fn drop(&mut self) {
+        self.set(false);
+    }
 }
 
 /// Runs the board until it has nothing left to do here. `log` gets one line per event.
@@ -685,6 +754,9 @@ pub fn run(
         last_load_error: None,
         claim_after: None,
         priors,
+        window: None,
+        window_logged: false,
+        awake: KeepAwake::default(),
     };
     let result = r.drive(log);
     // The merge thread watches this flag: set it on every exit (an Err from drive included)
@@ -746,9 +818,13 @@ impl Runner<'_> {
                         let s = self.active.remove(i);
                         self.finish(s, end, log)?;
                     }
-                    None => i += 1,
+                    None => {
+                        self.check_limits(i, log);
+                        i += 1;
+                    }
                 }
             }
+            self.awake.set(!self.active.is_empty());
             if last_renew.elapsed() >= RENEW_EVERY {
                 for s in &self.active {
                     let _ = self.svc.renew(&s.id);
@@ -773,6 +849,7 @@ impl Runner<'_> {
             }
 
             self.admit(log)?;
+            self.awake.set(!self.active.is_empty());
 
             let merge_idle = self.merge.as_ref().is_none_or(JoinHandle::is_finished);
             let in_flight = merges_in_flight(self.store, &self.board_id)?;
@@ -826,21 +903,75 @@ impl Runner<'_> {
             .ok_or_else(|| RunError::Failed(format!("board {} is gone", self.board_id)))
     }
 
-    /// The ready tasks in board order that have not failed to start in this run. A task whose
-    /// session is still active is not one of them: its `SessionEnd` hook releases it before the
-    /// process exits, and the runner decides what happens next only once it has reaped it.
+    /// The ready tasks that have not failed to start in this run, setup tasks first, then the
+    /// longest remaining chain first ([`admit::order_ready`]). A task whose session is still
+    /// active is not one of them: its `SessionEnd` hook releases it before the process exits,
+    /// and the runner decides what happens next only once it has reaped it.
     fn ready_tasks(&self) -> Result<Vec<String>, RunError> {
         let view = self.svc.show(&self.board_id).map_err(failed)?;
-        Ok(view
+        let chain: Vec<admit::ChainTask> = view
             .tasks
             .into_iter()
-            .filter(|t| {
-                t.status == TaskStatus::Ready
+            .map(|t| admit::ChainTask {
+                ready: t.status == TaskStatus::Ready
                     && !self.skip.contains(&t.id)
-                    && !self.active.iter().any(|s| s.task_id == t.id)
+                    && !self.active.iter().any(|s| s.task_id == t.id),
+                open: !matches!(t.status, TaskStatus::Done | TaskStatus::Cancelled),
+                minutes: t.plan.as_ref().and_then(|p| p.estimate()).map(|e| e.mode),
+                id: t.id,
+                key: t.key,
+                depends_on: t.depends_on,
             })
-            .map(|t| t.id)
-            .collect())
+            .collect();
+        Ok(admit::order_ready(&chain))
+    }
+
+    /// Whether the plan window is too full to admit a session at `now`.
+    fn window_closed(&self, now: Timestamp) -> bool {
+        self.window_now(now)
+            .is_some_and(|w| w.utilization >= limits::WINDOW_CLOSED_AT)
+    }
+
+    /// The plan-window reading, while it holds.
+    fn window_now(&self, now: Timestamp) -> Option<PlanWindow> {
+        self.window
+            .filter(|(_, until)| now < *until)
+            .map(|(w, _)| w)
+    }
+
+    /// The live check of session `i`: takes its plan-window reading, stops it over a hard cap,
+    /// and asks its worker once to wind down near its limits or the plan window's.
+    fn check_limits(&mut self, i: usize, log: &mut dyn FnMut(&str)) {
+        let now = Clock::now();
+        if let Some(w) = self.active[i].take_plan_window() {
+            // A stated reset already past means the window has reset: the reading holds no
+            // longer. Without one it holds for the default backoff.
+            let until = w.resets_at.unwrap_or(now + GENERIC_RATE_LIMIT_BACKOFF);
+            self.window = Some((w, until));
+        }
+        let window = self.window_now(now).map(|w| w.utilization);
+        let caps = self.opts.caps;
+        let s = &mut self.active[i];
+        let used = s.spend();
+        if let Some((code, detail)) = limits::over_cap(&used, &caps) {
+            if s.stop_for(code, &detail) {
+                log(&format!("{}: stopped: {detail}", s.task_key));
+            }
+            return;
+        }
+        if s.wound_down {
+            return;
+        }
+        let Some(reason) = limits::wind_down(&used, &caps, window) else {
+            return;
+        };
+        s.wound_down = true;
+        let (sid, key) = (s.id.clone(), s.task_key.clone());
+        let body = limits::wind_down_message(&reason);
+        match self.svc.send(&self.board_id, RUN_SENDER, Some(&sid), &body) {
+            Ok(_) => log(&format!("{key}: asked to wind down: {reason}")),
+            Err(e) => log(&format!("{key}: could not ask to wind down: {e}")),
+        }
     }
 
     fn next_ready(&self) -> Result<Option<String>, RunError> {
@@ -873,7 +1004,22 @@ impl Runner<'_> {
     /// One admission decision: start what [`admit::decide`] allows, log a new wait reason, or
     /// step down. A step-down is checked even while claiming is off (paused, cooling down).
     fn admit(&mut self, log: &mut dyn FnMut(&str)) -> Result<(), RunError> {
+        let now = Clock::now();
+        let window_closed = self.window_closed(now);
+        if window_closed && !self.window_logged {
+            if let Some((w, until)) = self.window {
+                log(&format!(
+                    "plan window {}% used: no new sessions until {}",
+                    (w.utilization * 100.0).round() as u64,
+                    iso(until)
+                ));
+            }
+            self.window_logged = true;
+        } else if !window_closed {
+            self.window_logged = false;
+        }
         let claiming = !self.stop_claiming
+            && !window_closed
             && self.claim_after.is_none_or(|t| Instant::now() >= t)
             && self.board()?.status == BoardStatus::Running;
         if !claiming && self.active.len() < 2 {
@@ -1063,8 +1209,14 @@ impl Runner<'_> {
             .collect::<Vec<_>>()
             .join("\n");
         let budget = task_budget(self.opts.session.timeout, &task, &self.priors);
+        let turn_cap = limits::turn_cap(
+            calibrated_high(&task, &self.priors),
+            self.opts.session.turn_cap,
+            u32::try_from(crate::hooks::stopcheck::MAX_CHECK_BLOCKS).unwrap_or(0),
+        );
         let cfg = SessionConfig {
             timeout: budget,
+            turn_cap,
             ..self.opts.session.clone()
         };
         let session = match spawn::claude_session(&cfg, &task, &wt.path, &sid, &context) {
@@ -1103,11 +1255,12 @@ impl Runner<'_> {
             })
             .map_err(failed)?;
         log(&format!(
-            "{}: session {sid} started in {} (budget {}s active, {}s wall)",
+            "{}: session {sid} started in {} (budget {}s active, {}s wall){}",
             task.key,
             wt.path.display(),
             session.budget.budget().as_secs(),
-            session.budget.wall_cap().as_secs()
+            session.budget.wall_cap().as_secs(),
+            turn_cap.map_or_else(String::new, |n| format!(", turn cap {n}"))
         ));
         for w in &session.warnings {
             log(&format!("{}: {w}", task.key));
@@ -1251,7 +1404,50 @@ impl Runner<'_> {
         // A headless session's SessionEnd hook releases what it still holds, so a task that
         // session put back to ready is as much its own as one it still holds.
         let claim = self.claim(&s)?;
+        let failed_with = |c: &str| matches!(&end, End::Failed { code, .. } if code == c);
+        let relaunch = claim != Claim::Gone
+            && failed_with(claude::FailCode::CliError.as_str())
+            && !s.model_output()
+            && !s.billing_abort()
+            && recover::outcomes(self.store, &s.task_id, LAUNCH_FAILED)
+                .map_err(RunError::Failed)?
+                < MAX_LAUNCH_RELAUNCHES;
+        let extend = claim != Claim::Gone
+            && failed_with(claude::FailCode::MaxTurns.as_str())
+            && s.turn_progress()
+            && recover::outcomes(self.store, &s.task_id, TURNS_EXTENDED)
+                .map_err(RunError::Failed)?
+                == 0;
         let (outcome, detail, requeues) = match &end {
+            // Not the task's doing: back to ready without counting an attempt.
+            End::Failed { detail, .. } if relaunch => {
+                if claim == Claim::Held {
+                    self.svc.release(&s.task_id, &s.id).map_err(failed)?;
+                }
+                log(&format!(
+                    "{}: the session died before any model output; relaunching it",
+                    s.task_key
+                ));
+                (LAUNCH_FAILED.to_owned(), detail.clone(), 0)
+            }
+            End::Failed { .. } if extend => {
+                if claim == Claim::Held {
+                    self.svc.release(&s.task_id, &s.id).map_err(failed)?;
+                }
+                let why = if s.tally_progress() {
+                    "a better test tally"
+                } else {
+                    "new commits"
+                };
+                (
+                    TURNS_EXTENDED.to_owned(),
+                    format!(
+                        "ran out of turns while making progress ({why}); the turn cap is \
+                         extended once with one more session"
+                    ),
+                    0,
+                )
+            }
             End::Done if claim == Claim::Gone => ("done".to_owned(), String::new(), 0),
             End::Done => {
                 let (outcome, detail) = self.not_done(&s, claim, log)?;

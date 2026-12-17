@@ -198,6 +198,15 @@ pub fn line_abort(line: &str) -> Option<Abort> {
     event(&v, Timestamp::UNIX_EPOCH, &TimeZone::UTC)?.abort()
 }
 
+/// The plan window a `rate_limit_event` line reports ([`limits::plan_window`]), whatever its
+/// status: every such line is read, not only a rejection. Other lines cost a substring scan.
+pub fn line_plan_window(line: &str) -> Option<limits::PlanWindow> {
+    if !line.contains("rate_limit") {
+        return None;
+    }
+    limits::plan_window(&json_line(line)?)
+}
+
 /// The line as a JSON object, or `None` for the CLI's own (non-JSON) output.
 fn json_line(line: &str) -> Option<Value> {
     let line = line.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
@@ -1086,8 +1095,16 @@ mod tests {
                 }
             ]))
         );
-        // An allowed rate-limit event is neither a limit nor activity.
+        // An allowed rate-limit event is neither a limit nor activity, but its plan window is
+        // read: the seven-day window, the fuller one.
         assert_eq!(events[1], None);
+        let window = REAL_STREAM.lines().find_map(line_plan_window).unwrap();
+        assert_eq!(window.utilization, 0.57);
+        assert_eq!(
+            window.resets_at,
+            Some(Timestamp::from_second(1_797_872_400).unwrap())
+        );
+        assert_eq!(line_plan_window("rate_limit in plain text"), None);
         match events[2].as_ref().unwrap() {
             StreamEvent::Result {
                 outcome,

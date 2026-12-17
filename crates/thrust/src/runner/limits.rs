@@ -6,8 +6,23 @@
 //! A detection without a reset time is still a plan limit: the runner pauses for a default
 //! backoff and probes again. An expired login is detected the same way, so the board pauses
 //! until someone signs in again instead of failing tasks.
+//!
+//! It also holds the runner's per-session limits (pure; the runner applies them each tick):
+//!
+//! - The turn cap ([`turn_cap`]): [`TURNS_PER_MINUTE`] per minute of the task's calibrated high
+//!   estimate, within [`MIN_TURNS`]..=[`MAX_TURNS`], plus one spare turn per Stop block the
+//!   stop check may make. `--turn-cap` is the cap of a task without an estimate and a ceiling
+//!   for one with it. The runner extends it once for a task that ran out of turns while making
+//!   progress ([`Tally`], new commits).
+//! - Hard caps ([`SessionCaps`], [`over_cap`]): [`MAX_SESSION_TOKENS`] cost-weighted tokens
+//!   ([`weighted_tokens`]) or [`MAX_SESSION_TOOL_CALLS`] tool calls end a session.
+//! - Wind-down ([`wind_down`]): at [`WIND_DOWN_AT`] of a session's time, turns or tokens, or
+//!   [`WINDOW_WIND_DOWN_AT`] of the plan window ([`plan_window`], read from every
+//!   `rate_limit_event`), the worker is asked once to stop starting work and write a handoff.
+//!   Above [`WINDOW_CLOSED_AT`] of the plan window the runner admits no new sessions.
 
 use std::sync::LazyLock;
+use std::time::Duration;
 
 use jiff::civil::{Date, DateTime};
 use jiff::tz::TimeZone;
@@ -143,20 +158,234 @@ pub fn detect_event(event: &Value) -> Option<PlanLimit> {
     {
         return None;
     }
-    let raw = present(&info, "resetsAt")
-        .or_else(|| present(&info, "resets_at"))
-        .or_else(|| present(&info, "resetAt"))
-        .and_then(|v| v.as_f64());
-    let reset_at = raw.and_then(|n| {
-        let ms = if n < 1e12 { n * 1000.0 } else { n };
-        Timestamp::from_millisecond(ms as i64).ok()
-    });
+    let reset_at = reset_of(&info);
     Some(PlanLimit {
         reset_at,
         scope: LimitScope::Provider,
         source: LimitSource::Claude,
         message: format!("{ty}: {status}"),
     })
+}
+
+/// The reset an object states (`resetsAt`, `resets_at` or `resetAt`; epoch seconds, or
+/// milliseconds from 1e12 up).
+fn reset_of(v: &Value) -> Option<Timestamp> {
+    let n = ["resetsAt", "resets_at", "resetAt"]
+        .iter()
+        .find_map(|k| v.get(*k).and_then(Value::as_f64))?;
+    let ms = if n < 1e12 { n * 1000.0 } else { n };
+    Timestamp::from_millisecond(ms as i64).ok()
+}
+
+/// How full the plan's usage window is, from a `rate_limit_event`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlanWindow {
+    /// The fullest window's utilization, 0.0..=1.0 (1.0 is the limit).
+    pub utilization: f64,
+    /// When that window resets, when the event says.
+    pub resets_at: Option<Timestamp>,
+}
+
+/// The plan window a `rate_limit_event` reports, whatever its status: the largest utilization
+/// of the info's own (`utilization`) and of each of its `unifiedWindows`, with that window's
+/// reset. A utilization above 2 is read as a percentage. `None` for other events and for an
+/// event without a utilization.
+pub fn plan_window(event: &Value) -> Option<PlanWindow> {
+    let ty = event.get("type").and_then(Value::as_str)?;
+    if !ty.to_ascii_lowercase().contains("rate_limit") {
+        return None;
+    }
+    let info = ["rate_limit_info", "rateLimitInfo"]
+        .iter()
+        .find_map(|k| event.get(*k).filter(|v| v.is_object()))
+        .unwrap_or(event);
+    let read = |w: &Value| {
+        let u = w.get("utilization").and_then(Value::as_f64)?;
+        let u = if u > 2.0 { u / 100.0 } else { u };
+        u.is_finite().then(|| PlanWindow {
+            utilization: u.max(0.0),
+            resets_at: reset_of(w),
+        })
+    };
+    let windows = info
+        .get("unifiedWindows")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|m| m.values());
+    std::iter::once(info)
+        .chain(windows)
+        .filter_map(read)
+        .max_by(|a, b| a.utilization.total_cmp(&b.utilization))
+}
+
+// ---- session limits
+
+/// Turns per minute of a task's high estimate (D8).
+pub const TURNS_PER_MINUTE: f64 = 3.0;
+/// The fewest and most turns an estimate gives a session (before its spare turns).
+pub const MIN_TURNS: u32 = 30;
+pub const MAX_TURNS: u32 = 400;
+/// Cost-weighted tokens ([`weighted_tokens`]) a session may spend.
+pub const MAX_SESSION_TOKENS: u64 = 3_000_000;
+/// Tool calls a session may make.
+pub const MAX_SESSION_TOOL_CALLS: u64 = 300;
+/// The share of a session's time, turns or tokens at which its worker is asked to wind down.
+pub const WIND_DOWN_AT: f64 = 0.85;
+/// The plan window's utilization at which every worker is asked to wind down.
+pub const WINDOW_WIND_DOWN_AT: f64 = 0.95;
+/// Above this plan-window utilization the runner admits no new sessions.
+pub const WINDOW_CLOSED_AT: f64 = 0.95;
+/// End codes of a session stopped by a hard cap.
+pub const TOKEN_CAP: &str = "TOKEN_CAP";
+pub const TOOL_CAP: &str = "TOOL_CAP";
+
+/// A session's `--max-turns`: [`TURNS_PER_MINUTE`] per minute of `high_minutes`, within
+/// [`MIN_TURNS`]..=[`MAX_TURNS`], plus `stop_blocks` spare turns (each Stop block costs a turn),
+/// at most `flag`. Without an estimate, `flag` alone (`None`: no cap).
+pub fn turn_cap(high_minutes: Option<f64>, flag: Option<u32>, stop_blocks: u32) -> Option<u32> {
+    let Some(min) = high_minutes.filter(|m| m.is_finite() && *m > 0.0) else {
+        return flag;
+    };
+    let base = (min * TURNS_PER_MINUTE)
+        .ceil()
+        .clamp(f64::from(MIN_TURNS), f64::from(MAX_TURNS)) as u32;
+    let cap = base.saturating_add(stop_blocks);
+    Some(flag.map_or(cap, |f| cap.min(f)))
+}
+
+/// Tokens weighted by their price relative to fresh input: output 5x, cache writes 1.25x,
+/// cache reads 0.1x.
+pub fn weighted_tokens(u: &super::claude::Usage) -> u64 {
+    let w = u128::from(u.input) * 100
+        + u128::from(u.output) * 500
+        + u128::from(u.cache_creation) * 125
+        + u128::from(u.cache_read) * 10;
+    u64::try_from(w / 100).unwrap_or(u64::MAX)
+}
+
+/// The hard caps every session of a run has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionCaps {
+    /// Cost-weighted tokens ([`weighted_tokens`]).
+    pub tokens: u64,
+    pub tool_calls: u64,
+}
+
+impl Default for SessionCaps {
+    fn default() -> Self {
+        SessionCaps {
+            tokens: MAX_SESSION_TOKENS,
+            tool_calls: MAX_SESSION_TOOL_CALLS,
+        }
+    }
+}
+
+/// What a running session has used, against its own limits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionUse {
+    pub active: Duration,
+    pub budget: Duration,
+    pub wall: Duration,
+    pub wall_cap: Duration,
+    /// Assistant turns so far.
+    pub turns: u64,
+    pub turn_cap: Option<u32>,
+    /// Cost-weighted tokens so far.
+    pub tokens: u64,
+    pub tool_calls: u64,
+}
+
+/// The end code and detail of a session over a hard cap, if it is.
+pub fn over_cap(u: &SessionUse, caps: &SessionCaps) -> Option<(&'static str, String)> {
+    if u.tokens > caps.tokens {
+        Some((
+            TOKEN_CAP,
+            format!(
+                "token cap: {} cost-weighted tokens, over {}",
+                u.tokens, caps.tokens
+            ),
+        ))
+    } else if u.tool_calls > caps.tool_calls {
+        Some((
+            TOOL_CAP,
+            format!(
+                "tool-call cap: {} tool calls, over {}",
+                u.tool_calls, caps.tool_calls
+            ),
+        ))
+    } else {
+        None
+    }
+}
+
+fn share(used: f64, of: f64) -> f64 {
+    if of > 0.0 { used / of } else { 0.0 }
+}
+
+/// Why the worker should wind down now, if it should: [`WIND_DOWN_AT`] of its time (active or
+/// wall), turns or tokens, or [`WINDOW_WIND_DOWN_AT`] of the plan window (`window`).
+pub fn wind_down(u: &SessionUse, caps: &SessionCaps, window: Option<f64>) -> Option<String> {
+    let pct = |s: f64| (s * 100.0).round() as u64;
+    let time = share(u.active.as_secs_f64(), u.budget.as_secs_f64())
+        .max(share(u.wall.as_secs_f64(), u.wall_cap.as_secs_f64()));
+    let turns = u
+        .turn_cap
+        .map_or(0.0, |c| share(u.turns as f64, f64::from(c)));
+    let tokens = share(u.tokens as f64, caps.tokens as f64);
+    if let Some(w) = window.filter(|w| *w >= WINDOW_WIND_DOWN_AT) {
+        return Some(format!("the plan's usage window is {}% used", pct(w)));
+    }
+    [("time", time), ("turns", turns), ("tokens", tokens)]
+        .into_iter()
+        .find(|(_, s)| *s >= WIND_DOWN_AT)
+        .map(|(what, s)| format!("this session has used {}% of its {what}", pct(s)))
+}
+
+/// The one inbox message a winding-down worker gets.
+pub fn wind_down_message(reason: &str) -> String {
+    format!(
+        "thrust run: {reason}. Start no new work. Finish or commit the step you are on, write a \
+         handoff to {}/handoff.md (what is done, what is left, the next step, the last test \
+         tally), commit it, then stop.",
+        thrust_core::setup::WORKER_DIR
+    )
+}
+
+/// A test run's tally, as a tool's output states it (`23 passed; 1 failed`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Tally {
+    pub passed: u64,
+    pub failed: u64,
+}
+
+impl Tally {
+    /// Whether this tally is further along than `earlier`: more passing, or fewer failing.
+    pub fn beats(&self, earlier: &Tally) -> bool {
+        self.passed > earlier.passed || self.failed < earlier.failed
+    }
+}
+
+/// The test tally in `text`: every `<n> passed|passing` and `<n> failed|failing|failures`
+/// summed (cargo prints one line per test binary). `None` when it states neither.
+pub fn test_tally(text: &str) -> Option<Tally> {
+    let words: Vec<&str> = text
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let mut t = Tally::default();
+    let mut any = false;
+    for pair in words.windows(2) {
+        let Ok(n) = pair[0].parse::<u64>() else {
+            continue;
+        };
+        match pair[1].to_ascii_lowercase().as_str() {
+            "passed" | "passing" => t.passed = t.passed.saturating_add(n),
+            "failed" | "failing" | "failures" => t.failed = t.failed.saturating_add(n),
+            _ => continue,
+        }
+        any = true;
+    }
+    any.then_some(t)
 }
 
 /// The reset time a limit message states, if any: an epoch after a pipe, a relative time, or a
@@ -598,5 +827,190 @@ mod tests {
         // Multi-byte text cut at the window edges stays valid.
         let wide = format!("{}usage limit reached", "é".repeat(DETECT_WINDOW));
         assert!(detect_at(&wide, now, &TimeZone::UTC).is_some());
+    }
+
+    #[test]
+    fn plan_window_takes_the_fullest_window() {
+        let real: Value = serde_json::from_str(
+            r#"{"type": "rate_limit_event", "rate_limit_info": {"status": "allowed",
+            "resetsAt": 1797502200, "rateLimitType": "five_hour", "unifiedWindows": {
+            "five_hour": {"utilization": 0.02, "resetsAt": 1797502200, "status": "allowed"},
+            "seven_day": {"utilization": 0.57, "resetsAt": 1797872400, "status": "allowed"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            plan_window(&real),
+            Some(PlanWindow {
+                utilization: 0.57,
+                resets_at: Some(Timestamp::from_second(1_797_872_400).unwrap()),
+            })
+        );
+        let own = serde_json::json!({"type": "rate_limit_event",
+            "rate_limit_info": {"status": "allowed_warning", "utilization": 96}});
+        assert_eq!(
+            plan_window(&own),
+            Some(PlanWindow {
+                utilization: 0.96,
+                resets_at: None
+            })
+        );
+        let none = serde_json::json!({"type": "rate_limit_event",
+            "rate_limit_info": {"status": "allowed"}});
+        assert_eq!(plan_window(&none), None);
+        assert_eq!(
+            plan_window(&serde_json::json!({"type": "assistant", "utilization": 1})),
+            None
+        );
+    }
+
+    #[test]
+    fn turn_cap_follows_the_estimate_with_spare_turns() {
+        // 30 minutes: 90 turns, plus 2 spare.
+        assert_eq!(turn_cap(Some(30.0), None, 2), Some(92));
+        // Short and huge estimates are clamped before the spare turns.
+        assert_eq!(turn_cap(Some(0.1), None, 2), Some(MIN_TURNS + 2));
+        assert_eq!(turn_cap(Some(1e9), None, 2), Some(MAX_TURNS + 2));
+        // `--turn-cap` is a ceiling, and the cap of a task without an estimate.
+        assert_eq!(turn_cap(Some(30.0), Some(50), 2), Some(50));
+        assert_eq!(turn_cap(None, Some(50), 2), Some(50));
+        assert_eq!(turn_cap(None, None, 2), None);
+        assert_eq!(turn_cap(Some(f64::NAN), None, 2), None);
+    }
+
+    #[test]
+    fn caps_and_wind_down() {
+        use super::super::claude::Usage;
+        let u = Usage {
+            input: 100,
+            output: 100,
+            cache_read: 1000,
+            cache_creation: 100,
+        };
+        assert_eq!(weighted_tokens(&u), 100 + 500 + 100 + 125);
+        let caps = SessionCaps {
+            tokens: 1000,
+            tool_calls: 10,
+        };
+        let s = |secs: u64| Duration::from_secs(secs);
+        let base = SessionUse {
+            active: s(10),
+            budget: s(100),
+            wall: s(10),
+            wall_cap: s(300),
+            turns: 1,
+            turn_cap: Some(40),
+            tokens: 100,
+            tool_calls: 1,
+        };
+        assert_eq!(over_cap(&base, &caps), None);
+        assert_eq!(
+            over_cap(
+                &SessionUse {
+                    tokens: 1001,
+                    ..base
+                },
+                &caps
+            )
+            .map(|c| c.0),
+            Some(TOKEN_CAP)
+        );
+        assert_eq!(
+            over_cap(
+                &SessionUse {
+                    tool_calls: 11,
+                    ..base
+                },
+                &caps
+            )
+            .map(|c| c.0),
+            Some(TOOL_CAP)
+        );
+        assert_eq!(
+            over_cap(
+                &SessionUse {
+                    tool_calls: 10,
+                    ..base
+                },
+                &caps
+            ),
+            None
+        );
+        assert_eq!(wind_down(&base, &caps, Some(0.9)), None);
+        let time = wind_down(
+            &SessionUse {
+                active: s(85),
+                ..base
+            },
+            &caps,
+            None,
+        )
+        .unwrap();
+        assert!(time.contains("85% of its time"), "{time}");
+        let wall = wind_down(
+            &SessionUse {
+                wall: s(270),
+                ..base
+            },
+            &caps,
+            None,
+        )
+        .unwrap();
+        assert!(wall.contains("90% of its time"), "{wall}");
+        let turns = wind_down(&SessionUse { turns: 34, ..base }, &caps, None).unwrap();
+        assert!(turns.contains("of its turns"), "{turns}");
+        let tokens = wind_down(
+            &SessionUse {
+                tokens: 850,
+                ..base
+            },
+            &caps,
+            None,
+        )
+        .unwrap();
+        assert!(tokens.contains("of its tokens"), "{tokens}");
+        let window = wind_down(&base, &caps, Some(0.95)).unwrap();
+        assert!(window.contains("95% used"), "{window}");
+        assert!(wind_down_message(&window).contains(".thrust/worker/handoff.md"));
+    }
+
+    #[test]
+    fn test_tallies_parse_and_compare() {
+        let cargo = "test result: ok. 23 passed; 1 failed; 0 ignored\n\
+                     test result: ok. 2 passed; 0 failed; 0 ignored";
+        assert_eq!(
+            test_tally(cargo),
+            Some(Tally {
+                passed: 25,
+                failed: 1
+            })
+        );
+        assert_eq!(
+            test_tally("==== 3 failed, 20 passed in 1.20s ===="),
+            Some(Tally {
+                passed: 20,
+                failed: 3
+            })
+        );
+        assert_eq!(test_tally("ok"), None);
+        assert_eq!(test_tally("the test passed"), None);
+        let first = Tally {
+            passed: 20,
+            failed: 3,
+        };
+        assert!(
+            Tally {
+                passed: 21,
+                failed: 3
+            }
+            .beats(&first)
+        );
+        assert!(
+            Tally {
+                passed: 20,
+                failed: 2
+            }
+            .beats(&first)
+        );
+        assert!(!first.beats(&first));
     }
 }

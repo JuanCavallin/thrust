@@ -41,6 +41,10 @@
 //! CLI waits out an API retry or rate limit (`system/api_retry`). A subagent's own tool call
 //! (`Task`/`Agent`) does not stop it, as the subagent's model time is the session's. A wall
 //! clock cap of [`WALL_CAP_FACTOR`] times the budget still kills a session hung in a tool.
+//!
+//! A session also counts what the runner's limits read ([`Session::spend`]): turns, tool calls,
+//! cost-weighted tokens, whether the model said anything, its test tallies and the plan window
+//! of each `rate_limit_event`. [`Session::stop_for`] ends it over a hard cap with that code.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -60,10 +64,10 @@ use thrust_core::setup::{Settings, WORKER_DIR};
 
 use super::claude::{
     API_KEY_BILLING, Abort, Block, CliSupport, ExtraTools, Launch, MAX_LINE_BYTES, OptionWarning,
-    Outcome, ReadLine, Stream, StreamEvent, TaskOptions, line_abort, read_line_capped,
-    searcher_agents, tier_models,
+    Outcome, ReadLine, Stream, StreamEvent, TaskOptions, line_abort, line_plan_window,
+    read_line_capped, searcher_agents, tier_models,
 };
-use super::limits::PlanLimit;
+use super::limits::{self, PlanLimit, PlanWindow, SessionUse, Tally};
 use crate::clock::Clock;
 use crate::proc::{EnvPolicy, RunSpec, TreeChild, TreeKiller, run_bounded, spawn_tree};
 use crate::service::{Activity, Task};
@@ -320,6 +324,22 @@ pub struct Session {
     start_state: Option<WorkState>,
     /// The last non-empty assistant (or result) text, at most [`LAST_TEXT_CHARS`] characters.
     last_text: Option<String>,
+    /// The session's `--max-turns`, if any.
+    pub turn_cap: Option<u32>,
+    /// Assistant turns (distinct message ids with a usage) and tool calls so far.
+    turns: u64,
+    last_msg: Option<Option<String>>,
+    tool_calls: u64,
+    /// Whether the model said anything (an assistant message or a result).
+    model_output: bool,
+    /// The latest plan-window reading not yet taken by the runner.
+    window: Option<PlanWindow>,
+    /// The first and the latest test tally seen in tool results.
+    tallies: Option<(Tally, Tally)>,
+    /// Set when the runner stopped the session over a hard cap: its end code and detail.
+    capped: Option<(String, String)>,
+    /// Whether the worker was asked to wind down.
+    pub wound_down: bool,
 }
 
 /// A worktree's HEAD and `git status` output: what a session that did anything changes.
@@ -728,6 +748,15 @@ fn start(
         warnings,
         start_state,
         last_text: None,
+        turn_cap: cfg.turn_cap,
+        turns: 0,
+        last_msg: None,
+        tool_calls: 0,
+        model_output: false,
+        window: None,
+        tallies: None,
+        capped: None,
+        wound_down: false,
     })
 }
 
@@ -1088,6 +1117,11 @@ impl Session {
                         Some(delay) => self.budget.retry(Instant::now(), delay),
                         None => self.budget.line(),
                     }
+                    if !line.truncated
+                        && let Some(w) = line_plan_window(&line.text)
+                    {
+                        self.window = Some(w);
+                    }
                     if let Some(ev) = self.stream.stdout_read_line(&line, Clock::now(), &tz) {
                         self.observe(ev);
                     }
@@ -1109,6 +1143,7 @@ impl Session {
         }
         if self.abort.is_none()
             && self.timed_out.is_none()
+            && self.capped.is_none()
             && self.exited.is_none()
             && let Some(limit) = self.budget.exceeded(now)
         {
@@ -1145,12 +1180,25 @@ impl Session {
         }
         match ev {
             StreamEvent::Assistant(blocks) => {
-                let tools = blocks.iter().filter_map(|b| match b {
-                    Block::ToolUse { id, name, .. } => Some((id.as_deref()?, name)),
-                    _ => None,
-                });
-                for (id, name) in tools {
-                    self.budget.tool_use(id, name);
+                self.model_output = true;
+                for b in &blocks {
+                    match b {
+                        Block::ToolUse { id, name, .. } => {
+                            self.tool_calls += 1;
+                            if let Some(id) = id {
+                                self.budget.tool_use(id, name);
+                            }
+                        }
+                        // The CLI repeats a message's id and usage on each of its lines: one
+                        // turn per message.
+                        Block::Usage { id, .. } => {
+                            if id.is_none() || self.last_msg.as_ref() != Some(id) {
+                                self.turns += 1;
+                                self.last_msg = Some(id.clone());
+                            }
+                        }
+                        Block::Text(_) => {}
+                    }
                 }
                 let text = blocks.into_iter().rev().find_map(|b| match b {
                     Block::Text(t) if !t.trim().is_empty() => Some(t),
@@ -1161,11 +1209,21 @@ impl Session {
                 }
             }
             StreamEvent::ToolResults(results) => {
-                for id in results.iter().filter_map(|r| r.id.as_deref()) {
-                    self.budget.tool_result(id);
+                for r in &results {
+                    if let Some(id) = r.id.as_deref() {
+                        self.budget.tool_result(id);
+                    }
+                    let text = [r.summary.as_deref(), r.error_text.as_deref()];
+                    if let Some(t) = text.into_iter().flatten().find_map(limits::test_tally) {
+                        self.tallies = Some(match self.tallies {
+                            Some((first, _)) => (first, t),
+                            None => (t, t),
+                        });
+                    }
                 }
             }
             StreamEvent::Result { outcome, text, .. } => {
+                self.model_output = true;
                 self.budget.result();
                 if !text.trim().is_empty() {
                     self.set_last_text(&text);
@@ -1195,11 +1253,76 @@ impl Session {
         }
     }
 
+    /// Whether the worktree's HEAD moved since the session started (new commits). A HEAD git
+    /// cannot read counts as moved, as in [`Session::made_progress`].
+    pub fn new_commits(&self) -> bool {
+        match (&self.start_state, WorkState::read(&self.worktree)) {
+            (Some(before), Some(now)) => before.head != now.head,
+            _ => true,
+        }
+    }
+
+    /// Whether the session's latest test tally beats its first one.
+    pub fn tally_progress(&self) -> bool {
+        self.tallies.is_some_and(|(first, last)| last.beats(&first))
+    }
+
+    /// Whether a session that ran out of turns was getting somewhere: new commits or a better
+    /// test tally.
+    pub fn turn_progress(&self) -> bool {
+        self.tally_progress() || self.new_commits()
+    }
+
+    /// Whether the model said anything: a session without it died while launching.
+    pub fn model_output(&self) -> bool {
+        self.model_output
+    }
+
+    /// What the session has used so far, against its limits.
+    pub fn spend(&self) -> SessionUse {
+        SessionUse {
+            active: self.budget.active(),
+            budget: self.budget.budget(),
+            wall: self.budget.wall(Instant::now()),
+            wall_cap: self.budget.wall_cap(),
+            turns: self.turns,
+            turn_cap: self.turn_cap,
+            tokens: limits::weighted_tokens(&self.activity.usage()),
+            tool_calls: self.tool_calls,
+        }
+    }
+
+    /// The latest plan-window reading since the last call.
+    pub fn take_plan_window(&mut self) -> Option<PlanWindow> {
+        self.window.take()
+    }
+
+    /// Stops the session over a hard cap: it ends with `code` and `detail`. `false` when it is
+    /// already ending (an abort, a timeout, an earlier cap, or its own exit).
+    pub fn stop_for(&mut self, code: &str, detail: &str) -> bool {
+        if self.abort.is_some()
+            || self.timed_out.is_some()
+            || self.capped.is_some()
+            || self.exited.is_some()
+        {
+            return false;
+        }
+        self.capped = Some((code.to_owned(), detail.to_owned()));
+        self.child.kill_tree();
+        true
+    }
+
     fn end(&self, status: ExitStatus) -> End {
         if let Some(a) = &self.abort {
             return End::Failed {
                 code: a.code.to_owned(),
                 detail: a.detail.clone(),
+            };
+        }
+        if let Some((code, detail)) = &self.capped {
+            return End::Failed {
+                code: code.clone(),
+                detail: detail.clone(),
             };
         }
         if let Some(t) = &self.timed_out {
