@@ -49,6 +49,7 @@ use std::time::{Duration, Instant};
 
 use fs4::fs_std::FileExt;
 use jiff::{SignedDuration, Timestamp};
+use thrust_core::sim::estimate::{self, Priors};
 use thrust_core::state::{BoardStatus, TaskStatus};
 use thrust_git::Git;
 use thrust_store::rusqlite::{OptionalExtension, params};
@@ -56,7 +57,7 @@ use thrust_store::{OpenMode, Store};
 
 use crate::clock::{self, Clock, iso};
 use crate::proc::MemInfo;
-use crate::service::{BoardMode, Service};
+use crate::service::{BoardMode, Service, Task};
 use admit::{Decision, Inputs, SessionMem, Workers, human_size};
 use limits::{GENERIC_RATE_LIMIT_BACKOFF, PlanLimit};
 use spawn::{End, Session, SessionConfig};
@@ -88,6 +89,8 @@ pub const STEP_DOWN_WAIT: Duration = Duration::from_secs(60);
 pub const UNBLOCK_EVERY: Duration = Duration::from_secs(60);
 /// The shortest gap between two system memory readings.
 const MEM_EVERY: Duration = Duration::from_secs(1);
+/// The largest active-time budget a task's estimate can give its session.
+pub const MAX_TASK_BUDGET: Duration = Duration::from_secs(12 * 60 * 60);
 /// `--reserve` when the flag is absent.
 pub const RESERVE_ENV: &str = "THRUST_RUN_RESERVE";
 /// Overrides the CPU count in debug (test) builds, as `THRUST_TEST_MEM` does memory.
@@ -377,6 +380,31 @@ fn write_pause(store: &Store, board_id: &str, until: Option<Timestamp>) -> Resul
         .map_err(failed)
 }
 
+/// The task's high estimate in minutes: its plan's `estimate`, blended toward the repo's
+/// history as `plan lint` and `plan route` do once the priors have enough samples. `None` for a
+/// task without an estimate (a fact-only default would give every task a guessed budget).
+pub fn calibrated_high(task: &Task, priors: &Priors) -> Option<f64> {
+    let plan = task.plan.as_ref()?;
+    let est = plan.estimate()?;
+    let w = priors.blend_weight();
+    let est = if w > 0.0 {
+        let prior = estimate::estimate(&crate::service::calibrate::task_facts(plan), priors);
+        estimate::blend(&est, &prior, w)
+    } else {
+        est
+    };
+    Some(est.high).filter(|h| h.is_finite() && *h > 0.0)
+}
+
+/// A task's session budget (active time): the larger of `timeout` and its calibrated high
+/// estimate, the estimate's part at most [`MAX_TASK_BUDGET`].
+pub fn task_budget(timeout: Duration, task: &Task, priors: &Priors) -> Duration {
+    calibrated_high(task, priors).map_or(timeout, |min| {
+        let est = Duration::from_secs_f64((min * 60.0).min(MAX_TASK_BUDGET.as_secs_f64()));
+        timeout.max(est)
+    })
+}
+
 /// The [`SessionMem`] estimate stored in `meta` (seeded when absent or unreadable).
 fn read_session_mem(store: &Store) -> SessionMem {
     let stored = store
@@ -503,6 +531,8 @@ struct Runner<'s> {
     last_wait: Option<String>,
     /// No claims before this (set by a step-down).
     claim_after: Option<Instant>,
+    /// The repo's estimate priors, read once per run, for [`task_budget`].
+    priors: Priors,
 }
 
 /// Runs the board until it has nothing left to do here. `log` gets one line per event.
@@ -567,6 +597,11 @@ pub fn run(
         })
         .map_err(failed)?;
     let session_mem = read_session_mem(store);
+    // Without history the budgets just use the plan's own estimates.
+    let priors = svc.calibrate_priors(&board.repo_root).unwrap_or_else(|e| {
+        log(&format!("could not read estimate history: {e}"));
+        Priors::default()
+    });
     log(&format!(
         "workers {}, reserve {}, {} cpus, ~{} per session",
         opts.workers,
@@ -596,6 +631,7 @@ pub fn run(
         mem_at: None,
         last_wait: None,
         claim_after: None,
+        priors,
     };
     let result = r.drive(log);
     // The merge thread watches this flag: set it on every exit (an Err from drive included)
@@ -891,25 +927,29 @@ impl Runner<'_> {
                 String::new()
             }
         };
-        let session =
-            match spawn::claude_session(&self.opts.session, &task, &wt.path, &sid, &memory) {
-                Ok(s) => s,
-                Err(e) => {
-                    // Not the task's fault: give it back and stop trying it in this run.
-                    let _ = self.svc.release(&task.id, &sid);
-                    self.skip.insert(task.id.clone());
-                    log(&format!("{}: cannot start claude: {e}", task.key));
-                    self.report.sessions.push(SessionReport {
-                        session_id: sid,
-                        task_id: task.id,
-                        task_key: task.key,
-                        outcome: "SPAWN_ERROR".into(),
-                        detail: e.to_string(),
-                        warnings: Vec::new(),
-                    });
-                    return Ok(());
-                }
-            };
+        let budget = task_budget(self.opts.session.timeout, &task, &self.priors);
+        let cfg = SessionConfig {
+            timeout: budget,
+            ..self.opts.session.clone()
+        };
+        let session = match spawn::claude_session(&cfg, &task, &wt.path, &sid, &memory) {
+            Ok(s) => s,
+            Err(e) => {
+                // Not the task's fault: give it back and stop trying it in this run.
+                let _ = self.svc.release(&task.id, &sid);
+                self.skip.insert(task.id.clone());
+                log(&format!("{}: cannot start claude: {e}", task.key));
+                self.report.sessions.push(SessionReport {
+                    session_id: sid,
+                    task_id: task.id,
+                    task_key: task.key,
+                    outcome: "SPAWN_ERROR".into(),
+                    detail: e.to_string(),
+                    warnings: Vec::new(),
+                });
+                return Ok(());
+            }
+        };
         self.store
             .write(|tx| {
                 tx.execute(
@@ -928,9 +968,11 @@ impl Runner<'_> {
             })
             .map_err(failed)?;
         log(&format!(
-            "{}: session {sid} started in {}",
+            "{}: session {sid} started in {} (budget {}s active, {}s wall)",
             task.key,
-            wt.path.display()
+            wt.path.display(),
+            session.budget.budget().as_secs(),
+            session.budget.wall_cap().as_secs()
         ));
         for w in &session.warnings {
             log(&format!("{}: {w}", task.key));

@@ -10,6 +10,10 @@
 //!   `PreToolUse` hooks from `--settings` run with Claude's hook stdin. A deny (exit 2, or
 //!   `permissionDecision: deny`) becomes an error `tool_result` carrying the reason; otherwise
 //!   `PostToolUse` hooks run and the result is `ok`.
+//! - `slowtool <ms|hang> <Name> [json input]`: a `tool` step whose call takes `ms` (or never
+//!   returns), between the `tool_use` and its `tool_result` (a long build or test).
+//! - `retry <ms>`: a `system/api_retry` line stating a `retry_delay_ms` of `ms`, then a wait of
+//!   that long (the CLI waiting out an overload or a rate limit).
 //! - `raw <text>` / `stderr <text>`: a non-JSON line on stdout / a line on stderr (the CLI's own
 //!   output, where plan-limit text appears).
 //! - `ratelimit <resetsAt>`: a rejected `rate_limit_event`.
@@ -340,7 +344,25 @@ impl Fake {
                 "message": {"id": "msg_fake", "role": "assistant",
                     "content": [{"type": "text", "text": rest}]},
             })),
-            "tool" => self.tool(rest),
+            "tool" => self.tool(rest, Some(0)),
+            "slowtool" => {
+                let (wait, rest) = rest.split_once(' ').unwrap_or((rest, ""));
+                let wait = if wait == "hang" {
+                    None
+                } else {
+                    Some(wait.parse().unwrap_or(0))
+                };
+                self.tool(rest.trim(), wait);
+            }
+            "retry" => {
+                let ms: u64 = rest.parse().unwrap_or(0);
+                self.out(json!({
+                    "type": "system", "subtype": "api_retry", "session_id": self.session,
+                    "attempt": 1, "max_retries": 10, "retry_delay_ms": ms,
+                    "error_status": 529, "error": "overloaded",
+                }));
+                std::thread::sleep(Duration::from_millis(ms));
+            }
             "raw" => {
                 println!("{rest}");
                 flush();
@@ -486,7 +508,9 @@ impl Fake {
         }));
     }
 
-    fn tool(&mut self, rest: &str) {
+    /// One tool call; it takes `wait` ms between its `tool_use` and its `tool_result` (`None`:
+    /// it never returns).
+    fn tool(&mut self, rest: &str, wait: Option<u64>) {
         let (name, input) = rest.split_once(' ').unwrap_or((rest, "{}"));
         let input: Value = serde_json::from_str(input).unwrap_or_else(|_| json!({}));
         self.tool_seq += 1;
@@ -523,6 +547,11 @@ impl Fake {
             {
                 let _ = writeln!(f, "{entry}");
             }
+        }
+        match wait {
+            Some(0) => {}
+            Some(ms) => std::thread::sleep(Duration::from_millis(ms)),
+            None => hang(),
         }
         let (is_error, content) = match denied {
             Some(reason) => (true, reason),

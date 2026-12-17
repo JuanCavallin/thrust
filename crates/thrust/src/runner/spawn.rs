@@ -21,7 +21,14 @@
 //! The settings file decides which commands run as hooks, so it lives in a directory only the
 //! user can write: `<db dir>/run/<boardId>/<sessionId>/`, created `0700` on unix, refused when
 //! another user owns it (a shared temp dir would let them swap it).
+//!
+//! The session's `timeout` is a budget of *active* time ([`Budget`]): its clock stops while a
+//! tool call is out (a `tool_use` without its `tool_result`: builds, tests, benches) and while the
+//! CLI waits out an API retry or rate limit (`system/api_retry`). A subagent's own tool call
+//! (`Task`/`Agent`) does not stop it, as the subagent's model time is the session's. A wall
+//! clock cap of [`WALL_CAP_FACTOR`] times the budget still kills a session hung in a tool.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -55,6 +62,11 @@ const PIPE_GRACE: Duration = Duration::from_secs(2);
 const MEM_SAMPLE_EVERY: Duration = Duration::from_secs(5);
 /// Characters kept of the session's last assistant text.
 const LAST_TEXT_CHARS: usize = 2000;
+/// The wall-clock cap of a session, as a multiple of its active-time budget.
+pub const WALL_CAP_FACTOR: u32 = 3;
+/// Tools whose call runs a subagent: its model time is the session's, so they do not pause the
+/// active clock (the subagent's own tool calls do).
+const SUBAGENT_TOOLS: &[&str] = &["Task", "Agent"];
 /// The name the board's MCP server has in a headless session (`mcp__thrust__*` tools): one of
 /// the gate's board servers, so the gate allows its tools.
 pub const MCP_SERVER: &str = "thrust";
@@ -108,6 +120,155 @@ enum Msg {
     Closed,
 }
 
+/// Which limit ended a session that ran out of time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Limit {
+    /// The active-time budget.
+    Active,
+    /// The wall-clock cap ([`WALL_CAP_FACTOR`] times the budget).
+    Wall,
+}
+
+/// A session's clocks: active time against its budget, wall time against the cap. Time counts
+/// as active unless a tool call is out or an API retry wait is running; it is attributed in
+/// [`Budget::tick`] with the state before the lines that arrived since the last tick.
+#[derive(Debug, Clone)]
+pub struct Budget {
+    budget: Duration,
+    wall_cap: Duration,
+    started: Instant,
+    last: Instant,
+    active: Duration,
+    /// `tool_use` ids without their `tool_result` yet (subagent tools excluded).
+    tools: HashSet<String>,
+    /// A retry wait ends at this instant or at the CLI's next stdout line, whichever is first.
+    retry_until: Option<Instant>,
+    /// The final `result` arrived: what is left (`SessionEnd` hooks, shutdown) is not active.
+    finished: bool,
+}
+
+impl Budget {
+    pub fn new(budget: Duration, now: Instant) -> Budget {
+        Budget {
+            budget,
+            wall_cap: budget.saturating_mul(WALL_CAP_FACTOR),
+            started: now,
+            last: now,
+            active: Duration::ZERO,
+            tools: HashSet::new(),
+            retry_until: None,
+            finished: false,
+        }
+    }
+
+    pub fn budget(&self) -> Duration {
+        self.budget
+    }
+
+    pub fn wall_cap(&self) -> Duration {
+        self.wall_cap
+    }
+
+    /// Active time counted up to the last tick.
+    pub fn active(&self) -> Duration {
+        self.active
+    }
+
+    pub fn wall(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.started)
+    }
+
+    /// Whether the active clock is stopped now.
+    pub fn paused(&self) -> bool {
+        self.finished || !self.tools.is_empty() || self.retry_until.is_some()
+    }
+
+    /// Counts the time since the last tick: active unless a tool call was out or the session
+    /// had finished, minus the part an API retry wait covered.
+    pub fn tick(&mut self, now: Instant) {
+        let now = now.max(self.last);
+        let span = now - self.last;
+        let mut paused = Duration::ZERO;
+        if let Some(t) = self.retry_until {
+            paused = t.clamp(self.last, now) - self.last;
+            if t <= now {
+                self.retry_until = None;
+            }
+        }
+        if self.finished || !self.tools.is_empty() {
+            paused = span;
+        }
+        self.active += span - paused;
+        self.last = now;
+    }
+
+    /// A `tool_use` the CLI is now running (a subagent's own tool does not pause the clock).
+    pub fn tool_use(&mut self, id: &str, name: &str) {
+        if !SUBAGENT_TOOLS.contains(&name) {
+            self.tools.insert(id.to_owned());
+        }
+    }
+
+    pub fn tool_result(&mut self, id: &str) {
+        self.tools.remove(id);
+    }
+
+    /// The final `result`: nothing is out any more, and the active clock stops for good (the
+    /// wall cap still bounds a session that never exits).
+    pub fn result(&mut self) {
+        self.tools.clear();
+        self.retry_until = None;
+        self.finished = true;
+    }
+
+    /// Any stdout line but a retry ends a retry wait (the CLI is talking again).
+    pub fn line(&mut self) {
+        self.retry_until = None;
+    }
+
+    /// An API retry or rate-limit wait from `now`, for `delay` when the CLI states one (else
+    /// until its next line); never past the wall cap.
+    pub fn retry(&mut self, now: Instant, delay: Option<Duration>) {
+        let d = delay.map_or(self.wall_cap, |d| d.min(self.wall_cap));
+        self.retry_until = now.checked_add(d).or(Some(now));
+    }
+
+    /// The limit the session has hit at `now`, if any; the active budget first.
+    pub fn exceeded(&self, now: Instant) -> Option<Limit> {
+        if self.active >= self.budget {
+            Some(Limit::Active)
+        } else if self.wall(now) >= self.wall_cap {
+            Some(Limit::Wall)
+        } else {
+            None
+        }
+    }
+}
+
+/// `Some(delay)` for a `system/api_retry` line (the CLI waiting out an overload or a rate
+/// limit), the delay `None` when the line states none; `None` for any other line.
+fn api_retry(line: &str) -> Option<Option<Duration>> {
+    if !line.contains("api_retry") {
+        return None;
+    }
+    let v: Value = serde_json::from_str(line.trim_start_matches('\u{feff}').trim()).ok()?;
+    let is_retry = v.get("type").and_then(Value::as_str) == Some("system")
+        && v.get("subtype").and_then(Value::as_str) == Some("api_retry");
+    is_retry.then(|| {
+        v.get("retry_delay_ms")
+            .and_then(Value::as_u64)
+            .map(Duration::from_millis)
+    })
+}
+
+/// What a timed-out session had used when it was killed.
+#[derive(Debug, Clone, Copy)]
+struct TimedOut {
+    limit: Limit,
+    active: Duration,
+    wall: Duration,
+}
+
 /// A running session. [`Session::poll`] pumps its output and says when it has ended.
 pub struct Session {
     pub id: String,
@@ -121,10 +282,10 @@ pub struct Session {
     pub stream: Stream,
     /// Tool steps, tokens and cost for the board; the runner drains it each tick.
     pub activity: Activity,
-    deadline: Instant,
-    timeout: Duration,
+    /// Active and wall time against the session's budget.
+    pub budget: Budget,
     abort: Option<Abort>,
-    timed_out: bool,
+    timed_out: Option<TimedOut>,
     result: Option<Outcome>,
     limit: Option<PlanLimit>,
     exited: Option<(ExitStatus, Instant)>,
@@ -336,10 +497,9 @@ pub fn claude_session(
         open_pipes,
         stream: Stream::default(),
         activity: Activity::new(Some(&worktree.to_string_lossy())),
-        deadline: Instant::now() + cfg.timeout,
-        timeout: cfg.timeout,
+        budget: Budget::new(cfg.timeout, Instant::now()),
         abort: None,
-        timed_out: false,
+        timed_out: None,
         result: None,
         limit: None,
         exited: None,
@@ -510,9 +670,15 @@ impl Session {
     /// process has exited and its output is read.
     pub fn poll(&mut self) -> Option<End> {
         let tz = TimeZone::system();
+        // The time since the last poll counts with the state before what arrived since.
+        self.budget.tick(Instant::now());
         loop {
             match self.rx.try_recv() {
                 Ok(Msg::Stdout(line)) => {
+                    match api_retry(&line.text) {
+                        Some(delay) => self.budget.retry(Instant::now(), delay),
+                        None => self.budget.line(),
+                    }
                     if let Some(ev) = self.stream.stdout_read_line(&line, Clock::now(), &tz) {
                         self.observe(ev);
                     }
@@ -532,8 +698,16 @@ impl Session {
             self.peak_mem = self.peak_mem.max(self.tree_memory());
             self.mem_sampled = Some(now);
         }
-        if self.abort.is_none() && !self.timed_out && now >= self.deadline {
-            self.timed_out = true;
+        if self.abort.is_none()
+            && self.timed_out.is_none()
+            && self.exited.is_none()
+            && let Some(limit) = self.budget.exceeded(now)
+        {
+            self.timed_out = Some(TimedOut {
+                limit,
+                active: self.budget.active(),
+                wall: self.budget.wall(now),
+            });
             self.child.kill_tree();
         }
         if self.exited.is_none()
@@ -562,6 +736,13 @@ impl Session {
         }
         match ev {
             StreamEvent::Assistant(blocks) => {
+                let tools = blocks.iter().filter_map(|b| match b {
+                    Block::ToolUse { id, name, .. } => Some((id.as_deref()?, name)),
+                    _ => None,
+                });
+                for (id, name) in tools {
+                    self.budget.tool_use(id, name);
+                }
                 let text = blocks.into_iter().rev().find_map(|b| match b {
                     Block::Text(t) if !t.trim().is_empty() => Some(t),
                     _ => None,
@@ -570,7 +751,13 @@ impl Session {
                     self.set_last_text(&t);
                 }
             }
+            StreamEvent::ToolResults(results) => {
+                for id in results.iter().filter_map(|r| r.id.as_deref()) {
+                    self.budget.tool_result(id);
+                }
+            }
             StreamEvent::Result { outcome, text, .. } => {
+                self.budget.result();
                 if !text.trim().is_empty() {
                     self.set_last_text(&text);
                 }
@@ -606,10 +793,18 @@ impl Session {
                 detail: a.detail.clone(),
             };
         }
-        if self.timed_out {
+        if let Some(t) = &self.timed_out {
+            let hit = match t.limit {
+                Limit::Active => format!("active budget {}s hit", self.budget.budget().as_secs()),
+                Limit::Wall => format!("wall-clock cap {}s hit", self.budget.wall_cap().as_secs()),
+            };
             return End::Failed {
                 code: "TIMEOUT".into(),
-                detail: format!("session ran over {}s", self.timeout.as_secs()),
+                detail: format!(
+                    "{hit}: {}s active, {}s wall",
+                    t.active.as_secs(),
+                    t.wall.as_secs()
+                ),
             };
         }
         if let Some(l) = &self.limit {
@@ -685,5 +880,86 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.settings_dir);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const S: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn tool_calls_pause_the_active_clock() {
+        let t0 = Instant::now();
+        let mut b = Budget::new(10 * S, t0);
+        b.tick(t0 + 2 * S);
+        b.tool_use("t1", "Bash");
+        assert!(b.paused());
+        b.tick(t0 + 50 * S);
+        assert_eq!(b.active(), 2 * S);
+        assert_eq!(b.exceeded(t0 + 25 * S), None);
+        b.tool_result("t1");
+        b.tick(t0 + 51 * S);
+        assert_eq!(b.active(), 3 * S);
+        // After the result only the wall cap is left.
+        b.result();
+        b.tick(t0 + 60 * S);
+        assert_eq!(b.active(), 3 * S);
+    }
+
+    #[test]
+    fn subagent_tools_do_not_pause() {
+        let t0 = Instant::now();
+        let mut b = Budget::new(10 * S, t0);
+        b.tool_use("t1", "Task");
+        b.tool_use("t2", "Agent");
+        b.tick(t0 + 4 * S);
+        assert_eq!(b.active(), 4 * S);
+    }
+
+    #[test]
+    fn active_budget_then_wall_cap() {
+        let t0 = Instant::now();
+        let mut b = Budget::new(10 * S, t0);
+        b.tick(t0 + 10 * S);
+        assert_eq!(b.exceeded(t0 + 10 * S), Some(Limit::Active));
+        let mut b = Budget::new(10 * S, t0);
+        b.tool_use("t1", "Bash");
+        b.tick(t0 + 29 * S);
+        assert_eq!(b.exceeded(t0 + 29 * S), None);
+        b.tick(t0 + 30 * S);
+        assert_eq!(b.exceeded(t0 + 30 * S), Some(Limit::Wall));
+    }
+
+    #[test]
+    fn retry_wait_pauses_until_its_delay_or_the_next_line() {
+        let t0 = Instant::now();
+        let mut b = Budget::new(100 * S, t0);
+        b.retry(t0, Some(5 * S));
+        b.tick(t0 + 8 * S);
+        assert_eq!(b.active(), 3 * S, "the wait's 5 s are not counted");
+        assert!(!b.paused());
+        b.retry(t0 + 8 * S, None);
+        b.tick(t0 + 20 * S);
+        assert_eq!(b.active(), 3 * S);
+        b.line();
+        b.tick(t0 + 21 * S);
+        assert_eq!(b.active(), 4 * S);
+    }
+
+    #[test]
+    fn api_retry_lines() {
+        let line = r#"{"type":"system","subtype":"api_retry","attempt":1,"retry_delay_ms":1500}"#;
+        assert_eq!(api_retry(line), Some(Some(Duration::from_millis(1500))));
+        assert_eq!(
+            api_retry(r#"{"type":"system","subtype":"api_retry"}"#),
+            Some(None)
+        );
+        assert_eq!(
+            api_retry(r#"{"type":"assistant","text":"api_retry"}"#),
+            None
+        );
+        assert_eq!(api_retry("api_retry in plain text"), None);
     }
 }
