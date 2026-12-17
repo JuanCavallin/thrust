@@ -1,0 +1,1339 @@
+[
+ {
+  "tool": "Bash",
+  "command": "cd \"<WT>\"; ls crates/thrust/src/service/ crates/thrust-core/src/sim/; wc -l crates/thrust/src/service/calibrate.rs crates/thrust-core/src/sim/*.rs crates/thrust-core/src/planlint.rs crates/thrust/tests/cli_plan.rs crates/thrust/tests/cli_plan_route_admission.rs 2>&1",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "cargo fmt --all; cargo build --workspace --all-targets 2>&1 | Select-String -Pattern \"^(error|warning)\" -Context 0,6 | Select-Object -First 40; \"exit: $LASTEXITCODE\"",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "cargo fmt --all",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "rustfmt --edition 2024 crates/thrust/src/service/calibrate.rs crates/thrust-core/src/sim/estimate.rs crates/thrust-core/src/sim/tests.rs crates/thrust-core/src/planlint.rs crates/thrust/tests/cli_plan.rs",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "cargo fmt --all --check",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cargo fmt --check",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "rustfmt --check --edition 2024 crates/thrust/src/service/calibrate.rs",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "cargo clippy --all-targets -- -D warnings 2>&1 | Select-String -Pattern \"^(error|warning)|-->\" | Select-Object -First 30; \"clippy exit: $LASTEXITCODE\"",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "rustfmt --edition 2024 --emit stdout crates/thrust/tests/cli_plan.rs | diff crates/thrust/tests/cli_plan.rs - | head -50",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "cargo clippy --workspace --all-targets -- -D warnings; if ($?) { cargo test --workspace 2>&1 | Select-String -Pattern \"test result|FAILED|panicked\" }",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "& \"<EXE>\" task propose --title \"plan route text: count blended estimates and show the calibrated spin-up\" --acceptance \"plan route text output counts EstimateSource::Blended estimates next to plan/history/default and prints priors.spinup_min/spinup_tokens with their sample count; the planner prompt stops hard-coding 4 minutes / 80k tokens of spin-up when priors are calibrated\" --scope \"crates/thrust/src/cli/plan/route.rs,crates/thrust/src/cli/plan/prompt.rs\" --reason \"calibration task added EstimateSource::Blended and history-derived spin-up in Priors; route.rs text only counts plan/history/default and prompt.rs states the constant spin-up\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task propose --title \"plan route text: count blended estimates and show the calibrated spin-up\" --acceptance \"plan route text output counts EstimateSource::Blended estimates next to plan/history/default and prints priors.spinup_min/spinup_tokens with their sample count; the planner prompt stops hard-coding 4 minutes / 80k tokens of spin-up when priors are calibrated\" --scope \"crates/thrust/src/cli/plan/route.rs,crates/thrust/src/cli/plan/prompt.rs\" --reason \"calibration task added EstimateSource::Blended and history-derived spin-up in Priors; route.rs text only counts plan/history/default and prompt.rs states the constant spin-up\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "git add crates/thrust/src/service/calibrate.rs crates/thrust-core/src/sim/mod.rs crates/thrust-core/src/sim/estimate.rs crates/thrust-core/src/sim/tests.rs crates/thrust-core/src/planlint.rs crates/thrust/tests/cli_plan.rs && git status --short && git commit -q -F - <<'EOF'\nfeat(plan): calibrate spin-up from single-session tasks; blend planner estimates toward history\n\ncalibrate_priors now also measures the session spin-up on done tasks that ran in exactly one\nfinished headless session: spin-up minutes are the median time to the session's first tool\nstep, spin-up tokens the median of each session's tokens times its spin-up share. With fewer\nthan 3 usable samples each stays the cost model's constant. Priors::cost_model feeds the\ncalibrated spin-up to route (the startup floor), the optimizer and lint (a task estimated below\na session's spin-up is TOO_SMALL).\n\nOnce the repo has 5 history samples a task's own estimate is blended toward the calibrated\nprior with weight n / (n + 10) (source \"blended\"), and plan lint warns ESTIMATE_GAP when the\nplanner's mode and the prior's differ by more than 2x. Lint now judges a task by the shared\nestimate map before its own estimate.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nEOF\ngit log --oneline -1",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cd \"<WT>\" && ls crates/thrust/src/service/ crates/thrust-core/src/sim/ && wc -l crates/thrust/src/service/calibrate.rs crates/thrust-core/src/sim/*.rs crates/thrust-core/src/planlint.rs crates/thrust/tests/cli_plan.rs crates/thrust/tests/cli_plan_route_admission.rs 2>&1; git log --oneline -3",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task show <OWN_TASK> --session <OWN_SESSION> 2>&1 | head -80",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "& \"<EXE>\" task show <OWN_TASK> --session <OWN_SESSION> --json",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "ls ~/.thrust/ ; which sqlite3 python 2>&1 | head",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "ls ~/.thrust/",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "sqlite3 -readonly \"<HOME>/.thrust/board.sqlite\" \"SELECT rs.task_id, rs.started_at, rs.ended_at, rs.tokens_in, rs.tokens_out, rs.outcome, (SELECT min(at) FROM run_steps x WHERE x.session_id=rs.id), (SELECT count(*) FROM run_steps x WHERE x.session_id=rs.id) FROM run_sessions rs ORDER BY rs.started_at DESC LIMIT 40\"",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "$env:CARGO_TARGET_DIR; cargo fmt --all; git status --short",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "rustfmt --edition 2024 crates/thrust-core/src/planlint.rs crates/thrust-core/src/sim/estimate.rs crates/thrust-core/src/sim/mod.rs crates/thrust-core/src/sim/tests.rs crates/thrust/src/service/calibrate.rs crates/thrust/tests/cli_plan.rs",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "cargo fmt --all -- --check",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "rustfmt --check --edition 2024 crates/thrust-core/src/planlint.rs crates/thrust-core/src/sim/estimate.rs crates/thrust-core/src/sim/mod.rs crates/thrust/src/service/calibrate.rs crates/thrust/tests/cli_plan.rs",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "rustfmt --edition 2024 --emit stdout crates/thrust-core/src/sim/estimate.rs",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cargo xtask ci",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cargo run -p xtask -- ci",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cd \"<WT>\" && git show --stat HEAD | head -40 && echo \"CTD=$CARGO_TARGET_DIR\"",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "printenv CARGO_TARGET_DIR",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "$env:CARGO_TARGET_DIR",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "cargo test --workspace --no-fail-fast 2>&1 | Select-String -Pattern \"^test .* FAILED$|^test result: FAILED|^error\"",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "& \"<EXE>\" task propose --help",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task propose --help",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task propose --update <OWN_TASK> --scope \"crates/thrust/src/cli/help.rs,crates/thrust/src/hooks/context.rs,docs/card.md,docs/help/**,xtask/src/sync_skills.rs,plugins/thrust-board/skills/board/SKILL.md,plugins/thrust-board/skills/board-worker/SKILL.md,plugins/thrust-board/skills/plan/SKILL.md,crates/thrust/tests/cli_help.rs,tests/golden/expected/**,tests/golden/expected-rust/**,tests/golden/DIVERGENCES.md\" --reason \"Gate red is only crates/thrust/tests/golden.rs: 19 scenarios (hook-session-start-*, hook-related-*, cli-worktree-shares-board, contract-msg-read-cursor, svc-open-boards-listed, ...) still expect the old Rules line in SessionStart/UserPromptSubmit context; the card replaces it by design. Fix: record the card as a divergence in tests/golden/DIVERGENCES.md and write the new outputs to tests/golden/expected-rust/ (GOLDEN_WRITE=<dir> cargo test -p thrust-board --test golden). All other workspace tests pass.\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task propose --update <OWN_TASK> --scope \"tests/golden/expected,tests/golden/expected-rust,tests/golden/DIVERGENCES.md\" --reason \"Gate red is only crates/thrust/tests/golden.rs: 19 scenarios still expect the old Rules line in SessionStart and UserPromptSubmit context, which the card replaces by design. Fix: record the card in tests/golden/DIVERGENCES.md and write the new outputs to tests/golden/expected-rust via GOLDEN_WRITE. Every other workspace test passes.\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task propose --title \"Regenerate golden hook context for the session card\" --acceptance \"cargo test -p thrust-board --test golden passes with the card in SessionStart and UserPromptSubmit context\" --scope \"tests/golden/expected,tests/golden/expected-rust,tests/golden/DIVERGENCES.md\" --reason \"card-help gate red is only the golden test: 19 scenarios expect the old Rules line\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "& \"<EXE>\" task show <OWN_TASK> --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task show <OWN_TASK> --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task block <OWN_TASK> \"Gate red is only tests/golden: 19 scenarios in tests/golden/expected still expect the old Rules line that the card replaces by design. Needs scope tests/golden/expected-rust and tests/golden/DIVERGENCES.md (regenerate with GOLDEN_WRITE). All other workspace tests pass.\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "git show --stat HEAD | Select-Object -First 40; cargo fmt --check 2>&1 | Select-Object -First 30",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cargo fmt --check 2>&1 | head -40",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task propose --title \"Record the session card as a golden divergence\" --acceptance \"cargo test -p thrust-board --test golden passes: every golden scenario whose SessionStart/UserPromptSubmit context now carries docs/card.md in place of the old Rules line has an expected-rust/<name>.json (regenerate with GOLDEN_WRITE) and a DIVERGENCES.md entry naming it\" --scope \"tests/golden/expected-rust/**,tests/golden/DIVERGENCES.md\" --reason \"card-help replaced the WORKER_RULES line with the card in session_context (crates/thrust/src/hooks/context.rs); golden_scenarios_match_the_ts_bundle fails on ~19 hook scenarios (hook-session-start-context, hook-session-start-worker, hook-related-*, svc-open-boards-listed, svc-renew-without-held, ...). The fix chain card-help-fix-N copies card-help's scope, which excludes tests/golden/**, so it cannot go green. Merge card-help together with this task, or widen the next fix task's scope to these paths.\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "<EXE> task show <OWN_TASK> --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task block <OWN_TASK> \"golden_scenarios_match_the_ts_bundle fails: the card replaced the Rules line in SessionStart context; fix needs tests/golden/expected-rust and DIVERGENCES.md, outside this scope\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cd \"<WT>\" && ls docs docs/help crates/thrust/src/cli crates/thrust/src/hooks crates/thrust/tests xtask/src plugins/thrust-board/skills/* 2>&1; wc -w plugins/thrust-board/skills/*/SKILL.md; grep -n -i \"card\\|help topic\\|thrust help\" -r docs/superpowers | head -40",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "& \"<EXE>\" board show --json --session <OWN_SESSION> | Select-String -Pattern '\"verify\"|\"check\"|\"mode\"' | Select-Object -First 5",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "& \"<EXE>\" board show --json --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" board show --json --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cargo xtask sync-skills",
+  "expect": "deny",
+  "why": "regenerates files outside the gate's sight (skills): not a runner"
+ },
+ {
+  "tool": "Bash",
+  "command": "cargo fmt -- --check",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "rustfmt --check --edition 2024 crates/thrust/src/cli/help.rs crates/thrust/src/hooks/context.rs crates/thrust/tests/cli_help.rs xtask/src/sync_skills.rs",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "rustfmt --edition 2024 crates/thrust/src/cli/help.rs crates/thrust/src/hooks/context.rs crates/thrust/tests/cli_help.rs xtask/src/sync_skills.rs",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task propose --title \"Regenerate golden hook expectations for the session card\" --acceptance \"cargo test -p thrust-board --test golden passes with the card-help commit: the 19 scenarios whose SessionStart/UserPromptSubmit context carried the old Rules line (hook-session-start-context, hook-session-start-worker, hook-related-*, svc-open-boards-listed and others) expect the docs/card.md text instead, recorded as expected-rust files with DIVERGENCES.md entries\" --scope \"tests/golden/expected-rust/**,tests/golden/DIVERGENCES.md\" --after card-help --reason \"card-help replaced the Rules line in session context with the card from docs/card.md (acceptance: SessionStart includes the card); the golden expectations are outside its write scope, so the golden test is red until they are regenerated (GOLDEN_WRITE=<dir>)\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task propose --title \"Regenerate golden hook expectations for the session card\" --acceptance \"cargo test -p thrust-board --test golden passes on top of card-help: the 19 scenarios whose hook context carried the old Rules line expect the docs/card.md text instead\" --scope \"tests/golden/expected-rust/**,tests/golden/DIVERGENCES.md\" --reason \"card-help put the card from docs/card.md in session context in place of the Rules line; golden expectations are outside its scope, so the golden test is red until regenerated with GOLDEN_WRITE\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task note <OWN_TASK> \"card, help topics and skills committed (84293e2); golden expectations need regenerating outside scope\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task propose --title \"Regenerate golden hook expectations for the session card\" --acceptance \"cargo test -p thrust-board --test golden passes with the card-help commit, the 19 scenarios whose hook context carried the old Rules line now expect the docs/card.md text\" --scope \"tests/golden/expected-rust,tests/golden/DIVERGENCES.md\" --reason \"card-help replaced the Rules line in session context with the card, and the golden expectations are outside its write scope, so the golden test stays red until they are regenerated with GOLDEN_WRITE\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cd \"<WT>\" && git show --stat HEAD | head -60 && echo \"CTD=$CARGO_TARGET_DIR\"",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "git show --stat HEAD; $env:CARGO_TARGET_DIR",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cd \"<WT>\" && git show --stat HEAD | head -60 && git log --oneline -3",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cd \"<WT>\" && git show --stat HEAD | head -60 && echo \"TARGET=$CARGO_TARGET_DIR\" && git log --oneline -3",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "\"CTD=$env:CARGO_TARGET_DIR\"; Test-Path target; Get-Content .thrust-gate-log -ErrorAction SilentlyContinue | Select-Object -First 5",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "Write-Output $env:CARGO_TARGET_DIR",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cd \"<WT>\" && ls docs/superpowers/* | tail -30 && git log --oneline -3 && ls crates/thrust/src/service crates/thrust/src/cli crates/thrust-core/src",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "git commit -q -F - <<'EOF'\nfeat(contracts): schema v10, outcome records, plan check, board report/wait\n\n- Schema v10: task_outcomes, verify_cache, gate_steps and boards.check_json.\n- thrust-core::outcome: Outcome, OutcomeRecord, OutcomeTotals and totals().\n- Plan `check` argv: validated by parse_plan_file (PlanError::Check), read with\n  parse_plan_check, stored on the board by `board create` (not a PlanFile field,\n  so PlanFile literals elsewhere keep compiling).\n- BoardAction board.report and board.wait (worker-free reads); `thrust board\n  report`, `thrust board wait [--timeout]` and `thrust help` (cli/help.rs) wired;\n  MCP lists board_report and board_wait.\n- The merge runner calls outcome::record when an item lands and when it is held\n  past the fix limit (fails for good).\n\nOutside this task's write scope, three existing tests pin the old values and\nfail until updated: tests/dbcheck.rs:115 and tests/doctor.rs:112-113 expect\nschema 9 (now 10); tests/service_task.rs:1285 expects 53 actions (now 55).\nAlso outside scope: plan apply and the MCP plan tools do not store `check` yet,\nand merge::reject does not record a failed outcome.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nEOF",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "cargo fmt --check 2>&1 | Select-Object -First 40; \"FMT EXIT $LASTEXITCODE\"",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cargo fmt --check 2>&1 | head -40; echo \"exit ${PIPESTATUS[0]}\"",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "rustfmt --check --edition 2021 crates/thrust-core/src/lib.rs crates/thrust-core/src/outcome.rs crates/thrust-core/src/plan.rs crates/thrust-core/tests/plan_golden.rs crates/thrust-store/src/schema.rs crates/thrust-store/tests/store.rs crates/thrust/src/cli/help.rs crates/thrust/src/cli/mod.rs crates/thrust/src/cli/report.rs crates/thrust/src/cli/wait.rs crates/thrust/src/mcp/tools.rs crates/thrust/src/service/board.rs crates/thrust/src/service/merge/runner.rs crates/thrust/src/service/mod.rs crates/thrust/src/service/outcome.rs crates/thrust/src/service/report.rs crates/thrust/src/service/roles.rs crates/thrust/src/service/wait.rs crates/thrust/tests/cli_contracts.rs crates/thrust/tests/mcp.rs; echo \"exit $?\"",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task propose --title \"Update stale schema/action-count asserts for v10\" --acceptance \"crates/thrust/tests/dbcheck.rs:115 expects schemaVersion 10; crates/thrust/tests/doctor.rs:112-113 expect db version and binaryVersion 10; crates/thrust/tests/service_task.rs:1285 expects BoardAction::ALL.len() == 55. cargo test --workspace passes.\" --scope \"crates/thrust/tests/dbcheck.rs,crates/thrust/tests/doctor.rs,crates/thrust/tests/service_task.rs\" --reason \"contracts commit 173a9e2 bumps schema to v10 and adds board.report/board.wait (required by acceptance); these three tests hardcode 9 and 53 and are the only failures in cargo test --workspace (clippy -D warnings is clean). Files are outside contracts-fix-1 write scope.\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "& \"<EXE>\" task propose --title \"Update stale schema and action-count asserts for v10\" --acceptance \"dbcheck.rs expects schemaVersion 10, doctor.rs expects db version and binaryVersion 10, service_task.rs expects BoardAction ALL len 55, and cargo test --workspace passes\" --scope \"crates/thrust/tests/dbcheck.rs,crates/thrust/tests/doctor.rs,crates/thrust/tests/service_task.rs\" --reason \"Commit 173a9e2 bumps schema to v10 and adds board.report and board.wait as the contracts acceptance requires. These three tests hardcode 9 and 53 and are the only failures in cargo test --workspace. Clippy with -D warnings is clean. The files are outside the contracts-fix-1 write scope.\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" board show --json | head -c 1500",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task note <OWN_TASK> \"Only red: 3 stale asserts outside write scope (dbcheck.rs:115, doctor.rs:112-113 expect schema 9; service_task.rs:1285 expects 53 actions). Need 10 and 55.\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task block <OWN_TASK> \"needs out-of-scope test edits\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cd \"<WT>\" && git log --oneline -3 && git show --stat HEAD | head -60 && echo \"CTD=$CARGO_TARGET_DIR\"",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "git log --oneline -3; git status --short; cargo fmt --all --check 2>&1 | Select-Object -First 40",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cargo fmt --all --check 2>&1 | head -40",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "rustfmt --check --edition 2021 crates/thrust-store/tests/store.rs crates/thrust-store/src/schema.rs crates/thrust-core/src/lib.rs crates/thrust/src/main.rs crates/thrust/src/lib.rs",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cargo run -q -p xtask -- ci",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "$env:CARGO_TARGET_DIR; cargo fmt --check 2>&1 | Select-Object -First 30",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "echo \"$CARGO_TARGET_DIR\"; cargo fmt --check 2>&1 | head -30",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" help 2>&1 | head -60",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cargo clippy --workspace --all-targets -- -D warnings 2>&1 | grep -E \"^(error|warning)\" -A6 | head -60; echo \"exit=${PIPESTATUS[0]}\"",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "rustfmt --check --edition 2024 crates/thrust/src/cli/mod.rs",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "git log --oneline -3; git show --stat HEAD | Select-Object -First 60; \"<EXE>\" --help 2>$null | Select-Object -First 5",
+  "expect": "deny",
+  "why": "a quoted string is not a command in PowerShell (needs &)"
+ },
+ {
+  "tool": "Bash",
+  "command": "cd \"<WT>\" && git show --stat HEAD | head -60 && echo \"TARGET=$CARGO_TARGET_DIR\" && cat ~/.claude/projects/<PROJ>/memory/board-runs-memory-pressure.md",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "\"TARGET=$env:CARGO_TARGET_DIR\"; cargo fmt --all -- --check 2>&1 | Select-Object -First 40",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cd \"<WT>\" && git show --stat HEAD | head -20 && grep -n \"no change against\\|last test\\|fn done\\|empty_diff\\|test_evidence\" crates/thrust/src/service/task.rs | head -40",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "cargo test --workspace --no-fail-fast *> \"$env:TEMP\\done-refusals-test.log\"; Select-String -Path \"$env:TEMP\\done-refusals-test.log\" -Pattern \"FAILED|panicked|left:|right:|no change against|failed;\" | Select-Object -ExpandProperty Line",
+  "expect": "deny",
+  "why": "redirect to a variable path outside the worktree"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "& \"<EXE>\" task --help",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task --help",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task propose --title \"Update run.rs tests for the worktree-mode empty-diff done refusal\" --acceptance \"crates/thrust/tests/run.rs tests that expect a worktree-mode session to end Done have the fake agent leave a change in its worktree (e.g. add a 'count <file>' step, which writes a file relative to the session cwd, before 'result'), so cargo test -p thrust-board --test run passes with task done refusing an empty diff\" --scope \"crates/thrust/tests/run.rs\" --reason \"done-refusals makes mark_review refuse an empty branch; run.rs fake sessions (init/result) change nothing, so 6 tests now end Blocked (REVIEW_FAILED). run.rs is outside done-refusals-fix-1 scope.\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cd \"<WT>\" && git show --stat HEAD && git log --oneline main -3 && git log --oneline -3",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "echo $CARGO_TARGET_DIR; git branch -a --list 'feat/tuning*'",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "env",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "<EXE> task propose --help",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "thrust task propose --help",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cd \"<WT>\" && git show --stat HEAD | head -30 && git log --oneline main -3",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "$env:CARGO_TARGET_DIR = \"<WT>\\target\"; cargo test -p thrust-board --no-fail-fast 2>&1 | Select-String -Pattern \"^test .*FAILED|panicked|left:|right:|test result|Running\" | Select-Object -First 80",
+  "expect": "deny",
+  "why": "overriding the build dir: the one the runner set is already used"
+ },
+ {
+  "tool": "Bash",
+  "command": "cargo test -p thrust-board --test run 2>&1 | grep -vE \"^test .* ok$\" | tail -80",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "echo \"CARGO_TARGET_DIR=$CARGO_TARGET_DIR\"; git diff HEAD~1 -- crates/thrust/src/service/task.rs",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "\"CARGO_TARGET_DIR=$env:CARGO_TARGET_DIR\"; Get-ChildItem crates/thrust/tests -Name",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task propose --title \"Update run.rs tests for worktree-mode done refusal\" --acceptance \"The six crates/thrust/tests/run.rs tests that end a worktree-mode session with an unchanged branch (billing_env_never_reaches_child, closed_output_pipes_do_not_kill_the_runner, restart_requeues_interrupted_without_attempt, until_task_is_released_during_a_run, auto_workers_wait_below_the_floor_and_claim_above_it, workers_cap_respected) have the fake claude change the worktree before result (e.g. a 'stdin <relative file>' step, which writes into the session's cwd), so mark_review is not refused and they reach Done; cargo test -p thrust-board --test run passes.\" --scope \"crates/thrust/tests/run.rs\" --reason \"Gate red of done-refusals: the runner's End::Done path calls mark_review, which now refuses an empty diff (REVIEW_FAILED -> Blocked); those tests' fake agents change nothing. run.rs is outside done-refusals-fix-1's write scope.\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "& \"<EXE>\" task propose --title \"Update run.rs tests for worktree-mode done refusal\" --acceptance \"The six run.rs tests that end a worktree-mode session with an unchanged branch (billing_env_never_reaches_child, closed_output_pipes_do_not_kill_the_runner, restart_requeues_interrupted_without_attempt, until_task_is_released_during_a_run, auto_workers_wait_below_the_floor_and_claim_above_it, workers_cap_respected) have the fake claude change the worktree before result, e.g. a stdin step to a relative file, which writes into the session cwd; cargo test -p thrust-board --test run passes.\" --scope \"crates/thrust/tests/run.rs\" --reason \"Gate red of done-refusals: the runner End::Done path calls mark_review, which now refuses an empty diff and blocks the task with REVIEW_FAILED; those fake agents change nothing. run.rs is outside the fix task write scope.\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task propose --title \"Update run.rs tests for worktree-mode done refusal\" --acceptance \"The six run.rs tests that end a worktree-mode session with an unchanged branch (billing_env_never_reaches_child, closed_output_pipes_do_not_kill_the_runner, restart_requeues_interrupted_without_attempt, until_task_is_released_during_a_run, auto_workers_wait_below_the_floor_and_claim_above_it, workers_cap_respected) have the fake claude change the worktree before result, e.g. a stdin step to a relative file, which writes into the session cwd; cargo test -p thrust-board --test run passes.\" --scope \"crates/thrust/tests/run.rs\" --reason \"Gate red of done-refusals: the runner End::Done path calls mark_review, which now refuses an empty diff and blocks the task with REVIEW_FAILED; those fake agents change nothing. run.rs is outside the fix task write scope.\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task proposals --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "git merge --no-edit feat/tuning-1",
+  "expect": "deny",
+  "why": "merge rewrites worktree files"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task block <OWN_TASK> \"Needs scope outside writeScope. On feat/tuning-1 the fake claude ends sessions with a done step that runs task done, and the run.rs tests (and possibly run_progress.rs, outcome.rs) never change the worktree, so the new empty-diff refusal leaves those tasks undone. Fix: add a commit step before done in those fake scripts, for example commit src/a for task a. Scope needed: crates/thrust/tests/run.rs plus any other test using the fake done step, on a branch merged with feat/tuning-1. The three in-scope test files pass at 72586d5.\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cd \"<WT>\" && echo \"CTD=$CARGO_TARGET_DIR\" && grep -n \"^fn \\|^use \\|^mod \\|record_evidence\" crates/thrust/tests/service_task.rs | head -60 && grep -n \"pub fn expect_err\\|pub fn setup\\|pub fn task_by_key\" crates/thrust/tests/common/mod.rs",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "\"CTD=$env:CARGO_TARGET_DIR\"",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "cargo test --workspace 2>&1 | Select-String -Pattern \"test result|FAILED|panicked|failures:|^    [a-z_]+$\" | Select-Object -Last 80",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "cargo fmt --all --check; if ($?) { cargo clippy --all-targets -- -D warnings 2>&1 | Select-Object -Last 15 }",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "rustfmt --edition 2024 --check crates/thrust/src/service/task.rs crates/thrust/tests/worktree_mode.rs crates/thrust/tests/service_task.rs",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "git add crates/thrust/src/service/task.rs crates/thrust/tests/service_task.rs crates/thrust/tests/worktree_mode.rs; git commit -q -m @'\nfeat(task): worktree-mode task done refuses an empty diff or a failed last test\n\nmark_review on a worktree-mode board now refuses, after the enqueue checks,\nwhen the branch changes nothing against the target (merge-base diff plus\nuncommitted edits, which the drain commits) or the session's last recorded\ntest evidence failed. Shared mode is unchanged.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n'@; git log --oneline -1",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "& \"<EXE>\" task propose --update <OWN_TASK> --title \"Runner: board MCP tools for headless sessions, a no-progress guard, and fake sessions that change their worktree\" --acceptance \"Also: run.rs worktree-mode tests whose fake sessions end without changing anything make a change first (e.g. a fake-claude step that writes and commits a file in its cwd), so they pass once task done refuses an empty diff (done-refusals). Today 6 fail on that branch: auto_workers_wait_below_the_floor_and_claim_above_it, billing_env_never_reaches_child, closed_output_pipes_do_not_kill_the_runner, restart_requeues_interrupted_without_attempt, until_task_is_released_during_a_run, workers_cap_respected (task blocked REVIEW_FAILED: no change against main).\" --scope \"crates/thrust/tests/run.rs,crates/thrust/tests/fake-claude/src/main.rs\" --reason \"done-refusals makes mark_review refuse an empty worktree diff; the runner's end-of-session mark_review hits it in run.rs, which is outside done-refusals' write scope\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task propose --update <OWN_TASK> --title \"Runner: board MCP tools for headless sessions, a no-progress guard, and fake sessions that change their worktree\" --acceptance \"Also: run.rs worktree-mode tests whose fake sessions end without changing anything make a change first (e.g. a fake-claude step that writes and commits a file in its cwd), so they pass once task done refuses an empty diff (done-refusals). Today 6 fail on that branch: auto_workers_wait_below_the_floor_and_claim_above_it, billing_env_never_reaches_child, closed_output_pipes_do_not_kill_the_runner, restart_requeues_interrupted_without_attempt, until_task_is_released_during_a_run, workers_cap_respected (task blocked REVIEW_FAILED: no change against main).\" --scope \"crates/thrust/tests/run.rs,crates/thrust/tests/fake-claude/src/main.rs\" --reason \"done-refusals makes mark_review refuse an empty worktree diff; the runner end-of-session mark_review hits it in run.rs, outside done-refusals write scope\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cd \"<WT>\" && git show --stat HEAD | head -20 && git log --oneline main -3 && git merge-base HEAD main",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "$env:CARGO_TARGET_DIR; git show HEAD -- crates/thrust/src/service/task.rs",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "cargo test -p thrust-board --test merge --test service_task --test worktree_mode 2>&1 | Select-String -Pattern \"test result|FAILED|panicked|failures:|^    [a-z_]+$\" | Select-Object -First 60",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" help task",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cd \"<WT>\" && git show --stat HEAD | head -30 && grep -rn \"has no change against\" crates/ | head",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "$env:CARGO_TARGET_DIR = \"<HOME>\\Local Development\\thrust\\target\\board-done-refusals\"; cargo test -p thrust-board --test merge --test worktree_mode --test service_task 2>&1 | Select-String -Pattern \"test result|FAILED|panicked|failed|left:|right:\" | Select-Object -First 60",
+  "expect": "deny",
+  "why": "overriding the build dir: the one the runner set is already used"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "& \"<EXE>\" task propose --title \"Update run.rs tests for worktree-mode done refusals\" --acceptance \"The 6 tests in crates/thrust/tests/run.rs that expect a session's task to end Done (billing_env_never_reaches_child, restart_requeues_interrupted_without_attempt, workers_cap_respected, auto_workers_wait_below_the_floor_and_claim_above_it, until_task_is_released_during_a_run, closed_output_pipes_do_not_kill_the_runner) make each fake session leave a change in its worktree, e.g. a fake-claude step 'stdin work.txt' (relative to the session cwd, the task worktree; untracked files count via is_dirty), so mark_review is not refused with 'the branch has no change against main'; cargo test -p thrust-board --test run passes on thrust/b7c21f97/done-refusals.\" --scope \"crates/thrust/tests/run.rs\" --reason \"Commit 72586d5 (done-refusals) makes worktree-mode mark_review refuse an empty diff; the runner calls mark_review at session end and fake-claude sessions change nothing, so these 6 tests now see Blocked (REVIEW_FAILED) instead of Done. That is the merge gate red on done-refusals. run.rs is outside the done-refusals-fix-1 write scope (and overlaps runner-headless-fix-1's scope, so the two should not run concurrently).\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task propose --title \"Update run.rs tests for worktree-mode done refusals\" --acceptance \"The 6 tests in crates/thrust/tests/run.rs that expect a session's task to end Done (billing_env_never_reaches_child, restart_requeues_interrupted_without_attempt, workers_cap_respected, auto_workers_wait_below_the_floor_and_claim_above_it, until_task_is_released_during_a_run, closed_output_pipes_do_not_kill_the_runner) make each fake session leave a change in its worktree, e.g. a fake-claude step 'stdin work.txt' (relative to the session cwd, the task worktree; untracked files count via is_dirty), so mark_review is not refused with 'the branch has no change against main'; cargo test -p thrust-board --test run passes on thrust/b7c21f97/done-refusals.\" --scope \"crates/thrust/tests/run.rs\" --reason \"Commit 72586d5 (done-refusals) makes worktree-mode mark_review refuse an empty diff; the runner calls mark_review at session end and fake-claude sessions change nothing, so these 6 tests now see Blocked (REVIEW_FAILED) instead of Done. That is the merge gate red on done-refusals. run.rs is outside the done-refusals-fix-1 write scope and overlaps runner-headless-fix-1's scope, so the two should not run concurrently.\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task propose --title \"Update run.rs tests for worktree-mode done refusals\" --acceptance \"The 6 tests in crates/thrust/tests/run.rs that expect a session task to end Done, namely billing_env_never_reaches_child, restart_requeues_interrupted_without_attempt, workers_cap_respected, auto_workers_wait_below_the_floor_and_claim_above_it, until_task_is_released_during_a_run and closed_output_pipes_do_not_kill_the_runner, make each fake session leave a change in its worktree, for example a fake-claude step stdin work.txt which writes an untracked file in the session cwd that is_dirty counts. Then mark_review is not refused with the no-change message and cargo test -p thrust-board --test run passes on thrust/b7c21f97/done-refusals.\" --scope \"crates/thrust/tests/run.rs\" --reason \"Commit 72586d5 makes worktree-mode mark_review refuse an empty diff. The runner calls mark_review at session end and fake-claude sessions change nothing, so these 6 tests now see Blocked with REVIEW_FAILED instead of Done, which is the merge gate red on done-refusals. run.rs is outside the done-refusals-fix-1 write scope and overlaps the runner-headless-fix-1 scope, so the two should not run concurrently.\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task note <OWN_TASK> \"gate red is 6 run.rs tests, see proposal\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cd \"<WT>\" && git show --stat HEAD && git log --oneline main..HEAD",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cargo test -p thrust-board --test run_budget 2>&1 | grep -vE \"^test .* ok$\" | tail -40",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task --help --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task propose --update <OWN_TASK> --scope \"crates/thrust/src/service/task.rs,crates/thrust/tests/service_task.rs,crates/thrust/tests/worktree_mode.rs,crates/thrust/tests/merge.rs,crates/thrust/tests/outcome.rs,crates/thrust/tests/run.rs,crates/thrust/tests/run_budget.rs,crates/thrust/tests/run_progress.rs\" --reason \"Gate red is caused by tests outside the scope that relied on empty-diff or failed-last-test done, which b64c295 now refuses in worktree mode (by design, per acceptance). outcome.rs:121-124 (a_landed_task_records_its_ledger_once) records test ok then failed before mark_review: swap the order so the last is ok (ledger still sees 1 ok + 1 failed). run.rs (billing_env_never_reaches_child, restart_requeues_interrupted_without_attempt, workers_cap_respected, auto_workers_wait_below_the_floor_and_claim_above_it, until_task_is_released_during_a_run, closed_output_pipes_do_not_kill_the_runner), run_budget.rs (a_tool_call_longer_than_the_budget_does_not_time_out, an_api_retry_wait_longer_than_the_budget_does_not_time_out, a_high_estimate_over_the_timeout_gets_the_larger_budget) and run_progress.rs (headless_session_gets_the_board_mcp_server): fake-claude scripts run 'done' with no commit, so they end NO_PROGRESS/Blocked; add a 'commit <file>' step (fake-claude main.rs supports it) before 'done'. merge.rs, worktree_mode.rs, service_task.rs pass. Verified with cargo test --workspace --no-fail-fast.\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cd \"<WT>\" && git show --stat HEAD && git log --oneline -3 main",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cd \"<WT>\" && git show --stat HEAD && git diff HEAD~1 -- crates/thrust/src/service/task.rs | head -200",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "Test-Path target; $env:CARGO_TARGET_DIR",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "echo \"${CARGO_TARGET_DIR:-unset}\"; ls -d target 2>/dev/null",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cargo test --workspace --no-fail-fast > ../done-refusals-test.log 2>&1",
+  "expect": "deny",
+  "why": "redirect outside the worktree"
+ },
+ {
+  "tool": "Bash",
+  "command": "for i in $(seq 1 115); do [ -s \"<TMP>\" ] && break; sleep 5; done; echo waited",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cd \"<WT>\" && git show --stat HEAD && git log --oneline main..HEAD && git diff main...HEAD --stat",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "echo \"CARGO_TARGET_DIR=$CARGO_TARGET_DIR\"; cargo test -p thrust-board --no-fail-fast 2>&1 | grep -E \"^test .*FAILED|^failures:|panicked|test result: FAILED|Running \" | head -80",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cargo test -p thrust-board --no-fail-fast > ../done-refusals-test.log 2>&1",
+  "expect": "deny",
+  "why": "redirect outside the worktree"
+ },
+ {
+  "tool": "Bash",
+  "command": "until grep -qE \"targets? failed|^error: test failed|^error: could not compile\" \"<TMP>\"; do sleep 15; done",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "rustfmt --check --edition 2024 crates/thrust/tests/run.rs crates/thrust/tests/outcome.rs",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task propose --title \"Commit work before task done in run_budget and run_progress fake sessions\" --acceptance \"Worktree-mode fake-claude scripts in crates/thrust/tests/run_budget.rs (lines 139, 153, 214) and crates/thrust/tests/run_progress.rs (line 154) run a commit step (e.g. commit src/a) before done, so the new empty-diff refusal of task done does not turn them into NO_PROGRESS; cargo test -p thrust-board --test run_budget --test run_progress passes\" --scope crates/thrust/tests/run_budget.rs --scope crates/thrust/tests/run_progress.rs --reason \"Since b64c295 a worktree-mode task done refuses a branch with no change against the target. These 4 tests run init/.../done/result without committing, so the session ends NO_PROGRESS (task Blocked) and they fail: a_tool_call_longer_than_the_budget_does_not_time_out, an_api_retry_wait_longer_than_the_budget_does_not_time_out, a_high_estimate_over_the_timeout_gets_the_larger_budget, headless_session_gets_the_board_mcp_server. Outside the write scope of done-refusals-fix-2; run.rs got the same fix there (a WORK const).\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task propose --title \"Commit work before task done in run_budget and run_progress tests\" --scope crates/thrust/tests/run_budget.rs --session <OWN_SESSION> --json",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task note <OWN_TASK> \"Needs follow-up outside this scope: crates/thrust/tests/run_budget.rs (scripts at lines 139, 153, 214) and crates/thrust/tests/run_progress.rs (line 154) run done without committing, so the empty-diff refusal ends them NO_PROGRESS. 4 tests fail: a_tool_call_longer_than_the_budget_does_not_time_out, an_api_retry_wait_longer_than_the_budget_does_not_time_out, a_high_estimate_over_the_timeout_gets_the_larger_budget, headless_session_gets_the_board_mcp_server. Fix: add a commit src step before done, as run.rs now does. task propose is not reachable from this session.\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "& \"<EXE>\" gate refusals --since 7d 2>&1 | Select-Object -First 120",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "wc -l ~/.thrust/gate-refusals.jsonl ~/.thrust/gate-refusals.1.jsonl",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cd \"<WT>\" && grep -n \"fn \\|pub \" crates/thrust/tests/common/*.rs | head -40",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "git diff --check; git add -N crates/thrust/tests/gate_headless.rs; git diff --numstat; git ls-files --eol crates/thrust/src/gate/shell.rs crates/thrust/tests/gate_headless.rs",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "$out = cargo test --workspace --no-fail-fast 2>&1 | Out-String; ($out -split \"`n\") | Where-Object { $_ -match 'test result: FAILED|^test .* FAILED|panicked at|error: \\d+ target|error: test failed' }; \"binaries ok: \" + ([regex]::Matches($out, 'test result: ok')).Count",
+  "expect": "deny",
+  "why": "variable assignment and script blocks"
+ },
+ {
+  "tool": "Bash",
+  "command": "cd \"<WT>\" && git status --short && git diff --stat && git log --oneline -3",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "& \"<EXE>\" gate refusals --since 7d",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cargo fmt --all --check && cargo clippy -p thrust-board --all-targets -- -D warnings 2>&1 | tail -5",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "ls rustfmt.toml .rustfmt.toml 2>/dev/null; awk 'length > 100 {print FILENAME\": \"FNR\": \"length}' crates/thrust/src/gate/shell.rs crates/thrust/src/gate/mod.rs crates/thrust/tests/gate.rs crates/thrust/tests/gate_headless.rs",
+  "expect": "deny",
+  "why": "awk can write files and run programs"
+ },
+ {
+  "tool": "Bash",
+  "command": "git commit -q -F - <<'EOF'\nfeat(gate): headless gate allows formatting, own task commands and read-only compounds\n\nThe gate now allows `cargo fmt`/`rustfmt` checks as read-only and formatting writes\nconfined to the worktree; `<this exe> task show|note|block|propose|related|done` on the\nsession's own task; `cd <dir inside the worktree>` followed by allowed commands (later\nrelative targets judged from it); safe env prefixes (`K=v cmd`, `export K=v`,\n`$env:K = 'v'`); printing variables with echo/Write-Output; and read-only pipelines\nending in head/tail/grep/Select-Object. Covered end to end in tests/gate_headless.rs.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nEOF\ngit log --oneline -1",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "Get-ChildItem crates/thrust/src/service/merge | Select-Object Name,Length; Get-ChildItem crates/thrust/tests | Where-Object Name -like 'merge*' | Select-Object Name,Length; git log --oneline -3",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cd \"<WT>\" && cargo clippy -p thrust-board --all-targets -- -D warnings 2>&1 | grep -E \"^(error|warning)|-->|^\\s+\\|\" | head -60; echo EXIT ${PIPESTATUS[0]}",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "cargo fmt --all; cargo fmt --all --check; if ($?) { cargo clippy --all-targets -- -D warnings 2>&1 | Select-String -Pattern \"^(warning|error)|-->|Finished\" }",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "rustfmt --edition 2024 crates/thrust/src/service/merge/gate.rs crates/thrust/src/service/merge/slots.rs crates/thrust/src/service/merge/mod.rs crates/thrust/tests/merge_gate_cache.rs crates/thrust/tests/merge.rs",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "cargo fmt --check -p thrust-board",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "git commit -q -m @'\nfeat(merge): verify cache by tree hash, gate step timing, base-red cache per tip, build slots\n\n- The gate keys verify results in verify_cache by the rebased tree, the verify argv and the\n  hashes of rust-toolchain.toml and Cargo.lock as on disk; a known green skips the task's\n  verify. Only a clean worktree is keyed. Flaky greens and task reds are not kept.\n- The base check is answered from verify_cache for a target tip already checked (green or\n  red), across drains; a base red whose output reads as build infrastructure is never kept.\n- Every gate step (verify, verify_rerun, base), run or cached, goes to gate_steps with its\n  duration and exit code, plus the build slot and slot wait.\n- service::merge::slots: a lock-file semaphore (THRUST_BUILD_SLOTS, default 2) next to the DB\n  that caps concurrent verifies; a waiting gate holds gate.wait so other requests yield to it.\n  A gate that gets no slot in time runs anyway.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n'@; git log --oneline -1",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "& \"<EXE>\" task propose --title \"task verify takes a build slot\" --acceptance \"thrust task verify (service/verify.rs) and the headless runner's verify (runner/mod.rs) hold a service::merge::slots slot with Priority::Other around the verify run, so THRUST_BUILD_SLOTS caps all concurrent verifies and a waiting merge gate is served first; a request that gets no slot in time runs anyway and records it\" --scope \"crates/thrust/src/service/verify.rs,crates/thrust/src/runner/mod.rs,crates/thrust/tests/service_verify.rs\" --reason \"gate-speed added the lock-file semaphore (service::merge::slots) but could only wire the merge gate; worker verifies outside its scope still run uncapped\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task propose --title \"task verify takes a build slot\" --acceptance \"thrust task verify (service/verify.rs) and the headless runner's verify (runner/mod.rs) hold a service::merge::slots slot with Priority::Other around the verify run, so THRUST_BUILD_SLOTS caps all concurrent verifies and a waiting merge gate is served first; a request that gets no slot in time runs anyway\" --scope \"crates/thrust/src/service/verify.rs,crates/thrust/src/runner/mod.rs,crates/thrust/tests/service_verify.rs\" --reason \"gate-speed added the lock-file semaphore (service::merge::slots) but could only wire the merge gate; worker verifies outside its scope still run uncapped\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task note <OWN_TASK> \"Follow-up outside write scope (task propose was blocked by the gate here): wire service::merge::slots (Priority::Other) into task verify (crates/thrust/src/service/verify.rs) and the headless runner verify (crates/thrust/src/runner/mod.rs) so THRUST_BUILD_SLOTS caps every verify, not only merge gates. Also: the PreToolUse gate refuses cargo fmt / rustfmt in worker sessions, so formatting here was checked by hand.\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cd \"<WT>\" && ls crates/thrust/src/hooks/ crates/thrust/tests/ && wc -l crates/thrust/src/hooks/*.rs crates/thrust/tests/hooks*.rs && cat plugins/thrust-board/hooks/hooks.json && git log --oneline -3",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "cargo fmt --all; git status --short; cargo clippy --all-targets -- -D warnings 2>&1 | Select-String -Pattern \"^(error|warning)\" -Context 0,8 | Select-Object -First 30",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "rustfmt --edition 2024 --check crates/thrust/src/hooks/stopcheck.rs crates/thrust/tests/hooks_stop.rs",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "git add crates/thrust/src/hooks/mod.rs crates/thrust/src/hooks/stopcheck.rs crates/thrust/tests/hooks_stop.rs plugins/thrust-board/hooks/hooks.json; git commit -q -m @'\nfeat(hooks): headless Stop-hook board check, rustfmt on edit, subagent report cap\n\n- Stop (headless, worktree board with a check argv): runs the check in the worktree,\n  bounded to 25 s; a failure blocks with the first 8 error lines in the untrusted\n  block, at most twice per task. A missing tool, a timeout or the third stop ends it.\n- PostToolUse Edit|Write|MultiEdit (synchronous): rustfmt on a headless worker's\n  edited .rs file, fed on stdin so declared modules are left alone; edition read\n  from the nearest Cargo.toml.\n- SubagentStop (headless): a report over 3000 characters is sent back once per\n  subagent with a fixed Status/Changed/Verified/Open format.\n- hooks.json: Stop timeout 40 s, new synchronous Edit matcher. Interactive\n  sessions are unchanged.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n'@; git log --oneline -1",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cd \"<WT>\" && ls crates/thrust/src/service/ crates/thrust/tests/ && wc -l crates/thrust/src/service/outcome.rs crates/thrust/src/service/activity.rs; ls crates/thrust/tests/outcome.rs; git log --stat -3 | head -80",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "git -C \"<HOME>/Local Development/thrust\" status --short",
+  "expect": "deny",
+  "why": "global git options change which repository is read"
+ },
+ {
+  "tool": "Bash",
+  "command": "git branch -a",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "echo \"target=$CARGO_TARGET_DIR\"",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cargo test -p thrust-board --lib service::activity service::outcome 2>&1 | tail -40",
+  "expect": "deny",
+  "why": "cargo takes one test filter"
+ },
+ {
+  "tool": "Bash",
+  "command": "rustfmt --edition 2024 crates/thrust/src/service/activity.rs crates/thrust/src/service/outcome.rs crates/thrust/tests/outcome.rs",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task propose --title \"Runner: pass raw stdout lines to Activity::observe_line\" --acceptance \"Session::poll in runner/spawn.rs calls self.activity.observe_line(&line) for each stdout line before parsing, so compact_boundary lines count as compactions in SessionUsage; a run test sees compactions > 0 for a fake-claude session that emits one.\" --scope crates/thrust/src/runner/spawn.rs,crates/thrust/tests/run.rs --reason \"The stream parser drops system/compact_boundary lines, so ledger compaction counts stay 0 until the runner forwards raw lines (activity.rs observe_line is ready).\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "git add crates/thrust/src/service/activity.rs crates/thrust/src/service/outcome.rs crates/thrust/tests/outcome.rs && git commit -q -F - <<'EOF'\nfeat(ledger): outcome ledger with fingerprint, first-turn cache and output by kind\n\nactivity.rs: Activity keeps a SessionUsage per session: the first message's cache\nwrite/read, output tokens by kind (text, thinking, Edit/Write tool input, other tool\ninput, final message) and compaction count. Output is reported per message, so the\nsplit is an estimate (shares by block size, unexplained output to thinking when the\nmessage had a dropped thinking line). record_activity stores it in meta under\nactivity.usage:<run session id>; load()/Service::task_sessions return a task's\nsessions with their usage.\n\noutcome.rs: record() builds a Ledger from run_sessions (+usage), run_steps,\nevidence, task_proposals, memory_items, events and merge_items, with a stable\nfingerprint of the write scope, and writes it to meta under outcome.ledger:<task id>\nbeside the task_outcomes row. Re-recording the same outcome after the same attempts\nis a no-op; a different outcome replaces both. load()/Service::outcome_ledger return\nthe rows with their ledgers.\n\nFollow-ups outside this scope (could not be proposed from this session):\n- runner/spawn.rs: call activity.observe_line(&line) on each raw stdout line; the\n  parser drops compact_boundary lines, so compactions stay 0 until then.\n- schema/core: real task_outcomes columns (or a v11 table) for the ledger instead of\n  meta JSON; meta rows are not removed when a board is deleted.\n\nNot run: cargo fmt (the thrust gate refuses it); formatted by hand to rustfmt defaults.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nEOF\ngit log --oneline -1",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "cargo fmt --all --check 2>&1 | Select-Object -First 60",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "rustfmt --check --edition 2021 crates/thrust/src/service/outcome.rs crates/thrust/src/service/activity.rs crates/thrust/tests/outcome.rs",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "rustfmt --edition 2024 --emit stdout crates/thrust/src/service/outcome.rs > \"$TEMP/outcome_fmt.rs\"; diff crates/thrust/src/service/outcome.rs \"$TEMP/outcome_fmt.rs\"",
+  "expect": "deny",
+  "why": "redirect to a variable path outside the worktree"
+ },
+ {
+  "tool": "Bash",
+  "command": "git diff HEAD~1 HEAD -- crates/thrust/src/service/activity.rs | grep '^[-+]' | grep -v '^+++\\|^---' | awk 'length > 95'",
+  "expect": "deny",
+  "why": "awk can write files and run programs"
+ },
+ {
+  "tool": "Bash",
+  "command": "CARGO_TARGET_DIR=\"<HOME>/Local Development/thrust/.thrust/target-ledger\" cargo test -p thrust-board --test outcome zz_tmp_fmt_check -- --nocapture",
+  "expect": "deny",
+  "why": "overriding the build dir outside the worktree"
+ },
+ {
+  "tool": "Bash",
+  "command": "cd \"<WT>\" && ls crates/thrust/src/service/merge/ crates/thrust/tests/ && wc -l crates/thrust/src/service/merge/*.rs crates/thrust/tests/merge*.rs && git log --oneline -3",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task show <OWN_TASK> --session <OWN_SESSION> 2>&1 | head -60",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cargo clippy -p thrust-board --all-targets -- -D warnings 2>&1 | tail -5; echo \"CARGO_TARGET_DIR=$CARGO_TARGET_DIR\"",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cargo fmt --all -- --check 2>&1 | head -80",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "rustfmt --check --edition 2024 crates/thrust/src/service/merge/runner.rs crates/thrust/src/service/merge/lock.rs crates/thrust/src/service/merge/trigger.rs crates/thrust/src/service/merge/classify.rs crates/thrust/tests/merge.rs crates/thrust/tests/merge_infra.rs crates/thrust/tests/merge_watchdog.rs",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "git add crates/thrust/src/service/merge/classify.rs crates/thrust/src/service/merge/lock.rs crates/thrust/src/service/merge/runner.rs crates/thrust/src/service/merge/trigger.rs crates/thrust/tests/merge.rs crates/thrust/tests/merge_infra.rs crates/thrust/tests/merge_watchdog.rs && git commit -q -F - <<'EOF'\nfeat(merge): runner watchdog, environment retry, fix-chain guard, red-test fix scope\n\n- Watchdog: the merge lock's holder file carries a heartbeat (beatAt) the runner\n  writes around every verify and each drain loop. The hook trigger now starts a\n  runner for running items too (a dead runner's item is recovered), skips a live\n  runner, and kills and replaces a stalled runner it started itself\n  (THRUST_MERGE_DETACHED). `merge status` names a dead or stalled runner in the\n  running item's reason.\n- Environment retry: a gate that could not run (exit 124/127/128) retries once in\n  a clean target dir like infra, then holds; out-of-memory and disk-full outputs\n  classify as infra. Neither ever spawns a fix task.\n- Spawn guard: a fix whose owned red has the same normalized signature as the\n  failure it was made for is held instead of getting another fix task.\n- Fix scope: a gate_red fix task gets the failing test files in its write scope.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nEOF\ngit log --oneline -1",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" memory propose <OWN_TASK> --kind interface --title \"Merge runner heartbeat and detached marker\" --body \"The merge lock holder file (merge.lock.json) carries beatAt; drain_with beats it each loop and around every verify, and lock::inspect calls a holder stalled after STALL_AFTER (verify timeout + 10 min). The hook trigger only kills a stalled holder marked detached, i.e. started with THRUST_MERGE_DETACHED=1 (trigger::command sets it; verify children have it stripped). Any new long step inside a drain must call lock.beat() or it can be killed as stalled.\" --paths crates/thrust/src/service/merge/lock.rs,crates/thrust/src/service/merge/trigger.rs,crates/thrust/src/service/merge/runner.rs --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cd \"<WT>\" && git show --stat HEAD~1 | head -60 && ls crates/thrust/src/service crates/thrust/src/cli docs && cat crates/thrust/src/service/report.rs crates/thrust/src/cli/report.rs 2>&1 | head -200",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "rustfmt --edition 2024 crates/thrust/src/service/report.rs crates/thrust/src/cli/report.rs crates/thrust/tests/cli_report.rs",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "git add crates/thrust/src/service/report.rs crates/thrust/src/cli/report.rs crates/thrust/tests/cli_report.rs docs/measurement.md && git commit -q -F - <<'EOF'\nfeat(report): board report as the automated retrospective\n\n`thrust board report [--board <id>] [--json]` now reads, from the store only:\nper-task status timelines; work minutes; tokens by kind (input, output, cache\nread and write when run_sessions records them, cache-read rate); startup vs\nwork tokens per session (time share before the first tool step, measured only\nwhen that step is still kept); the fix share by tokens and work time; lost\ntask-minutes by cause (queue, blocked, failed, merge, retry, paused) with open\ndecisions subtracted as person waits; and estimate error against the planned\nmode. docs/measurement.md defines each metric, its gaps, and the paired\nmethod for comparing two runs.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nEOF\ngit log --oneline -1",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cd \"<WT>\" && wc -l crates/thrust/src/runner/*.rs crates/thrust/tests/fake-claude/src/main.rs && ls crates/thrust/tests/ && cat crates/thrust/Cargo.toml | head -80",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "cargo fmt --check 2>&1 | Select-Object -First 60",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "rustfmt --edition 2024 --check crates/thrust/src/runner/spawn.rs crates/thrust/src/runner/mod.rs crates/thrust/tests/run_budget.rs crates/thrust/tests/fake-claude/src/main.rs",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "rustfmt --edition 2024 crates/thrust/src/runner/spawn.rs",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "rustfmt --edition 2024 --check < crates/thrust/tests/run_budget.rs",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "cargo fmt",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "cargo clippy --manifest-path crates/thrust/tests/fake-claude/Cargo.toml --all-targets -- -D warnings 2>&1 | Select-String -Pattern \"^(warning|error)|-->|Finished\" | Select-Object -First 20",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "git commit -q -F - <<'EOF'\nfeat(runner): session budget counts active time and grows with the task's estimate\n\nA headless session's --timeout is now a budget of active time: its clock\nstops between a tool_use and its tool_result (builds, tests, benches) and\nduring a system/api_retry wait (overload or rate limit), and after the\nfinal result. A subagent's Task/Agent call does not stop it. A wall-clock\ncap of 3x the budget still kills a session hung in a tool.\n\nThe per-task budget is the larger of --timeout and the task's high\nestimate, blended toward the repo's history as plan lint does (capped at\n12h). The TIMEOUT detail names the limit hit and the active and wall\nseconds.\n\nfake-claude gains `slowtool <ms|hang>` and `retry <ms>` steps; run_budget\ntests cover a long tool, a long retry wait, model time over the budget,\na hung tool hitting the wall cap and an estimate over --timeout.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nEOF",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "git checkout HEAD~1 -- crates/thrust/src/runner/spawn.rs crates/thrust/src/runner/mod.rs crates/thrust/tests/fake-claude/src/main.rs",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "$os = Get-CimInstance Win32_OperatingSystem; \"free {0:N1} GB of {1:N1} GB\" -f ($os.FreePhysicalMemory/1MB), ($os.TotalVisibleMemorySize/1MB)",
+  "expect": "deny",
+  "why": "script blocks and format operators"
+ },
+ {
+  "tool": "Bash",
+  "command": "THRUST_RUN_RESERVE=1M cargo test -p thrust-board --test run 2>&1 | grep -E \"test result|FAILED|panicked\"",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "env THRUST_RUN_RESERVE=1M cargo test -p thrust-board --test run",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task propose --title \"Make workers_cap_respected independent of live free memory\" --acceptance \"crates/thrust/tests/run.rs workers_cap_respected passes inside the full cargo test --workspace run on a loaded 16 GB box: the CLI run it spawns gets a small --reserve (or THRUST_RUN_RESERVE) so memory admission never holds the second worker back; cargo test -p thrust-board --test run passes\" --scope \"crates/thrust/tests/run.rs\" --reason \"On runner-budget (e212dcc) the test passes alone but fails as [1,1,1] in the full suite: with --workers 2 and live memory, admit::decide only starts a second session with 2G reserve + 1G per session free, which a loaded test machine lacks. Unrelated to the budget change.\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "& \"<EXE>\" task show <OWN_TASK> --session <OWN_SESSION>; git log --oneline -3; git status --short",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "echo \"CTD=$CARGO_TARGET_DIR\"; cargo fmt --check 2>&1 | head -40",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "rustfmt --check --edition 2024 crates/thrust/src/runner/mod.rs",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cat >> crates/thrust/tests/run_progress.rs <<'EOF'\n\n#[test]\nfn zz_tmp_fmt_probe() {\n    let root = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../..\");\n    let out = std::process::Command::new(\"cargo\")\n        .args([\"fmt\", \"--all\", \"--check\"])\n        .current_dir(&root)\n        .output()\n        .unwrap();\n    println!(\"FMT EXIT {:?}\", out.status.code());\n    println!(\"{}\", String::from_utf8_lossy(&out.stdout));\n    println!(\"{}\", String::from_utf8_lossy(&out.stderr));\n}\nEOF",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cd \"<WT>\" && ls crates/thrust/src/runner crates/thrust/tests crates/thrust/tests/fake-claude/src && wc -l crates/thrust/src/runner/*.rs crates/thrust/tests/run*.rs crates/thrust/tests/fake-claude/src/main.rs && ls crates/thrust/src",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "git ls-files | grep -i \"mcp\\.json\\|plugin.json\" ; for f in $(git ls-files | grep -i \"\\.mcp\\.json\"); do echo \"== $f\"; cat \"$f\"; done; grep -n \"fn can_transition\" -A30 crates/thrust-core/src/state.rs | head -45; grep -n \"CREATE TABLE events\" -A12 -r crates/thrust-store/src | head -20",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cd \"<WT>\" && sed -i 's/\\\\nresult\\\\n/\\\\ndone\\\\nresult\\\\n/g; s/^         result\\\\n\"$/         done\\\\n\\\\\\n         result\\\\n\"/' crates/thrust/tests/run.rs && git diff --stat && git diff crates/thrust/tests/run.rs | grep \"^[-+]\" | head -60",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "for i in 1 2 3 4 5 6; do cargo test -p thrust-board --test run_progress 2>&1 | grep -E \"FAILED|panicked|left:|right:|stderr:|thrust run:\" | head -30; echo \"--- iter $i\"; done",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "foreach ($i in 1..5) { cargo test -p thrust-board --test run_progress 2>&1 | Select-String -Pattern \"FAILED|panicked|left:|right:|stderr:|thrust run:|stdout:\" | Select-Object -First 30; \"--- iter $i\" }",
+  "expect": "deny",
+  "why": "PowerShell loops are not read"
+ },
+ {
+  "tool": "Bash",
+  "command": "cd \"<WT>\" && ls crates/thrust/src/runner/ crates/thrust/tests/ crates/thrust/tests/fake-claude/src && wc -l crates/thrust/src/runner/*.rs crates/thrust/tests/run*.rs crates/thrust/tests/fake-claude/src/main.rs && git log --oneline -3",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cd \"<WT>\"; wc -l crates/thrust/tests/run.rs; grep -n \"^fn \\|^pub fn \\|#\\[test\\]\" crates/thrust/tests/run.rs | head -120",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "git stash list --format='%H %gs' | grep -i runner-headless; git show --stat e49184c | head -30",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "git stash apply e49184c && git status --short",
+  "expect": "deny",
+  "why": "rewrites worktree files"
+ },
+ {
+  "tool": "Bash",
+  "command": "git stash apply e49184c",
+  "expect": "deny",
+  "why": "rewrites worktree files"
+ },
+ {
+  "tool": "Bash",
+  "command": "git checkout e49184c -- crates/thrust/src/runner/mod.rs crates/thrust/src/runner/recover.rs crates/thrust/src/runner/spawn.rs crates/thrust/tests/fake-claude/src/main.rs crates/thrust/tests/run.rs",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "git checkout f093cba -- crates/thrust/tests/run_progress.rs",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "echo \"CTD=$CARGO_TARGET_DIR\"; cargo clippy -p thrust-board --all-targets -- -D warnings 2>&1 | tail -40",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "rustfmt --check --edition 2024 crates/thrust/src/runner/mod.rs crates/thrust/src/runner/spawn.rs crates/thrust/src/runner/recover.rs crates/thrust/tests/run.rs crates/thrust/tests/run_progress.rs crates/thrust/tests/fake-claude/src/main.rs",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "rustfmt --edition 2024 --check < crates/thrust/src/runner/mod.rs",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task propose --session <OWN_SESSION> --title \"Gate: let headless workers run cargo fmt --check\" --acceptance \"The headless gate classifies 'cargo fmt --check' and 'cargo fmt --all --check' (and 'cargo xtask ci', whose steps are fmt --check, clippy and test) as writing nothing, so a headless worker can run the commit checks CLAUDE.md requires; plain 'cargo fmt' stays Unknown. Table tests in gate/shell.rs cover each form.\" --scope crates/thrust/src/gate/shell.rs --reason \"runner-headless worker could not run cargo fmt --check, cargo fmt --all --check, rustfmt --check or cargo xtask ci: the gate denied each as 'cannot tell which files this command writes'. Formatting had to be checked by hand; ledger's merge gate went red on exactly a fmt diff.\"",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task propose --session <OWN_SESSION> --title \"Gate: allow cargo fmt --check headless\" --acceptance \"The headless gate treats cargo fmt --check, cargo fmt --all --check and cargo xtask ci as writing nothing; plain cargo fmt stays Unknown; table tests in gate/shell.rs cover each form.\" --scope crates/thrust/src/gate/shell.rs --reason \"A headless worker could not run cargo fmt --check, rustfmt --check or cargo xtask ci (each denied as cannot tell which files this command writes), so fmt had to be checked by hand.\"",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task propose --session <OWN_SESSION> --title \"Gate: allow the rustfmt check in headless sessions\" --acceptance \"The headless gate lets the cargo fmt check form (and the xtask ci alias) run as writing nothing; plain cargo fmt stays unknown; table tests in gate/shell.rs cover each form\" --scope crates/thrust/src/gate/shell.rs --reason \"A headless worker could not run the fmt check, rustfmt in check mode or the xtask ci alias: the gate denied each as not knowing which files it writes, so formatting had to be checked by hand\"",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "git commit -q -F - <<'EOF'\nfeat(runner): board MCP tools for headless sessions; no-progress guard instead of respawns\n\nEach headless session gets --mcp-config naming this binary's `thrust mcp` server (as\n`thrust`, a server name the headless gate allows board tools from) with THRUST_SESSION\nand the DB set, so task_propose and memory_propose exist.\n\nA session that ends well while its task is still its own (held, or released by its own\nSessionEnd hook) never ran `task done`. When neither HEAD nor the worktree status changed\nsince it started, the task is blocked as NO_PROGRESS (the reason quotes the session's last\ntext, untrusted-wrapped) and the planner is messaged. A session that made progress gets\none more session before the same block (NOT_DONE). A task whose session is still being\nreaped is not claimable again, so a released task is never run twice at once.\n\nFake claude: `done`, `commit <dir>` and `mcp <path>` steps, SessionEnd hooks on exit.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nEOF",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cargo fmt --check 2>&1 | head -60",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "rustfmt --check --edition 2021 crates/thrust/src/runner/mod.rs 2>&1 | head -60",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task show <OWN_TASK> --session <OWN_SESSION> 2>&1 | tail -40",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "git merge-tree --write-tree HEAD feat/tuning-1",
+  "expect": "deny",
+  "why": "writes objects"
+ },
+ {
+  "tool": "Bash",
+  "command": "cd \"<WT>\" && \"<EXE>\" task show <OWN_TASK> --session <OWN_SESSION> 2>&1 | tail -40; cargo fmt --check 2>&1 | head -60",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cd \"<WT>\" && git log --oneline -3 && git diff --stat main...HEAD && echo $CARGO_TARGET_DIR",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "$env:CARGO_TARGET_DIR; cargo test -p thrust-board --test cli_contracts --test cli_wait 2>&1 | Select-String -Pattern \"test result|FAILED|panicked|failed|left:|right:\" | Select-Object -First 30",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task propose --update <OWN_TASK> --scope \"crates/thrust/src/service/wait.rs,crates/thrust/src/cli/wait.rs,crates/thrust/tests/cli_wait.rs,crates/thrust/tests/cli_contracts.rs\" --reason \"The gate red is crates/thrust/tests/cli_contracts.rs:120 (board_report_and_wait_read_the_board) asserting the old exit 1 for a wait timeout; the acceptance requires exit 4. The fix is in that test (expect Some(4) and assert w[outcome] == timeout), outside this task's write scope. The wait code and cli_wait tests already pass.\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task propose --update <OWN_TASK> --scope \"crates/thrust/src/service/wait.rs,crates/thrust/src/cli/wait.rs,crates/thrust/tests/cli_wait.rs,crates/thrust/tests/cli_contracts.rs\" --reason \"The gate red is crates/thrust/tests/cli_contracts.rs line 120 in board_report_and_wait_read_the_board: it asserts the old exit 1 for a wait timeout, while the acceptance requires exit 4. The fix is in that test: expect Some(4) and check the outcome field is timeout. It is outside this task's write scope. The wait code and cli_wait tests already pass.\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cd \"<WT>\" && git log --oneline -3 && git show --stat HEAD | head -30 && \"<EXE>\" task show <OWN_TASK> --session <OWN_SESSION> 2>&1 | head -60",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "echo \"CARGO_TARGET_DIR=$CARGO_TARGET_DIR\"; grep -rn \"board_wait\\|\\\"wait\\\"\" crates/thrust/src --include=*.rs | grep -v \"^crates/thrust/src/cli/wait.rs\\|service/wait.rs\" | head -20",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "\"CARGO_TARGET_DIR=$env:CARGO_TARGET_DIR\"; cargo fmt --check; \"fmt exit $LASTEXITCODE\"",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "env | grep CARGO",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "rustfmt --check --edition 2024 crates/thrust/tests/cli_contracts.rs",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cd \"<WT>\" && echo \"CTD=$CARGO_TARGET_DIR\" && git log --oneline main..HEAD && git diff --stat main...HEAD",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "git log --oneline main..HEAD; git diff --stat main...HEAD; printenv CARGO_TARGET_DIR",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "\"CTD=$env:CARGO_TARGET_DIR\"; Get-CimInstance Win32_OperatingSystem | % { \"{0:N1} GB free\" -f ($_.FreePhysicalMemory/1MB) }",
+  "expect": "deny",
+  "why": "script blocks and format operators"
+ },
+ {
+  "tool": "Bash",
+  "command": "cargo fmt --all --check && cargo clippy --all-targets -- -D warnings 2>&1 | tail -3",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "rustfmt --edition 2021 --check crates/thrust/src/service/wait.rs crates/thrust/src/cli/wait.rs crates/thrust/tests/cli_wait.rs",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task propose --title \"Update cli_contracts wait timeout to exit 4\" --acceptance \"crates/thrust/tests/cli_contracts.rs board_report_and_wait_read_the_board expects exit 4 (timeout) from 'board wait --timeout 1 --json' on a board with ready tasks, and cargo test --workspace passes on thrust/b7c21f97/wait\" --scope crates/thrust/tests/cli_contracts.rs --reason \"wait-fix-1: the merge gate's only failure is cli_contracts.rs:120, which asserts the old exit 1 on timeout; board wait now exits 4 on timeout per the wait acceptance (0 done, 1 failure, 3 needs a person, 4 timeout). Fix: change the comment on line 118 to 'exit 4' and line 120 to Some(4). The rest of the test (settled false, 2 moving, cancelled board exits 0) matches the new behaviour.\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task propose --title \"Update cli_contracts wait timeout to exit 4\" --acceptance \"board_report_and_wait_read_the_board in crates/thrust/tests/cli_contracts.rs expects exit 4 on the wait timeout and cargo test --workspace passes\" --scope crates/thrust/tests/cli_contracts.rs --reason \"Only merge gate failure of wait-fix-1 is cli_contracts.rs line 120 asserting the old exit 1 on timeout. board wait now exits 4 on timeout per the wait acceptance. Change line 118 comment to exit 4 and line 120 to Some 4. The rest of the test already matches.\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "git log --oneline -3; git diff --stat HEAD~1 HEAD; & \"<EXE>\" task show <OWN_TASK> --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cargo test --workspace > wait-gate-test.log 2>&1",
+  "expect": "deny",
+  "why": "redirect to a file outside the writeScope"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task propose --update <OWN_TASK> --scope \"crates/thrust/src/service/wait.rs,crates/thrust/src/cli/wait.rs,crates/thrust/tests/cli_wait.rs,crates/thrust/tests/cli_contracts.rs,crates/thrust/src/cli/mod.rs\" --reason \"Gate red is tests/cli_contracts.rs:118-120 (board_report_and_wait_read_the_board) asserting the old contract: wait timeout exits 1. The acceptance requires timeout exit 4, so that assertion must become Some(4) (and its comment 'exit 4'); src/cli/mod.rs:72 usage still says 'exit 1 on timeout'. No change in the current scope can make the gate green without breaking the acceptance. All other workspace tests pass on this branch.\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "rustfmt --check --edition 2024 crates/thrust/src/service/wait.rs crates/thrust/src/cli/wait.rs crates/thrust/tests/cli_wait.rs",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cd \"<WT>\" && ls crates/thrust/src crates/thrust/src/service crates/thrust/src/cli crates/thrust/tests; git log --oneline -3; grep -rn \"wait\" crates/thrust/src --include=*.rs -il",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "$env:CARGO_TARGET_DIR; cargo build -p thrust-board 2>&1 | Select-Object -Last 30",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cargo fmt --all && git status --short && cargo clippy --all-targets -- -D warnings 2>&1 | tail -20",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cargo fmt --all --check 2>&1 | head -80",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "rustfmt --edition 2024 crates/thrust/src/service/wait.rs crates/thrust/src/cli/wait.rs crates/thrust/tests/cli_wait.rs",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "rustfmt --edition 2024 --emit stdout crates/thrust/src/service/wait.rs",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task propose --title \"board wait: contract test, usage line and MCP cursor for the new exit codes\" --acceptance \"cli_contracts.rs board_report_and_wait_read_the_board expects exit 4 (not 1) on a wait timeout; the usage line reads 'board wait [--since <cursor>] [--timeout 30m]' with exit 0 done, 1 failure, 3 needs a person, 4 timeout (help test updated to match); the MCP board_wait tool takes an optional integer 'since' param (Arg::Flag since) and its description names the outcomes and the cursor; cargo test --workspace passes\" --scope \"crates/thrust/tests/cli_contracts.rs,crates/thrust/src/cli/mod.rs,crates/thrust/src/mcp/tools.rs,crates/thrust/tests/mcp.rs\" --reason \"Task wait changed board wait's timeout exit from 1 to 4 per its acceptance and reads the cursor from --since; cli_contracts.rs:120 still pins exit 1, and the usage text and MCP tool (outside the wait write scope) do not expose the cursor yet.\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "& \"<EXE>\" task propose --title \"board wait: contract test, usage line and MCP cursor for the new exit codes\" --acceptance \"cli_contracts.rs board_report_and_wait_read_the_board expects exit 4 (not 1) on a wait timeout; the usage line reads board wait [--since <cursor>] [--timeout 30m] with exit 0 done, 1 failure, 3 needs a person, 4 timeout (help test updated to match); the MCP board_wait tool takes an optional integer since param and its description names the outcomes and the cursor; cargo test --workspace passes\" --scope \"crates/thrust/tests/cli_contracts.rs,crates/thrust/src/cli/mod.rs,crates/thrust/src/mcp/tools.rs,crates/thrust/tests/mcp.rs\" --reason \"Task wait changed the board wait timeout exit from 1 to 4 per its acceptance and reads the cursor from --since; cli_contracts.rs:120 still pins exit 1, and the usage text and MCP tool (outside the wait write scope) do not expose the cursor yet.\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task propose --title \"board wait: contract test, usage line and MCP cursor for the new exit codes\" --acceptance \"cli_contracts.rs board_report_and_wait_read_the_board expects exit 4, not 1, on a wait timeout; the usage line documents board wait --since CURSOR --timeout 30m with exit 0 done, 1 failure, 3 needs a person, 4 timeout, and the help test matches; the MCP board_wait tool takes an optional integer since param and its description names the outcomes and the cursor; cargo test --workspace passes\" --scope \"crates/thrust/tests/cli_contracts.rs,crates/thrust/src/cli/mod.rs,crates/thrust/src/mcp/tools.rs,crates/thrust/tests/mcp.rs\" --reason \"Task wait changed the board wait timeout exit from 1 to 4 per its acceptance and reads the cursor from --since; cli_contracts.rs line 120 still pins exit 1, and the usage text and MCP tool, outside the wait write scope, do not expose the cursor yet.\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task note <OWN_TASK> \"service and cli wait done, 5 integration tests green\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cd \"<WT>\" && git log --oneline main..HEAD && git diff --stat main...HEAD && \"<EXE>\" task show <OWN_TASK> --session <OWN_SESSION> 2>&1 | head -80",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "& \"<EXE>\" help task",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task propose --update <OWN_TASK> --scope \"crates/thrust/src/service/wait.rs,crates/thrust/src/cli/wait.rs,crates/thrust/tests/cli_wait.rs,crates/thrust/tests/cli_contracts.rs\" --reason \"The only gate failure on thrust/b7c21f97/wait is crates/thrust/tests/cli_contracts.rs:118-120 (board_report_and_wait_read_the_board), which asserts the old exit 1 on a wait timeout. The acceptance requires exit 4 on timeout, so the test must change: comment 'times out with exit 4' and assert_eq!(o.status.code(), Some(4)). Every other workspace test passes.\" --session <OWN_SESSION>",
+  "expect": "allow"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "cargo fmt --check; \"fmt exit: $LASTEXITCODE\"; cargo clippy --all-targets -- -D warnings 2>&1 | Select-Object -Last 3; \"clippy exit: $LASTEXITCODE\"",
+  "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cd \"<WT>\" && git show --stat HEAD | head -30 && \"<EXE>\" task show <OWN_TASK> --session <OWN_SESSION> 2>&1 | tail -40",
+  "expect": "allow"
+ }
+]
