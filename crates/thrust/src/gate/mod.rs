@@ -262,6 +262,9 @@ pub fn decide(input: &PreToolUse<'_>, ctx: &GateCtx) -> Decision {
         // task (never claimed, or blocked mid-session) may not fall back to Claude Code's own
         // permissions for a tool that could write.
         let gated = GATED_TOOLS.contains(&input.tool_name);
+        if ctx.headless && board_mcp_tool(input.tool_name) {
+            return board_tool_allow();
+        }
         return if ctx.headless && (gated || !headless_safe(input.tool_name)) {
             Decision::Deny(format!(
                 "thrust gate: this session holds no running task, so {} is not allowed headless",
@@ -285,6 +288,9 @@ pub fn decide(input: &PreToolUse<'_>, ctx: &GateCtx) -> Decision {
     if !GATED_TOOLS.contains(&input.tool_name) {
         // Headless, a worker runs only tools known not to write: anything else (Monitor, an
         // MCP server's write tools, a tool added later) could write outside its scope.
+        if ctx.headless && board_mcp_tool(input.tool_name) {
+            return board_tool_allow();
+        }
         return if !ctx.headless || headless_safe(input.tool_name) {
             Decision::NoOpinion
         } else {
@@ -608,11 +614,19 @@ pub fn headless_board_tool(name: &str) -> bool {
 }
 
 fn headless_safe(tool: &str) -> bool {
-    if HEADLESS_SAFE.contains(&tool) {
-        return true;
-    }
-    // `mcp__<server>__<tool>`, where the server is thrust's: `thrust` as `claude mcp add thrust`
-    // registers it, or the thrust-board plugin's `thrust` server.
+    HEADLESS_SAFE.contains(&tool) || board_mcp_tool(tool)
+}
+
+/// Headless, a board MCP tool needs an explicit allow: `claude -p` refuses an MCP tool that no
+/// permission rule grants, and a worker's settings carry none.
+fn board_tool_allow() -> Decision {
+    Decision::Allow("thrust gate: a board tool".to_owned())
+}
+
+/// `mcp__<server>__<tool>`, where the server is thrust's (`thrust` as `claude mcp add thrust`
+/// registers it, or the thrust-board plugin's `thrust` server) and the tool one a headless
+/// session may call.
+fn board_mcp_tool(tool: &str) -> bool {
     tool.strip_prefix("mcp__")
         .and_then(|rest| rest.rsplit_once("__"))
         .is_some_and(|(server, name)| {

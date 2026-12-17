@@ -29,8 +29,8 @@
 //! the next tier up as `--fallback-model`, and, when the plan sets `agent` or `subagents`, a
 //! read-only haiku `searcher` via `--agents`. The repo's `.thrust/worker/mcp.json` replaces the
 //! generated MCP config when it exists. [`claude_resume`] passes the same flags again. Each
-//! attempt has its own TMP/TEMP/TMPDIR in its settings dir and a [`PortBlock`] no other live
-//! session holds.
+//! attempt has a [`PortBlock`] no other live session holds and that block's TMP/TEMP/TMPDIR
+//! ([`slot_tmp`]).
 //!
 //! The settings file decides which commands run as hooks, so it lives in a directory only the
 //! user can write: `<db dir>/run/<boardId>/<sessionId>/`, created `0700` on unix, refused when
@@ -311,7 +311,8 @@ pub struct Session {
     limit: Option<PlanLimit>,
     exited: Option<(ExitStatus, Instant)>,
     settings_dir: PathBuf,
-    /// The session's own TMP/TEMP/TMPDIR, inside its settings dir (removed with it).
+    /// The session's own TMP/TEMP/TMPDIR: its port slot's ([`slot_tmp`]), emptied when the
+    /// session starts and ends but never removed.
     pub tmp_dir: PathBuf,
     /// The session's ports (THRUST_PORT_BASE / THRUST_PORTS), released on drop.
     pub ports: PortBlock,
@@ -529,6 +530,35 @@ fn owner_bytes(owner: &Path) -> Vec<u8> {
     owner.to_string_lossy().into_owned().into_bytes()
 }
 
+/// The temp dir of the port block starting at `base`: `<db dir>/run/tmp/slot-<n>`. One live
+/// session holds a block, so the dir is private to it. It outlives the session on purpose: Git
+/// Bash (MSYS2) shares one mount table among all its processes on the machine, and its `/tmp`
+/// stays the TEMP of the session whose bash started that table; removing the dir would make
+/// every later bash, the merge gate's included, warn "could not find /tmp" on stderr.
+pub fn slot_tmp(db: &Path, base: u16) -> PathBuf {
+    db.parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("run")
+        .join("tmp")
+        .join(format!("slot-{}", (base - PORT_START) / PORT_BLOCK))
+}
+
+/// Removes what `dir` holds, keeping `dir`. Best effort: a file another process still has open
+/// on Windows stays until a later start or end empties it.
+fn empty_dir(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let p = e.path();
+        let _ = match std::fs::symlink_metadata(&p) {
+            Ok(m) if m.is_dir() => std::fs::remove_dir_all(&p),
+            Ok(_) => std::fs::remove_file(&p),
+            Err(_) => Ok(()),
+        };
+    }
+}
+
 /// Claims the first free port block for the session whose dir is `owner`. A slot is free when
 /// no file holds it, or its owner's session dir is gone (a session that ended without its
 /// drop; [`sweep_settings`] removes the dirs). Slots live beside every board's sessions, so
@@ -587,9 +617,18 @@ fn start(
     private_dir(&root)?;
     let settings_dir = root.join(session_id);
     private_one(&settings_dir)?;
-    let tmp_dir = settings_dir.join("tmp");
-    private_one(&tmp_dir)?;
     let ports = claim_ports(&cfg.db, &settings_dir)?;
+    let tmp_dir = slot_tmp(&cfg.db, ports.base);
+    let tmp_made = match tmp_dir.parent() {
+        Some(slots) => private_dir(slots).and_then(|()| private_one(&tmp_dir)),
+        None => private_one(&tmp_dir),
+    };
+    if let Err(e) = tmp_made {
+        ports.release();
+        let _ = std::fs::remove_dir_all(&settings_dir);
+        return Err(e);
+    }
+    empty_dir(&tmp_dir);
     let settings = settings_dir.join("settings.json");
     std::fs::write(&settings, settings_json(&cfg.thrust, worktree).to_string())?;
     // The repo's worker MCP profile when it has one, else thrust's own server alone.
@@ -1792,6 +1831,8 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        // Emptied before the slot frees, so the next holder never sees this session's files.
+        empty_dir(&self.tmp_dir);
         self.ports.release();
         let _ = std::fs::remove_dir_all(&self.settings_dir);
     }

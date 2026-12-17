@@ -952,18 +952,28 @@ fn review_headless_tools_off_the_safe_list_denied() {
             "{tool}"
         );
     }
-    for tool in [
-        "Read",
-        "Grep",
-        "TodoWrite",
-        "mcp__plugin_thrust-board_thrust__task_done",
-    ] {
+    for tool in ["Read", "Grep", "TodoWrite"] {
         assert_eq!(
             env.pre("w1", tool, json!({}), HEADLESS),
             (0, String::new()),
             "{tool}"
         );
     }
+    // A board tool gets an explicit allow: `claude -p` refuses an MCP tool no permission rule
+    // grants.
+    let tool = "mcp__plugin_thrust-board_thrust__task_done";
+    let (code, out) = env.pre("w1", tool, json!({}), HEADLESS);
+    assert_eq!(
+        (code, decision(&out).as_deref()),
+        (0, Some("allow")),
+        "{tool}: {out}"
+    );
+    // Interactive: still Claude Code's own permissions.
+    assert_eq!(
+        env.pre("w1", tool, json!({}), &[]),
+        (0, String::new()),
+        "{tool}"
+    );
     // Not a worker, headless: only the safe list runs (final review I1).
     let (code, out) = env.pre("planner", "Monitor", json!({}), HEADLESS);
     assert_eq!(
@@ -996,6 +1006,13 @@ fn headless_session_without_task_denied() {
         );
         assert!(out.contains("holds no running task"), "{out}");
     }
+    // Board tools write only the DB, which checks the role itself: explicitly allowed.
+    let (code, out) = env.pre("w9", "mcp__thrust__task_note", json!({}), HEADLESS);
+    assert_eq!(
+        (code, decision(&out).as_deref()),
+        (0, Some("allow")),
+        "{out}"
+    );
     // Held, then blocked mid-session.
     env.claim("w1", "a");
     let (_, out) = env.pre("w1", "Edit", edit("src/a.ts"), HEADLESS);
@@ -1162,10 +1179,12 @@ fn review2_bypasses_denied_headless() {
         "mcp__thrust__task_done",
         "mcp__plugin_thrust-board_thrust__msg_send",
     ] {
+        // An explicit allow: `claude -p` refuses an MCP tool no permission rule grants.
+        let (code, out) = env.pre("w1", tool, json!({}), HEADLESS);
         assert_eq!(
-            env.pre("w1", tool, json!({}), HEADLESS),
-            (0, String::new()),
-            "{tool}"
+            (code, decision(&out).as_deref()),
+            (0, Some("allow")),
+            "{tool}: {out}"
         );
     }
 }
@@ -1176,10 +1195,12 @@ fn headless_worker_may_propose_but_not_decide() {
     let env = Env::new(&[("a", &["src/**"])], "planner");
     env.claim("w1", "a");
     for tool in ["mcp__thrust__task_propose", "mcp__thrust__task_proposals"] {
+        // An explicit allow: `claude -p` refuses an MCP tool no permission rule grants.
+        let (code, out) = env.pre("w1", tool, json!({}), HEADLESS);
         assert_eq!(
-            env.pre("w1", tool, json!({}), HEADLESS),
-            (0, String::new()),
-            "{tool}"
+            (code, decision(&out).as_deref()),
+            (0, Some("allow")),
+            "{tool}: {out}"
         );
     }
     for tool in ["mcp__thrust__task_accept", "mcp__thrust__task_dismiss"] {
@@ -1202,10 +1223,12 @@ fn headless_worker_may_use_memory_tools() {
         "mcp__thrust__memory_ls",
         "mcp__thrust__memory_show",
     ] {
+        // An explicit allow: `claude -p` refuses an MCP tool no permission rule grants.
+        let (code, out) = env.pre("w1", tool, json!({}), HEADLESS);
         assert_eq!(
-            env.pre("w1", tool, json!({}), HEADLESS),
-            (0, String::new()),
-            "{tool}"
+            (code, decision(&out).as_deref()),
+            (0, Some("allow")),
+            "{tool}: {out}"
         );
     }
 }

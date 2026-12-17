@@ -665,7 +665,9 @@ impl Hook<'_> {
                 Decision::Deny(why) | Decision::Unsure(why) | Decision::Contained(why) => {
                     deny_headless(&self.deny_text(session, &why))
                 }
-                Decision::NoOpinion | Decision::Allow(_) => Outcome::default(),
+                // A board tool: `claude -p` refuses an MCP tool no permission rule grants.
+                Decision::Allow(why) => Outcome::out(decision_json("allow", &why)),
+                Decision::NoOpinion => Outcome::default(),
             });
         }
         // A worker's tool calls keep its lease alive.
