@@ -142,5 +142,10 @@ fn suggestion(s: &Suggestion) -> String {
         Suggestion::Serialize { a, b, coupling } => {
             format!("make {b} depend on {a}: scope coupling {coupling}")
         }
+        Suggestion::FusePar { a, b, gain_min } => {
+            format!(
+                "fuse {a} and {b} into one task: one session less, P50 {gain_min:.1} min sooner"
+            )
+        }
     }
 }

@@ -498,7 +498,12 @@ fn route_calibrates_estimates_from_the_repo_history() {
     let big = write_plan(
         r,
         "big.json",
-        vec![task("big", &["src/big.rs"], &[], json!({"criteria": four}))],
+        vec![task(
+            "big",
+            &["src/big.rs", "src/lib.rs"],
+            &[],
+            json!({"criteria": four}),
+        )],
     );
     let lint = json_of(r, &db, &["plan", "lint", &big], 0);
     let too_large = lint["lints"]
@@ -612,7 +617,8 @@ fn route_takes_the_spinup_from_single_session_tasks_and_blends_plan_estimates() 
         r,
         "next.json",
         vec![
-            task("z", &["src/z.rs"], &[], one.clone()),
+            // z writes src/lib.rs, the wiring file both new files need (else SCOPE_MISS).
+            task("z", &["src/z.rs", "src/lib.rs"], &[], one.clone()),
             task("w", &["src/w.rs"], &["z"], est(12.0)),
         ],
     );

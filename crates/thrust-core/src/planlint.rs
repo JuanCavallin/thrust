@@ -996,9 +996,7 @@ pub fn standalone_tests_steps(plan: &PlanFile) -> Vec<(usize, usize)> {
         if d == i || pos(&t.key) != Some(i) || tasks[d].deferred() || audit(&tasks[d]) {
             continue;
         }
-        let depended = tasks
-            .iter()
-            .any(|o| o.depends_on_keys.iter().any(|k| *k == t.key));
+        let depended = tasks.iter().any(|o| o.depends_on_keys.contains(&t.key));
         if depended {
             continue;
         }
