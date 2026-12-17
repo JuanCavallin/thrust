@@ -116,6 +116,36 @@ impl Service<'_> {
         })
     }
 
+    /// Up to `limit` unread messages of `session`, oldest first: addressed to it on any board,
+    /// or broadcast by someone else on a board of its repository. One query, by the session's
+    /// primary key and the messages rowid range past its cursor, so a session with nothing
+    /// unread costs two index lookups. A session without a row has no cursor and gets nothing.
+    pub fn unread(&self, session: &str, limit: usize) -> Result<Vec<Message>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT m.id, m.board_id, m.from_session, m.to_session, m.body, m.at
+                 FROM sessions s JOIN messages m ON m.id > s.last_read_msg
+                 WHERE s.id = ?1
+                   AND (m.to_session = ?1
+                     OR (m.to_session IS NULL AND m.from_session != ?1
+                       AND m.board_id IN (SELECT id FROM boards WHERE repo_root = s.repo_root)))
+                 ORDER BY m.id LIMIT ?2",
+            )?;
+            let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+            let rows = st.query_map(rusqlite::params![session, limit], |r| {
+                Ok(Message {
+                    id: r.get(0)?,
+                    board_id: r.get(1)?,
+                    from_session: r.get(2)?,
+                    to_session: r.get(3)?,
+                    body: r.get(4)?,
+                    at: r.get(5)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
     /// Moves the cursor to `upto` unless it is already past it. Only a session with a row has
     /// a cursor (hooks create the row), as in TS.
     pub fn mark_read(&self, session: &str, upto: i64) -> Result<()> {
