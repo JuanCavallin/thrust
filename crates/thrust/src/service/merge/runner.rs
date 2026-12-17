@@ -32,6 +32,7 @@ use super::classify::{
 use super::gate::{GateCx, GateOutcome, RUNNER_SESSION, tail_chars};
 use super::holds::{self, HOLD_OK};
 use super::lock::{self, LockState, MergeLock};
+use super::pool;
 use super::prefetch;
 use super::queue::{self, fix_reason};
 use super::recover::{Recovered, recover_running};
@@ -1276,6 +1277,12 @@ impl Run<'_, '_, '_> {
                 "kept worktree {}: it has uncommitted changes",
                 wt.display()
             ));
+        }
+        if pool::is_slot(&main, &wt) {
+            // A pool slot stays, warm, for the next task: detached, its branch deleted.
+            return pool::release(&self.repo, &main, &wt, Some(&it.branch))
+                .err()
+                .map(|e| format!("kept pool slot {} on its branch: {e}", wt.display()));
         }
         let _ = worktree::remove(&self.repo, &wt, false);
         None
