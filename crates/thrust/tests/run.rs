@@ -1003,7 +1003,8 @@ fn auto_workers_share_the_machine_with_other_boards() {
     let env = Env::new(&SHARE_TASKS);
     let (_other_repo, _) = other_board(&env, std::process::id());
     let dir = env.p("live");
-    let script = format!("init\nenter {dir}\nawait {dir} 2 1500\nleave {dir}\nresult\n");
+    let script =
+        format!("init\nenter {dir}\nawait {dir} 2 1500\nleave {dir}\n{WORK}done\nresult\n");
     let out = env
         .command(&script, &["--workers", "auto:3"])
         .env("THRUST_TEST_MEM", share_mem())
@@ -1020,7 +1021,7 @@ fn auto_workers_share_the_machine_with_other_boards() {
     let env = Env::new(&SHARE_TASKS);
     let (_other_repo, other) = other_board(&env, std::process::id());
     let dir = env.p("live");
-    let script = format!("init\nenter {dir}\nleave {dir}\nresult\n");
+    let script = format!("init\nenter {dir}\nleave {dir}\n{WORK}done\nresult\n");
     let mut child = env
         .command(&script, &["--workers", "auto:2"])
         .env("THRUST_TEST_MEM", share_mem())
@@ -1101,7 +1102,8 @@ fn dead_runs_do_not_count_against_admission() {
     let env = Env::new(&SHARE_TASKS);
     let (_other_repo, _) = other_board(&env, dead_pid());
     let dir = env.p("live");
-    let script = format!("init\nenter {dir}\nawait {dir} 3 8000\nleave {dir}\nresult\n");
+    let script =
+        format!("init\nenter {dir}\nawait {dir} 3 8000\nleave {dir}\n{WORK}done\nresult\n");
     let out = env
         .command(&script, &["--workers", "auto:3"])
         .env("THRUST_TEST_MEM", share_mem())
@@ -1123,7 +1125,7 @@ fn unusable_admit_lock_does_not_stall_the_board() {
     let env = Env::new(&SHARE_TASKS);
     std::fs::create_dir(thrust_board::runner::admit_lock_path(&env.db)).unwrap();
     let dir = env.p("live");
-    let script = format!("init\nenter {dir}\nleave {dir}\nresult\n");
+    let script = format!("init\nenter {dir}\nleave {dir}\n{WORK}done\nresult\n");
     let out = env
         .command(&script, &["--workers", "auto:3"])
         .env("THRUST_TEST_MEM", share_mem())
@@ -1150,7 +1152,7 @@ fn busy_admit_lock_skips_the_tick() {
         .unwrap()
         .expect("the admit lock is free");
     let dir = env.p("live");
-    let script = format!("init\nenter {dir}\nleave {dir}\nresult\n");
+    let script = format!("init\nenter {dir}\nleave {dir}\n{WORK}done\nresult\n");
     let mut child = env
         .command(&script, &["--workers", "auto:3"])
         .env("THRUST_TEST_MEM", share_mem())
