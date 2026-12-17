@@ -14,7 +14,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
-use crate::plan::{PlanFile, PlannedTask, WaveNode, check_scope, plan_waves};
+use crate::plan::{
+    InterfaceSpec, Needs, PlanFile, PlannedTask, SpecKind, WaveNode, check_scope, plan_waves,
+};
 use crate::scope::{RepoPath, Scope, overlaps, to_repo_path};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -55,6 +57,24 @@ pub enum LintCode {
     UnreachableFile,
     /// A `behavior` consume whose producer has no test.
     BehaviorUntested,
+    /// An `interfaces.spec` entry `scaffold::spec::check_spec` refuses.
+    SpecInvalid,
+    /// A spec entry whose implementer is not a task of the plan.
+    ContractUnimplemented,
+    /// A stub's `at` file in more than one task's scope.
+    StubMultiOwner,
+    /// A stub's `at` file outside its implementer's scope.
+    StubUnowned,
+    /// A scope that writes a file the landed scaffold froze.
+    FrozenFileInScope,
+    /// A wave-0 wiring task over the scaffold caps (8 scope entries, 6 criteria).
+    ScaffoldTooBig,
+    /// Consecutive one-task waves, each depending on the last, in scaffold mode.
+    FoundationChain,
+    /// A task 3 or more tasks, and 60% or more of the plan, depend on directly.
+    HighFanoutHelper,
+    /// A consumer whose criterion calls a producer's stub, with a consume not `needs: behavior`.
+    BehaviorDepMissing,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -114,6 +134,12 @@ pub const ESTIMATE_GAP_FACTOR: f64 = 2.0;
 /// Every lint of spec 4, in plan order: a lint sits at its first key's task; plan-wide lints
 /// (no task key) come last.
 pub fn lint_plan(plan: &crate::plan::PlanFile, ctx: &LintContext<'_>) -> Vec<Lint> {
+    lint_plan_frozen(plan, ctx, &[])
+}
+
+/// [`lint_plan`] once a scaffold has landed: `frozen` holds the paths it froze
+/// (`ScaffoldPlan::frozen`), which no task may write (`FrozenFileInScope`).
+pub fn lint_plan_frozen(plan: &PlanFile, ctx: &LintContext<'_>, frozen: &[String]) -> Vec<Lint> {
     let a = Analysis::new(plan);
     let mut out = Out::default();
     for (i, t) in plan.tasks.iter().enumerate() {
@@ -132,6 +158,7 @@ pub fn lint_plan(plan: &crate::plan::PlanFile, ctx: &LintContext<'_>) -> Vec<Lin
     lint_budget(plan, ctx, &mut out);
     lint_coverage(plan, &mut out);
     lint_interfaces(&a, ctx, &mut out);
+    lint_scaffold(plan, &a, frozen, &mut out);
     out.finish()
 }
 
@@ -674,7 +701,7 @@ fn lint_tier(i: usize, t: &PlannedTask, out: &mut Out) {
 
 /// A scope entry that names one file in this repo: no glob metacharacter, no `repo:` prefix,
 /// not a directory; `\` read as `/` and a leading `./` dropped.
-fn literal_path(glob: &str) -> Option<String> {
+pub(crate) fn literal_path(glob: &str) -> Option<String> {
     let g = glob.replace('\\', "/");
     if g.contains(['*', '?', '[', '{', ':']) || g.ends_with('/') {
         return None;
@@ -1025,6 +1052,438 @@ fn lint_standalone_tests(plan: &PlanFile, out: &mut Out) {
             vec![t.clone(), dep.clone()],
             format!(
                 "task {t} only writes tests and follows only {dep}: fold it into {dep} so the tests land with the code (plan repair does this)"
+            ),
+        );
+    }
+}
+
+// ---- Scaffold mode -------------------------------------------------------------------------
+
+/// Scope entries a wave-0 wiring task (or a folded foundation chain) may have.
+pub const SCAFFOLD_MAX_SCOPE: usize = 8;
+/// Criteria a wave-0 wiring task (or a folded foundation chain) may have.
+pub const SCAFFOLD_MAX_CRITERIA: usize = 6;
+/// Direct dependents from which a task may be a `HighFanoutHelper`.
+pub const FANOUT_MIN_DEPENDENTS: usize = 3;
+/// Share of the plan's tasks depending on a task directly from which it is a
+/// `HighFanoutHelper`.
+pub const FANOUT_SHARE: f64 = 0.6;
+
+/// A plan is in scaffold mode when some task has `interfaces.spec` entries: the scaffold stubs
+/// them before any task runs.
+pub fn scaffold_mode(plan: &PlanFile) -> bool {
+    plan.tasks.iter().any(|t| !t.interface_spec().is_empty())
+}
+
+/// One `interfaces.spec` entry: the task declaring it, and the key of the task that owns it (its
+/// `implementer`, else the declaring task).
+struct Stub {
+    task: usize,
+    spec: InterfaceSpec,
+    owner: String,
+}
+
+fn stubs(plan: &PlanFile) -> Vec<Stub> {
+    let mut out = Vec::new();
+    for (i, t) in plan.tasks.iter().enumerate() {
+        for spec in t.interface_spec() {
+            let owner = spec.implementer.clone().unwrap_or_else(|| t.key.clone());
+            out.push(Stub {
+                task: i,
+                spec,
+                owner,
+            });
+        }
+    }
+    out
+}
+
+fn kind_tag(k: SpecKind) -> &'static str {
+    match k {
+        SpecKind::Fn => "fn",
+        SpecKind::Type => "type",
+        SpecKind::Trait => "trait",
+        SpecKind::CliCommand => "cliCommand",
+        SpecKind::HttpRoute => "httpRoute",
+    }
+}
+
+fn position(tasks: &[PlannedTask], key: &str) -> Option<usize> {
+    tasks.iter().position(|t| t.key == key)
+}
+
+/// The plan's waves as task indices (a key resolves to its first task).
+fn waves_idx(tasks: &[PlannedTask], scopes: &[Option<Scope>]) -> Vec<Vec<usize>> {
+    let nodes: Vec<WaveNode<'_>> = tasks
+        .iter()
+        .zip(scopes)
+        .map(|(t, s)| WaveNode {
+            id: &t.key,
+            deps: &t.depends_on_keys,
+            scope: s.as_ref(),
+        })
+        .collect();
+    plan_waves(&nodes)
+        .iter()
+        .map(|w| w.iter().filter_map(|k| position(tasks, k)).collect())
+        .collect()
+}
+
+/// How many other tasks depend on each task directly.
+fn dependents(tasks: &[PlannedTask]) -> Vec<usize> {
+    let mut n = vec![0; tasks.len()];
+    for (j, t) in tasks.iter().enumerate() {
+        let deps: BTreeSet<usize> = t
+            .depends_on_keys
+            .iter()
+            .filter_map(|d| position(tasks, d))
+            .filter(|&d| d != j)
+            .collect();
+        for d in deps {
+            n[d] += 1;
+        }
+    }
+    n
+}
+
+fn chains_in(tasks: &[PlannedTask], waves: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    let mut out = Vec::new();
+    let mut run: Vec<usize> = Vec::new();
+    for w in waves {
+        let single = match w[..] {
+            [i] => Some(i),
+            _ => None,
+        };
+        match single {
+            Some(i)
+                if run
+                    .last()
+                    .is_some_and(|&p| tasks[i].depends_on_keys.contains(&tasks[p].key)) =>
+            {
+                run.push(i);
+            }
+            _ => {
+                if run.len() >= 2 {
+                    out.push(std::mem::take(&mut run));
+                }
+                run.clear();
+                run.extend(single);
+            }
+        }
+    }
+    if run.len() >= 2 {
+        out.push(run);
+    }
+    out
+}
+
+/// The plan's foundation chains: maximal runs of consecutive one-task waves where each task
+/// depends directly on the one before. Task indices, in wave order.
+pub fn foundation_chains(plan: &PlanFile) -> Vec<Vec<usize>> {
+    let scopes: Vec<Option<Scope>> = plan.tasks.iter().map(scope_of).collect();
+    chains_in(&plan.tasks, &waves_idx(&plan.tasks, &scopes))
+}
+
+/// Whether the tasks merged into one stay within the scaffold caps (distinct scope entries,
+/// criteria).
+pub fn within_scaffold_caps(plan: &PlanFile, idx: &[usize]) -> bool {
+    let scope: BTreeSet<&str> = idx
+        .iter()
+        .flat_map(|&i| plan.tasks[i].write_scope.iter().map(String::as_str))
+        .collect();
+    let criteria: usize = idx
+        .iter()
+        .map(|&i| plan.tasks[i].criteria.as_ref().map_or(0, Vec::len))
+        .sum();
+    scope.len() <= SCAFFOLD_MAX_SCOPE && criteria <= SCAFFOLD_MAX_CRITERIA
+}
+
+/// What each task provides: the names of the stubs it owns and of the signatures it produces,
+/// and those signatures (whitespace-normalized).
+struct Providers {
+    names: Vec<BTreeSet<String>>,
+    sigs: Vec<BTreeSet<String>>,
+}
+
+impl Providers {
+    fn new(plan: &PlanFile) -> Self {
+        let n = plan.tasks.len();
+        let mut names = vec![BTreeSet::new(); n];
+        let mut sigs = vec![BTreeSet::new(); n];
+        for (i, t) in plan.tasks.iter().enumerate() {
+            for p in t.interfaces().1 {
+                let p = norm_sig(&p);
+                if let Some(name) = declared_name(&p) {
+                    names[i].insert(name.to_owned());
+                }
+                sigs[i].insert(p);
+            }
+        }
+        for s in stubs(plan) {
+            let Some(o) = position(&plan.tasks, &s.owner) else {
+                continue;
+            };
+            names[o].insert(s.spec.name.clone());
+            if let Some(sig) = &s.spec.sig {
+                sigs[o].insert(norm_sig(sig));
+            }
+        }
+        Providers { names, sigs }
+    }
+
+    /// The tasks other than `consumer` that provide `consume`.
+    fn of(&self, consumer: usize, consume: &str) -> Vec<usize> {
+        let c = norm_sig(consume);
+        let name = declared_name(&c);
+        (0..self.names.len())
+            .filter(|&p| p != consumer)
+            .filter(|&p| {
+                self.sigs[p].contains(&c) || name.is_some_and(|n| self.names[p].contains(n))
+            })
+            .collect()
+    }
+}
+
+/// Whether one of the task's criteria (its test command or its text) names one of `names`.
+fn criterion_calls(t: &PlannedTask, names: &BTreeSet<String>) -> bool {
+    t.criteria.iter().flatten().any(|c| {
+        c.test
+            .iter()
+            .chain(std::iter::once(&c.text))
+            .flat_map(|s| s.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')))
+            .any(|w| !w.is_empty() && names.contains(w))
+    })
+}
+
+/// `(consumer, producer, consume)` for every consume that is not `needs: behavior` although a
+/// criterion of the consumer calls a stub the producer owns.
+pub fn behavior_deps_missing(plan: &PlanFile) -> Vec<(usize, usize, String)> {
+    let prov = Providers::new(plan);
+    let mut out = Vec::new();
+    for (i, t) in plan.tasks.iter().enumerate() {
+        for (c, needs) in t.consume_needs() {
+            if needs == Needs::Behavior {
+                continue;
+            }
+            for p in prov.of(i, &c) {
+                if criterion_calls(t, &prov.names[p]) {
+                    out.push((i, p, c.clone()));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `(task, dependency)` edges that exist only for `needs: compile` consumes, which the scaffold's
+/// stubs satisfy: the task consumes something the dependency provides, every such consume needs
+/// only compile, no criterion of the task calls the dependency's stubs, and the two scopes do not
+/// overlap (an overlap is ordered for its own sake).
+pub fn compile_only_edges(plan: &PlanFile, fold_case: bool) -> Vec<(usize, usize)> {
+    let tasks = &plan.tasks;
+    let prov = Providers::new(plan);
+    let scopes: Vec<Option<Scope>> = tasks
+        .iter()
+        .map(|t| check_scope(&t.write_scope, fold_case).ok().map(|(_, s)| s))
+        .collect();
+    let mut out = Vec::new();
+    for (i, t) in tasks.iter().enumerate() {
+        let needs = t.consume_needs();
+        for dk in &t.depends_on_keys {
+            let Some(d) = position(tasks, dk).filter(|&d| d != i) else {
+                continue;
+            };
+            let from_d: Vec<Needs> = needs
+                .iter()
+                .filter(|(c, _)| prov.of(i, c).contains(&d))
+                .map(|(_, n)| *n)
+                .collect();
+            if from_d.is_empty()
+                || from_d.contains(&Needs::Behavior)
+                || criterion_calls(t, &prov.names[d])
+            {
+                continue;
+            }
+            if let (Some(x), Some(y)) = (&scopes[i], &scopes[d])
+                && !overlaps(x, y)
+            {
+                out.push((i, d));
+            }
+        }
+    }
+    out
+}
+
+/// A scope entry naming a module file a new Rust file is declared in.
+fn writes_module_file(t: &PlannedTask) -> bool {
+    t.write_scope.iter().any(|g| {
+        literal_path(g).is_some_and(|p| matches!(basename(&p), "lib.rs" | "main.rs" | "mod.rs"))
+    })
+}
+
+fn lint_frozen(a: &Analysis<'_>, frozen: &[String], out: &mut Out) {
+    for (i, t) in a.tasks.iter().enumerate() {
+        let hits: Vec<String> = frozen
+            .iter()
+            .filter(|f| as_path(f).is_some_and(|p| a.writes(i, &p)))
+            .cloned()
+            .collect();
+        if hits.is_empty() {
+            continue;
+        }
+        out.push(
+            i,
+            LintCode::FrozenFileInScope,
+            Severity::Error,
+            vec![t.key.clone()],
+            format!(
+                "task {} writes {}, frozen by the scaffold: take it out of the scope",
+                t.key,
+                listed(&hits)
+            ),
+        );
+    }
+}
+
+fn lint_stubs(plan: &PlanFile, a: &Analysis<'_>, out: &mut Out) {
+    let mut multi: BTreeSet<String> = BTreeSet::new();
+    for s in stubs(plan) {
+        let decl = a.key(s.task);
+        let (tag, name) = (kind_tag(s.spec.kind), &s.spec.name);
+        let Some(owner) = position(a.tasks, &s.owner) else {
+            out.push(
+                s.task,
+                LintCode::ContractUnimplemented,
+                Severity::Error,
+                vec![decl.clone()],
+                format!(
+                    "{tag} `{name}` of task {decl} names implementer {}, which is not a task of the plan",
+                    s.owner
+                ),
+            );
+            continue;
+        };
+        let Some(at) = s.spec.at.as_deref() else {
+            continue;
+        };
+        let Ok(path) = to_repo_path(&at.replace('\\', "/")) else {
+            continue;
+        };
+        let writers: Vec<usize> = (0..a.tasks.len()).filter(|&i| a.writes(i, &path)).collect();
+        if writers.len() > 1 {
+            if multi.insert(path.to_string()) {
+                let keys: Vec<String> = writers.iter().map(|&w| a.key(w)).collect();
+                out.push(
+                    writers[0],
+                    LintCode::StubMultiOwner,
+                    Severity::Error,
+                    keys.clone(),
+                    format!(
+                        "stub file {path} of {tag} `{name}` is in the scopes of {}: keep it in {} only",
+                        keys.join(", "),
+                        s.owner
+                    ),
+                );
+            }
+        } else if !writers.contains(&owner) {
+            let mut keys = vec![s.owner.clone()];
+            if decl != s.owner {
+                keys.push(decl.clone());
+            }
+            out.push(
+                owner,
+                LintCode::StubUnowned,
+                Severity::Error,
+                keys,
+                format!(
+                    "{tag} `{name}` is stubbed at {path}, outside the scope of its implementer {}: add the file to that scope or move `at`",
+                    s.owner
+                ),
+            );
+        }
+    }
+}
+
+fn lint_scaffold(plan: &PlanFile, a: &Analysis<'_>, frozen: &[String], out: &mut Out) {
+    lint_frozen(a, frozen, out);
+    if !scaffold_mode(plan) {
+        return;
+    }
+    for p in crate::scaffold::spec::check_spec(plan) {
+        let pos = p
+            .tasks
+            .first()
+            .and_then(|k| position(a.tasks, k))
+            .unwrap_or(usize::MAX);
+        out.push(
+            pos,
+            LintCode::SpecInvalid,
+            Severity::Error,
+            p.tasks.clone(),
+            format!("{}: {}", p.path, p.message),
+        );
+    }
+    lint_stubs(plan, a, out);
+
+    let waves = waves_idx(a.tasks, &a.scopes);
+    let deps = dependents(a.tasks);
+    for &i in waves.first().into_iter().flatten() {
+        let t = &a.tasks[i];
+        if deps[i] == 0 && !writes_module_file(t) {
+            continue;
+        }
+        let ns = t.write_scope.len();
+        let nc = t.criteria.as_ref().map_or(0, Vec::len);
+        if ns > SCAFFOLD_MAX_SCOPE || nc > SCAFFOLD_MAX_CRITERIA {
+            out.push(
+                i,
+                LintCode::ScaffoldTooBig,
+                Severity::Error,
+                vec![t.key.clone()],
+                format!(
+                    "wave-0 wiring task {} has {ns} scope entries and {nc} criteria (at most {SCAFFOLD_MAX_SCOPE} and {SCAFFOLD_MAX_CRITERIA}): move work into the tasks that follow it",
+                    t.key
+                ),
+            );
+        }
+    }
+    for chain in chains_in(a.tasks, &waves) {
+        let keys: Vec<String> = chain.iter().map(|&i| a.key(i)).collect();
+        out.push(
+            chain[0],
+            LintCode::FoundationChain,
+            Severity::Error,
+            keys.clone(),
+            format!(
+                "tasks {} run one at a time: in scaffold mode fold them into one wave-0 task (plan repair does when it stays within {SCAFFOLD_MAX_SCOPE} scope entries and {SCAFFOLD_MAX_CRITERIA} criteria) or mark the consumes `needs: compile`",
+                keys.join(" -> ")
+            ),
+        );
+    }
+    let n = a.tasks.len();
+    for (i, &d) in deps.iter().enumerate() {
+        if d >= FANOUT_MIN_DEPENDENTS && d as f64 >= FANOUT_SHARE * n as f64 {
+            out.push(
+                i,
+                LintCode::HighFanoutHelper,
+                Severity::Warn,
+                vec![a.key(i)],
+                format!(
+                    "{d} of the plan's {n} tasks wait on task {}: specify what they use in `interfaces.spec` so the scaffold stubs it and they need not wait",
+                    a.tasks[i].key
+                ),
+            );
+        }
+    }
+    for (t, p, c) in behavior_deps_missing(plan) {
+        out.push(
+            t,
+            LintCode::BehaviorDepMissing,
+            Severity::Warn,
+            vec![a.key(t), a.key(p)],
+            format!(
+                "a criterion of task {} calls a stub of {}, but its consume `{c}` is not `needs: behavior`: mark it so the dependency is kept",
+                a.tasks[t].key, a.tasks[p].key
             ),
         );
     }

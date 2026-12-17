@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::plan::{PlanFile, PlannedTask, ProblemCode, check_plan};
+use crate::plan::{InterfaceSpec, PlanFile, PlannedTask, ProblemCode, SpecKind, check_plan};
 use crate::scope::split_repo;
 
 /// One fix applied, on a task (`key`) or the whole plan.
@@ -26,8 +26,11 @@ const MAX_DEPS: usize = 32;
 
 /// Mechanical fixes only: trim fields; kebab-case keys and rewrite references; drop self and
 /// unknown dependencies; dedupe keys with a numeric suffix; normalize scope globs (`\` to `/`,
-/// strip `./`, collapse `//`); default `workflowId`; order each SCOPE_CONFLICT pair by adding
-/// a dependency from the later task (plan order) to the earlier one when that adds no cycle.
+/// strip `./`, collapse `//`); default `workflowId`; fill a missing spec `at`; then, until
+/// nothing changes: drop `needs: compile`-only dependencies (scaffold mode), fold tests-only
+/// steps, order each SCOPE_CONFLICT pair by adding a dependency from the later task (plan order)
+/// to the earlier one when that adds no cycle, and fold foundation chains within the caps
+/// (scaffold mode).
 pub fn repair(plan: &mut crate::plan::PlanFile, fold_case: bool) -> Vec<Fix> {
     let mut fixes = Vec::new();
     trim(plan, &mut fixes);
@@ -36,9 +39,120 @@ pub fn repair(plan: &mut crate::plan::PlanFile, fold_case: bool) -> Vec<Fix> {
     clean_deps(plan, &mut fixes);
     normalize_scopes(plan, &mut fixes);
     default_workflow(plan, &mut fixes);
-    fold_tests_steps(plan, &mut fixes);
-    order_conflicts(plan, fold_case, &mut fixes);
+    fill_spec_at(plan, &mut fixes);
+    // Each pass can make work for another (a dropped edge leaves a tests step with one
+    // dependency, a fold merges consumes); run them until none finds anything.
+    for _ in 0..plan.tasks.len() + 2 {
+        let before = fixes.len();
+        drop_compile_edges(plan, fold_case, &mut fixes);
+        fold_tests_steps(plan, &mut fixes);
+        order_conflicts(plan, fold_case, &mut fixes);
+        fold_foundation_chains(plan, &mut fixes);
+        if fixes.len() == before {
+            break;
+        }
+    }
     fixes
+}
+
+/// A Rust `interfaces.spec` entry without `at` gets its owner's (implementer's, else its own
+/// task's) first concrete `.rs` scope entry.
+fn fill_spec_at(plan: &mut PlanFile, fixes: &mut Vec<Fix>) {
+    for ti in 0..plan.tasks.len() {
+        let key = plan.tasks[ti].key.clone();
+        let Some(arr) = plan.tasks[ti]
+            .extra
+            .get("interfaces")
+            .and_then(|i| i.get("spec"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        let mut fills = Vec::new();
+        for (j, v) in arr.iter().enumerate() {
+            let Ok(s) = serde_json::from_value::<InterfaceSpec>(v.clone()) else {
+                continue;
+            };
+            if s.at.is_some() || !matches!(s.kind, SpecKind::Fn | SpecKind::Type | SpecKind::Trait)
+            {
+                continue;
+            }
+            let owner = s.implementer.clone().unwrap_or_else(|| key.clone());
+            let Some(o) = plan.tasks.iter().find(|t| t.key == owner) else {
+                continue;
+            };
+            let at = o
+                .write_scope
+                .iter()
+                .find_map(|g| crate::planlint::literal_path(g).filter(|p| p.ends_with(".rs")));
+            if let Some(at) = at {
+                fills.push((j, s.name, at));
+            }
+        }
+        for (j, name, at) in fills {
+            if let Some(entry) = plan.tasks[ti]
+                .extra
+                .get_mut("interfaces")
+                .and_then(|i| i.get_mut("spec"))
+                .and_then(|s| s.get_mut(j))
+                .and_then(Value::as_object_mut)
+            {
+                entry.insert("at".into(), Value::from(at.clone()));
+                fix(
+                    fixes,
+                    &key,
+                    format!("set `at` of spec entry {name} to {at} (first .rs scope entry)"),
+                );
+            }
+        }
+    }
+}
+
+/// In scaffold mode, drop each dependency that exists only for `needs: compile` consumes
+/// (`planlint::compile_only_edges`): the scaffold's stubs compile without the producer.
+fn drop_compile_edges(plan: &mut PlanFile, fold_case: bool, fixes: &mut Vec<Fix>) {
+    if !crate::planlint::scaffold_mode(plan) {
+        return;
+    }
+    let edges: Vec<(usize, String)> = crate::planlint::compile_only_edges(plan, fold_case)
+        .into_iter()
+        .map(|(t, d)| (t, plan.tasks[d].key.clone()))
+        .collect();
+    for (t, dep) in edges {
+        let task = &mut plan.tasks[t];
+        task.depends_on_keys.retain(|k| *k != dep);
+        fix(
+            fixes,
+            &task.key.clone(),
+            format!(
+                "dropped dependency on {dep}: it only consumes `needs: compile` interfaces, which the scaffold stubs"
+            ),
+        );
+    }
+}
+
+/// In scaffold mode, fold each FOUNDATION_CHAIN (`planlint::foundation_chains`) into its first
+/// task when the merged task stays within the scaffold caps.
+fn fold_foundation_chains(plan: &mut PlanFile, fixes: &mut Vec<Fix>) {
+    if !crate::planlint::scaffold_mode(plan) {
+        return;
+    }
+    for _ in 0..plan.tasks.len() {
+        let chains = crate::planlint::foundation_chains(plan);
+        let Some(chain) = chains
+            .into_iter()
+            .find(|c| crate::planlint::within_scaffold_caps(plan, c))
+        else {
+            return;
+        };
+        let keys: Vec<String> = chain.iter().map(|&i| plan.tasks[i].key.clone()).collect();
+        for k in &keys[1..] {
+            let pos = |k: &str| plan.tasks.iter().position(|t| t.key == k);
+            if let (Some(t), Some(d)) = (pos(k), pos(&keys[0])) {
+                fold(plan, t, d, "foundation task", "FOUNDATION_CHAIN", fixes);
+            }
+        }
+    }
 }
 
 /// Fold every STANDALONE_TESTS_STEP task (`planlint::standalone_tests_steps`) into its one
@@ -48,14 +162,21 @@ fn fold_tests_steps(plan: &mut PlanFile, fixes: &mut Vec<Fix>) {
         let Some(&(t, d)) = crate::planlint::standalone_tests_steps(plan).first() else {
             return;
         };
-        fold(plan, t, d, fixes);
+        fold(
+            plan,
+            t,
+            d,
+            "tests-only task",
+            "STANDALONE_TESTS_STEP",
+            fixes,
+        );
     }
 }
 
-/// Task `t` merged into task `d`: its scope, criteria (a clashing id gets the folded key as a
-/// prefix), acceptance, covers, interfaces and estimate join `d`'s, and every reference to `t`
-/// (dependencies, decision `blocks`) now means `d`.
-fn fold(plan: &mut PlanFile, t: usize, d: usize, fixes: &mut Vec<Fix>) {
+/// Task `t` merged into task `d`: its scope, dependencies, criteria (a clashing id gets the
+/// folded key as a prefix), acceptance, covers, interfaces and estimate join `d`'s, and every
+/// reference to `t` (dependencies, decision `blocks`, spec `implementer`) now means `d`.
+fn fold(plan: &mut PlanFile, t: usize, d: usize, what: &str, code: &str, fixes: &mut Vec<Fix>) {
     let tests = plan.tasks.remove(t);
     let d = if d > t { d - 1 } else { d };
     let into = plan.tasks[d].key.clone();
@@ -63,6 +184,11 @@ fn fold(plan: &mut PlanFile, t: usize, d: usize, fixes: &mut Vec<Fix>) {
     for g in &tests.write_scope {
         if !dst.write_scope.contains(g) {
             dst.write_scope.push(g.clone());
+        }
+    }
+    for k in &tests.depends_on_keys {
+        if *k != into && *k != tests.key && !dst.depends_on_keys.contains(k) {
+            dst.depends_on_keys.push(k.clone());
         }
     }
     if let Some(crit) = tests.criteria.clone() {
@@ -100,10 +226,37 @@ fn fold(plan: &mut PlanFile, t: usize, d: usize, fixes: &mut Vec<Fix>) {
             .into_iter()
             .filter(|c| !produces.contains(c))
             .collect();
-        dst.extra.insert(
-            "interfaces".into(),
-            serde_json::json!({"consumes": consumes, "produces": produces}),
-        );
+        let part = |t: &PlannedTask, k: &str| {
+            t.extra
+                .get("interfaces")
+                .and_then(|i| i.get(k))
+                .cloned()
+                .unwrap_or(Value::Null)
+        };
+        let mut merged = serde_json::Map::new();
+        merged.insert("consumes".into(), Value::from(consumes.clone()));
+        merged.insert("produces".into(), Value::from(produces));
+        let spec: Vec<Value> = [part(dst, "spec"), part(&tests, "spec")]
+            .into_iter()
+            .filter_map(|v| match v {
+                Value::Array(a) => Some(a),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        if !spec.is_empty() {
+            merged.insert("spec".into(), Value::Array(spec));
+        }
+        let mut needs = serde_json::Map::new();
+        for v in [part(&tests, "needs"), part(dst, "needs")] {
+            if let Value::Object(o) = v {
+                needs.extend(o.into_iter().filter(|(k, _)| consumes.contains(k)));
+            }
+        }
+        if !needs.is_empty() {
+            merged.insert("needs".into(), Value::Object(needs));
+        }
+        dst.extra.insert("interfaces".into(), Value::Object(merged));
     }
     if let (Some(a), Some(b)) = (dst.estimate(), tests.estimate()) {
         dst.extra.insert(
@@ -128,13 +281,25 @@ fn fold(plan: &mut PlanFile, t: usize, d: usize, fixes: &mut Vec<Fix>) {
                 .map(|k| if k == tests.key { into.clone() } else { k }),
         );
     }
+    for o in &mut plan.tasks {
+        let Some(spec) = o
+            .extra
+            .get_mut("interfaces")
+            .and_then(|i| i.get_mut("spec"))
+            .and_then(Value::as_array_mut)
+        else {
+            continue;
+        };
+        for e in spec.iter_mut().filter_map(Value::as_object_mut) {
+            if e.get("implementer").and_then(Value::as_str) == Some(tests.key.as_str()) {
+                e.insert("implementer".into(), Value::from(into.clone()));
+            }
+        }
+    }
     fix(
         fixes,
         &into,
-        format!(
-            "folded tests-only task {} into {into} (STANDALONE_TESTS_STEP)",
-            tests.key
-        ),
+        format!("folded {what} {} into {into} ({code})", tests.key),
     );
 }
 
