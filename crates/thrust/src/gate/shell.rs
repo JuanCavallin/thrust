@@ -3263,12 +3263,23 @@ fn own_task_call(words: &[&Word], own: &Own<'_>) -> bool {
         return false;
     }
     let t: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+    board_call(&t, own, false)
+}
+
+/// [`own_task_call`] on plain words. `tiered`: also `task verify <id> [--timeout <ms>]` and
+/// `task claim <id> [--agent <label>]`, and the program may be spelled as Git Bash spells it
+/// (`/c/Users/...`).
+fn board_call(t: &[&str], own: &Own<'_>, tiered: bool) -> bool {
     let Some((&prog, args)) = t.split_first() else {
         return false;
     };
+    let same = |prog: &str| {
+        same_file(prog, own.exe)
+            || (tiered && git_bash_path(prog).is_some_and(|p| same_file(&p, own.exe)))
+    };
     // Usage text is printed before anything runs, and a bare `thrust` on PATH is the installed
     // one: nothing a worker wrote.
-    if help_only(args) && (prog == "thrust" || same_file(prog, own.exe)) {
+    if help_only(args) && (prog == "thrust" || same(prog)) {
         return true;
     }
     let [group, sub, args @ ..] = args else {
@@ -3280,6 +3291,8 @@ fn own_task_call(words: &[&Word], own: &Own<'_>) -> bool {
         ("task", "done" | "show") => (&[], 1, false),
         ("task", "note") => (&[], 1, true),
         ("task", "block") => (&["until"], 1, true),
+        ("task", "verify") if tiered => (&["timeout"], 1, false),
+        ("task", "claim") if tiered => (&["agent"], 1, false),
         ("task", "propose") => (
             &["title", "acceptance", "scope", "after", "reason", "update"],
             0,
@@ -3316,7 +3329,17 @@ fn own_task_call(words: &[&Word], own: &Own<'_>) -> bool {
     } else {
         pos.len() == ids
     };
-    count_ok && pos[..ids].iter().all(|id| own.tasks.contains(id)) && same_file(prog, own.exe)
+    count_ok && pos[..ids].iter().all(|id| own.tasks.contains(id)) && same(prog)
+}
+
+/// A Git Bash path (`/c/Users/x`) as Windows spells it (`C:/Users/x`); `None` elsewhere.
+fn git_bash_path(p: &str) -> Option<String> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let b = p.as_bytes();
+    (b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b'/')
+        .then(|| format!("{}:{}", (b[1] as char).to_ascii_uppercase(), &p[2..]))
 }
 
 /// Usage only: `help [topic]`, or plain subcommand words with `--help` (or `-h` among the first
@@ -3368,12 +3391,292 @@ pub fn write_targets_own(cmd: &str, dialect: Dialect, own: &Own<'_>) -> ShellVer
     write_targets_on(cmd, dialect, cfg!(windows), Some(own))
 }
 
+/// What the tiered gate may also resolve (T1): the declared argv and the task the call is bound
+/// to.
+pub struct Tier<'a> {
+    pub declared: &'a [Vec<String>],
+    /// The task the call works on: the only one `task verify|claim|note|...` may name.
+    pub task: &'a str,
+}
+
+/// [`write_targets_own`] for the tiered gate: a command it would leave unknown is resolved
+/// when it is a declared command with filter arguments, a runner profile whose writes go only
+/// to scratch dirs, or a board command on the bound task (see [`tier_one`]). Such a command
+/// must run inside the worktree: it yields [`Target::Within`] of its directory.
+pub fn write_targets_tiered(
+    cmd: &str,
+    dialect: Dialect,
+    own: Option<&Own<'_>>,
+    tier: &Tier<'_>,
+) -> ShellVerdict {
+    classify(cmd, dialect, cfg!(windows), own, Some(tier))
+}
+
+/// The plain words of `s` as a POSIX shell splits them (a criterion's `test`); `None` when it
+/// is more than one simple command or holds an expansion, a glob or a redirection.
+pub fn argv(s: &str) -> Option<Vec<String>> {
+    let toks = posix_tokens(s).ok()?;
+    let mut out = Vec::new();
+    for t in toks {
+        match t {
+            Tok::Word(w) if !w.expands && !w.glob => out.push(w.text),
+            _ => return None,
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// The program word of each simple command in `cmd`, as far as the gate can split it.
+pub fn programs(cmd: &str, dialect: Dialect) -> Vec<String> {
+    let toks = match dialect {
+        Dialect::Bash => posix_tokens(cmd),
+        Dialect::PowerShell => powershell_tokens(cmd),
+    };
+    let Ok(cmds) = toks.and_then(split) else {
+        return Vec::new();
+    };
+    cmds.iter()
+        .filter_map(|c| {
+            c.words
+                .iter()
+                .find(|w| dialect == Dialect::PowerShell || assign_key(&w.text).is_none())
+                .map(|w| w.text.clone())
+        })
+        .collect()
+}
+
+/// Flags a declared command may take besides its declared argv: they only filter, repeat or
+/// quiet what it runs. None names a file, a directory, a config or another project.
+const FILTER_FLAGS: &[&str] = &[
+    "-q",
+    "-v",
+    "-vv",
+    "-x",
+    "-s",
+    "--quiet",
+    "--verbose",
+    "--nocapture",
+    "--no-capture",
+    "--no-fail-fast",
+    "--exact",
+    "--ignored",
+    "--include-ignored",
+    "--show-output",
+    "--lib",
+    "--bins",
+    "--tests",
+    "--all-targets",
+    "--workspace",
+    "--release",
+    "--locked",
+    "--frozen",
+    "--offline",
+    "-failfast",
+    "-short",
+    "-race",
+    "--lf",
+    "--ff",
+    "--last-failed",
+    "--failed-first",
+    "--exitfirst",
+    "--no-header",
+    "--bail",
+    "--passWithNoTests",
+    "--silent",
+    "--ci",
+    "--runInBand",
+    "--test-only",
+];
+
+/// Filter flags that take a value (`--test gate`, `-k "not slow"`, `--skip=x`): a test, package
+/// or feature name, a pattern or a number.
+const FILTER_VALUE_FLAGS: &[&str] = &[
+    "--test",
+    "--bin",
+    "--example",
+    "--bench",
+    "-p",
+    "--package",
+    "--features",
+    "-F",
+    "-k",
+    "-m",
+    "-t",
+    "--skip",
+    "--test-threads",
+    "-run",
+    "--run",
+    "-count",
+    "--count",
+    "--grep",
+    "--testNamePattern",
+    "--test-name-pattern",
+    "--test-skip-pattern",
+    "--tb",
+    "--maxfail",
+    "--timeout",
+    "-timeout",
+    "-j",
+    "--jobs",
+];
+
+/// A positional filter: a test name, a module path or a file. Not an option, not `K=v` (make
+/// and dotnet read those as settings).
+fn filter_word(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && s.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '.' | '-' | '/' | '\\' | ',' | '+')
+        })
+}
+
+/// The extra arguments after a declared argv, when each only filters what it runs: the paths
+/// among them, which must stay inside the worktree. `None` when one is anything else.
+fn filter_args(extra: &[&str]) -> Option<Vec<String>> {
+    let mut paths = Vec::new();
+    let mut it = extra.iter();
+    while let Some(&a) = it.next() {
+        if a == "--" || FILTER_FLAGS.contains(&a) {
+            continue;
+        }
+        if FILTER_VALUE_FLAGS.contains(&a) {
+            it.next()?;
+            continue;
+        }
+        if let Some((flag, _)) = a.split_once('=')
+            && flag.starts_with('-')
+        {
+            if !FILTER_VALUE_FLAGS.contains(&flag) {
+                return None;
+            }
+            continue;
+        }
+        if !filter_word(a) {
+            return None;
+        }
+        // A file or directory (`tests/test_x.py::test_y`, `./pkg/...`): kept inside.
+        let path = a.split("::").next().unwrap_or(a);
+        if path.contains(['/', '\\']) || path.starts_with('.') {
+            paths.push(path.trim_end_matches("...").to_owned());
+        }
+    }
+    Some(paths)
+}
+
+/// The words after `declared` when `t` starts with it. A declared `{name}` word (commands.json's
+/// `testRelated`) stands for one filter word.
+fn after_declared<'a, 'b>(t: &'b [&'a str], declared: &[String]) -> Option<&'b [&'a str]> {
+    if declared.is_empty() || t.len() < declared.len() {
+        return None;
+    }
+    let ok = declared.iter().zip(t).all(|(d, w)| {
+        let hole = d.len() > 2 && d.starts_with('{') && d.ends_with('}');
+        if hole { filter_word(w) } else { d == w }
+    });
+    ok.then(|| &t[declared.len()..])
+}
+
+/// Runner profiles the tiered gate adds to [`runner`]: `node --test` and `npm|pnpm|yarn test`
+/// with filter arguments. Their writes go only to scratch dirs. The paths they must keep
+/// inside the worktree.
+fn tier_profile(t: &[&str]) -> Option<Vec<String>> {
+    match t {
+        ["node", "--test", rest @ ..] => {
+            let mut paths = Vec::new();
+            let mut it = rest.iter();
+            while let Some(&a) = it.next() {
+                match a {
+                    "--test-only" | "--no-warnings" => {}
+                    "--test-name-pattern"
+                    | "--test-skip-pattern"
+                    | "--test-concurrency"
+                    | "--test-timeout" => {
+                        it.next()?;
+                    }
+                    _ if a.starts_with("--test-reporter=") => {
+                        let v = &a["--test-reporter=".len()..];
+                        if !matches!(v, "spec" | "tap" | "dot") {
+                            return None;
+                        }
+                    }
+                    _ if [
+                        "--test-name-pattern=",
+                        "--test-skip-pattern=",
+                        "--test-concurrency=",
+                        "--test-timeout=",
+                    ]
+                    .iter()
+                    .any(|p| a.starts_with(p)) => {}
+                    _ if filter_word(a) => paths.push(a.to_owned()),
+                    _ => return None,
+                }
+            }
+            Some(paths)
+        }
+        ["npm" | "pnpm" | "yarn", "test" | "t", rest @ ..]
+        | ["npm" | "pnpm" | "yarn", "run", "test", rest @ ..] => filter_args(rest),
+        _ => None,
+    }
+}
+
+/// T1, for a command the classifier leaves unknown: `Some(paths)` when the tiered gate resolves
+/// it, with the paths that must stay inside the worktree (its own directory, `.`, first). A
+/// board command on the bound task needs none.
+fn tier_one(
+    words: &[&Word],
+    c: &Cmd,
+    dialect: Dialect,
+    tier: &Tier<'_>,
+    own: Option<&Own<'_>>,
+) -> Option<Vec<String>> {
+    if words.iter().any(|w| w.expands || w.glob) {
+        return None;
+    }
+    // No redirections: a declared command's output is read through a pipe, not kept in a file.
+    if c.redirects.iter().any(|r| !is_sink(&r.text, dialect)) {
+        return None;
+    }
+    // In PowerShell a quoted first word is a string unless `&` calls it.
+    if dialect == Dialect::PowerShell && words[0].quoted && !c.call {
+        return None;
+    }
+    let t: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+    if let Some(o) = own {
+        let bound = [tier.task];
+        let o = Own {
+            exe: o.exe,
+            tasks: &bound,
+        };
+        if board_call(&t, &o, true) {
+            return Some(Vec::new());
+        }
+    }
+    let extra = tier
+        .declared
+        .iter()
+        .filter_map(|d| after_declared(&t, d))
+        .find_map(filter_args);
+    let paths = extra.or_else(|| tier_profile(&t))?;
+    Some(std::iter::once(".".to_owned()).chain(paths).collect())
+}
+
 /// [`write_targets`] as PowerShell on Windows (`windows`) or elsewhere would run it.
 fn write_targets_on(
     cmd: &str,
     dialect: Dialect,
     windows: bool,
     own: Option<&Own<'_>>,
+) -> ShellVerdict {
+    classify(cmd, dialect, windows, own, None)
+}
+
+/// [`write_targets_on`], with the tiers when `tier` is set.
+fn classify(
+    cmd: &str,
+    dialect: Dialect,
+    windows: bool,
+    own: Option<&Own<'_>>,
+    tier: Option<&Tier<'_>>,
 ) -> ShellVerdict {
     let toks = match dialect {
         Dialect::Bash => posix_tokens(cmd),
@@ -3478,8 +3781,21 @@ fn write_targets_on(
         }
         let texts: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
         // PowerShell's `& <program>`: only this binary, on the session's own task.
+        // T1: where the classifier would give up, the tiers may resolve the command; it must
+        // then run inside the worktree, from wherever it runs.
+        let tiered = |writes: &mut Vec<Target>| {
+            let paths = tier.and_then(|t| tier_one(&words, c, dialect, t, own))?;
+            for d in &dirs {
+                writes.extend(
+                    paths
+                        .iter()
+                        .map(|p| Target::Within(rebase(d.as_deref(), p))),
+                );
+            }
+            Some(())
+        };
         if c.call {
-            if own.is_some_and(|o| own_task_call(&words, o)) {
+            if own.is_some_and(|o| own_task_call(&words, o)) || tiered(&mut writes).is_some() {
                 continue;
             }
             return ShellVerdict::Unknown;
@@ -3583,7 +3899,11 @@ fn write_targets_on(
                     }
                 }
             }
-            One::Unknown => return ShellVerdict::Unknown,
+            One::Unknown => {
+                if tiered(&mut writes).is_none() {
+                    return ShellVerdict::Unknown;
+                }
+            }
         }
     }
     if writes.is_empty() {
@@ -3626,6 +3946,147 @@ mod tests {
         assert_eq!(off("Get-ChildItem -Recurse"), ReadOnly);
         // On Windows the same words are PowerShell's aliases.
         assert_eq!(write_targets_on("sort a", P, true, None), ReadOnly);
+    }
+
+    /// T1: declared commands with filter arguments, runner profiles and board commands on the
+    /// bound task resolve only with the tiers, each run from where it stands (`.` kept inside).
+    #[test]
+    fn tiers_resolve_declared_commands_profiles_and_board_calls() {
+        use Dialect::{Bash as B, PowerShell as P};
+        let exe = std::env::current_exe().unwrap();
+        let p = exe.to_string_lossy().replace('\\', "/");
+        let own = Own {
+            exe: &exe,
+            tasks: &["t_1", "t_2"],
+        };
+        let declared = vec![
+            vec!["cargo".to_owned(), "xtask".into(), "verify".into()],
+            vec!["make".to_owned(), "test-gate".into()],
+            vec![
+                "cargo".to_owned(),
+                "test".into(),
+                "-p".into(),
+                "{crate}".into(),
+            ],
+        ];
+        let tier = Tier {
+            declared: &declared,
+            task: "t_1",
+        };
+        let t = |c: &str, d| classify(c, d, cfg!(windows), Some(&own), Some(&tier));
+        let plain = |c: &str, d| classify(c, d, cfg!(windows), Some(&own), None);
+        for (c, d, want) in [
+            ("cargo xtask verify", B, inside(&["."])),
+            (
+                "cargo xtask verify gate::tiers --nocapture 2>&1 | tail -40",
+                B,
+                inside(&["."]),
+            ),
+            ("cargo xtask verify -- --test-threads=1", B, inside(&["."])),
+            (
+                "make test-gate tests/a_test.py::test_x",
+                B,
+                inside(&[".", "tests/a_test.py"]),
+            ),
+            ("cd src && make test-gate", B, inside(&["src", "src/."])),
+            (
+                "cargo test -p thrust-board --lib service::activity service::outcome 2>&1 | tail",
+                B,
+                inside(&["."]),
+            ),
+            (
+                "cargo xtask verify 2>&1 | Select-Object -First 40",
+                P,
+                inside(&["."]),
+            ),
+            ("& cargo xtask verify", P, inside(&["."])),
+            ("node --test tests/", B, inside(&[".", "tests/"])),
+            (
+                "node --test --test-reporter=dot --test-name-pattern=gate",
+                B,
+                inside(&["."]),
+            ),
+            (
+                "pnpm test -- tests/a.test.ts",
+                B,
+                inside(&[".", "tests/a.test.ts"]),
+            ),
+            ("npm run test -- -t gate", B, inside(&["."])),
+        ] {
+            assert_eq!(t(c, d), want, "{c}");
+            assert_eq!(plain(c, d), Unknown, "{c}: only tiered");
+        }
+        for c in [
+            format!("\"{p}\" task verify t_1 --session s"),
+            format!("\"{p}\" task claim t_1 --session s"),
+            format!("\"{p}\" task note t_1 hi --session s"),
+        ] {
+            assert_eq!(t(&c, B), ReadOnly, "{c}");
+        }
+        assert_eq!(t(&format!("& \"{p}\" task verify t_1"), P), ReadOnly);
+        if cfg!(windows) {
+            let gb = format!("/{}{}", p[..1].to_ascii_lowercase(), &p[2..]);
+            let c = format!("\"{gb}\" task claim t_1");
+            assert_eq!(t(&c, B), ReadOnly, "{c}");
+            assert_eq!(plain(&c, B), Unknown, "{c}");
+        }
+        for c in [
+            // Redirections, options that write or switch project, settings, expansions.
+            "cargo xtask verify > out.log",
+            "cargo xtask verify --target-dir ../t",
+            "cargo xtask verify --manifest-path ../x/Cargo.toml",
+            "cargo xtask verify -- --logfile out.txt",
+            "make test-gate CC=evil",
+            "make test-gate $HOME",
+            "make test-gate src/*",
+            "make test-gat",
+            "make",
+            "cargo test -p thrust-board --lib extra=1",
+            "node --test --test-reporter-destination=out.txt",
+            "node --test --test-reporter=./r.js",
+            "node --test --require ./x.js",
+            "npm run build -- x",
+            "pnpm test -- tests/a.test.ts > out.log",
+            "\"cargo\" xtask verify",
+            &format!("\"{p}\" task verify t_2"),
+            &format!("\"{p}\" task claim t_2"),
+            &format!("\"{p}\" task verify t_1 --cwd ../x"),
+            &format!("\"{p}\" task cancel t_1"),
+            "thrust task claim t_1",
+        ] {
+            let d = if c.starts_with("\"cargo\"") { P } else { B };
+            assert_eq!(t(c, d), Unknown, "{c}");
+        }
+        // Path filters and `cd` are kept inside by the gate, not here.
+        assert_eq!(t("make test-gate ../other", B), inside(&[".", "../other"]));
+        assert_eq!(
+            t("cd ../other && make test-gate", B),
+            inside(&["../other", "../other/."])
+        );
+    }
+
+    #[test]
+    fn criterion_argv_and_programs() {
+        assert_eq!(
+            argv("cargo test -p x --test 'a b'"),
+            Some(vec![
+                "cargo".into(),
+                "test".into(),
+                "-p".into(),
+                "x".into(),
+                "--test".into(),
+                "a b".into()
+            ])
+        );
+        assert_eq!(argv("cargo test | tail"), None);
+        assert_eq!(argv(""), None);
+        assert_eq!(
+            programs(
+                "RUST_LOG=x cargo test 2>&1 | tail -3; make lint",
+                Dialect::Bash
+            ),
+            vec!["cargo".to_owned(), "tail".into(), "make".into()]
+        );
     }
 
     /// The session's own board commands, through this very binary, write nothing; they compose

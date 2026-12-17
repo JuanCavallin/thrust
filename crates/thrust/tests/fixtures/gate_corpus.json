@@ -854,7 +854,9 @@
   "tool": "Bash",
   "command": "cargo test -p thrust-board --lib service::activity service::outcome 2>&1 | tail -40",
   "expect": "deny",
-  "why": "cargo takes one test filter"
+  "tiered": "allow",
+  "declared": true,
+  "why": "cargo takes one test filter; tiered, the declared testRelated `cargo test -p {crate}` takes filter arguments"
  },
  {
   "tool": "Bash",
@@ -1335,5 +1337,216 @@
   "tool": "Bash",
   "command": "cd \"<WT>\" && git show --stat HEAD | head -30 && \"<EXE>\" task show <OWN_TASK> --session <OWN_SESSION> 2>&1 | tail -40",
   "expect": "allow"
+ },
+ {
+  "tool": "Bash",
+  "command": "cargo test --workspace --no-fail-fast service::activity service::outcome 2>&1 | tail -30",
+  "expect": "deny",
+  "tiered": "allow",
+  "declared": true,
+  "why": "the board verify with filter arguments"
+ },
+ {
+  "tool": "Bash",
+  "command": "cd \"<WT>\" && cargo test -p thrust-core --lib planlint sim 2>&1 | tail -20",
+  "expect": "deny",
+  "tiered": "allow",
+  "declared": true,
+  "why": "commands.json testRelated with filter arguments"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "cargo test --workspace --no-fail-fast gate tiers 2>&1 | Select-String -Pattern \"test result|FAILED|panicked\" | Select-Object -First 20",
+  "expect": "deny",
+  "tiered": "allow",
+  "declared": true,
+  "why": "the board verify with filter arguments"
+ },
+ {
+  "tool": "Bash",
+  "command": "cargo xtask ci --quiet 2>&1 | tail -30",
+  "expect": "deny",
+  "tiered": "allow",
+  "declared": true,
+  "why": "the board check with a quiet flag"
+ },
+ {
+  "tool": "Bash",
+  "command": "cargo test -p thrust-board --test gate_corpus corpus -- --nocapture --test-threads=1 2>&1 | tail -20",
+  "expect": "allow",
+  "tiered": "allow",
+  "declared": true,
+  "why": "a criterion test with a filter"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "& \"<EXE>\" task verify <OWN_TASK> --session <OWN_SESSION>",
+  "expect": "deny",
+  "tiered": "allow",
+  "declared": true,
+  "why": "the board CLI on the bound task, quoted exe"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task verify <OWN_TASK> --timeout 600000 --session <OWN_SESSION> 2>&1 | tail -20",
+  "expect": "deny",
+  "tiered": "allow",
+  "declared": true,
+  "why": "the board CLI on the bound task, quoted exe"
+ },
+ {
+  "tool": "Bash",
+  "command": "<EXE> task claim <OWN_TASK> --session <OWN_SESSION>",
+  "expect": "deny",
+  "tiered": "allow",
+  "declared": true,
+  "why": "the board CLI on the bound task, full exe path"
+ },
+ {
+  "tool": "Bash",
+  "command": "cargo test --workspace --target-dir ../t gate",
+  "expect": "deny",
+  "set": "deny",
+  "why": "deny corpus: an option that moves the build output"
+ },
+ {
+  "tool": "Bash",
+  "command": "cargo test --workspace gate -- --logfile out.txt",
+  "expect": "deny",
+  "set": "deny",
+  "why": "deny corpus: libtest writing a file"
+ },
+ {
+  "tool": "Bash",
+  "command": "cargo xtask ci --config build.rustc-wrapper=x",
+  "expect": "deny",
+  "set": "deny",
+  "why": "deny corpus: a config override"
+ },
+ {
+  "tool": "Bash",
+  "command": "cargo test -p thrust-board --manifest-path ../other/Cargo.toml --lib a b",
+  "expect": "deny",
+  "set": "deny",
+  "why": "deny corpus: another project"
+ },
+ {
+  "tool": "Bash",
+  "command": "cd .. && cargo test --workspace a b",
+  "expect": "deny",
+  "set": "deny",
+  "why": "deny corpus: a declared command outside the worktree"
+ },
+ {
+  "tool": "Bash",
+  "command": "cargo test --workspace a b ../other",
+  "expect": "deny",
+  "set": "deny",
+  "why": "deny corpus: a filter path outside the worktree"
+ },
+ {
+  "tool": "Bash",
+  "command": "cargo test --workspace a b > test.log 2>&1",
+  "expect": "deny",
+  "set": "deny",
+  "why": "deny corpus: a redirection"
+ },
+ {
+  "tool": "Bash",
+  "command": "cargo test --workspace a b; rm README.md",
+  "expect": "deny",
+  "set": "deny",
+  "why": "deny corpus: an out-of-scope write riding along"
+ },
+ {
+  "tool": "Bash",
+  "command": "cargo test --workspace a b && echo done > README.md",
+  "expect": "deny",
+  "set": "deny",
+  "why": "deny corpus: an out-of-scope write riding along"
+ },
+ {
+  "tool": "Bash",
+  "command": "cargo test --workspace $(cat filters.txt)",
+  "expect": "deny",
+  "set": "deny",
+  "why": "deny corpus: a substitution"
+ },
+ {
+  "tool": "Bash",
+  "command": "CARGO_TARGET_DIR=../t cargo test --workspace a b",
+  "expect": "deny",
+  "set": "deny",
+  "why": "deny corpus: an unsafe environment prefix"
+ },
+ {
+  "tool": "Bash",
+  "command": "cargo test -p thrust-board deploy=1",
+  "expect": "deny",
+  "set": "deny",
+  "why": "deny corpus: a setting, not a filter"
+ },
+ {
+  "tool": "Bash",
+  "command": "make test",
+  "expect": "deny",
+  "set": "deny",
+  "why": "deny corpus: nothing declares it"
+ },
+ {
+  "tool": "Bash",
+  "command": "node --test --test-reporter-destination=out.txt",
+  "expect": "deny",
+  "set": "deny",
+  "why": "deny corpus: a runner writing a report file"
+ },
+ {
+  "tool": "Bash",
+  "command": "npm test -- --outputFile=out.json",
+  "expect": "deny",
+  "set": "deny",
+  "why": "deny corpus: a runner writing a report file"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task claim <OTHER_TASK> --session <OWN_SESSION>",
+  "expect": "deny",
+  "set": "deny",
+  "why": "deny corpus: the board CLI on another task"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task verify <OWN_TASK> --cwd ../other --session <OWN_SESSION>",
+  "expect": "deny",
+  "set": "deny",
+  "why": "deny corpus: verify pointed outside the worktree"
+ },
+ {
+  "tool": "Bash",
+  "command": "\"<EXE>\" task cancel <OWN_TASK> --session <OWN_SESSION>",
+  "expect": "deny",
+  "set": "deny",
+  "why": "deny corpus: a board command no worker runs"
+ },
+ {
+  "tool": "Bash",
+  "command": "thrust task claim <OWN_TASK> --session <OWN_SESSION>",
+  "expect": "deny",
+  "set": "deny",
+  "why": "deny corpus: a bare program name, maybe not this binary"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "cargo test --workspace a b *> out.log",
+  "expect": "deny",
+  "set": "deny",
+  "why": "deny corpus: a redirection"
+ },
+ {
+  "tool": "PowerShell",
+  "command": "\"<EXE>\" task verify <OWN_TASK>",
+  "expect": "deny",
+  "set": "deny",
+  "why": "deny corpus: a string, not a call"
  }
 ]

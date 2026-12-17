@@ -11,6 +11,12 @@
 //! internal error is no opinion (logged). Headless (`THRUST_HEADLESS=1`): only a decided allow
 //! allows; an unknown shell command, a tool off the safe list, any error and a missing DB all
 //! deny.
+//!
+//! Tiered (`GateCtx::tiered`): a shell command the classifier leaves unknown is resolved by T1
+//! ([`tiers`]: declared commands, runner profiles, board commands on the bound task) once the
+//! call is bound to one task and is no unbound headless subagent; it then still goes through
+//! containment, the scope, protected, hot-file and sub-scope checks for whatever else it writes.
+//! A refused shell command names the ways forward (T3, [`tiers::reroute`]).
 
 pub mod contain;
 pub mod hot;
@@ -24,7 +30,10 @@ use serde_json::Value;
 use thrust_core::scope::{RepoPath, Scope, to_repo_path};
 
 use crate::service::Task;
-use shell::{Dialect, Own, ShellVerdict, Target, write_targets, write_targets_own};
+use shell::{
+    Dialect, Own, ShellVerdict, Target, Tier, write_targets, write_targets_own,
+    write_targets_tiered,
+};
 
 /// A PreToolUse call as the gate reads it.
 #[derive(Debug, Clone)]
@@ -108,9 +117,11 @@ struct Touched {
     mkdirs: Vec<String>,
 }
 
-/// What a call touches; `Err` when the gate cannot tell. `held`: the session's running tasks,
-/// whose own board commands (`<thrust> task done|note|... <id>`) write only the board DB.
-fn targets(input: &PreToolUse<'_>, held: &[HeldTask]) -> Result<Touched, String> {
+/// What a call touches; `Err` when the gate cannot tell, with the T3 ways forward. The held
+/// tasks' own board commands (`<thrust> task done|note|... <id>`) write only the board DB.
+/// `bound`: the tiered gate's T1 for the task the call is bound to ([`tiers`]).
+fn targets(input: &PreToolUse<'_>, ctx: &GateCtx, bound: Option<&str>) -> Result<Touched, String> {
+    let held = &ctx.held;
     let field = |k: &str| {
         input
             .tool_input
@@ -138,16 +149,20 @@ fn targets(input: &PreToolUse<'_>, held: &[HeldTask]) -> Result<Touched, String>
             } else {
                 Dialect::PowerShell
             };
-            let verdict = match std::env::current_exe() {
-                Ok(exe) => write_targets_own(
+            let exe = std::env::current_exe().ok();
+            let own = exe.as_deref().map(|exe| Own { exe, tasks: &ids });
+            let verdict = match (bound, &own) {
+                (Some(task), _) => write_targets_tiered(
                     &cmd,
                     d,
-                    &Own {
-                        exe: &exe,
-                        tasks: &ids,
+                    own.as_ref(),
+                    &Tier {
+                        declared: &ctx.declared,
+                        task,
                     },
                 ),
-                Err(_) => write_targets(&cmd, d),
+                (None, Some(own)) => write_targets_own(&cmd, d, own),
+                (None, None) => write_targets(&cmd, d),
             };
             match verdict {
                 ShellVerdict::ReadOnly => Ok(Touched::default()),
@@ -166,10 +181,14 @@ fn targets(input: &PreToolUse<'_>, held: &[HeldTask]) -> Result<Touched, String>
                     Ok(out)
                 }
                 ShellVerdict::Unknown => Err(format!(
-                    "cannot tell which files this command writes: {}. Run plain commands the gate can read (no `-c`/`eval`/scripts, no variables or temp-file redirects in a writer). Allowed: cargo build/test/clippy/fmt, rustfmt, read-only git, `git add <paths in scope>`, `git commit -m`, ls/cat/grep/wc, `thrust task ...` on your own task. For anything else: `thrust task propose --update {} --scope \"<paths>\" --reason \"<why>\"` or `thrust task block {} \"<why>\"`",
+                    "cannot tell which files this command writes: {}. Run plain commands the gate can read (no `-c`/`eval`/scripts, no variables or temp-file redirects in a writer); cargo build/test/clippy/fmt, rustfmt, read-only git, `git add <paths in scope>`, `git commit -m`, ls/cat/grep/wc and `thrust task ...` on your own task pass.{}",
                     crate::cli::output::slice_utf16(&cmd, 200),
-                    ids.first().copied().unwrap_or("<id>"),
-                    ids.first().copied().unwrap_or("<id>"),
+                    tiers::reroute(
+                        &cmd,
+                        d,
+                        &ctx.declared,
+                        bound.or(ids.first().copied()).unwrap_or("<id>")
+                    ),
                 )),
             }
         }
@@ -198,6 +217,42 @@ fn into_targets(cwd: &Path, dest: &str, names: &[String]) -> Result<Vec<String>,
     // `dest` may become a directory before the copy runs (`mkdir d && cp x d`, or a file
     // removed and remade as one): judge both what it names and what it would hold.
     Ok(vec![dest.to_owned(), format!("{dest}/{}", names[0])])
+}
+
+/// Which task a call in `wt` belongs to: the subagent's bound task, else the only one held,
+/// else the one whose recorded worktree is this one; `None` when ambiguous.
+fn bound_task<'a>(ctx: &'a GateCtx, wt: &Worktree) -> Option<&'a HeldTask> {
+    if let Some(t) = ctx
+        .agent_task
+        .as_ref()
+        .and_then(|id| ctx.held.iter().find(|h| &h.task.id == id))
+    {
+        return Some(t);
+    }
+    if ctx.held.len() == 1 {
+        return Some(&ctx.held[0]);
+    }
+    let by_wt: Vec<&HeldTask> = ctx
+        .held
+        .iter()
+        .filter(|h| h.repo_key == wt.key)
+        .filter(|h| {
+            h.task
+                .review_worktree
+                .as_deref()
+                .is_some_and(|w| same_dir(Path::new(w), &wt.toplevel))
+        })
+        .collect();
+    (by_wt.len() == 1).then(|| by_wt[0])
+}
+
+/// Headless, a subagent that writes must be bound to its part of the task.
+fn unbound_subagent(task: &HeldTask) -> Decision {
+    Decision::Deny(format!(
+        "thrust gate: a subagent that writes needs its own part of task {id}: dispatch it with `[thrust-task:{id}] [thrust-scope:<globs>]` in its prompt, globs inside {shown} and disjoint from other writing subagents; or make this edit yourself",
+        id = task.task.id,
+        shown = task.task.write_scope.join(", ")
+    ))
 }
 
 /// The decision for one call. See the module docs.
@@ -243,13 +298,41 @@ pub fn decide(input: &PreToolUse<'_>, ctx: &GateCtx) -> Decision {
             ))
         };
     }
-    let touched = match targets(input, &ctx.held) {
-        Ok(t) if t.writes.is_empty() && t.within.is_empty() && t.mkdirs.is_empty() => {
-            return pass("a command that writes no file");
-        }
+    let shell = matches!(input.tool_name, "Bash" | "PowerShell");
+    // T1 resolved the call: a refusal still names the ways forward.
+    let mut tier_task: Option<&str> = None;
+    let touched = match targets(input, ctx, None) {
         Ok(t) => t,
-        Err(why) => return Decision::Unsure(why),
+        Err(why) if !(shell && ctx.tiered) => return Decision::Unsure(why),
+        Err(why) => {
+            // The tiers apply only to a call bound to one task of this repository, and never
+            // for a headless subagent that is not bound to it (it may not write at all).
+            let Some(task) = ctx
+                .worktree
+                .as_ref()
+                .and_then(|wt| bound_task(ctx, wt).filter(|t| t.repo_key == wt.key))
+            else {
+                return Decision::Unsure(why);
+            };
+            if ctx.headless && input.agent_id.is_some() && ctx.agent_task.is_none() {
+                return unbound_subagent(task);
+            }
+            match targets(input, ctx, Some(&task.task.id)) {
+                Ok(t) => {
+                    tier_task = Some(task.task.id.as_str());
+                    t
+                }
+                Err(why) => return Decision::Unsure(why),
+            }
+        }
     };
+    if touched.writes.is_empty() && touched.within.is_empty() && touched.mkdirs.is_empty() {
+        return pass(if tier_task.is_some() {
+            "a board command on the bound task"
+        } else {
+            "a command that writes no file"
+        });
+    }
     let targets = touched.writes;
     let Some(wt) = &ctx.worktree else {
         return Decision::Unsure(
@@ -257,29 +340,7 @@ pub fn decide(input: &PreToolUse<'_>, ctx: &GateCtx) -> Decision {
         );
     };
 
-    // Which task the call belongs to: the subagent's bound task, else the only one held,
-    // else the one whose recorded worktree is this one; else ambiguous.
-    let in_repo: Vec<&HeldTask> = ctx.held.iter().filter(|h| h.repo_key == wt.key).collect();
-    let task = if let Some(t) = ctx
-        .agent_task
-        .as_ref()
-        .and_then(|id| ctx.held.iter().find(|h| &h.task.id == id))
-    {
-        Some(t)
-    } else if ctx.held.len() == 1 {
-        Some(&ctx.held[0])
-    } else {
-        let by_wt: Vec<&&HeldTask> = in_repo
-            .iter()
-            .filter(|h| {
-                h.task
-                    .review_worktree
-                    .as_deref()
-                    .is_some_and(|w| same_dir(Path::new(w), &wt.toplevel))
-            })
-            .collect();
-        (by_wt.len() == 1).then(|| *by_wt[0])
-    };
+    let task = bound_task(ctx, wt);
     let Some(task) = task else {
         let ids: Vec<&str> = ctx.held.iter().map(|h| h.task.id.as_str()).collect();
         return Decision::Deny(format!(
@@ -325,8 +386,23 @@ pub fn decide(input: &PreToolUse<'_>, ctx: &GateCtx) -> Decision {
         match contain::check(&root, input.cwd, &probe, ctx.fold_case) {
             Ok(_) => {}
             Err(contain::Refusal::Deny(_)) => {
+                let t3 = tier_task
+                    .map(|id| {
+                        let cmd = input
+                            .tool_input
+                            .get("command")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let d = if input.tool_name == "Bash" {
+                            Dialect::Bash
+                        } else {
+                            Dialect::PowerShell
+                        };
+                        tiers::reroute(cmd, d, &ctx.declared, id)
+                    })
+                    .unwrap_or_default();
                 return Decision::Deny(format!(
-                    "thrust gate: {raw} is outside the worktree {}: a runner, formatter or `cd` may only be pointed inside it; run it from inside the worktree",
+                    "thrust gate: {raw} is outside the worktree {}: a runner, formatter, declared command or `cd` may only be pointed inside it; run it from inside the worktree.{t3}",
                     root.display()
                 ));
             }
@@ -351,7 +427,11 @@ pub fn decide(input: &PreToolUse<'_>, ctx: &GateCtx) -> Decision {
         }
     }
     if targets.is_empty() {
-        return pass("a command that writes no file");
+        return pass(if tier_task.is_some() {
+            "a declared command or runner profile run inside the worktree"
+        } else {
+            "a command that writes no file"
+        });
     }
     for raw in &targets {
         match contain::check(&root, input.cwd, raw, ctx.fold_case) {
@@ -391,12 +471,8 @@ pub fn decide(input: &PreToolUse<'_>, ctx: &GateCtx) -> Decision {
     // must be bound to the task (its whole scope, or a part of it), which keeps live writers
     // disjoint. Read-only subagents need no tag.
     if ctx.headless && input.agent_id.is_some() && ctx.agent_task.is_none() {
-        return Decision::Deny(format!(
-            "thrust gate: a subagent that writes needs its own part of task {id}: dispatch it with `[thrust-task:{id}] [thrust-scope:<globs>]` in its prompt, globs inside {shown} and disjoint from other writing subagents; or make this edit yourself",
-            id = task.task.id
-        ));
+        return unbound_subagent(task);
     }
-    let shell = matches!(input.tool_name, "Bash" | "PowerShell");
     for (raw, p) in &paths {
         // A shell command on a directory (`rm -rf docs`, `mv src x`) touches every file in
         // it: judge each one.
