@@ -174,19 +174,56 @@ pub fn plan_limit_requeues(store: &thrust_store::Store, task_id: &str) -> Result
     sum(store, "plan_limit_requeues", task_id)
 }
 
+/// Sessions of `task_id` since it was last retried that ended with `outcome`.
+pub fn outcomes(store: &thrust_store::Store, task_id: &str, outcome: &str) -> Result<i64, String> {
+    store
+        .read(|c| {
+            Ok(c.query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM run_sessions
+                      WHERE task_id = ?1 AND outcome = ?2 AND {SINCE_RETRY}"
+                ),
+                params![task_id, outcome],
+                |r| r.get::<_, i64>(0),
+            )?)
+        })
+        .map_err(|e| e.to_string())
+}
+
+/// Whether session `sid` itself put `task_id` back to ready: its last status change is that
+/// session's release (a headless session's `SessionEnd` hook releases what it still holds).
+pub fn released_by(store: &thrust_store::Store, task_id: &str, sid: &str) -> Result<bool, String> {
+    store
+        .read(|c| {
+            let last: Option<(Option<String>, Option<String>)> = c
+                .query_row(
+                    "SELECT session_id, json_extract(data_json, '$.to') FROM events
+                      WHERE task_id = ?1 AND type = 'task.status' ORDER BY seq DESC LIMIT 1",
+                    [task_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            Ok(last.is_some_and(|(s, to)| {
+                s.as_deref() == Some(sid) && to.as_deref() == Some("ready")
+            }))
+        })
+        .map_err(|e| e.to_string())
+}
+
 /// A retry (`task retry`: blocked, failed or cancelled back to ready) is a person's fresh start,
 /// so only sessions started since the last one count.
+const SINCE_RETRY: &str = "started_at >=
+    COALESCE((SELECT MAX(at) FROM events WHERE task_id = ?1
+                AND type = 'task.status'
+                AND json_extract(data_json, '$.to') = 'ready'
+                AND json_extract(data_json, '$.from') IN ('blocked', 'failed', 'cancelled')), '')";
+
 fn sum(store: &thrust_store::Store, col: &str, task_id: &str) -> Result<i64, String> {
     store
         .read(|c| {
             Ok(c.query_row(
                 &format!(
-                    "SELECT SUM({col}) FROM run_sessions WHERE task_id = ?1 AND started_at >=
-                       COALESCE((SELECT MAX(at) FROM events WHERE task_id = ?1
-                                   AND type = 'task.status'
-                                   AND json_extract(data_json, '$.to') = 'ready'
-                                   AND json_extract(data_json, '$.from')
-                                       IN ('blocked', 'failed', 'cancelled')), '')"
+                    "SELECT SUM({col}) FROM run_sessions WHERE task_id = ?1 AND {SINCE_RETRY}"
                 ),
                 [task_id],
                 |r| r.get::<_, Option<i64>>(0),

@@ -27,6 +27,16 @@
 //! - `count <path>`: append this process's pid to `path` (sessions started).
 //! - `enter <dir>` / `leave <dir>`: register in `dir` and append the number registered to
 //!   `<dir>.count` (peak concurrency) / unregister.
+//! - `done`: run the `task done` command line the prompt ends with (what a worker does when its
+//!   acceptance is met), in the session's cwd.
+//! - `commit <dir>`: write `<dir>/fake-<pid>.txt` under the cwd and commit it (progress: HEAD
+//!   moves).
+//! - `mcp <path>`: start every server of `--mcp-config` as Claude would (its env on top of this
+//!   process's), list its tools over MCP, and write `{name: {config, tools}}` to `path`.
+//!
+//! When the script ends (a `result`, `limit` or `exit` step, or its last line) the `SessionEnd`
+//! hooks run, as the real CLI's do on exit, unless `FAKE_CLAUDE_NO_SESSION_END` is set. With
+//! `FAKE_CLAUDE_LINGER_MS` the process then waits that long before exiting (a slow shutdown).
 //!
 //! With `FAKE_CLAUDE_HOOK_LOG` set, every `tool` step appends `{tool, input, denied, reason}`
 //! as a JSON line to that file.
@@ -201,10 +211,118 @@ impl Fake {
                 continue;
             }
             if let Some(code) = self.step(line) {
+                self.session_end();
                 return code;
             }
         }
+        self.session_end();
         ExitCode::SUCCESS
+    }
+
+    /// The `SessionEnd` hooks, as the CLI runs them on its way out.
+    fn session_end(&self) {
+        if std::env::var_os("FAKE_CLAUDE_NO_SESSION_END").is_none() {
+            let input = json!({
+                "session_id": self.session, "transcript_path": "", "cwd": self.cwd,
+                "hook_event_name": "SessionEnd", "reason": "other",
+            });
+            for cmd in self.hooks("SessionEnd", "") {
+                let _ = run_hook(&cmd, &input);
+            }
+        }
+        if let Some(ms) = std::env::var("FAKE_CLAUDE_LINGER_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+        {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
+    }
+
+    /// `done`: the prompt's `When you are finished, run: <command>` line, run without a shell.
+    fn done(&self) {
+        let Some(cmd) = self
+            .prompt
+            .lines()
+            .find_map(|l| l.split_once("When you are finished, run: ").map(|(_, c)| c))
+        else {
+            eprintln!("fake-claude: no task done command in the prompt");
+            return;
+        };
+        let argv = split_command(cmd);
+        let Some((prog, args)) = argv.split_first() else {
+            return;
+        };
+        match Command::new(prog).args(args).stdin(Stdio::null()).output() {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => eprintln!(
+                "fake-claude: task done failed: {}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            ),
+            Err(e) => eprintln!("fake-claude: cannot run task done: {e}"),
+        }
+    }
+
+    /// `commit <dir>`: one new file in `dir` (relative to the cwd), committed.
+    fn commit(&self, dir: &str) {
+        let dir = if dir.is_empty() { "." } else { dir };
+        let _ = std::fs::create_dir_all(dir);
+        let name = format!("{dir}/fake-{}.txt", std::process::id());
+        write(&name, "fake work\n");
+        for a in [
+            vec!["add", "--", name.as_str()],
+            vec![
+                "-c",
+                "user.name=fake",
+                "-c",
+                "user.email=fake@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "fake work",
+            ],
+        ] {
+            match Command::new("git").args(&a).stdin(Stdio::null()).output() {
+                Ok(o) if o.status.success() => {}
+                Ok(o) => {
+                    eprintln!(
+                        "fake-claude: git {a:?} failed: {}",
+                        String::from_utf8_lossy(&o.stderr)
+                    );
+                    return;
+                }
+                Err(e) => {
+                    eprintln!("fake-claude: cannot run git: {e}");
+                    return;
+                }
+            }
+        }
+    }
+
+    /// `mcp <path>`: each `--mcp-config` server's config and the tools it lists.
+    fn mcp(&self, path: &str) {
+        let flag = self
+            .argv
+            .iter()
+            .position(|a| a == "--mcp-config")
+            .and_then(|i| self.argv.get(i + 1));
+        let config: Value = flag
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or(Value::Null);
+        let mut out = serde_json::Map::new();
+        for (name, server) in config
+            .get("mcpServers")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+        {
+            out.insert(
+                name.clone(),
+                json!({"config": server, "tools": mcp_tools(server)}),
+            );
+        }
+        write(path, &Value::Object(out).to_string());
     }
 
     /// Runs one step; `Some` ends the session with that exit code.
@@ -342,6 +460,9 @@ impl Fake {
                 write(rest, &Value::Object(env).to_string());
             }
             "args" => write(rest, &json!(self.argv).to_string()),
+            "done" => self.done(),
+            "commit" => self.commit(rest),
+            "mcp" => self.mcp(rest),
             "stdin" => write(rest, &self.prompt),
             "exit" => return Some(ExitCode::from(rest.parse::<u8>().unwrap_or(0))),
             other => {
@@ -480,6 +601,65 @@ fn run_hook(cmd: &str, input: &Value) -> Option<String> {
             .unwrap_or("denied by hook")
             .to_owned()
     })
+}
+
+/// Starts one stdio MCP server from its config, asks for its tools and returns their names
+/// (`[]` when it cannot be started or answers nothing usable).
+fn mcp_tools(server: &Value) -> Vec<String> {
+    let Some(prog) = server.get("command").and_then(Value::as_str) else {
+        return Vec::new();
+    };
+    let args: Vec<&str> = server
+        .get("args")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let mut cmd = Command::new(prog);
+    cmd.args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    for (k, v) in server
+        .get("env")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+    {
+        cmd.env(k, v.as_str().unwrap_or_default());
+    }
+    let Ok(mut child) = cmd.spawn() else {
+        return Vec::new();
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let requests = [
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2025-06-18", "capabilities": {},
+                "clientInfo": {"name": "fake-claude", "version": "0"}}}),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        ];
+        for r in requests {
+            let _ = writeln!(stdin, "{r}");
+        }
+        // Dropped here: the server stops at the end of stdin.
+    }
+    let Ok(out) = child.wait_with_output() else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v.get("id") == Some(&json!(2)))
+        .flat_map(|v| {
+            v.pointer("/result/tools")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+        })
+        .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_owned))
+        .collect()
 }
 
 fn split_command(cmd: &str) -> Vec<String> {

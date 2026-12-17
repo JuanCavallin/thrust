@@ -16,9 +16,16 @@
 //! released at start and every [`UNBLOCK_EVERY`].
 //!
 //! The board must be in worktree mode: a session's work reaches the target only through the
-//! merge queue. A session that ends well is marked for review (which enqueues the merge); one
-//! that fails is blocked with its code; a plan limit stash-resets the worktree, requeues the
-//! task without counting an attempt and pauses the board until the reset (at most 8 days).
+//! merge queue, which the worker's own `task done` (review) enqueues. A session that fails is
+//! blocked with its code; a plan limit stash-resets the worktree, requeues the task without
+//! counting an attempt and pauses the board until the reset (at most 8 days).
+//!
+//! A session that ends well while its task is still its own (held, or released by its own
+//! `SessionEnd` hook) never ran `task done`. When neither HEAD nor the worktree status changed
+//! since it started, the task is blocked as [`NO_PROGRESS`] (the reason quotes the session's
+//! last text, untrusted-wrapped) and the planner is messaged, rather than starting another
+//! session that would do the same. A session that made progress gets
+//! [`MAX_NOT_DONE_RESPAWNS`] more session before the same block ([`NOT_DONE`]).
 //!
 //! SIGINT, SIGTERM and SIGHUP (Ctrl-C, Ctrl-Break and console close on Windows) stop the run:
 //! every session's tree is killed, its worktree stash-reset, its task released without counting
@@ -56,6 +63,15 @@ use spawn::{End, Session, SessionConfig};
 
 /// Plan-limit requeues a task may have; the next one blocks it as `plan_limit_misread`.
 pub const MAX_PLAN_LIMIT_REQUEUES: i64 = 5;
+/// Sessions a task gets after one that made progress but never ran `task done`; the next such
+/// session blocks it.
+pub const MAX_NOT_DONE_RESPAWNS: i64 = 1;
+/// Outcome (and block reason prefix) of a session that ended without `task done` and changed
+/// nothing in its worktree.
+pub const NO_PROGRESS: &str = "NO_PROGRESS";
+/// Outcome (and block reason prefix) of a session that changed its worktree but ended without
+/// `task done`.
+pub const NOT_DONE: &str = "NOT_DONE";
 /// The longest a plan limit pauses a board.
 pub const MAX_PAUSE: SignedDuration = SignedDuration::from_hours(8 * 24);
 /// How often a running session's task lease is renewed.
@@ -191,8 +207,9 @@ pub struct SessionReport {
     pub session_id: String,
     pub task_id: String,
     pub task_key: String,
-    /// `done`, `PLAN_LIMIT`, `API_KEY_BILLING`, `TIMEOUT`, `MAX_TURNS`, `CLI_ERROR`,
-    /// `SPAWN_ERROR`, `stopped` (the run stopped) or `stepped_down` (low memory).
+    /// `done`, `NO_PROGRESS`, `NOT_DONE`, `PLAN_LIMIT`, `API_KEY_BILLING`, `TIMEOUT`,
+    /// `MAX_TURNS`, `CLI_ERROR`, `SPAWN_ERROR`, `stopped` (the run stopped) or `stepped_down`
+    /// (low memory).
     pub outcome: String,
     pub detail: String,
     /// The plan's per-task options the session started without (`[]` when none).
@@ -305,6 +322,26 @@ impl Drop for RunnerLock {
 }
 
 // ---- the loop
+
+/// Where a task stands once its session has ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Claim {
+    /// Still running under the session.
+    Held,
+    /// Put back to ready by the session itself (its `SessionEnd` hook).
+    Released,
+    /// Moved on: review (`task done`), or blocked or cancelled by someone else.
+    Gone,
+}
+
+/// Untrusted session text for a block reason: inside `<untrusted-board-content>`, `<` escaped,
+/// one line, at most 500 characters.
+fn quote_untrusted(text: &str) -> String {
+    format!(
+        "<untrusted-board-content>{}</untrusted-board-content>",
+        crate::cli::output::clean(text, crate::cli::output::Cap::DEFAULT.item)
+    )
+}
 
 fn pause_key(board_id: &str) -> String {
     format!("runner.pausedUntil:{board_id}")
@@ -700,13 +737,19 @@ impl Runner<'_> {
             .ok_or_else(|| RunError::Failed(format!("board {} is gone", self.board_id)))
     }
 
-    /// The ready tasks in board order that have not failed to start in this run.
+    /// The ready tasks in board order that have not failed to start in this run. A task whose
+    /// session is still active is not one of them: its `SessionEnd` hook releases it before the
+    /// process exits, and the runner decides what happens next only once it has reaped it.
     fn ready_tasks(&self) -> Result<Vec<String>, RunError> {
         let view = self.svc.show(&self.board_id).map_err(failed)?;
         Ok(view
             .tasks
             .into_iter()
-            .filter(|t| t.status == TaskStatus::Ready && !self.skip.contains(&t.id))
+            .filter(|t| {
+                t.status == TaskStatus::Ready
+                    && !self.skip.contains(&t.id)
+                    && !self.active.iter().any(|s| s.task_id == t.id)
+            })
             .map(|t| t.id)
             .collect())
     }
@@ -950,25 +993,95 @@ impl Runner<'_> {
         });
     }
 
+    /// Where `s`'s task stands now that the session has ended.
+    fn claim(&self, s: &Session) -> Result<Claim, RunError> {
+        if self.held(s)? {
+            return Ok(Claim::Held);
+        }
+        if recover::released_by(self.store, &s.task_id, &s.id).map_err(RunError::Failed)? {
+            return Ok(Claim::Released);
+        }
+        Ok(Claim::Gone)
+    }
+
+    /// A session ended well but its task is still its own: it never ran `task done`. One that
+    /// changed nothing blocks the task; one that made progress gets [`MAX_NOT_DONE_RESPAWNS`]
+    /// more sessions before the same block. Returns the outcome and its detail.
+    fn not_done(
+        &mut self,
+        s: &Session,
+        claim: Claim,
+        log: &mut dyn FnMut(&str),
+    ) -> Result<(String, String), RunError> {
+        let said = quote_untrusted(s.last_text().unwrap_or("(no text)"));
+        if !s.made_progress() {
+            let reason = format!(
+                "{NO_PROGRESS}: session {} ended without task done and changed nothing in {} \
+                 (HEAD and status as it started); its last text: {said}",
+                s.id,
+                s.worktree.display()
+            );
+            self.block_and_tell(s, &reason, log)?;
+            return Ok((NO_PROGRESS.to_owned(), reason));
+        }
+        let earlier = recover::outcomes(self.store, &s.task_id, NOT_DONE)
+            .map_err(RunError::Failed)?;
+        if earlier >= MAX_NOT_DONE_RESPAWNS {
+            let reason = format!(
+                "{NOT_DONE}: {} sessions changed {} but ended without task done; the last one's \
+                 last text: {said}",
+                earlier + 1,
+                s.worktree.display()
+            );
+            self.block_and_tell(s, &reason, log)?;
+            return Ok((NOT_DONE.to_owned(), reason));
+        }
+        if claim == Claim::Held {
+            self.svc.release(&s.task_id, &s.id).map_err(failed)?;
+        }
+        Ok((
+            NOT_DONE.to_owned(),
+            "changed the worktree but ended without task done; one more session continues it"
+                .to_owned(),
+        ))
+    }
+
+    /// Blocks `s`'s task with `reason` and tells the board's planner (everyone when the board
+    /// has no recorded creator). The message is best effort; the block is not.
+    fn block_and_tell(
+        &self,
+        s: &Session,
+        reason: &str,
+        log: &mut dyn FnMut(&str),
+    ) -> Result<(), RunError> {
+        self.svc.block(&s.task_id, reason).map_err(failed)?;
+        let planner = self.board()?.created_by_session;
+        let body = format!("task {} ({}) blocked: {reason}", s.task_key, s.task_id);
+        if let Err(e) = self
+            .svc
+            .send(&self.board_id, &s.id, planner.as_deref(), &body)
+        {
+            log(&format!("{}: could not message the planner: {e}", s.task_key));
+        }
+        Ok(())
+    }
+
     fn finish(&mut self, s: Session, end: End, log: &mut dyn FnMut(&str)) -> Result<(), RunError> {
         self.observe_memory(&s, log);
+        // A headless session's SessionEnd hook releases what it still holds, so a task that
+        // session put back to ready is as much its own as one it still holds.
+        let claim = self.claim(&s)?;
         let (outcome, detail, requeues) = match &end {
+            End::Done if claim == Claim::Gone => ("done".to_owned(), String::new(), 0),
             End::Done => {
-                let mut detail = String::new();
-                if self.held(&s)? {
-                    let info = crate::service::merge::worktree_info(&s.worktree);
-                    if let Err(e) = self.svc.mark_review(&s.task_id, &s.id, info.as_ref()) {
-                        detail = format!("could not mark for review: {e}");
-                        self.svc
-                            .block(&s.task_id, &format!("REVIEW_FAILED: {e}"))
-                            .map_err(failed)?;
-                    }
-                }
-                ("done".to_owned(), detail, 0)
+                let (outcome, detail) = self.not_done(&s, claim, log)?;
+                (outcome, detail, 0)
             }
             // The task may have been taken away mid-session (blocked, cancelled by a person):
             // then its worktree, its counter and the board are not this session's to touch.
-            End::PlanLimit(l) if !self.held(&s)? => ("PLAN_LIMIT".to_owned(), l.message.clone(), 0),
+            End::PlanLimit(l) if claim == Claim::Gone => {
+                ("PLAN_LIMIT".to_owned(), l.message.clone(), 0)
+            }
             End::PlanLimit(l) => {
                 if let Err(e) =
                     recover::stash_reset(&s.worktree, &format!("thrust-plan-limit-{}", s.task_key))
@@ -989,7 +1102,9 @@ impl Runner<'_> {
                         )
                         .map_err(failed)?;
                 } else {
-                    self.svc.release(&s.task_id, &s.id).map_err(failed)?;
+                    if claim == Claim::Held {
+                        self.svc.release(&s.task_id, &s.id).map_err(failed)?;
+                    }
                     let until = pause_until(l, Clock::now());
                     let later =
                         read_pause(self.store, &self.board_id)?.map_or(until, |u| u.max(until));
@@ -1002,7 +1117,7 @@ impl Runner<'_> {
                 ("PLAN_LIMIT".to_owned(), l.message.clone(), 1)
             }
             End::Failed { code, detail } => {
-                if self.held(&s)? {
+                if claim != Claim::Gone {
                     self.svc
                         .block(&s.task_id, &format!("{code}: {detail}"))
                         .map_err(failed)?;

@@ -6,6 +6,14 @@
 //! (the gate fails closed) and `THRUST_SESSION`. stdout is read with [`read_line_capped`], so a
 //! session cannot grow the runner's memory with one huge line.
 //!
+//! `--mcp-config` names this binary's `thrust mcp` server (as `thrust`) with the session's
+//! `THRUST_SESSION` and DB, so the board tools the prompt mentions (`task_propose`,
+//! `memory_propose`) exist in a headless session as they do with the plugin. `thrust` is a
+//! server name the headless gate allows board tools from.
+//!
+//! Each session records its worktree's HEAD and status when it starts ([`WorkState`]), so the
+//! runner can tell a session that changed nothing from one that made progress.
+//!
 //! A plan's per-task `effort` and `agent` become `--effort` / `--agent` when `claude --help`
 //! lists them ([`cli_support`]); each option the session starts without (`skills` always, as
 //! claude has no flag for them) is a warning on the [`Session`] and an event on the board.
@@ -24,11 +32,12 @@ use std::time::{Duration, Instant};
 
 use jiff::tz::TimeZone;
 use serde_json::{Value, json};
+use thrust_git::Git;
 use thrust_store::{EventType, OpenMode, Store};
 
 use super::claude::{
-    API_KEY_BILLING, Abort, CliSupport, MAX_LINE_BYTES, OptionWarning, Outcome, ReadLine, Stream,
-    StreamEvent, TaskOptions, line_abort, read_line_capped,
+    API_KEY_BILLING, Abort, Block, CliSupport, MAX_LINE_BYTES, OptionWarning, Outcome, ReadLine,
+    Stream, StreamEvent, TaskOptions, line_abort, read_line_capped,
 };
 use super::limits::PlanLimit;
 use crate::clock::Clock;
@@ -44,6 +53,11 @@ const HELP_CAP: usize = 256 * 1024;
 const PIPE_GRACE: Duration = Duration::from_secs(2);
 /// How often a running session's tree memory is sampled for its peak.
 const MEM_SAMPLE_EVERY: Duration = Duration::from_secs(5);
+/// Characters kept of the session's last assistant text.
+const LAST_TEXT_CHARS: usize = 2000;
+/// The name the board's MCP server has in a headless session (`mcp__thrust__*` tools): one of
+/// the gate's board servers, so the gate allows its tools.
+pub const MCP_SERVER: &str = "thrust";
 
 /// The hook events a headless session reports, each to `thrust hook <Event>`.
 const HOOK_EVENTS: &[&str] = &[
@@ -120,6 +134,32 @@ pub struct Session {
     /// The largest tree memory seen so far, and when it was last sampled.
     peak_mem: Option<u64>,
     mem_sampled: Option<Instant>,
+    /// The worktree when the session started; `None` when git could not read it.
+    start_state: Option<WorkState>,
+    /// The last non-empty assistant (or result) text, at most [`LAST_TEXT_CHARS`] characters.
+    last_text: Option<String>,
+}
+
+/// A worktree's HEAD and `git status` output: what a session that did anything changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkState {
+    pub head: String,
+    pub status: Vec<u8>,
+}
+
+impl WorkState {
+    /// Reads `worktree`'s state; `None` when git fails (no worktree, no commit yet).
+    pub fn read(worktree: &Path) -> Option<WorkState> {
+        let git = Git::new(worktree);
+        let head = git.run(&["rev-parse", "HEAD"]).ok()?;
+        let status = git
+            .run(&["status", "--porcelain=v1", "-z", "--untracked-files=all"])
+            .ok()?;
+        (head.code == Some(0) && status.code == Some(0)).then(|| WorkState {
+            head: head.text(),
+            status: status.stdout,
+        })
+    }
 }
 
 /// Where a board's session settings live: `<db dir>/run/<boardId>`.
@@ -214,6 +254,9 @@ pub fn claude_session(
     private_one(&settings_dir)?;
     let settings = settings_dir.join("settings.json");
     std::fs::write(&settings, settings_json(&cfg.thrust).to_string())?;
+    let mcp = settings_dir.join("mcp.json");
+    let mcp_json = mcp_config_json(&cfg.thrust, session_id, &cfg.db);
+    std::fs::write(&mcp, mcp_json.to_string())?;
 
     let mut argv: Vec<OsString> = [
         cfg.claude.clone(),
@@ -223,6 +266,8 @@ pub fn claude_session(
         "--verbose".into(),
         "--settings".into(),
         settings.clone().into_os_string(),
+        "--mcp-config".into(),
+        mcp.into_os_string(),
         "--session-id".into(),
         session_id.into(),
     ]
@@ -245,6 +290,8 @@ pub fn claude_session(
         ("THRUST_SESSION".into(), session_id.into()),
         ("THRUST_BOARD_DB".into(), cfg.db.clone().into_os_string()),
     ]);
+    // Before the spawn: anything different at the end is the session's doing.
+    let start_state = WorkState::read(worktree);
     let mut child = match spawn_tree(&argv, worktree, &EnvPolicy::StripBilling, &extra) {
         Ok(c) => c,
         Err(e) => {
@@ -300,7 +347,23 @@ pub fn claude_session(
         peak_mem: None,
         mem_sampled: None,
         warnings,
+        start_state,
+        last_text: None,
     })
+}
+
+/// The `--mcp-config` file: this binary's `thrust mcp` as [`MCP_SERVER`], acting as the session.
+pub fn mcp_config_json(thrust: &Path, session_id: &str, db: &Path) -> Value {
+    json!({ "mcpServers": { MCP_SERVER: {
+        "type": "stdio",
+        "command": thrust.to_string_lossy(),
+        "args": ["mcp"],
+        "env": {
+            "THRUST_SESSION": session_id,
+            "THRUST_BOARD_DB": db.to_string_lossy(),
+            "THRUST_HEADLESS": "1",
+        },
+    }}})
 }
 
 /// What `claude --help` lists, keyed by program and session env.
@@ -498,9 +561,41 @@ impl Session {
             return;
         }
         match ev {
-            StreamEvent::Result { outcome, .. } => self.result = Some(outcome),
+            StreamEvent::Assistant(blocks) => {
+                let text = blocks.into_iter().rev().find_map(|b| match b {
+                    Block::Text(t) if !t.trim().is_empty() => Some(t),
+                    _ => None,
+                });
+                if let Some(t) = text {
+                    self.set_last_text(&t);
+                }
+            }
+            StreamEvent::Result { outcome, text, .. } => {
+                if !text.trim().is_empty() {
+                    self.set_last_text(&text);
+                }
+                self.result = Some(outcome);
+            }
             StreamEvent::PlanLimit(l) => self.limit = Some(l),
             _ => {}
+        }
+    }
+
+    fn set_last_text(&mut self, text: &str) {
+        self.last_text = Some(text.trim().chars().take(LAST_TEXT_CHARS).collect());
+    }
+
+    /// The session's last assistant text (the `result` text when it had one); untrusted.
+    pub fn last_text(&self) -> Option<&str> {
+        self.last_text.as_deref()
+    }
+
+    /// Whether the worktree's HEAD or status differs from when the session started. A state
+    /// git cannot read, now or then, counts as progress: the guard must not block on a guess.
+    pub fn made_progress(&self) -> bool {
+        match (&self.start_state, WorkState::read(&self.worktree)) {
+            (Some(before), Some(now)) => *before != now,
+            _ => true,
         }
     }
 
