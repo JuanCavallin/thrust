@@ -13,6 +13,7 @@ mod map;
 pub mod output;
 mod plan;
 mod remote;
+mod replay;
 mod report;
 mod scope;
 mod session_window;
@@ -119,7 +120,9 @@ pub const USAGE: &str = "usage: thrust <command> [--json] [--session <id>] [--bo
   gate review [--since <dur>] [--json]  (calls the tiered gate judged, to confirm or overrule)
   gate rules [rm <id>] [--json]         (the gate rules this repo learned)
   plan scaffold <file> | backtest <file>   (not implemented yet)
-  board replay | stats export              (not implemented yet)
+  board replay [<boardId>] [--policy workers=N,drop=compile|all,gate=batch|tiered] [--json]
+               (the board's recorded run replayed in sim, recorded policy beside the variant)
+  stats export                      (not implemented yet)
   doctor [--json]
   setup [--json] [--write] [--force] [--skills] [--no-intake]   (never opens the DB; no network)
         [--mode shared|worktree] [--approval auto|manual] [--workers auto|auto:N|N]  (intake)
@@ -656,6 +659,9 @@ impl Cx {
         if action_name == "board.map" {
             return self.board_map(&e);
         }
+        if action_name == "board.replay" {
+            return self.board_replay(&e);
+        }
         if action_name == "db.check" {
             return dbcheck::cmd(&e, &db_path());
         }
@@ -672,7 +678,6 @@ impl Cx {
         let stub = match action_name.as_str() {
             "plan.scaffold" => Some(crate::service::scaffold::run()),
             "plan.backtest" => Some(crate::service::backtest::run()),
-            "board.replay" => Some(crate::service::replay::run()),
             "stats.export" => Some(crate::service::stats::run()),
             _ => None,
         };
