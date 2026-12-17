@@ -17,6 +17,11 @@
 //! call is bound to one task and is no unbound headless subagent; it then still goes through
 //! containment, the scope, protected, hot-file and sub-scope checks for whatever else it writes.
 //! A refused shell command names the ways forward (T3, [`tiers::reroute`]).
+//!
+//! Contained (`GateCtx::contained`, ADR 0001 T2): a shell command T0 and T1 leave unread is
+//! [`Decision::Contained`] when it is bound to a task on a worktree board, runs in that task's
+//! worktree, points nowhere outside it and names no hard-denied program; the hook then audits
+//! the worktree around it (`hooks::audit`) and reverts what it wrote outside the scope.
 
 pub mod contain;
 pub mod hot;
@@ -255,6 +260,183 @@ fn unbound_subagent(task: &HeldTask) -> Decision {
     ))
 }
 
+/// A shell call neither T0 nor T1 could read: T2 when it may run contained ([`contained`]),
+/// else undecided with `why` (and, with `gate.contained` on, why T2 refused it).
+fn unread(input: &PreToolUse<'_>, ctx: &GateCtx, why: String) -> Decision {
+    match contained(input, ctx) {
+        Ok(reason) => Decision::Contained(reason),
+        Err(no) if ctx.contained => Decision::Unsure(format!("{why} Not run contained: {no}.")),
+        Err(_) => Decision::Unsure(why),
+    }
+}
+
+/// The task a contained call runs for and its worktree, the root the audit snapshots: the
+/// bound task of this repository, on a worktree board (it has a thrust branch), with its
+/// recorded worktree being the one the call runs in.
+pub fn contained_task(ctx: &GateCtx) -> Result<(&HeldTask, PathBuf), String> {
+    let wt = ctx
+        .worktree
+        .as_ref()
+        .ok_or("the call runs outside any repository")?;
+    let task = bound_task(ctx, wt)
+        .filter(|t| t.repo_key == wt.key)
+        .ok_or("the call is not bound to one task of this repository")?;
+    let on_worktree_board = task
+        .task
+        .review_branch
+        .as_deref()
+        .is_some_and(crate::service::merge::is_thrust_branch);
+    match task.task.review_worktree.as_deref().map(PathBuf::from) {
+        Some(p) if on_worktree_board && p.is_dir() && same_dir(&p, &wt.toplevel) => Ok((task, p)),
+        _ => Err(format!(
+            "task {} is not on a worktree board, or this is not its worktree",
+            task.task.id
+        )),
+    }
+}
+
+/// Whether `raw` (from `cwd`) resolves inside the worktree at `root`, the root itself allowed.
+fn within(root: &Path, cwd: &Path, raw: &str, fold: bool) -> bool {
+    let probe = format!("{}/thrust-gate-probe", raw.trim_end_matches(['/', '\\']));
+    contain::check(root, cwd, &probe, fold).is_ok()
+}
+
+/// Whether removing or moving `raw` (from `cwd`) leaves the worktree root in place: it names
+/// something strictly inside (a trailing glob names its directory's contents).
+fn strictly_inside(root: &Path, cwd: &Path, raw: &str, fold: bool) -> bool {
+    let t = raw.trim_end_matches(['/', '\\']);
+    if t.is_empty() {
+        return false;
+    }
+    let (dir, last) = match t.rfind(['/', '\\']) {
+        Some(i) => (&t[..i], &t[i + 1..]),
+        None => ("", t),
+    };
+    let target = if last.contains(['*', '?', '[']) {
+        if dir.is_empty() && t.starts_with(['/', '\\']) {
+            return false;
+        }
+        if dir.is_empty() { "." } else { dir }
+    } else {
+        t
+    };
+    // The worktree itself, or a path that dodges the check, is not "inside".
+    contain::check(root, cwd, target, fold).is_ok()
+}
+
+/// The words of `w` that look like paths, as `within` should judge them: a quoted script's
+/// absolute paths, an `--opt=<path>` value, a `-o/path` flag's path.
+fn path_words(w: &str) -> Vec<&str> {
+    let looks = |p: &str| {
+        let b = p.as_bytes();
+        p.contains(['/', '\\'])
+            || p.starts_with(['.', '~'])
+            || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+    };
+    w.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '\'' | '"' | '(' | ')' | ',' | ';' | '=' | '[' | ']' | '{' | '}' | '<' | '>' | '|'
+            )
+    })
+    .filter(|p| !p.is_empty())
+    .filter_map(|p| {
+        if p.starts_with('-') {
+            p.find(['/', '\\', '~']).map(|i| &p[i..])
+        } else {
+            looks(p).then_some(p)
+        }
+    })
+    .collect()
+}
+
+/// T2 (ADR 0001): whether a shell call T0 and T1 left unread may run contained, with the
+/// reason shown; `Err` says why not. It needs `gate.contained`, a foreground call, a task on a
+/// worktree board run in its own worktree (a headless subagent bound to it), a cwd and every
+/// path-looking word inside that worktree, and no program on the hard-deny list
+/// ([`tiers::hard_deny`]).
+fn contained(input: &PreToolUse<'_>, ctx: &GateCtx) -> Result<String, String> {
+    if !ctx.contained {
+        return Err("gate.contained is off".into());
+    }
+    if !matches!(input.tool_name, "Bash" | "PowerShell") {
+        return Err(format!("{} is not a shell call", input.tool_name));
+    }
+    if input
+        .tool_input
+        .get("run_in_background")
+        .is_some_and(|v| !v.is_null() && *v != Value::Bool(false))
+    {
+        return Err("a background command outlives the audit".into());
+    }
+    if input.agent_id.is_some() && ctx.agent_task.is_none() {
+        return Err("a subagent not bound to the task may not write".into());
+    }
+    let (task, root) = contained_task(ctx)?;
+    let fold = ctx.fold_case;
+    if !within(&root, input.cwd, ".", fold) {
+        return Err(format!(
+            "the cwd is not inside the worktree {}",
+            root.display()
+        ));
+    }
+    let cmd = input
+        .tool_input
+        .get("command")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let d = if input.tool_name == "Bash" {
+        Dialect::Bash
+    } else {
+        Dialect::PowerShell
+    };
+    let cmds = shell::simple_commands(cmd, d).ok_or(
+        "it is not plain commands (a substitution, subshell, variable or `&` background job)",
+    )?;
+    let outside = |p: &str| format!("{p} resolves outside the worktree or into a protected path");
+    for c in &cmds {
+        // The program: a relative path (`./gen.sh`) must be in the worktree; an installed one
+        // (`python`, `/usr/bin/env`) is not judged here.
+        let prog = c.words.iter().position(|w| {
+            d == Dialect::PowerShell
+                || !w.split_once('=').is_some_and(|(k, _)| {
+                    !k.is_empty() && k.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                })
+        });
+        for (i, w) in c.words.iter().enumerate() {
+            if Some(i) == prog {
+                let b = w.as_bytes();
+                let absolute = w.starts_with(['/', '\\'])
+                    || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':');
+                if w.contains(['/', '\\']) && !absolute && !within(&root, input.cwd, w, fold) {
+                    return Err(outside(w));
+                }
+                continue;
+            }
+            for p in path_words(w) {
+                if !within(&root, input.cwd, p, fold) {
+                    return Err(outside(p));
+                }
+            }
+        }
+        for r in &c.redirects {
+            if !within(&root, input.cwd, r, fold) {
+                return Err(outside(r));
+            }
+        }
+    }
+    if let Some(why) = tiers::hard_deny(cmd, &cmds, &|p| strictly_inside(&root, input.cwd, p, fold))
+    {
+        return Err(format!("{why} is on the hard-deny list"));
+    }
+    Ok(format!(
+        "thrust gate: run contained (ADR 0001, T2): the gate cannot read this command, so it runs in task {id}'s worktree and whatever it newly changes outside the writeScope ({shown}) and scratch is reverted afterwards",
+        id = task.task.id,
+        shown = task.task.write_scope.join(", ")
+    ))
+}
+
 /// The decision for one call. See the module docs.
 pub fn decide(input: &PreToolUse<'_>, ctx: &GateCtx) -> Decision {
     if ctx.held.is_empty() {
@@ -309,7 +491,8 @@ pub fn decide(input: &PreToolUse<'_>, ctx: &GateCtx) -> Decision {
     let mut tier_task: Option<&str> = None;
     let touched = match targets(input, ctx, None) {
         Ok(t) => t,
-        Err(why) if !(shell && ctx.tiered) => return Decision::Unsure(why),
+        Err(why) if !shell => return Decision::Unsure(why),
+        Err(why) if !ctx.tiered => return unread(input, ctx, why),
         Err(why) => {
             // The tiers apply only to a call bound to one task of this repository, and never
             // for a headless subagent that is not bound to it (it may not write at all).
@@ -318,7 +501,7 @@ pub fn decide(input: &PreToolUse<'_>, ctx: &GateCtx) -> Decision {
                 .as_ref()
                 .and_then(|wt| bound_task(ctx, wt).filter(|t| t.repo_key == wt.key))
             else {
-                return Decision::Unsure(why);
+                return unread(input, ctx, why);
             };
             if ctx.headless && input.agent_id.is_some() && ctx.agent_task.is_none() {
                 return unbound_subagent(task);
@@ -328,7 +511,7 @@ pub fn decide(input: &PreToolUse<'_>, ctx: &GateCtx) -> Decision {
                     tier_task = Some(task.task.id.as_str());
                     t
                 }
-                Err(why) => return Decision::Unsure(why),
+                Err(why) => return unread(input, ctx, why),
             }
         }
     };
