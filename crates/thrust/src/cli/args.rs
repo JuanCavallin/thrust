@@ -56,6 +56,11 @@ const VALUE_FLAGS: &[&str] = &[
     "why",
     // setup (an intake answer; `run` parses its own)
     "workers",
+    // checks and scope requests (schema v11)
+    "filter",
+    "failure",
+    "page",
+    "path",
 ];
 
 const BOOL_FLAGS: &[&str] = &[
@@ -265,6 +270,29 @@ mod tests {
         let h = |a: &[&str]| help_topic(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         assert_eq!(h(&["setup", "--help"]).as_deref(), Some("setup"));
         assert_eq!(h(&["skill", "lint", "-h"]).as_deref(), Some("skill"));
+    }
+
+    #[test]
+    fn check_and_scope_flags_parse() {
+        let a = p(&[
+            "check",
+            "output",
+            "h1",
+            "--failure",
+            "2",
+            "--page",
+            "3",
+            "--filter",
+            "a::b",
+        ])
+        .unwrap();
+        assert_eq!(a.pos, ["check", "output", "h1"]);
+        assert_eq!(
+            (a.value("failure"), a.value("page"), a.value("filter")),
+            (Some("2"), Some("3"), Some("a::b"))
+        );
+        let a = p(&["task", "scope-request", "t1", "--path", "src/x.rs"]).unwrap();
+        assert_eq!(a.value("path"), Some("src/x.rs"));
     }
 
     #[test]

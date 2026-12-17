@@ -114,8 +114,10 @@ impl Client {
         if let Some(c) = &self.cookie {
             req = req.header("Cookie", c);
         }
+        // A pushed board leaves this machine: secrets in its text are masked first.
+        let text = serde_json::to_string(body).expect("json serializes");
         let res = req
-            .send(serde_json::to_vec(body).expect("json serializes"))
+            .send(thrust_core::mask::mask_secrets(&text).as_bytes())
             .map_err(net_error)?;
         read_json(res)
     }

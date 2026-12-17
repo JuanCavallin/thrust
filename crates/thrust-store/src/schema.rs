@@ -162,6 +162,28 @@ pub const MIGRATIONS: &[&str] = &[
      cached INTEGER NOT NULL DEFAULT 0, detail TEXT, at TEXT NOT NULL);
    CREATE INDEX gate_steps_item ON gate_steps(item_id);
    ALTER TABLE boards ADD COLUMN check_json TEXT;"#,
+    // v11: the tiered gate and the worker's checks. `gate_rules` are command shapes a repo has
+    // learned to allow or deny (with the evidence behind each), `gate_runs` every judged call,
+    // `test_results` each test of a merge item's gate output, and `checkpoints` the ref a
+    // task's attempt was saved under before it was retried or handed off.
+    r#"CREATE TABLE gate_rules (
+     id INTEGER PRIMARY KEY, repo_key TEXT NOT NULL, shape TEXT NOT NULL, verdict TEXT NOT NULL,
+     source TEXT NOT NULL, clean_runs INTEGER NOT NULL DEFAULT 0,
+     tasks INTEGER NOT NULL DEFAULT 0, strikes INTEGER NOT NULL DEFAULT 0,
+     provenance_json TEXT NOT NULL, created_at TEXT NOT NULL, revoked_at TEXT,
+     UNIQUE(repo_key, shape));
+   CREATE TABLE gate_runs (
+     id INTEGER PRIMARY KEY, repo_key TEXT NOT NULL, shape TEXT NOT NULL, tier TEXT NOT NULL,
+     outcome TEXT NOT NULL, task_id TEXT NOT NULL, session_id TEXT NOT NULL,
+     detail_json TEXT NOT NULL, at TEXT NOT NULL);
+   CREATE TABLE test_results (
+     merge_item TEXT NOT NULL, task_id TEXT NOT NULL, test_id TEXT NOT NULL,
+     outcome TEXT NOT NULL, attempt INTEGER NOT NULL, duration_ms INTEGER,
+     recorded_at TEXT NOT NULL);
+   CREATE TABLE checkpoints (
+     task_id TEXT NOT NULL, attempt INTEGER NOT NULL, ref_name TEXT NOT NULL, sha TEXT NOT NULL,
+     reason TEXT NOT NULL, note_json TEXT NOT NULL, created_at TEXT NOT NULL,
+     PRIMARY KEY (task_id, attempt));"#,
 ];
 
 /// The schema version this binary writes.

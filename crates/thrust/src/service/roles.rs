@@ -96,6 +96,12 @@ actions! {
     DecisionRaise => "decision.raise",
     DecisionAnswer => "decision.answer",
     DecisionLs => "decision.ls",
+    // A worker's checks and scope requests (schema v11). The CLI spells them `check <kind>`,
+    // `check output`, `task scope-request` and `task sibling-diff`.
+    TaskCheck => "task.check",
+    TaskCheckOutput => "task.check_output",
+    TaskScopeRequest => "task.scope_request",
+    TaskSiblingDiff => "task.sibling_diff",
 }
 
 impl std::fmt::Display for BoardAction {
@@ -121,8 +127,9 @@ pub struct SessionRole {
 }
 
 /// Worker commands that need no task. `decision raise` and `plan subplan` name a task, but
-/// their services check that the caller holds it (spec 2026-12-15 sections 5 and 6).
-const WORKER_FREE: [BoardAction; 22] = [
+/// their services check that the caller holds it (spec 2026-12-15 sections 5 and 6); a check's
+/// output is read by its handle, which its service ties to the task that ran it.
+const WORKER_FREE: [BoardAction; 23] = [
     BoardAction::BoardShow,
     BoardAction::BoardList,
     BoardAction::BoardContext,
@@ -146,9 +153,10 @@ const WORKER_FREE: [BoardAction; 22] = [
     BoardAction::PlanSubplan,
     BoardAction::PlanApply,
     BoardAction::DecisionRaise,
+    BoardAction::TaskCheckOutput,
 ];
 /// Worker commands that act on one of the worker's own tasks.
-const WORKER_OWN: [BoardAction; 7] = [
+const WORKER_OWN: [BoardAction; 10] = [
     BoardAction::TaskNote,
     BoardAction::TaskAmend,
     BoardAction::TaskDone,
@@ -156,6 +164,9 @@ const WORKER_OWN: [BoardAction; 7] = [
     BoardAction::TaskBlock,
     BoardAction::TaskRelease,
     BoardAction::MemoryPropose,
+    BoardAction::TaskCheck,
+    BoardAction::TaskScopeRequest,
+    BoardAction::TaskSiblingDiff,
 ];
 
 impl Service<'_> {
@@ -355,5 +366,26 @@ mod tests {
             assert!(BoardAction::ALL.contains(&a));
             assert!(authorize(&worker, a, None).is_ok());
         }
+    }
+
+    #[test]
+    fn checks_and_scope_requests_are_on_the_workers_own_task() {
+        let worker = SessionRole {
+            id: "w".to_owned(),
+            role: Role::Worker,
+            own_tasks: vec!["t_1".to_owned()],
+        };
+        for (a, name) in [
+            (BoardAction::TaskCheck, "task.check"),
+            (BoardAction::TaskScopeRequest, "task.scope_request"),
+            (BoardAction::TaskSiblingDiff, "task.sibling_diff"),
+        ] {
+            assert_eq!(name.parse::<BoardAction>().unwrap(), a);
+            assert!(authorize(&worker, a, Some("t_1")).is_ok());
+            assert!(authorize(&worker, a, Some("t_2")).is_err());
+        }
+        let out = BoardAction::TaskCheckOutput;
+        assert_eq!(out.as_str(), "task.check_output");
+        assert!(authorize(&worker, out, None).is_ok());
     }
 }

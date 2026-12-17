@@ -14,7 +14,9 @@
 
 pub mod contain;
 pub mod hot;
+pub mod rules;
 pub mod shell;
+pub mod tiers;
 
 use std::path::{Path, PathBuf};
 
@@ -43,6 +45,9 @@ pub enum Decision {
     Deny(String),
     /// The gate cannot tell: headless denies, interactive logs and has no opinion.
     Unsure(String),
+    /// A call the gate cannot read, allowed to run contained (`gate.contained`): the hook
+    /// audits the worktree before it (`hooks::audit::before`) and after it, then allows.
+    Contained(String),
 }
 
 /// A task the session holds, with what the gate needs about its board.
@@ -67,6 +72,14 @@ pub struct GateCtx {
     pub agent_task: Option<String>,
     /// The part of `agent_task`'s write scope its Agent call gave it (`[thrust-scope:...]`).
     pub agent_scope: Option<Vec<String>>,
+    /// The argv of the repo's declared commands (`.thrust/commands.json`, the board's verify
+    /// and check) for the held tasks: [`tiers::declared`].
+    pub declared: Vec<Vec<String>>,
+    /// Interactive calls the scope cannot settle go to the learned rules and the tiers
+    /// (settings `gate.interactive` is `tiered`).
+    pub tiered: bool,
+    /// A call the gate cannot read may run contained (settings `gate.contained`).
+    pub contained: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -501,6 +514,12 @@ const BOARD_MCP_TOOLS: &[&str] = &[
     "memory_show",
     "msg_send",
     "msg_inbox",
+    // A worker's checks and scope requests: they run the repo's declared commands in its own
+    // worktree or write the board DB.
+    "run_check",
+    "check_output",
+    "scope_request",
+    "sibling_diff",
 ];
 
 /// The exact MCP server names thrust's board server runs under.

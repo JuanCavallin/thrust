@@ -611,6 +611,8 @@ impl<'s> Service<'s> {
     /// `[note by <session> <time>]` header so earlier text (a planner's amendment, a worker's
     /// ruling) survives. Past [`NOTE_CAP`] the oldest text is dropped behind a marker.
     pub fn note(&self, task_id: &str, session: &str, text: &str) -> Result<Task> {
+        let text = thrust_core::mask::mask_secrets(text);
+        let text = text.as_ref();
         self.tx(|tx| {
             let t = must_task(tx, task_id)?;
             let note = match t.note.as_deref().filter(|n| !n.is_empty()) {

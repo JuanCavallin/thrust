@@ -65,6 +65,8 @@ fn serve(cwd: &Path, db: &Path, session: Option<&str>, lines: &[String]) -> (i32
         .current_dir(cwd)
         .env("THRUST_BOARD_DB", db)
         .env_remove("THRUST_SESSION")
+        // Run from a headless worker, the suite must still see the interactive server.
+        .env_remove("THRUST_HEADLESS")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -116,7 +118,7 @@ fn task_id(cwd: &Path, db: &Path, key: &str) -> String {
         .to_owned()
 }
 
-const TOOLS: [&str; 28] = [
+const TOOLS: [&str; 32] = [
     "board_show",
     "board_map",
     "board_report",
@@ -134,6 +136,10 @@ const TOOLS: [&str; 28] = [
     "memory_show",
     "msg_send",
     "msg_inbox",
+    "run_check",
+    "check_output",
+    "scope_request",
+    "sibling_diff",
     "map_arch",
     "plan_prompt",
     "plan_lint",

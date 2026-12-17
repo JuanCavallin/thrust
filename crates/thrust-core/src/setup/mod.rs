@@ -286,6 +286,48 @@ impl Default for Rails {
     }
 }
 
+/// Where a headless worker's own files live in its worktree (handoffs, check output), relative
+/// to the worktree root.
+pub const WORKER_DIR: &str = ".thrust/worker";
+
+/// The model (and effort) a named tier runs on.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TierModel {
+    /// A model id, as `claude --model` takes it.
+    pub model: String,
+    /// `low`, `medium` or `high`, when the tier sets one.
+    pub effort: Option<String>,
+}
+
+/// What the interactive gate does with a call it cannot settle from the task's scope.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GateInteractive {
+    /// Judge it by the learned rules and the tiers before asking anyone.
+    Tiered,
+    /// Leave it to Claude Code's own permission prompt.
+    #[default]
+    Ask,
+}
+
+/// The scope gate's settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GateSettings {
+    pub interactive: GateInteractive,
+    /// Allow a call the gate cannot read when it runs contained, audited before and after.
+    pub contained: bool,
+}
+
+/// The merge queue's settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MergeSettings {
+    /// Close a task whose criteria a landed merge already satisfies.
+    pub close_satisfied: bool,
+}
+
 /// `.thrust/settings.json`. Missing fields take their defaults when read.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -297,6 +339,10 @@ pub struct Settings {
     pub mode: Mode,
     pub approval: Approval,
     pub rails: Rails,
+    /// Tier name -> the model it runs on; empty by default.
+    pub tiers: BTreeMap<String, TierModel>,
+    pub gate: GateSettings,
+    pub merge: MergeSettings,
 }
 
 impl Default for Settings {
@@ -308,8 +354,16 @@ impl Default for Settings {
             mode: Mode::default(),
             approval: Approval::default(),
             rails: Rails::default(),
+            tiers: BTreeMap::new(),
+            gate: GateSettings::default(),
+            merge: MergeSettings::default(),
         }
     }
+}
+
+/// The model a tier runs on, when the settings name it.
+pub fn model_for_tier<'a>(s: &'a Settings, tier: &str) -> Option<&'a TierModel> {
+    s.tiers.get(tier)
 }
 
 /// The settings for a report and the intake answers: the detected verify command, each answer
@@ -407,7 +461,10 @@ mod tests {
                 "mode": "worktree",
                 "approval": "auto",
                 "rails": {"turnCap": null, "timeout": "30m", "fixLimit": 2,
-                          "maxDepth": 2, "maxChildren": 1, "maxDescendants": 16}
+                          "maxDepth": 2, "maxChildren": 1, "maxDescendants": 16},
+                "tiers": {},
+                "gate": {"interactive": "ask", "contained": false},
+                "merge": {"closeSatisfied": false}
             })
         );
     }

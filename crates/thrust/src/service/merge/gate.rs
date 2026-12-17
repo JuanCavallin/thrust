@@ -418,6 +418,15 @@ fn run_one(
             },
         )
     })?;
+    // Per-test timings are advisory: a failure to record them never stops a merge.
+    let _ = crate::service::timings::record_gate_output(
+        cx.svc,
+        &item.id,
+        step,
+        &r.output_tail,
+        ms,
+        r.exit,
+    );
     Ok(Timed { r, ms })
 }
 

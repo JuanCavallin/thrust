@@ -502,6 +502,10 @@ fn add(to: &mut Usage, u: &Usage) {
 /// Applies one drain to `run_sessions` and `run_steps` in a single transaction, and keeps the
 /// newest [`MAX_STEPS`] steps of the session. A session row that is gone is skipped.
 pub fn record_activity(svc: &Service<'_>, run_session_id: &str, d: &Delta) -> Result<()> {
+    use thrust_core::mask::mask_secrets;
+    // A session's words and tool steps can quote what it read: secrets are masked first.
+    let text = d.text.as_deref().map(mask_secrets);
+    let mask = |s: &Option<String>| s.as_deref().map(|s| mask_secrets(s).into_owned());
     svc.tx(|tx| {
         let n = tx.execute(
             "UPDATE run_sessions SET tokens_in = ?2, tokens_out = ?3,
@@ -512,7 +516,7 @@ pub fn record_activity(svc: &Service<'_>, run_session_id: &str, d: &Delta) -> Re
                 i64::try_from(d.tokens_in).unwrap_or(i64::MAX),
                 i64::try_from(d.tokens_out).unwrap_or(i64::MAX),
                 d.cost_usd,
-                d.text,
+                text.as_deref(),
             ],
         )?;
         if n == 0 {
@@ -527,18 +531,21 @@ pub fn record_activity(svc: &Service<'_>, run_session_id: &str, d: &Delta) -> Re
             ],
         )?;
         for s in &d.steps {
+            let summary = mask_secrets(&s.summary);
+            let summary = summary.as_ref();
+            let result = mask(&s.result);
             if s.fresh {
                 tx.execute(
                     "INSERT INTO run_steps (session_id, at, tool, summary, result)
                      VALUES (?1, ?2, ?3, ?4, ?5)",
-                    rusqlite::params![run_session_id, s.at, s.tool, s.summary, s.result],
+                    rusqlite::params![run_session_id, s.at, s.tool, summary, result],
                 )?;
             } else {
                 tx.execute(
                     "UPDATE run_steps SET result = ?5 WHERE id = (
                        SELECT id FROM run_steps WHERE session_id = ?1 AND at = ?2 AND tool = ?3
                          AND summary = ?4 ORDER BY id DESC LIMIT 1)",
-                    rusqlite::params![run_session_id, s.at, s.tool, s.summary, s.result],
+                    rusqlite::params![run_session_id, s.at, s.tool, summary, result],
                 )?;
             }
         }

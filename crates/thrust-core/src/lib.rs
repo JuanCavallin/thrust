@@ -2,10 +2,15 @@
 
 pub mod archmap;
 pub mod clarify;
+pub mod commands;
 pub mod coupling;
+pub mod digest;
 pub mod edit;
 pub mod glob;
+pub mod handoff;
 pub mod map;
+pub mod mask;
+pub mod memguard;
 pub mod optimize;
 pub mod outcome;
 pub mod plan;
@@ -14,9 +19,11 @@ pub mod reeval;
 pub mod related;
 pub mod repair;
 pub mod scope;
+pub mod scoperoute;
 pub mod setup;
 pub mod sim;
 pub mod state;
 pub mod subplan;
 pub mod treecaps;
 pub mod unblock;
+pub mod weaken;

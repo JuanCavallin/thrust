@@ -61,11 +61,11 @@ const V3_TABLES: &[&str] = &[
 ];
 
 #[test]
-fn fresh_db_reaches_v10() {
+fn fresh_db_reaches_v11() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("nested/dir/board.sqlite");
     let store = Store::open(&path, OpenMode::ReadWrite).unwrap();
-    assert_eq!(SCHEMA_VERSION, 10);
+    assert_eq!(SCHEMA_VERSION, 11);
     assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
     assert_eq!(meta(&store, "claim_seq").as_deref(), Some("0"));
     let (jm, fk, bt, sync): (String, i64, i64, i64) = store
@@ -842,7 +842,6 @@ fn v9_db_migrates_to_outcomes_and_gate_steps() {
         .unwrap();
     }
     let store = Store::open(&path, OpenMode::ReadWrite).unwrap();
-    assert_eq!(SCHEMA_VERSION, 10);
     assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
     store
         .write(|tx| {
@@ -929,7 +928,130 @@ fn v9_db_migrates_to_outcomes_and_gate_steps() {
         })
         .unwrap();
     drop(store);
-    assert_eq!(version_of(&path), "10");
+    assert_eq!(version_of(&path), SCHEMA_VERSION.to_string());
+}
+
+/// v11 on a v10 file: rows kept, and the gate-rule, gate-run, test-result and checkpoint tables
+/// take rows with their keys enforced.
+#[test]
+fn v10_db_migrates_to_gate_rules_tests_and_checkpoints() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("board.sqlite");
+    {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        for sql in &thrust_store::MIGRATIONS[..10] {
+            c.execute_batch(sql).unwrap();
+        }
+        c.execute_batch(
+            "INSERT INTO meta (key, value) VALUES ('version', '10');
+             INSERT INTO boards (id, repo_root, title, status, created_at, updated_at, mode,
+               check_json)
+               VALUES ('b1', '/r/.git', 't', 'running', 'x', 'x', 'worktree', '[\"cargo\"]');",
+        )
+        .unwrap();
+    }
+    let store = Store::open(&path, OpenMode::ReadWrite).unwrap();
+    assert_eq!(SCHEMA_VERSION, 11);
+    assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+    store
+        .write(|tx| {
+            let check: Option<String> =
+                tx.query_row("SELECT check_json FROM boards WHERE id = 'b1'", [], |r| {
+                    r.get(0)
+                })?;
+            assert_eq!(check.as_deref(), Some("[\"cargo\"]"), "v10 rows preserved");
+            assert_eq!(
+                columns(tx, "gate_rules"),
+                [
+                    "id",
+                    "repo_key",
+                    "shape",
+                    "verdict",
+                    "source",
+                    "clean_runs",
+                    "tasks",
+                    "strikes",
+                    "provenance_json",
+                    "created_at",
+                    "revoked_at"
+                ]
+            );
+            assert_eq!(
+                columns(tx, "gate_runs"),
+                [
+                    "id",
+                    "repo_key",
+                    "shape",
+                    "tier",
+                    "outcome",
+                    "task_id",
+                    "session_id",
+                    "detail_json",
+                    "at"
+                ]
+            );
+            assert_eq!(
+                columns(tx, "test_results"),
+                [
+                    "merge_item",
+                    "task_id",
+                    "test_id",
+                    "outcome",
+                    "attempt",
+                    "duration_ms",
+                    "recorded_at"
+                ]
+            );
+            assert_eq!(
+                columns(tx, "checkpoints"),
+                [
+                    "task_id",
+                    "attempt",
+                    "ref_name",
+                    "sha",
+                    "reason",
+                    "note_json",
+                    "created_at"
+                ]
+            );
+            let rule = "INSERT INTO gate_rules (repo_key, shape, verdict, source, provenance_json,
+                          created_at) VALUES ('/r/.git', 'cargo test', 'allow', 'learned', '{}', ?1)";
+            tx.execute(rule, ["x"])?;
+            let (clean, tasks, strikes, revoked): (i64, i64, i64, Option<String>) = tx.query_row(
+                "SELECT clean_runs, tasks, strikes, revoked_at FROM gate_rules",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+            assert_eq!((clean, tasks, strikes, revoked), (0, 0, 0, None));
+            // One rule per repo and shape.
+            assert!(tx.execute(rule, ["y"]).is_err());
+            tx.execute(
+                "INSERT INTO gate_runs (repo_key, shape, tier, outcome, task_id, session_id,
+                   detail_json, at)
+                 VALUES ('/r/.git', 'cargo test', 'rule', 'allowed', 't1', 's1', '{}', 'x')",
+                [],
+            )?;
+            let result = "INSERT INTO test_results (merge_item, task_id, test_id, outcome, attempt,
+                            duration_ms, recorded_at) VALUES ('m1', 't1', 'a::b', ?1, 1, NULL, 'x')";
+            tx.execute(result, ["passed"])?;
+            // A test may be recorded again (a rerun, another attempt).
+            tx.execute(result, ["failed"])?;
+            let cp = "INSERT INTO checkpoints (task_id, attempt, ref_name, sha, reason, note_json,
+                        created_at)
+                      VALUES ('t1', 1, 'refs/thrust/checkpoints/t1/1', 'abc', 'retry', '{}', 'x')";
+            tx.execute(cp, [])?;
+            // One checkpoint per task and attempt.
+            assert!(tx.execute(cp, []).is_err());
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    assert_eq!(version_of(&path), "11");
+    assert_eq!(
+        version_of(&thrust_store::backup_path(&path, 10)),
+        "10",
+        "the pre-upgrade copy is kept"
+    );
 }
 
 fn version_of(path: &Path) -> String {

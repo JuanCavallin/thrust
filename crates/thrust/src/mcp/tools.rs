@@ -42,7 +42,8 @@ struct Param {
 struct Tool {
     name: &'static str,
     description: &'static str,
-    cmd: [&'static str; 2],
+    /// The command words before the arguments (`["task", "note"]`, `["check"]`).
+    cmd: &'static [&'static str],
     params: &'static [Param],
 }
 
@@ -58,26 +59,26 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "board_show",
         description: "The board with its tasks, counts and waves.",
-        cmd: ["board", "show"],
+        cmd: &["board", "show"],
         params: &[BOARD],
     },
     Tool {
         name: "board_map",
         description: "The board map: dependency layers, edges, the critical path and merges.",
-        cmd: ["board", "map"],
+        cmd: &["board", "map"],
         params: &[BOARD],
     },
     Tool {
         name: "board_report",
         description: "What landed and failed on the board, with gate attempts and spend.",
-        cmd: ["board", "report"],
+        cmd: &["board", "report"],
         params: &[BOARD],
     },
     Tool {
         name: "board_wait",
         description: "Wait until no task on the board can move on its own, or the timeout passes \
                       (then an error result). Read-only.",
-        cmd: ["board", "wait"],
+        cmd: &["board", "wait"],
         params: &[
             Param {
                 name: "timeout",
@@ -92,7 +93,7 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "task_claim",
         description: "Claim a ready task (the given one, or the next one that fits).",
-        cmd: ["task", "claim"],
+        cmd: &["task", "claim"],
         params: &[
             Param {
                 name: "taskId",
@@ -114,7 +115,7 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "task_note",
         description: "Add a progress note to a task you hold.",
-        cmd: ["task", "note"],
+        cmd: &["task", "note"],
         params: &[
             Param {
                 name: "taskId",
@@ -135,7 +136,7 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "task_done",
         description: "Hand a task you hold to review; tests decide whether it is done.",
-        cmd: ["task", "done"],
+        cmd: &["task", "done"],
         params: &[Param {
             name: "taskId",
             kind: Kind::Str,
@@ -147,7 +148,7 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "task_related",
         description: "Tasks on the board related to some text, paths or symbols.",
-        cmd: ["task", "related"],
+        cmd: &["task", "related"],
         params: &[
             Param {
                 name: "text",
@@ -176,7 +177,7 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "task_propose",
         description: "Propose a new task, or a change to an existing one, for the planner to accept.",
-        cmd: ["task", "propose"],
+        cmd: &["task", "propose"],
         params: &[
             Param {
                 name: "title",
@@ -226,7 +227,7 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "task_proposals",
         description: "List task proposals (default: the open ones).",
-        cmd: ["task", "proposals"],
+        cmd: &["task", "proposals"],
         params: &[
             Param {
                 name: "status",
@@ -241,7 +242,7 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "task_accept",
         description: "Accept a proposal (planner only).",
-        cmd: ["task", "accept"],
+        cmd: &["task", "accept"],
         params: &[
             Param {
                 name: "id",
@@ -270,7 +271,7 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "task_dismiss",
         description: "Dismiss a proposal (planner only).",
-        cmd: ["task", "dismiss"],
+        cmd: &["task", "dismiss"],
         params: &[
             Param {
                 name: "id",
@@ -292,7 +293,7 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "memory_propose",
         description: "Record something about the repo that a later task would need, cited to the files it is about. It stays quarantined until the task lands. Never include secrets.",
-        cmd: ["memory", "propose"],
+        cmd: &["memory", "propose"],
         params: &[
             Param {
                 name: "task",
@@ -334,7 +335,7 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "memory_ls",
         description: "The repository's memory items, newest first.",
-        cmd: ["memory", "ls"],
+        cmd: &["memory", "ls"],
         params: &[
             Param {
                 name: "status",
@@ -349,7 +350,7 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "memory_show",
         description: "One memory item.",
-        cmd: ["memory", "show"],
+        cmd: &["memory", "show"],
         params: &[Param {
             name: "id",
             kind: Kind::Str,
@@ -361,7 +362,7 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "msg_send",
         description: "Send a message to the board, or to one session.",
-        cmd: ["msg", "send"],
+        cmd: &["msg", "send"],
         params: &[
             Param {
                 name: "text",
@@ -383,8 +384,120 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "msg_inbox",
         description: "Unread messages for this session.",
-        cmd: ["msg", "inbox"],
+        cmd: &["msg", "inbox"],
         params: &[BOARD],
+    },
+    Tool {
+        name: "run_check",
+        description: "Run the repo's test, build or lint command in your task's worktree; returns a digest and a handle to the full output.",
+        cmd: &["check"],
+        params: &[
+            Param {
+                name: "kind",
+                kind: Kind::Str,
+                required: true,
+                arg: Arg::Pos,
+                description: "test, build or lint.",
+            },
+            Param {
+                name: "taskId",
+                kind: Kind::Str,
+                required: true,
+                arg: Arg::Flag("task"),
+                description: "The task you hold.",
+            },
+            Param {
+                name: "filter",
+                kind: Kind::Str,
+                required: false,
+                arg: Arg::Flag("filter"),
+                description: "Narrow the run (a test name or path), as the command takes it.",
+            },
+        ],
+    },
+    Tool {
+        name: "check_output",
+        description: "More of a check's output by its handle: one failure, or one page.",
+        cmd: &["check", "output"],
+        params: &[
+            Param {
+                name: "handle",
+                kind: Kind::Str,
+                required: true,
+                arg: Arg::Pos,
+                description: "The handle run_check returned.",
+            },
+            Param {
+                name: "failure",
+                kind: Kind::Int,
+                required: false,
+                arg: Arg::Flag("failure"),
+                description: "The failure to show, from 1.",
+            },
+            Param {
+                name: "page",
+                kind: Kind::Int,
+                required: false,
+                arg: Arg::Flag("page"),
+                description: "The page of the full output, from 1.",
+            },
+        ],
+    },
+    Tool {
+        name: "scope_request",
+        description: "Ask to write a path outside your task's write scope; code decides whether it is granted, deferred or goes to the planner.",
+        cmd: &["task", "scope-request"],
+        params: &[
+            Param {
+                name: "taskId",
+                kind: Kind::Str,
+                required: true,
+                arg: Arg::Pos,
+                description: "The task you hold.",
+            },
+            Param {
+                name: "path",
+                kind: Kind::Str,
+                required: true,
+                arg: Arg::Flag("path"),
+                description: "The repository path to write.",
+            },
+            Param {
+                name: "kind",
+                kind: Kind::Str,
+                required: true,
+                arg: Arg::Flag("kind"),
+                description: "mechanical, additive, modifying or breaking.",
+            },
+            Param {
+                name: "why",
+                kind: Kind::Str,
+                required: true,
+                arg: Arg::Flag("why"),
+                description: "Why the task needs it.",
+            },
+        ],
+    },
+    Tool {
+        name: "sibling_diff",
+        description: "What the tasks working next to yours have changed so far, optionally for one path.",
+        cmd: &["task", "sibling-diff"],
+        params: &[
+            Param {
+                name: "taskId",
+                kind: Kind::Str,
+                required: true,
+                arg: Arg::Pos,
+                description: "The task you hold.",
+            },
+            Param {
+                name: "path",
+                kind: Kind::Str,
+                required: false,
+                arg: Arg::Flag("path"),
+                description: "Only this repository path.",
+            },
+        ],
     },
 ];
 
@@ -402,7 +515,7 @@ const PLAN_TOOLS: &[Tool] = &[
     Tool {
         name: "map_arch",
         description: "The repository's architecture map: modules by rank, contracts, hotspots, coupling and tests per source.",
-        cmd: ["map", "arch"],
+        cmd: &["map", "arch"],
         params: &[
             Param {
                 name: "budget",
@@ -430,7 +543,7 @@ const PLAN_TOOLS: &[Tool] = &[
     Tool {
         name: "plan_prompt",
         description: "The planning brief to fill in: format rules, required sections, triage, the architecture map, board state and intake questions.",
-        cmd: ["plan", "prompt"],
+        cmd: &["plan", "prompt"],
         params: &[
             Param {
                 name: "request",
@@ -459,19 +572,19 @@ const PLAN_TOOLS: &[Tool] = &[
     Tool {
         name: "plan_lint",
         description: "Lint a plan: criteria with tests, contracts first, hot files, coupled scopes, budget, coverage, interfaces, task size.",
-        cmd: ["plan", "lint"],
+        cmd: &["plan", "lint"],
         params: &[PLAN],
     },
     Tool {
         name: "plan_repair",
         description: "Mechanical fixes for a plan (keys, dependencies, scope paths, conflict order) and the repaired plan's check.",
-        cmd: ["plan", "repair"],
+        cmd: &["plan", "repair"],
         params: &[PLAN],
     },
     Tool {
         name: "plan_route",
         description: "Simulate a plan: one agent or a board and how many workers, P50/P80, the critical path and optimizer suggestions.",
-        cmd: ["plan", "route"],
+        cmd: &["plan", "route"],
         params: &[
             PLAN,
             Param {
@@ -500,7 +613,7 @@ const PLAN_TOOLS: &[Tool] = &[
     Tool {
         name: "plan_apply",
         description: "Where a plan goes (add to a board, replan, child board or new board) and, with yes, do it.",
-        cmd: ["plan", "apply"],
+        cmd: &["plan", "apply"],
         params: &[
             PLAN,
             Param {
@@ -516,7 +629,7 @@ const PLAN_TOOLS: &[Tool] = &[
     Tool {
         name: "plan_reeval",
         description: "Re-evaluate the board after an event: expand, re-split, degrade or escalate; apply is the planner's.",
-        cmd: ["plan", "reeval"],
+        cmd: &["plan", "reeval"],
         params: &[
             Param {
                 name: "trigger",
@@ -538,7 +651,7 @@ const PLAN_TOOLS: &[Tool] = &[
     Tool {
         name: "plan_subplan",
         description: "Submit the sub-plan of a deferred task you hold; it becomes a child board when it passes the gate.",
-        cmd: ["plan", "subplan"],
+        cmd: &["plan", "subplan"],
         params: &[
             Param {
                 name: "taskId",
@@ -553,7 +666,7 @@ const PLAN_TOOLS: &[Tool] = &[
     Tool {
         name: "decision_raise",
         description: "Raise an open choice on a task: code decides whether to ask, flag or proceed with the default.",
-        cmd: ["decision", "raise"],
+        cmd: &["decision", "raise"],
         params: &[
             Param {
                 name: "task",
@@ -602,7 +715,7 @@ const PLAN_TOOLS: &[Tool] = &[
     Tool {
         name: "decision_answer",
         description: "Answer a flagged decision (planner only); the task it blocks is released.",
-        cmd: ["decision", "answer"],
+        cmd: &["decision", "answer"],
         params: &[
             Param {
                 name: "id",
@@ -630,7 +743,7 @@ const PLAN_TOOLS: &[Tool] = &[
     Tool {
         name: "decision_ls",
         description: "The board's decisions.",
-        cmd: ["decision", "ls"],
+        cmd: &["decision", "ls"],
         params: &[
             Param {
                 name: "status",
@@ -920,6 +1033,44 @@ mod tests {
             .unwrap();
         assert_eq!(a, ["task", "related", "--paths", "a.ts,b.ts", "--json"]);
         assert!(argv("nope", &Map::new()).unwrap().is_none());
+    }
+
+    #[test]
+    fn check_and_scope_tools_build_their_command_lines() {
+        let a = |name: &str, args: Value| argv(name, args.as_object().unwrap()).unwrap().unwrap();
+        assert_eq!(
+            a(
+                "run_check",
+                json!({"kind": "test", "taskId": "t_1", "filter": "x"})
+            ),
+            ["check", "test", "--task", "t_1", "--filter", "x", "--json"]
+        );
+        assert_eq!(
+            a("check_output", json!({"handle": "h1", "failure": 2})),
+            ["check", "output", "h1", "--failure", "2", "--json"]
+        );
+        assert_eq!(
+            a(
+                "scope_request",
+                json!({"taskId": "t_1", "path": "a.rs", "kind": "additive", "why": "w"})
+            ),
+            [
+                "task",
+                "scope-request",
+                "t_1",
+                "--path",
+                "a.rs",
+                "--kind",
+                "additive",
+                "--why",
+                "w",
+                "--json"
+            ]
+        );
+        assert_eq!(
+            a("sibling_diff", json!({"taskId": "t_1"})),
+            ["task", "sibling-diff", "t_1", "--json"]
+        );
     }
 
     #[test]

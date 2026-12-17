@@ -6,10 +6,12 @@
 //! prints nothing and exits 0. Hooks never create the DB.
 
 pub mod adapter;
+mod audit;
 pub mod context;
 pub mod evidence;
 pub mod refusals;
 pub mod stopcheck;
+mod trim;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -17,6 +19,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 use thrust_core::map::{MapTask, layout, render_text};
 use thrust_core::related::{RelatedHit, RelatedQuery, Strength};
+use thrust_core::setup::{GateInteractive, GateSettings, Settings};
 use thrust_git::{Git, RepoId};
 use thrust_store::{EventType, OpenMode, Store, StoreError};
 
@@ -338,6 +341,16 @@ pub fn open_store(db: &Path) -> R<Option<Store>> {
     }
 }
 
+/// The gate's settings from `<root>/.thrust/settings.json`; the defaults when the file is
+/// missing or unreadable (one small read, inside the PreToolUse budget).
+fn gate_settings(root: &Path) -> GateSettings {
+    std::fs::read_to_string(root.join(crate::service::setup::SETTINGS_FILE))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Settings>(&t).ok())
+        .map(|s| s.gate)
+        .unwrap_or_default()
+}
+
 struct Hook<'a> {
     event: &'a str,
     env: &'a HookEnv,
@@ -360,7 +373,7 @@ impl Hook<'_> {
         let (kind, why) = match decision {
             Decision::Deny(why) => (refusals::Kind::Denied, why),
             Decision::Unsure(why) => (refusals::Kind::Unsure, why),
-            Decision::NoOpinion | Decision::Allow(_) => return,
+            Decision::NoOpinion | Decision::Allow(_) | Decision::Contained(_) => return,
         };
         refusals::record(
             &self.env.db,
@@ -475,14 +488,29 @@ impl Hook<'_> {
                 }
                 Ok(o)
             }
-            "PostToolUse" | "PostToolUseFailure" => self.post_tool(&cx),
+            "PostToolUse" | "PostToolUseFailure" => {
+                let o = self.post_tool(&cx)?;
+                Ok(self.trim_and_audit(&cx, o))
+            }
             "Stop" => {
                 svc.renew(&session).map_err(be)?;
-                match cwd.as_deref() {
+                let o = match cwd.as_deref() {
                     Some(cwd) if self.env.headless => {
-                        self.stop_check(&svc, &session, Path::new(cwd))
+                        self.stop_check(&svc, &session, Path::new(cwd))?
                     }
-                    _ => Ok(Outcome::default()),
+                    _ => Outcome::default(),
+                };
+                // A failing check already blocks this stop.
+                let Some(cwd) = cwd.as_deref().filter(|_| o.stdout.is_empty()) else {
+                    return Ok(o);
+                };
+                match audit::at_stop(&svc, &session, Path::new(cwd)) {
+                    Ok(Some(why)) => Ok(Outcome::out(stopcheck::block_json(&why))),
+                    Ok(None) => Ok(o),
+                    Err(e) => {
+                        self.log(&format!("audit: {e}"));
+                        Ok(o)
+                    }
                 }
             }
             "SessionEnd" => {
@@ -577,7 +605,10 @@ impl Hook<'_> {
             let decision = decide(&call, &ctx);
             self.record_refusal(session, &call, &decision, headless, Vec::new());
             return Ok(match decision {
-                Decision::Deny(why) | Decision::Unsure(why) => deny_headless(&why),
+                // No task to contain the call in.
+                Decision::Deny(why) | Decision::Unsure(why) | Decision::Contained(why) => {
+                    deny_headless(&why)
+                }
                 Decision::NoOpinion | Decision::Allow(_) => Outcome::default(),
             });
         }
@@ -632,6 +663,13 @@ impl Hook<'_> {
             agent_id,
         };
         let keys: Vec<String> = tasks.iter().map(|t| t.task.key.clone()).collect();
+        let (declared, gate) = match &worktree {
+            Some(w) => (
+                gate::tiers::declared(&svc, &tasks, &w.toplevel),
+                gate_settings(&w.toplevel),
+            ),
+            None => (Vec::new(), GateSettings::default()),
+        };
         let ctx = GateCtx {
             headless,
             held: tasks,
@@ -639,12 +677,24 @@ impl Hook<'_> {
             fold_case,
             agent_task,
             agent_scope,
+            declared,
+            tiered: gate.interactive == GateInteractive::Tiered,
+            contained: gate.contained,
         };
         let decision = decide(&call, &ctx);
         self.record_refusal(session, &call, &decision, headless, keys);
         Ok(match decision {
             Decision::NoOpinion => Outcome::default(),
             Decision::Allow(why) => Outcome::out(decision_json("allow", &why)),
+            // Audited before it runs; a failed audit never lets the call through.
+            Decision::Contained(why) => match audit::before(&svc, session, input, &ctx) {
+                Ok(()) => Outcome::out(decision_json("allow", &why)),
+                Err(e) if headless => deny_headless(&format!("thrust gate: audit: {e}")),
+                Err(e) => {
+                    self.log(&format!("gate: audit: {e}"));
+                    Outcome::default()
+                }
+            },
             Decision::Deny(why) if headless => deny_headless(&why),
             Decision::Deny(why) => Outcome::out(deny_json(&why)),
             Decision::Unsure(why) if headless => deny_headless(&format!("thrust gate: {why}")),
@@ -929,6 +979,33 @@ impl Hook<'_> {
                 .map_err(be)?;
         }
         Ok(Outcome::default())
+    }
+
+    /// A PostToolUse or PostToolUseFailure answer with the trimmed output ([`trim::trimmed`]) and
+    /// the audit's note ([`audit::after`]) merged into its `hookSpecificOutput`. An answer that
+    /// already says something (the session stops after `task done`) is kept as it is; an audit
+    /// error is logged and loses only the note.
+    fn trim_and_audit(&self, cx: &Cx<'_>, o: Outcome) -> Outcome {
+        if !o.stdout.is_empty() {
+            return o;
+        }
+        let trimmed = trim::trimmed(cx.input);
+        let note = audit::after(cx.svc, cx.session, cx.input).unwrap_or_else(|e| {
+            self.log(&format!("audit: {e}"));
+            None
+        });
+        let mut specific = serde_json::Map::new();
+        if let Some(Value::Object(fields)) = trimmed {
+            specific.extend(fields);
+        }
+        if let Some(n) = note.filter(|n| !n.is_empty()) {
+            specific.insert("additionalContext".to_owned(), json!(n));
+        }
+        if specific.is_empty() {
+            return o;
+        }
+        specific.insert("hookEventName".to_owned(), json!(self.event));
+        Outcome::out(json!({ "hookSpecificOutput": specific }).to_string())
     }
 
     /// Whether this tool call ran `task done` (the CLI in Bash, or the MCP tool) and the

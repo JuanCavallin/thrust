@@ -1,5 +1,7 @@
 //! The schema v10 contracts: the plan's `check` argv on the board, `board report`, `board wait`,
 //! `thrust help`, and the outcome the merge runner records when an item lands or fails for good.
+//! The schema v11 contracts: `thrust check`, `thrust gate review|rules` and
+//! `thrust task scope-request` in usage and dispatched, and doctor and `db check` on schema 11.
 
 mod common;
 mod gitrepo;
@@ -67,6 +69,139 @@ fn help_lists_report_and_wait_without_opening_the_db() {
         assert!(text.contains("board wait [--timeout 30m]"), "{text}");
     }
     assert!(!db.exists(), "help never creates the DB");
+}
+
+#[test]
+fn usage_lists_check_gate_review_rules_and_scope_request() {
+    let d = tempfile::tempdir().unwrap();
+    let db = d.path().join("board.sqlite");
+    let o = thrust(d.path(), &db, &["help"]);
+    assert!(o.status.success());
+    let text = stdout(&o);
+    for want in [
+        "check test|build|lint [--task <id>] [--filter <text>]",
+        "check output <handle> [--failure <n>] [--page <n>]",
+        "gate review [--since <dur>]",
+        "gate rules [rm <id>]",
+        "task scope-request <id> --path <path> --kind mechanical|additive|modifying|breaking --why <t>",
+        "task sibling-diff <id> [--path <path>]",
+    ] {
+        assert!(text.contains(want), "{want}: {text}");
+    }
+    for (topic, want) in [("check", "check output"), ("gate", "gate rules")] {
+        let o = thrust(d.path(), &db, &["help", topic]);
+        assert!(stdout(&o).contains(want), "{topic}: {}", stdout(&o));
+    }
+    assert!(!db.exists(), "help never creates the DB");
+}
+
+#[test]
+fn check_gate_and_scope_request_dispatch_to_their_commands() {
+    let repo = repo_with_plan(json!({}));
+    let (cwd, db) = (&repo.root, repo.dir.path().join("board.sqlite"));
+    for args in [
+        &["board", "create", "plan.json", "--session", "p"][..],
+        &["board", "start", "--session", "p"],
+    ] {
+        assert!(thrust(cwd, &db, args).status.success(), "{args:?}");
+    }
+    let o = thrust(cwd, &db, &["task", "claim", "--session", "w", "--json"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let id = json_out(&o)["id"].as_str().unwrap().to_owned();
+
+    // Usage errors (exit 2) are the commands' own: each one is reached.
+    for (args, want) in [
+        (
+            &["check", "fmt", "--task", &id][..],
+            "unknown check kind fmt",
+        ),
+        (&["check", "output"], "missing check output handle"),
+        (
+            &["check", "output", "h", "--page", "0"],
+            "--page must be a positive integer",
+        ),
+        (&["gate", "review", "--since", "soon"], "--since soon"),
+        (&["gate", "rules", "rm", "x"], "rule id x is not a number"),
+        (&["gate", "bogus"], "unknown command: gate bogus"),
+        (
+            &["task", "scope-request", &id, "--path", "src/c.ts"],
+            "--kind",
+        ),
+        (
+            &[
+                "task",
+                "scope-request",
+                &id,
+                "--path",
+                "a",
+                "--kind",
+                "big",
+                "--why",
+                "w",
+            ],
+            "unknown --kind big",
+        ),
+    ] {
+        let o = thrust(cwd, &db, args);
+        assert_eq!(o.status.code(), Some(2), "{args:?}: {}", stderr(&o));
+        assert!(stderr(&o).contains(want), "{args:?}: {}", stderr(&o));
+    }
+    // Well-formed calls reach the service (a stub until its task lands): never a usage error.
+    for args in [
+        &["check", "test", "--session", "w"][..],
+        &["check", "output", "h1", "--failure", "1"],
+        &["gate", "review", "--since", "7d"],
+        &["gate", "rules"],
+        &[
+            "task",
+            "scope-request",
+            &id,
+            "--path",
+            "src/c.ts",
+            "--kind",
+            "additive",
+            "--why",
+            "w",
+            "--session",
+            "w",
+        ],
+        &["task", "sibling-diff", &id, "--session", "w"],
+    ] {
+        let o = thrust(cwd, &db, args);
+        assert_ne!(o.status.code(), Some(2), "{args:?}: {}", stderr(&o));
+        assert!(!stderr(&o).contains("unknown command"), "{args:?}");
+    }
+    // A worker checks and asks only for its own task.
+    let other = thrust(cwd, &db, &["board", "show", "--json"]);
+    let other = json_out(&other)["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap().to_owned())
+        .find(|t| *t != id)
+        .unwrap();
+    for args in [
+        &["check", "test", "--task", &other, "--session", "w"][..],
+        &["task", "sibling-diff", &other, "--session", "w"],
+    ] {
+        let o = thrust(cwd, &db, args);
+        assert_eq!(o.status.code(), Some(1), "{args:?}");
+        assert!(stderr(&o).contains("own task"), "{args:?}: {}", stderr(&o));
+    }
+}
+
+#[test]
+fn doctor_and_db_check_report_schema_11() {
+    let repo = Repo::new();
+    let (cwd, db) = (&repo.root, repo.dir.path().join("board.sqlite"));
+    let o = thrust(cwd, &db, &["board", "list", "--json"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let v = json_out(&thrust(cwd, &db, &["db", "check", "--json"]));
+    assert_eq!(v["schemaVersion"], 11, "{v}");
+    let o = thrust(cwd, &db, &["doctor", "--json"]);
+    let v: Value = serde_json::from_str(&stdout(&o)).unwrap();
+    assert_eq!(v["db"]["version"], 11, "{v}");
+    assert_eq!(v["db"]["binaryVersion"], 11, "{v}");
 }
 
 #[test]

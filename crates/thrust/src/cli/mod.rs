@@ -3,15 +3,18 @@
 //! board create modes. `--json` prints one line.
 
 pub mod args;
+mod check;
 pub mod dbcheck;
 mod decision;
 pub mod doctor;
+mod gate;
 mod help;
 mod map;
 pub mod output;
 mod plan;
 mod remote;
 mod report;
+mod scope;
 mod session_window;
 mod setup;
 mod skill;
@@ -84,6 +87,11 @@ pub const USAGE: &str = "usage: thrust <command> [--json] [--session <id>] [--bo
   task start <id> [--agent <label>]  (worktree mode: claims it and prints its worktree)
   task verify <id> [--cwd <dir>] [--timeout <ms>] | retry <id> | cancel <id>
   task block <id> <reason> [--until needs:<prog>,mem:<size>,file:<path>,after:<time|30m>]
+  task scope-request <id> --path <path> --kind mechanical|additive|modifying|breaking --why <t>
+                     (ask to write a path outside the task's scope)
+  task sibling-diff <id> [--path <path>]   (what the task owning a path has changed so far)
+  check test|build|lint [--task <id>] [--filter <text>]   (the repo's command in the worktree)
+  check output <handle> [--failure <n>] [--page <n>]   (more of a check's output)
   memory propose <taskId> --kind fact|convention|interface|gotcha --title <t> --body <b>
                  --paths <a,b>
   memory ls [--status <s>] [--board <id>] | show <id> | reject <id> [<reason>] | restore <id>
@@ -102,6 +110,8 @@ pub const USAGE: &str = "usage: thrust <command> [--json] [--session <id>] [--bo
   ui session --board <id> --task <taskId>    (a window on a fork of the task's headless session)
   db check [--json]                 (exit 1 on errors)
   gate refusals [--since 7d] [--json]   (what the scope gate refused, grouped)
+  gate review [--since <dur>] [--json]  (calls the tiered gate judged, to confirm or overrule)
+  gate rules [rm <id>] [--json]         (the gate rules this repo learned)
   doctor [--json]
   setup [--json] [--write] [--force] [--skills] [--no-intake]   (never opens the DB; no network)
         [--mode shared|worktree] [--approval auto|manual] [--workers auto|auto:N|N]  (intake)
@@ -625,7 +635,13 @@ impl Cx {
         };
         let group = self.a.pos.first().cloned().unwrap_or_default();
         let cmd = self.a.pos.get(1).cloned().unwrap_or_default();
-        let action_name = format!("{group}.{cmd}");
+        // `check <kind>` and `check output` are task actions; `task scope-request` spells its
+        // action `task.scope_request`.
+        let action_name = match group.as_str() {
+            "check" if cmd == "output" => BoardAction::TaskCheckOutput.as_str().to_owned(),
+            "check" => BoardAction::TaskCheck.as_str().to_owned(),
+            _ => format!("{group}.{}", cmd.replace('-', "_")),
+        };
         if group == "ui" {
             return self.ui(&cmd);
         }
@@ -640,6 +656,9 @@ impl Cx {
         }
         if action_name == "gate.refusals" {
             return gate_refusals(&e, &db_path(), self.a.nonempty("since"));
+        }
+        if group == "gate" {
+            return self.gate(&e, &cmd);
         }
         // Before the role gate: neither opens the board DB, even with --session.
         if group == "setup" {
@@ -665,15 +684,22 @@ impl Cx {
         {
             let key = self.repo_key()?;
             let role = self.svc()?.role_of(sid, key.as_deref())?;
-            authorize(
-                &role,
-                action,
-                self.a
+            // A check names its task with `--task`, else runs for the one task the session holds.
+            let target = match action {
+                BoardAction::TaskCheck => {
+                    self.a.nonempty("task").or(match role.own_tasks.as_slice() {
+                        [one] => Some(one.as_str()),
+                        _ => None,
+                    })
+                }
+                _ => self
+                    .a
                     .pos
                     .get(2)
                     .map(String::as_str)
                     .filter(|s| !s.is_empty()),
-            )?;
+            };
+            authorize(&role, action, target)?;
         }
         use BoardAction as A;
         match action {
@@ -806,6 +832,10 @@ impl Cx {
             A::DecisionRaise => self.decision_raise(&e),
             A::DecisionAnswer => self.decision_answer(&e),
             A::DecisionLs => self.decision_ls(&e),
+            A::TaskCheck => self.check(&e),
+            A::TaskCheckOutput => self.check_output(&e),
+            A::TaskScopeRequest => self.task_scope_request(&e),
+            A::TaskSiblingDiff => self.task_sibling_diff(&e),
         }
     }
 

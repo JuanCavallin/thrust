@@ -75,10 +75,11 @@ impl Service<'_> {
         body: &str,
         at: &str,
     ) -> Result<i64> {
+        let body = thrust_core::mask::mask_secrets(body);
         tx.execute(
             "INSERT INTO messages (board_id, from_session, to_session, body, at)
              VALUES (?1, ?2, ?3, ?4, ?5)",
-            rusqlite::params![board_id, from, to, body, at],
+            rusqlite::params![board_id, from, to, body.as_ref(), at],
         )?;
         Ok(tx.last_insert_rowid())
     }
