@@ -203,9 +203,8 @@ pub fn released_by(store: &thrust_store::Store, task_id: &str, sid: &str) -> Res
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            Ok(last.is_some_and(|(s, to)| {
-                s.as_deref() == Some(sid) && to.as_deref() == Some("ready")
-            }))
+            Ok(last
+                .is_some_and(|(s, to)| s.as_deref() == Some(sid) && to.as_deref() == Some("ready")))
         })
         .map_err(|e| e.to_string())
 }

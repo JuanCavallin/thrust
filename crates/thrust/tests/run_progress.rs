@@ -272,8 +272,15 @@ fn respawn_continues_the_work_and_lands() {
     let outcomes: Vec<String> = env.sessions().into_iter().map(|s| s.1).collect();
     assert_eq!(outcomes, ["NOT_DONE", "done"], "{}", text(&out));
     assert_eq!(env.task().status, TaskStatus::Done, "{}", text(&out));
-    assert!(env.messages().is_empty(), "nothing to tell: {:?}", env.messages());
+    assert!(
+        env.messages().is_empty(),
+        "nothing to tell: {:?}",
+        env.messages()
+    );
     // Both sessions' work reached the target.
-    let files = git(&env.repo.root, &["ls-tree", "-r", "--name-only", "main", "src/a"]);
+    let files = git(
+        &env.repo.root,
+        &["ls-tree", "-r", "--name-only", "main", "src/a"],
+    );
     assert_eq!(files.matches("fake-").count(), 2, "{files}");
 }

@@ -1024,8 +1024,8 @@ impl Runner<'_> {
             self.block_and_tell(s, &reason, log)?;
             return Ok((NO_PROGRESS.to_owned(), reason));
         }
-        let earlier = recover::outcomes(self.store, &s.task_id, NOT_DONE)
-            .map_err(RunError::Failed)?;
+        let earlier =
+            recover::outcomes(self.store, &s.task_id, NOT_DONE).map_err(RunError::Failed)?;
         if earlier >= MAX_NOT_DONE_RESPAWNS {
             let reason = format!(
                 "{NOT_DONE}: {} sessions changed {} but ended without task done; the last one's \
@@ -1061,7 +1061,10 @@ impl Runner<'_> {
             .svc
             .send(&self.board_id, &s.id, planner.as_deref(), &body)
         {
-            log(&format!("{}: could not message the planner: {e}", s.task_key));
+            log(&format!(
+                "{}: could not message the planner: {e}",
+                s.task_key
+            ));
         }
         Ok(())
     }
