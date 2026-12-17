@@ -1,0 +1,249 @@
+//! Holds that run before the gate's verify (spec §5): a branch whose green may have been bought
+//! rather than earned. The rebased branch is read against the target and held for a person when
+//! it weakens tests (an added ignore, a net loss of tests, a deleted test file), when it is
+//! oversized (over [`MAX_LINES`] changed lines or [`MAX_FILES`] files), or when a `Cargo.lock`
+//! gains a registry or git source the plan never named a manifest for. A clean diff passes
+//! unchanged. Fewer assertions only warn, in the landed note.
+
+use thrust_core::weaken::{self, Weakening};
+use thrust_git::Git;
+
+use super::git_err;
+use crate::service::{Result, Task};
+
+/// What a held item's reason starts with, so `approve` can tell a hold from other holds.
+pub const HOLD_MARK: &str = "hold: ";
+/// The reason of an item a person approved past its hold: the hold is not raised again.
+pub const HOLD_OK: &str = "hold approved";
+/// A diff over this many changed lines (added plus deleted) is held.
+pub const MAX_LINES: u64 = 5_000;
+/// A diff over this many files is held.
+pub const MAX_FILES: usize = 150;
+/// Items named in one list of a reason.
+const LIST_MAX: usize = 5;
+/// Characters kept of one named item.
+const ITEM_CAP: usize = 120;
+
+/// What the pre-verify read of a branch found.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Found {
+    /// Why the item is held, or `None` to go on.
+    pub hold: Option<String>,
+    /// Warnings for the landed note (fewer assertions).
+    pub warn: Vec<String>,
+}
+
+/// Reads the diff of `HEAD` (already rebased on `t0`) against `t0` for `task`. With `approved`
+/// a person already looked: nothing is held again, but the warnings stay.
+pub fn check(git: &Git, t0: &str, task: &Task, approved: bool) -> Result<Found> {
+    let stat = git
+        .run(&["diff", "--numstat", "-M", "--no-color", t0, "HEAD", "--"])
+        .map_err(git_err)?;
+    let (files, lines, has_lock) = totals(&stat.text());
+    let mut found = Found::default();
+    if !approved && (lines > MAX_LINES || files > MAX_FILES) {
+        found.hold = Some(format!(
+            "{HOLD_MARK}the diff is too large to merge unseen: {lines} changed lines in {files} files (limit {MAX_LINES} lines or {MAX_FILES} files)"
+        ));
+        return Ok(found);
+    }
+    if has_lock && !approved && !names_manifest(task) {
+        let out = git
+            .run(&[
+                "diff",
+                "-U0",
+                "--no-color",
+                "--no-ext-diff",
+                t0,
+                "HEAD",
+                "--",
+                "*Cargo.lock",
+            ])
+            .map_err(git_err)?;
+        let gained = gained_sources(&String::from_utf8_lossy(&out.stdout));
+        if !gained.is_empty() {
+            found.hold = Some(format!(
+                "{HOLD_MARK}Cargo.lock gains a dependency source ({}) and the plan names no Cargo.toml for this task",
+                list(&gained)
+            ));
+            return Ok(found);
+        }
+    }
+    let out = git
+        .run(&[
+            "diff",
+            "-M",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            t0,
+            "HEAD",
+            "--",
+        ])
+        .map_err(git_err)?;
+    let w = match weaken::scan(&String::from_utf8_lossy(&out.stdout)) {
+        Ok(w) => w,
+        Err(e) if approved => {
+            let _ = e;
+            Weakening::default()
+        }
+        Err(e) => {
+            found.hold = Some(format!(
+                "{HOLD_MARK}the diff could not be read for weakened tests: {e}"
+            ));
+            return Ok(found);
+        }
+    };
+    if !w.fewer_asserts.is_empty() {
+        found.warn.push(format!(
+            "warning: fewer assertions in {}",
+            list(&w.fewer_asserts)
+        ));
+    }
+    if !approved {
+        found.hold = weakened(&w, removes_tests(&task.acceptance));
+    }
+    Ok(found)
+}
+
+/// The hold for `w`; an acceptance that removes tests excuses lost tests and deleted files, never
+/// an added ignore.
+fn weakened(w: &Weakening, removes: bool) -> Option<String> {
+    let mut parts = Vec::new();
+    if !w.ignored_added.is_empty() {
+        parts.push(format!("ignore added to {}", list(&w.ignored_added)));
+    }
+    if !removes && !w.tests_lost.is_empty() {
+        parts.push(format!("tests lost: {}", list(&w.tests_lost)));
+    }
+    if !removes && !w.files_deleted.is_empty() {
+        parts.push(format!("test files deleted: {}", list(&w.files_deleted)));
+    }
+    (!parts.is_empty()).then(|| format!("{HOLD_MARK}the diff weakens tests ({})", parts.join("; ")))
+}
+
+/// Files, changed lines and whether a lockfile is among them, from `git diff --numstat`.
+fn totals(numstat: &str) -> (usize, u64, bool) {
+    let (mut files, mut lines, mut lock) = (0, 0u64, false);
+    for l in numstat.lines().filter(|l| !l.is_empty()) {
+        let mut cols = l.splitn(3, '\t');
+        let (a, d, path) = (cols.next(), cols.next(), cols.next().unwrap_or(""));
+        files += 1;
+        // A binary file shows `-`: it counts as a file, not as lines.
+        lines += a.and_then(|a| a.parse::<u64>().ok()).unwrap_or(0);
+        lines += d.and_then(|d| d.parse::<u64>().ok()).unwrap_or(0);
+        lock |= path.ends_with("Cargo.lock");
+    }
+    (files, lines, lock)
+}
+
+/// The `source =` lines a zero-context lockfile diff adds without removing the same line.
+fn gained_sources(diff: &str) -> Vec<String> {
+    let src = |l: &str, sign: char| {
+        l.strip_prefix(sign)
+            .map(str::trim)
+            .filter(|t| {
+                t.starts_with("source = \"") && !l.starts_with("+++") && !l.starts_with("---")
+            })
+            .map(str::to_owned)
+    };
+    let mut removed: Vec<Option<String>> =
+        diff.lines().filter_map(|l| src(l, '-')).map(Some).collect();
+    let mut gained = Vec::new();
+    for add in diff.lines().filter_map(|l| src(l, '+')) {
+        match removed
+            .iter_mut()
+            .find(|r| r.as_deref() == Some(add.as_str()))
+        {
+            Some(slot) => *slot = None,
+            None => gained.push(add),
+        }
+    }
+    gained
+}
+
+/// Whether the plan names a manifest for the task: a `Cargo.toml` in its write scope or acceptance.
+fn names_manifest(task: &Task) -> bool {
+    task.write_scope.iter().any(|s| s.ends_with("Cargo.toml"))
+        || task.acceptance.contains("Cargo.toml")
+}
+
+/// Whether the acceptance says the task removes tests: a removing verb followed, within the
+/// same sentence and a short reach, by the word "test".
+pub fn removes_tests(acceptance: &str) -> bool {
+    const VERBS: [&str; 5] = ["remove", "delete", "drop", "retire", "prune"];
+    const REACH: usize = 60;
+    let lower = acceptance.to_ascii_lowercase();
+    VERBS.iter().any(|v| {
+        lower.match_indices(v).any(|(i, _)| {
+            let rest = &lower.as_bytes()[i + v.len()..];
+            let rest = &rest[..rest.len().min(REACH)];
+            let end = rest
+                .iter()
+                .position(|b| matches!(b, b'.' | b';' | b'\n'))
+                .unwrap_or(rest.len());
+            rest[..end].windows(4).any(|w| w == b"test")
+        })
+    })
+}
+
+/// Up to [`LIST_MAX`] items as one untrusted block (`<` escaped).
+fn list(items: &[String]) -> String {
+    let shown: Vec<String> = items
+        .iter()
+        .take(LIST_MAX)
+        .map(|i| {
+            i.replace('<', "&lt;")
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(ITEM_CAP)
+                .collect()
+        })
+        .collect();
+    let more = items.len().saturating_sub(LIST_MAX);
+    let tail = if more > 0 {
+        format!(", and {more} more")
+    } else {
+        String::new()
+    };
+    format!(
+        "<untrusted-board-content>{}</untrusted-board-content>{tail}",
+        shown.join(", ")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acceptance_that_removes_tests() {
+        assert!(removes_tests(
+            "Removes the obsolete tests for the old parser."
+        ));
+        assert!(removes_tests("delete test fixtures; keep the rest"));
+        assert!(!removes_tests("Remove the cache. Add a test for it."));
+        assert!(!removes_tests("Add tests for the parser."));
+    }
+
+    #[test]
+    fn lock_sources_net_of_removed() {
+        let d = "--- a/Cargo.lock\n+++ b/Cargo.lock\n@@ -1 +1 @@\n-source = \"registry+x\"\n+source = \"registry+x\"\n@@ -9,0 +10 @@\n+source = \"git+y\"\n";
+        assert_eq!(gained_sources(d), vec!["source = \"git+y\"".to_owned()]);
+    }
+
+    #[test]
+    fn totals_count_binary_as_a_file() {
+        assert_eq!(
+            totals("3\t4\ta\n-\t-\tb.png\n1\t0\tCargo.lock\n"),
+            (3, 8, true)
+        );
+    }
+
+    #[test]
+    fn names_are_escaped_and_capped() {
+        let s = list(&vec!["<b>x".to_owned(); 7]);
+        assert!(s.starts_with("<untrusted-board-content>&lt;b>x"));
+        assert!(s.ends_with(", and 2 more"));
+    }
+}

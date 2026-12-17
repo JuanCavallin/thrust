@@ -437,6 +437,51 @@ fn relative_to(p: &str, root: &Option<Norm>) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("/"))
 }
 
+/// The files a failed format check (`cargo fmt --check`) shows diffs for, as printed: rustfmt's
+/// `Diff in <path>:<line>:` or `Diff in <path> at line <n>:`. Empty when the output has none.
+pub fn format_diff_files(output: &str) -> Vec<String> {
+    let mut files: Vec<String> = Vec::new();
+    for line in output.lines() {
+        let Some(rest) = strip_ansi(line)
+            .trim()
+            .strip_prefix("Diff in ")
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let rest = rest.trim_end().trim_end_matches(':');
+        let path = match rest.find(" at line ") {
+            Some(i) => &rest[..i],
+            None => match rest.rsplit_once(':') {
+                Some((head, n)) if !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()) => head,
+                _ => rest,
+            },
+        };
+        if !path.is_empty() && !files.iter().any(|f| f == path) {
+            files.push(path.to_owned());
+        }
+    }
+    files
+}
+
+/// Whether a red is formatting and nothing else: format diffs, and no compiler or clippy
+/// diagnostic (`-->` lines, `error[`), no failed or panicked test and no failed build.
+pub fn format_only(output: &str) -> bool {
+    if format_diff_files(output).is_empty() {
+        return false;
+    }
+    !output.lines().any(|l| {
+        let l = l.trim();
+        l.starts_with("-->")
+            || l.contains("error[")
+            || l.contains("could not compile")
+            || l.contains("panicked at")
+            || l.contains("FAILED")
+            || l.starts_with("failures:")
+            || l.contains("test result: FAILED")
+    })
+}
+
 /// Whether `rel` looks like a test file: under a `tests`, `test`, `__tests__` or `spec`
 /// directory, or named `test_*`, `*_test.*`, `*.test.*` or `*.spec.*`.
 pub(crate) fn is_test_path(rel: &str) -> bool {

@@ -6,6 +6,7 @@ pub mod advance;
 pub mod classify;
 pub mod conflict;
 pub mod gate;
+pub mod holds;
 pub mod lock;
 pub mod prefetch;
 pub mod queue;
@@ -395,8 +396,17 @@ pub fn approve(svc: &Service<'_>, task_id: &str) -> Result<MergeItem> {
             );
         }
         set_paused(tx, &it.board_id, None)?;
+        // A person who approves an item held for weakened tests, size or a lock source has
+        // looked: the hold is not raised again.
+        let held_by_hold = it.state == ItemState::Held
+            && it
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with(holds::HOLD_MARK));
         let why = if it.state == ItemState::AwaitingApproval {
             APPROVED
+        } else if held_by_hold {
+            holds::HOLD_OK
         } else {
             RETRY
         };

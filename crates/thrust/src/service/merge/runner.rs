@@ -26,8 +26,11 @@ use thrust_git::{Git, worktree};
 use thrust_store::{Conn, EventType, Tx};
 
 use super::advance::{AdvanceError, Advanced, advance};
-use super::classify::{Infra, Verdict, classify, failing_test_files, signature};
+use super::classify::{
+    Infra, Verdict, classify, failing_test_files, format_diff_files, format_only, signature,
+};
 use super::gate::{GateCx, GateOutcome, RUNNER_SESSION, tail_chars};
+use super::holds::{self, HOLD_OK};
 use super::lock::{self, LockState, MergeLock};
 use super::prefetch;
 use super::queue::{self, fix_reason};
@@ -612,10 +615,14 @@ impl Run<'_, '_, '_> {
                 .reason
                 .as_deref()
                 .is_some_and(|r| r.starts_with(&format!("{APPROVED};")));
+        // A person approved this item past its hold: the hold is not raised again.
+        let hold_ok = it.reason.as_deref().is_some_and(|r| r.starts_with(HOLD_OK));
         let waiting = |why: String| {
             let why = format!("waiting: {why}; thrust never touches a person's checkout");
             End::Requeued(if approved {
                 format!("{APPROVED}; {why}")
+            } else if hold_ok {
+                format!("{HOLD_OK}; {why}")
             } else {
                 why
             })
@@ -662,6 +669,11 @@ impl Run<'_, '_, '_> {
         let mut retries = 0;
         // Set once an infra verdict sent the gate to a clean target dir.
         let mut clean = false;
+        // Tool-resolved conflicts, formatter run and notes for the landing or the fixer.
+        let mut tooled = 0;
+        let mut formatted = false;
+        let mut hint: Option<String> = None;
+        let mut notes: Vec<String> = Vec::new();
         loop {
             let Some(t0) = branch_sha(&self.repo, &target)? else {
                 return Ok(End::Held(format!("the target branch {target} is gone")));
@@ -686,14 +698,34 @@ impl Run<'_, '_, '_> {
                     return Ok(End::Held(format!("rebase failed: {e}")));
                 }
                 let msg = format!("{STAGE_SUBJECT} of {} for a fix", task.key);
-                let staged =
-                    match conflict::stage(&wt, &t0, &old_head, &msg, self.o.fail_at.as_deref()) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            return Ok(End::Held(format!("staging the conflict failed: {e}")));
-                        }
-                    };
-                for p in staged {
+                let done_msg = format!("thrust: resolve merge conflict of {}", task.key);
+                let staged = match conflict::stage(
+                    &wt,
+                    &t0,
+                    &old_head,
+                    &msg,
+                    &done_msg,
+                    self.o.fail_at.as_deref(),
+                ) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return Ok(End::Held(format!("staging the conflict failed: {e}")));
+                    }
+                };
+                if !staged.resolved.is_empty() {
+                    notes.push(format!(
+                        "conflicts resolved by tools: {}",
+                        holds_list(&staged.resolved)
+                    ));
+                }
+                if staged.remaining.is_empty() && tooled <= CAS_RETRIES {
+                    // Tools settled every conflict: the branch is the target plus one commit.
+                    tooled += 1;
+                    expect = commit_of(&wg, "HEAD")?;
+                    continue;
+                }
+                paths.retain(|p| !staged.resolved.contains(p));
+                for p in staged.remaining {
                     if !paths.contains(&p) {
                         paths.push(p);
                     }
@@ -707,6 +739,21 @@ impl Run<'_, '_, '_> {
             let head = commit_of(&wg, "HEAD")?;
             self.svc
                 .tx(|tx| queue::set_sha(tx, &it.id, "head_sha", &head))?;
+
+            // Holds: weakened tests, an oversized diff, a new lock source. A person approved
+            // past a hold, or the item already passed it (approved after its green).
+            let found = holds::check(&wg, &t0, task, approved || hold_ok)?;
+            if let Some(why) = found.hold {
+                return Ok(End::Held(format!(
+                    "{why}; review the branch, then thrust merge approve {}",
+                    task.id
+                )));
+            }
+            for w in found.warn {
+                if !notes.contains(&w) {
+                    notes.push(w);
+                }
+            }
 
             // 5. Verify.
             let outcome = match self.verify(it, &argv, &wt, &t0, &mut clean)? {
@@ -723,9 +770,31 @@ impl Run<'_, '_, '_> {
             let (gate, flaky) = match outcome {
                 GateOutcome::Green { sha, flaky } => (sha, flaky),
                 GateOutcome::OwnedRed { tail } => {
+                    // Formatting first: the formatter runs on the changed files and its commit
+                    // is gated again, so a format-only red never costs a fix task.
+                    if !formatted && !format_diff_files(&tail).is_empty() {
+                        formatted = true;
+                        let done = self.format_fix(&wg, &wt, &t0, &task.key)?;
+                        if done.is_empty() {
+                            hint = Some(
+                                "hint: the output shows formatting diffs, but the formatter changed nothing in this branch's files; run it yourself"
+                                    .to_owned(),
+                            );
+                        } else {
+                            if format_only(&tail) {
+                                notes.push(format!("formatted by thrust: {}", holds_list(&done)));
+                                expect = commit_of(&wg, "HEAD")?;
+                                continue;
+                            }
+                            hint = Some(format!(
+                                "hint: thrust already ran the formatter and committed {}; what remains is not formatting",
+                                holds_list(&done)
+                            ));
+                        }
+                    }
                     return Ok(End::Fix {
                         kind: "gate_red",
-                        note: red_note(&target, &t0, &it.branch, &tail),
+                        note: red_note(&target, &t0, &it.branch, &tail, hint.as_deref()),
                         tail: Some(tail),
                     });
                 }
@@ -767,6 +836,7 @@ impl Run<'_, '_, '_> {
                     if flaky {
                         note.push("flaky: verify was green only on the rerun".into());
                     }
+                    note.append(&mut notes);
                     if clean {
                         note.push(
                             "infra: green on the retry in a clean target dir after a build-infrastructure or environment failure"
@@ -790,6 +860,85 @@ impl Run<'_, '_, '_> {
             // Re-run from step 4 on what was gated (plus anything the worker added on top).
             expect = gate;
         }
+    }
+
+    /// Runs the repo's formatter (`format` of `.thrust/commands.json`, else `cargo fmt` in a
+    /// Cargo repo) in the worktree and commits what it changed in files the branch changed since
+    /// `t0`; changes anywhere else are put back. Returns the committed paths (none when there is
+    /// no formatter, it failed, or it changed nothing of the branch's).
+    fn format_fix(&self, wg: &Git, wt: &Path, t0: &str, key: &str) -> Result<Vec<String>> {
+        let argv = match thrust_core::commands::load(wt) {
+            Ok(Some(c)) if c.format.is_some() => c.format,
+            _ if wt.join("Cargo.toml").is_file() => {
+                Some(vec!["cargo".to_owned(), "fmt".to_owned()])
+            }
+            _ => None,
+        };
+        let Some(argv) = argv else {
+            return Ok(Vec::new());
+        };
+        let names = |args: &[&str]| -> Result<Vec<String>> {
+            Ok(wg
+                .run(args)
+                .map_err(git_err)?
+                .stdout
+                .split(|b| *b == 0)
+                .filter(|p| !p.is_empty())
+                .map(|p| String::from_utf8_lossy(p).into_owned())
+                .collect())
+        };
+        let changed = names(&[
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            t0,
+            "HEAD",
+            "--",
+        ])?;
+        let never = AtomicBool::new(false);
+        let cancel = self.o.stop.clone();
+        let r = run_bounded_until(
+            RunSpec {
+                argv: argv.iter().map(OsString::from).collect(),
+                cwd: wt.to_path_buf(),
+                env: EnvPolicy::StripBilling.with_overrides(Vec::new(), runner_only_env()),
+                stdin: None,
+                timeout: DEFAULT_VERIFY_TIMEOUT,
+                output_cap: VERIFY_OUTPUT_CAP,
+            },
+            cancel.as_deref().unwrap_or(&never),
+        );
+        if r.exit != 0 {
+            return Ok(Vec::new());
+        }
+        let mut keep = Vec::new();
+        for p in names(&["diff", "--name-only", "-z", "--no-renames", "--"])? {
+            if changed.contains(&p) {
+                keep.push(p);
+            } else {
+                // Not this branch's file: the formatter's reach is not the task's business.
+                let _ = wg.run(&["checkout", "-q", "--", &p]);
+            }
+        }
+        if keep.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut add = vec!["add", "--"];
+        add.extend(keep.iter().map(String::as_str));
+        wg.run(&add).map_err(git_err)?;
+        run_ident(
+            wg,
+            &[
+                "commit",
+                "-q",
+                "--no-verify",
+                "-m",
+                &format!("thrust: format {key}"),
+            ],
+        )
+        .map_err(git_err)?;
+        Ok(keep)
     }
 
     /// Step 3: excludes `CACHEDIR.TAG` directories and `thrust.buildOutput` paths, then commits
@@ -1420,14 +1569,30 @@ fn conflict_note(target: &str, t0: &str, branch: &str, wt: &Path, paths: &[Strin
     out.trim_end().to_owned()
 }
 
-fn red_note(target: &str, t0: &str, branch: &str, tail: &str) -> String {
+fn red_note(target: &str, t0: &str, branch: &str, tail: &str, hint: Option<&str>) -> String {
+    let hint = hint.map(|h| format!("{h}\n")).unwrap_or_default();
     cap_note(
         format!(
-            "Merge gate red on {branch} (twice), green on {target} at {}. Failure tail:\n",
+            "Merge gate red on {branch} (twice), green on {target} at {}.\n{hint}Failure tail:\n",
             short(t0)
         ),
         tail,
     )
+}
+
+/// Paths for a note, at most a few, `<` escaped (they come from a diff).
+fn holds_list(paths: &[String]) -> String {
+    let shown: Vec<String> = paths
+        .iter()
+        .take(5)
+        .map(|p| p.replace('<', "&lt;"))
+        .collect();
+    let more = paths.len().saturating_sub(5);
+    if more > 0 {
+        format!("{} and {more} more", shown.join(", "))
+    } else {
+        shown.join(", ")
+    }
 }
 
 /// Directories (relative, `/`-separated) under `root` that hold a `CACHEDIR.TAG`; a few levels
