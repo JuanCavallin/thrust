@@ -33,6 +33,8 @@ checked against golden fixtures recorded from the TS implementation.
 Web UI, HTTP server, SSE, judge (Tier 0 or 1), learning/memory, design guard, scaffolds, Redis,
 multi-repo workspaces, the worktree pool, Codex as a plugin host, task proposals, reports beyond
 `db check`. Each one stays in the lab until a measurement says the product needs it.
+Amended: scaffolds are no longer a non-goal; they ship off by default under the kill criteria
+of [ADR 0002](../../adr/0002-plan-scaffold.md).
 
 ## 2. Incoming changes on main and what they change here
 
@@ -250,6 +252,7 @@ worker: `.git/`, `.claude/`, `.codex/`, `.agents/`, `.thrust/`, `AGENTS.md`, `CL
 **Hot files** (`package.json`, lockfiles, `Cargo.toml`, `go.mod`, `pyproject.toml`, ...; extend
 with `THRUST_HOT_FILES_EXT`): writable only when the scope names them literally (no wildcard
 grants a hot file), or when the file does not exist yet and lies inside the scope.
+Typed hot-file intents for a later board: [ADR 0003](../../adr/0003-hot-file-intents.md).
 
 ## 7. Zero-token UI
 
