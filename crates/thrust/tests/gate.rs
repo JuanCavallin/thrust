@@ -668,6 +668,150 @@ fn planner_not_gated_by_its_subagents_tasks() {
     assert_eq!(decision(&out).as_deref(), Some("deny"), "{out}");
 }
 
+/// Two running boards in one repo: the newer ranks first. A subagent tagged with a task on
+/// the older board is bound to it, held to its scope, and its events land on that board.
+#[test]
+fn subagent_bound_to_a_task_on_a_lower_ranked_board() {
+    let env = Env::new(&[("a", &["src/a.ts"])], "lead");
+    let plan = json!({
+        "request": "second",
+        "tasks": [{ "key": "c", "title": "task c", "acceptance": "ok",
+            "writeScope": ["src/c/**"], "dependsOnKeys": [], "workflowId": "default" }],
+    });
+    let plan_path = env.root.join("plan2.json");
+    std::fs::write(&plan_path, plan.to_string()).unwrap();
+    let v: Value = serde_json::from_str(&thrust(
+        &env,
+        &[
+            "board",
+            "create",
+            &plan_path.display().to_string(),
+            "--session",
+            "lead",
+            "--json",
+        ],
+    ))
+    .unwrap();
+    let second = v["board"]["id"]
+        .as_str()
+        .or_else(|| v["id"].as_str())
+        .unwrap()
+        .to_owned();
+    thrust(&env, &["board", "start", "--board", &second]);
+    // By id, without --board: the task's own board, not the first-ranked one.
+    env.claim("lead", "a");
+
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/hook-payloads");
+    let load = |name: &str| -> Value {
+        serde_json::from_str(&std::fs::read_to_string(fixtures.join(name)).unwrap()).unwrap()
+    };
+    let repo_s = env.repo.display().to_string();
+    let mut agent = load("pretooluse-agent-worktree.json");
+    agent["session_id"] = json!("lead");
+    agent["cwd"] = json!(repo_s);
+    agent["tool_input"]["prompt"] = json!(format!("Do it. [thrust-task:{}]", env.id("a")));
+    assert_eq!(
+        hook_raw(&env.db, &env.repo, "PreToolUse", &agent.to_string(), &[]).0,
+        0
+    );
+    let mut start = load("subagentstart-worktree.json");
+    start["session_id"] = json!("lead");
+    start["cwd"] = json!(repo_s);
+    start["agent_id"] = json!("agent-a");
+    hook_raw(&env.db, &env.repo, "SubagentStart", &start.to_string(), &[]);
+
+    let store = thrust_store::Store::open(&env.db, thrust_store::OpenMode::ReadOnly).unwrap();
+    let boards: Vec<String> = store
+        .read(|c| {
+            let mut st = c.prepare(
+                "SELECT DISTINCT e.board_id FROM events e WHERE e.type = 'agent.started'
+                   AND e.session_id = 'lead'",
+            )?;
+            let rows = st.query_map([], |r| r.get(0))?;
+            Ok(rows.collect::<Result<Vec<String>, _>>()?)
+        })
+        .unwrap();
+    let first: String = store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT board_id FROM tasks WHERE id = ?1",
+                [env.id("a")],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(boards, vec![first], "agent events land on the task's board");
+
+    let mut write = load("pretooluse-write-in-subagent.json");
+    write["session_id"] = json!("lead");
+    write["cwd"] = json!(repo_s);
+    write["agent_id"] = json!("agent-a");
+    write["tool_input"]["file_path"] = json!(env.repo.join("src/a.ts").display().to_string());
+    let (_, out) = hook_raw(&env.db, &env.repo, "PreToolUse", &write.to_string(), &[]);
+    assert_eq!(decision(&out), None, "in scope: {out}");
+    write["tool_input"]["file_path"] = json!(env.repo.join("src/c/x.ts").display().to_string());
+    let (_, out) = hook_raw(&env.db, &env.repo, "PreToolUse", &write.to_string(), &[]);
+    assert_eq!(decision(&out).as_deref(), Some("deny"), "{out}");
+}
+
+/// A message on the board of the task a session holds reaches it, though another open board of
+/// the repo ranks first.
+#[test]
+fn prompt_delivers_the_held_tasks_board_inbox() {
+    let env = Env::new(&[("a", &["src/a.ts"])], "lead");
+    let first = env.id("a");
+    thrust(
+        &env,
+        &[
+            "msg",
+            "send",
+            "--to",
+            "w1",
+            "--session",
+            "lead",
+            "hello-from-a",
+        ],
+    );
+    let plan = json!({
+        "request": "second",
+        "tasks": [{ "key": "c", "title": "task c", "acceptance": "ok",
+            "writeScope": ["src/c/**"], "dependsOnKeys": [], "workflowId": "default" }],
+    });
+    let plan_path = env.root.join("plan2.json");
+    std::fs::write(&plan_path, plan.to_string()).unwrap();
+    let v: Value = serde_json::from_str(&thrust(
+        &env,
+        &[
+            "board",
+            "create",
+            &plan_path.display().to_string(),
+            "--session",
+            "lead",
+            "--json",
+        ],
+    ))
+    .unwrap();
+    let second = v["board"]["id"]
+        .as_str()
+        .or_else(|| v["id"].as_str())
+        .unwrap()
+        .to_owned();
+    thrust(&env, &["board", "start", "--board", &second]);
+    thrust(&env, &["task", "claim", &first, "--session", "w1"]);
+    let payload = json!({
+        "session_id": "w1", "cwd": env.repo.display().to_string(),
+        "hook_event_name": "UserPromptSubmit", "prompt": "go",
+    });
+    let (_, out) = hook_raw(
+        &env.db,
+        &env.repo,
+        "UserPromptSubmit",
+        &payload.to_string(),
+        &[],
+    );
+    assert!(out.contains("hello-from-a"), "{out}");
+}
+
 /// Review round 1 (u10-findings-r1.md): each bypass, end to end, headless.
 #[test]
 fn review_shell_bypasses_denied_headless() {

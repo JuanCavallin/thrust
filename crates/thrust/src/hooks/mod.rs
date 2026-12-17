@@ -807,8 +807,8 @@ impl Hook<'_> {
         if actions.is_empty() {
             return Ok(Outcome::default());
         }
-        if let Some(view) = cx.svc.board_for_repo(cx.key).map_err(be)? {
-            apply_actions(cx.svc, &view.board.id, cx.session, actions, &mut |e| {
+        if let Some(board) = event_board(cx, &actions)? {
+            apply_actions(cx.svc, &board, cx.session, actions, &mut |e| {
                 self.log(&e.to_string())
             })
             .map_err(be)?;
@@ -937,7 +937,14 @@ impl Hook<'_> {
         if !is_start {
             svc.renew(cx.session).map_err(be)?;
         }
-        let views = svc.open_boards(cx.key).map_err(be)?;
+        let mut views = svc.open_boards(cx.key).map_err(be)?;
+        // A session working a task sees that task's board first (its inbox, proposals and
+        // related work), not whichever open board ranks first in the repo.
+        if let Some(held) = cx.held()?.first()
+            && let Some(i) = views.iter().position(|v| v.board.id == held.board_id)
+        {
+            views[..=i].rotate_right(1);
+        }
         let view = views.first();
         let delivered = match view {
             Some(v) => {
@@ -1215,6 +1222,46 @@ impl Cx<'_> {
             .read(|c| crate::service::held_by(c, self.session, Some(key)))
             .map_err(be)
     }
+}
+
+/// The board a lifecycle event of `cx.session` is recorded on. With several open boards in a
+/// repo (child boards, parallel efforts) the first-ranked one is often not the one the work is
+/// on: the task an Agent call is tagged with, or a subagent is bound to, decides first; then
+/// the tasks the session holds, when they are all on one board; then the repo's first board.
+fn event_board(cx: &Cx<'_>, actions: &[adapter::Action]) -> R<Option<String>> {
+    let tagged = actions.iter().find_map(|a| match a {
+        adapter::Action::BindAgent { task_id, .. } => Some(task_id.clone()),
+        adapter::Action::Observe { data, .. } => str_field(data, "taskId").map(str::to_owned),
+    });
+    let task = match tagged {
+        Some(t) => Some(t),
+        None => match str_field(cx.input, "agent_id") {
+            Some(agent) => bound_task(cx.svc, cx.session, agent)?,
+            None => None,
+        },
+    };
+    if let Some(t) = task
+        && let Some(t) = cx.svc.get_task(&t).map_err(be)?
+        && cx
+            .svc
+            .list(Some(cx.key))
+            .map_err(be)?
+            .iter()
+            .any(|b| b.id == t.board_id)
+    {
+        return Ok(Some(t.board_id));
+    }
+    let held = cx.held()?;
+    if let Some(first) = held.first()
+        && held.iter().all(|t| t.board_id == first.board_id)
+    {
+        return Ok(Some(first.board_id.clone()));
+    }
+    Ok(cx
+        .svc
+        .board_for_repo(cx.key)
+        .map_err(be)?
+        .map(|v| v.board.id))
 }
 
 /// The task an Agent call bound with `[thrust-task:<id>]` that no subagent has started for yet:

@@ -1226,17 +1226,30 @@ impl Cx {
     fn task_claim(&self, e: &Emit) -> Out {
         let sid = self.session()?;
         let svc = self.svc()?;
-        let bid = self.board_id(&svc)?;
-        let t = svc.claim(
-            &bid,
-            &sid,
-            self.a
-                .pos
-                .get(2)
-                .map(String::as_str)
-                .filter(|s| !s.is_empty()),
-            self.a.nonempty("agent"),
-        )?;
+        let task_id = self
+            .a
+            .pos
+            .get(2)
+            .map(String::as_str)
+            .filter(|s| !s.is_empty());
+        // A task id names its board: with several open boards in the repo it need not be the
+        // first-ranked one. Only a board of this repo counts; `--board` still wins.
+        let own_board = match (self.a.nonempty("board"), task_id) {
+            (None, Some(id)) => match (svc.get_task(id)?, self.repo()?) {
+                (Some(t), Some(r)) => svc
+                    .list(Some(&r.key))?
+                    .iter()
+                    .any(|b| b.id == t.board_id)
+                    .then_some(t.board_id),
+                _ => None,
+            },
+            _ => None,
+        };
+        let bid = match own_board {
+            Some(b) => b,
+            None => self.board_id(&svc)?,
+        };
+        let t = svc.claim(&bid, &sid, task_id, self.a.nonempty("agent"))?;
         match &t {
             Some(t) => {
                 // Worktree mode: `task done` from this checkout is refused; work in a task
