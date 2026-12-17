@@ -134,6 +134,20 @@ fn conflicting_main(repo: &Repo, line: &str) -> String {
     commit_all(&repo.root, "main changes line 2")
 }
 
+/// The item's `verify` gate steps: all of them, and those the verify cache answered.
+fn verify_steps(f: &Fixture, item_id: &str) -> (i64, i64) {
+    f.store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT count(*), coalesce(sum(cached), 0) FROM gate_steps
+                 WHERE item_id = ?1 AND step = 'verify'",
+                [item_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap()
+}
+
 fn planner_inbox(svc: &Service<'_>, b: &str) -> Vec<String> {
     svc.inbox("planner", b)
         .unwrap()
@@ -237,7 +251,14 @@ fn branch_moved_after_gate_regates_then_stale() {
     run(&svc, &f, o);
     let it = item(&svc, &a);
     assert_eq!(it.state, ItemState::Stale);
-    assert_eq!(calls.borrow().len(), 2, "the first gate plus one re-gate");
+    // The foreign commit is empty: the rebased tree is the one already green, so the re-gate is
+    // answered by the verify cache.
+    assert_eq!(calls.borrow().len(), 1);
+    assert_eq!(
+        verify_steps(&f, &it.id),
+        (2, 1),
+        "the first gate plus one re-gate"
+    );
     assert_ne!(
         repo.sha("refs/heads/main"),
         before,
@@ -272,7 +293,10 @@ fn target_moved_cas_retries_twice_then_stale() {
     run(&svc, &f, o);
     let it = item(&svc, &a);
     assert_eq!(it.state, ItemState::Stale);
-    assert_eq!(calls.borrow().len(), 3);
+    // Three gates; the foreign commits are empty, so the tree never changes and only the first
+    // gate runs verify.
+    assert_eq!(verify_steps(&f, &it.id), (3, 2));
+    assert_eq!(calls.borrow().len(), 1);
     assert_eq!(moved.borrow().len(), 3);
     // The target holds the last foreign commit, never a gated one.
     assert_eq!(&repo.sha("refs/heads/main"), moved.borrow().last().unwrap());
@@ -575,7 +599,9 @@ fn manual_approval_parks_then_regates() {
     let it = merge::approve(&svc, &a).unwrap();
     assert_eq!(it.state, ItemState::Queued);
     run(&svc, &f, opts(red_file_verify(&calls)));
-    assert_eq!(calls.borrow().len(), 2, "approval re-gates");
+    // Approval re-gates; the unchanged tree is a known green, answered by the verify cache.
+    assert_eq!(calls.borrow().len(), 1);
+    assert_eq!(verify_steps(&f, &item(&svc, &a).id), (2, 1));
     let it = item(&svc, &a);
     assert_eq!(it.state, ItemState::Landed);
     assert_eq!(repo.sha("refs/heads/main"), it.gate_sha.unwrap());
@@ -1406,7 +1432,9 @@ fn approve_after_rebase_lands_not_stale() {
     let it = item(&svc, &a);
     assert_eq!(it.state, ItemState::Landed, "{:?}", it.reason);
     assert_eq!(repo.sha("refs/heads/main"), it.gate_sha.unwrap());
-    assert_eq!(calls.borrow().len(), 2);
+    // The rebased tree was green at the first gate: the re-gate comes from the verify cache.
+    assert_eq!(calls.borrow().len(), 1);
+    assert_eq!(verify_steps(&f, &it.id), (2, 1));
 }
 
 fn memory_for(svc: &Service<'_>, task: &str, title: &str, path: &str) -> String {

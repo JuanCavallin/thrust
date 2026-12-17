@@ -10,6 +10,7 @@ pub mod lock;
 pub mod queue;
 pub mod recover;
 pub mod runner;
+pub mod slots;
 pub mod trigger;
 
 use std::path::{Path, PathBuf};
@@ -272,6 +273,41 @@ pub(crate) fn unmerged_paths(git: &Git) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+// ---- gate steps ---------------------------------------------------------------------------------
+
+/// One step of a merge item's gate, with how long it took.
+pub(crate) struct GateStep<'a> {
+    pub step: &'a str,
+    pub ok: bool,
+    pub ms: u64,
+    /// Answered from `verify_cache` rather than run.
+    pub cached: bool,
+    /// JSON: the exit code, the SHA and whatever else the step knows.
+    pub detail: serde_json::Value,
+}
+
+/// Appends `s` to `gate_steps` for the item `item_id`.
+pub(crate) fn record_gate_step(
+    tx: &thrust_store::Tx,
+    item_id: &str,
+    s: &GateStep<'_>,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO gate_steps (item_id, step, ok, ms, cached, detail, at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        rusqlite::params![
+            item_id,
+            s.step,
+            s.ok,
+            i64::try_from(s.ms).unwrap_or(i64::MAX),
+            s.cached,
+            s.detail.to_string(),
+            tx.now()
+        ],
+    )?;
+    Ok(())
 }
 
 // ---- pause, approve, reject ---------------------------------------------------------------------
