@@ -9,6 +9,7 @@ pub mod adapter;
 pub mod context;
 pub mod evidence;
 pub mod refusals;
+pub mod stopcheck;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -23,7 +24,7 @@ use crate::cli::output::{JsNum, collapse, slice_utf16};
 use crate::clock;
 use crate::gate::{self, Decision, GateCtx, HeldTask, PreToolUse, Worktree, decide};
 use crate::service::{
-    BoardError, ProposalStatus, Role, Service, Session, Task, allowed_modes, mode_state,
+    BoardError, BoardMode, ProposalStatus, Role, Service, Session, Task, allowed_modes, mode_state,
 };
 use adapter::{apply_actions, map_hook_event, str_field};
 use context::{StateInfo, block, dead_run_line, message_item, no_board_line, session_context};
@@ -390,6 +391,20 @@ impl Hook<'_> {
             return self.pre_tool(&session, cwd, input);
         }
 
+        // An edit: a headless worker's Rust file gets rustfmt. Interactive sessions take no
+        // action here, and no git or DB work.
+        if event == "PostToolUse"
+            && matches!(
+                str_field(input, "tool_name"),
+                Some("Edit" | "Write" | "MultiEdit")
+            )
+        {
+            if !self.env.headless {
+                return Ok(Outcome::default());
+            }
+            return self.format_edit(&session, cwd.as_deref(), input);
+        }
+
         // Without the UI mod, `/board` reaches the core plugin as a prompt: answer it here with
         // the map, shown to the person and sent in no request (spec §7).
         if event == "UserPromptSubmit"
@@ -452,13 +467,23 @@ impl Hook<'_> {
         }
         match event {
             "SessionStart" | "UserPromptSubmit" => self.prompt(&cx),
-            "PreToolUse" | "SubagentStart" | "SubagentStop" | "TaskCreated" | "TaskCompleted" => {
-                self.adapt(&cx)
+            "PreToolUse" | "SubagentStart" | "TaskCreated" | "TaskCompleted" => self.adapt(&cx),
+            "SubagentStop" => {
+                let o = self.adapt(&cx)?;
+                if self.env.headless {
+                    return self.report_cap(&cx);
+                }
+                Ok(o)
             }
             "PostToolUse" | "PostToolUseFailure" => self.post_tool(&cx),
             "Stop" => {
                 svc.renew(&session).map_err(be)?;
-                Ok(Outcome::default())
+                match cwd.as_deref() {
+                    Some(cwd) if self.env.headless => {
+                        self.stop_check(&svc, &session, Path::new(cwd))
+                    }
+                    _ => Ok(Outcome::default()),
+                }
             }
             "SessionEnd" => {
                 svc.release_session(&session).map_err(be)?;
@@ -625,6 +650,145 @@ impl Hook<'_> {
                 Outcome::default()
             }
         })
+    }
+
+    /// Headless Stop: the board check of the first held task on a worktree board with one, run
+    /// in this worktree. Blocks a failing check at most [`stopcheck::MAX_CHECK_BLOCKS`] times
+    /// per task; a missing tool or a timeout lets the stop through.
+    fn stop_check(&self, svc: &Service<'_>, session: &str, cwd: &Path) -> R<Outcome> {
+        let held = svc
+            .read(|c| crate::service::held_by(c, session, None))
+            .map_err(be)?;
+        let mut found = None;
+        for t in held {
+            let Some(board) = svc.get_board(&t.board_id).map_err(be)? else {
+                continue;
+            };
+            if board.mode != BoardMode::Worktree {
+                continue;
+            }
+            if let Some(argv) = svc.board_check(&board.id).map_err(be)? {
+                found = Some((t, argv));
+                break;
+            }
+        }
+        let Some((task, argv)) = found else {
+            return Ok(Outcome::default());
+        };
+        let blocks = observed_count(svc, session, &task.id, stopcheck::STOP_CHECK_ACTION, None)?;
+        if blocks >= stopcheck::MAX_CHECK_BLOCKS {
+            return Ok(Outcome::default());
+        }
+        let dir = gate::discover(cwd).map_or_else(|| cwd.to_path_buf(), |(w, _)| w.toplevel);
+        let r = stopcheck::run_check(&argv, &dir, stopcheck::CHECK_TIMEOUT);
+        match stopcheck::judge(&r) {
+            stopcheck::Verdict::Pass => Ok(Outcome::default()),
+            stopcheck::Verdict::End(why) => {
+                self.log(&format!("stop check: {why}"));
+                Ok(Outcome::default())
+            }
+            stopcheck::Verdict::Fail => {
+                let attempt = blocks + 1;
+                svc.tx(|tx| {
+                    Service::event(
+                        tx,
+                        &task.board_id,
+                        EventType::Observed,
+                        json!({
+                            "action": stopcheck::STOP_CHECK_ACTION,
+                            "attempt": attempt,
+                            "exit": r.exit,
+                        }),
+                        Some(&task.id),
+                        Some(session),
+                    )
+                })
+                .map_err(be)?;
+                Ok(Outcome::out(stopcheck::block_json(
+                    &stopcheck::fail_reason(&r, attempt),
+                )))
+            }
+        }
+    }
+
+    /// Headless SubagentStop: an over-long report is sent back once per subagent with the
+    /// fixed format.
+    fn report_cap(&self, cx: &Cx<'_>) -> R<Outcome> {
+        if cx.input.get("stop_hook_active").and_then(Value::as_bool) == Some(true) {
+            return Ok(Outcome::default());
+        }
+        let Some(chars) = cx
+            .input
+            .get("last_assistant_message")
+            .and_then(Value::as_str)
+            .and_then(stopcheck::report_over_cap)
+        else {
+            return Ok(Outcome::default());
+        };
+        let Some(task) = cx.held()?.into_iter().next() else {
+            return Ok(Outcome::default());
+        };
+        let agent = str_field(cx.input, "agent_id").unwrap_or_default();
+        let action = stopcheck::REPORT_CAP_ACTION;
+        if observed_count(cx.svc, cx.session, &task.id, action, Some(agent))? > 0 {
+            return Ok(Outcome::default());
+        }
+        cx.svc
+            .tx(|tx| {
+                Service::event(
+                    tx,
+                    &task.board_id,
+                    EventType::Observed,
+                    json!({ "action": action, "agent_id": agent, "chars": chars }),
+                    Some(&task.id),
+                    Some(cx.session),
+                )
+            })
+            .map_err(be)?;
+        Ok(Outcome::out(stopcheck::block_json(
+            &stopcheck::report_reason(chars),
+        )))
+    }
+
+    /// Headless PostToolUse on an edit: rustfmt the edited `.rs` file of a worker holding a
+    /// task. rustfmt's failures (missing, a parse error) are logged and leave the file alone.
+    fn format_edit(&self, session: &str, cwd: Option<&str>, input: &Value) -> R<Outcome> {
+        let Some(path) = input
+            .get("tool_input")
+            .and_then(|t| str_field(t, "file_path"))
+        else {
+            return Ok(Outcome::default());
+        };
+        let mut file = PathBuf::from(path);
+        if file.extension().and_then(|e| e.to_str()) != Some("rs") {
+            return Ok(Outcome::default());
+        }
+        if file.is_relative()
+            && let Some(cwd) = cwd
+        {
+            file = Path::new(cwd).join(file);
+        }
+        if !file.is_file() {
+            return Ok(Outcome::default());
+        }
+        let Some(store) = open_store(&self.env.db)? else {
+            return Ok(Outcome::default());
+        };
+        let svc = Service::new(&store, false);
+        let held = svc
+            .read(|c| crate::service::held_by(c, session, None))
+            .map_err(be)?;
+        if held.is_empty() {
+            return Ok(Outcome::default());
+        }
+        match stopcheck::rustfmt_file(&file, stopcheck::RUSTFMT_TIMEOUT) {
+            Ok(true) => Ok(context_out(self.event, stopcheck::RUSTFMT_NOTE)),
+            Ok(false) => Ok(Outcome::default()),
+            Err(e) => {
+                self.log(&format!("rustfmt: {e}"));
+                Ok(Outcome::default())
+            }
+        }
     }
 
     /// Observations land only on an open board, and renew writes only when the session holds
@@ -1073,6 +1237,33 @@ fn bound_task(svc: &Service<'_>, session: &str, agent_id: &str) -> R<Option<Stri
             |r| r.get::<_, String>(0),
         )
         .optional()?)
+    })
+    .map_err(be)
+}
+
+/// `observed` events with `action` that `session` recorded on `task`, and with `agent_id` when
+/// given: how often a headless stop hook already blocked.
+fn observed_count(
+    svc: &Service<'_>,
+    session: &str,
+    task: &str,
+    action: &str,
+    agent: Option<&str>,
+) -> R<i64> {
+    svc.read(|c| {
+        Ok(c.query_row(
+            "SELECT COUNT(*) FROM events WHERE type = ?1 AND session_id = ?2 AND task_id = ?3
+               AND json_extract(data_json, '$.action') = ?4
+               AND (?5 IS NULL OR json_extract(data_json, '$.agent_id') = ?5)",
+            thrust_store::rusqlite::params![
+                EventType::Observed.as_str(),
+                session,
+                task,
+                action,
+                agent
+            ],
+            |r| r.get(0),
+        )?)
     })
     .map_err(be)
 }
