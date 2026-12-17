@@ -184,6 +184,18 @@ pub const MIGRATIONS: &[&str] = &[
      task_id TEXT NOT NULL, attempt INTEGER NOT NULL, ref_name TEXT NOT NULL, sha TEXT NOT NULL,
      reason TEXT NOT NULL, note_json TEXT NOT NULL, created_at TEXT NOT NULL,
      PRIMARY KEY (task_id, attempt));"#,
+    // v12: contracts 2. `scaffolds` the file ops a plan's interfaces produced for a board (and
+    // whether they landed), `judge_shadow` what the judge would have decided beside what was.
+    r#"CREATE TABLE scaffolds (
+     id INTEGER PRIMARY KEY, board_id TEXT NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+     plan_hash TEXT NOT NULL, ops_json TEXT NOT NULL, frozen_json TEXT NOT NULL,
+     status TEXT NOT NULL, created_at TEXT NOT NULL, landed_at TEXT);
+   CREATE INDEX scaffolds_board ON scaffolds(board_id);
+   CREATE TABLE judge_shadow (
+     id INTEGER PRIMARY KEY, board_id TEXT NOT NULL, task_id TEXT NOT NULL,
+     subject TEXT NOT NULL, judged TEXT NOT NULL, actual TEXT NOT NULL,
+     detail_json TEXT NOT NULL, at TEXT NOT NULL);
+   CREATE INDEX judge_shadow_task ON judge_shadow(task_id);"#,
 ];
 
 /// The schema version this binary writes.

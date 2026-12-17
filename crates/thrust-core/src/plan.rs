@@ -54,6 +54,47 @@ pub struct PlannedTask {
     pub extra: Map<String, Value>,
 }
 
+/// What an interface entry declares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SpecKind {
+    Fn,
+    Type,
+    Trait,
+    CliCommand,
+    HttpRoute,
+}
+
+/// What a consumer needs of a produced interface: that it compiles, or that it behaves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Needs {
+    Compile,
+    Behavior,
+}
+
+/// A field of a `type` interface entry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct SpecField {
+    pub name: String,
+    pub ty: String,
+}
+
+/// One structured interface entry (`interfaces.spec`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct InterfaceSpec {
+    pub kind: SpecKind,
+    pub name: String,
+    #[serde(default)]
+    pub at: Option<String>,
+    #[serde(default)]
+    pub sig: Option<String>,
+    #[serde(default)]
+    pub fields: Vec<SpecField>,
+    #[serde(default)]
+    pub implementer: Option<String>,
+}
+
 impl PlannedTask {
     /// The requirement ids the task covers (`covers`); empty when absent.
     pub fn covers(&self) -> Vec<String> {
@@ -72,6 +113,42 @@ impl PlannedTask {
             str_list(i.and_then(|i| i.get("consumes"))),
             str_list(i.and_then(|i| i.get("produces"))),
         )
+    }
+
+    /// The structured interface entries (`interfaces.spec`); entries that do not parse are
+    /// skipped (plan check refuses them first).
+    pub fn interface_spec(&self) -> Vec<InterfaceSpec> {
+        self.extra
+            .get("interfaces")
+            .and_then(|i| i.get("spec"))
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| serde_json::from_value(v.clone()).ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// What each consumed signature needs of its producer (`interfaces.needs`); a consume
+    /// without an entry needs `Compile`.
+    pub fn consume_needs(&self) -> Vec<(String, Needs)> {
+        let map = self
+            .extra
+            .get("interfaces")
+            .and_then(|i| i.get("needs"))
+            .and_then(Value::as_object);
+        self.interfaces()
+            .0
+            .into_iter()
+            .map(|c| {
+                let n = map
+                    .and_then(|m| m.get(&c))
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or(Needs::Compile);
+                (c, n)
+            })
+            .collect()
     }
 
     /// Whether the task is a deferred node (`expand.mode == "deferred"`): it starts with a
@@ -581,11 +658,25 @@ fn check_extra(name: &str, v: &Value) -> Result<(), Issue> {
         "covers" => check_str_array(name, some, (0, 50), (1, 40)).map(drop),
         "interfaces" => {
             let o = check_object(name, some)?;
-            only_keys(name, o, &["consumes", "produces"])?;
+            only_keys(name, o, &["consumes", "produces", "spec", "needs"])?;
             for k in ["consumes", "produces"] {
                 if let Some(x) = o.get(k) {
                     check_str_array(&join(name, k), Some(x), (0, 50), (1, 2000))?;
                 }
+            }
+            if let Some(x) = o.get("needs") {
+                let p = join(name, "needs");
+                for (k, v) in check_object(&p, Some(x))? {
+                    if !matches!(v.as_str(), Some("compile" | "behavior")) {
+                        return Err(issue(
+                            &join(&p, k),
+                            "Invalid option: expected one of \"compile\"|\"behavior\"".into(),
+                        ));
+                    }
+                }
+            }
+            if let Some(x) = o.get("spec") {
+                check_spec(&join(name, "spec"), x)?;
             }
             Ok(())
         }
@@ -618,6 +709,59 @@ fn check_extra(name: &str, v: &Value) -> Result<(), Issue> {
 }
 
 /// zod's strict-object refusal of keys outside `known`.
+/// `interfaces.spec`: up to 50 entries `{kind, name, at?, sig?, fields?, implementer?}`.
+fn check_spec(path: &str, v: &Value) -> Result<(), Issue> {
+    let Value::Array(items) = v else {
+        return Err(expected(path, "array", Some(v)));
+    };
+    if items.len() > 50 {
+        return Err(issue(
+            path,
+            "Too big: expected array to have <=50 items".into(),
+        ));
+    }
+    for (i, item) in items.iter().enumerate() {
+        let p = join(path, &i.to_string());
+        let o = check_object(&p, Some(item))?;
+        only_keys(
+            &p,
+            o,
+            &["kind", "name", "at", "sig", "fields", "implementer"],
+        )?;
+        match o.get("kind").and_then(Value::as_str) {
+            Some("fn" | "type" | "trait" | "cliCommand" | "httpRoute") => {}
+            Some(_) => {
+                return Err(issue(
+                    &join(&p, "kind"),
+                    "Invalid option: expected one of \"fn\"|\"type\"|\"trait\"|\"cliCommand\"|\"httpRoute\""
+                        .into(),
+                ));
+            }
+            None => return Err(expected(&join(&p, "kind"), "string", o.get("kind"))),
+        }
+        check_str(&join(&p, "name"), o.get("name"), 1, 500)?;
+        for k in ["at", "sig", "implementer"] {
+            if let Some(x) = o.get(k) {
+                check_str(&join(&p, k), Some(x), 1, 2000)?;
+            }
+        }
+        if let Some(f) = o.get("fields") {
+            let fp = join(&p, "fields");
+            let Value::Array(fs) = f else {
+                return Err(expected(&fp, "array", Some(f)));
+            };
+            for (j, field) in fs.iter().enumerate() {
+                let q = join(&fp, &j.to_string());
+                let fo = check_object(&q, Some(field))?;
+                only_keys(&q, fo, &["name", "ty"])?;
+                check_str(&join(&q, "name"), fo.get("name"), 1, 500)?;
+                check_str(&join(&q, "ty"), fo.get("ty"), 1, 2000)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn only_keys(path: &str, o: &Map<String, Value>, known: &[&str]) -> Result<(), Issue> {
     let unknown: Vec<String> = o
         .keys()

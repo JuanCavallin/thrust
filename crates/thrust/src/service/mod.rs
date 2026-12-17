@@ -29,6 +29,34 @@ mod unblock;
 mod verify;
 pub mod wait;
 
+/// Stubs of the contracts-2 commands. Each returns the same unavailable error until its task
+/// lands; the task moves its module into a file of its own.
+macro_rules! stub_modules {
+    ($($m:ident => $what:literal),* $(,)?) => {$(
+        pub mod $m {
+            //! A stub until its task fills it in.
+            use super::{BoardError, Code, Result};
+
+            /// Runs the command.
+            pub fn run() -> Result<()> {
+                Err(BoardError::new(
+                    Code::Unavailable,
+                    concat!($what, " is not implemented yet"),
+                ))
+            }
+        }
+    )*};
+}
+
+stub_modules! {
+    scaffold => "plan scaffold",
+    replay => "board replay",
+    backtest => "plan backtest",
+    judge => "the judge",
+    learned => "learned rules",
+    stats => "stats export",
+}
+
 use std::fmt;
 
 use jiff::{SignedDuration, Timestamp};

@@ -6,6 +6,7 @@
 //! cost terms count as 0; `workers == 0` and `runs == 0` count as 1.
 
 pub mod estimate;
+pub mod replay;
 pub mod rng;
 
 use std::collections::{BTreeMap, BTreeSet};

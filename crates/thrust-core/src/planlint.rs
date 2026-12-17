@@ -45,6 +45,16 @@ pub enum LintCode {
     StandaloneTestsStep,
     /// A task without a `tier`.
     TierMissing,
+    /// An `interfaces.spec` entry missing a signature, location or implementer it needs.
+    SpecIncomplete,
+    /// An `interfaces.spec` entry whose `at` file no task's scope owns.
+    SpecUnowned,
+    /// A consumed interface no task produces or specifies.
+    ConsumeUnproduced,
+    /// A new Rust file that no declared module reaches.
+    UnreachableFile,
+    /// A `behavior` consume whose producer has no test.
+    BehaviorUntested,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]

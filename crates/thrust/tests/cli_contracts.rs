@@ -191,17 +191,37 @@ fn check_gate_and_scope_request_dispatch_to_their_commands() {
 }
 
 #[test]
-fn doctor_and_db_check_report_schema_11() {
+fn doctor_and_db_check_report_schema_12() {
     let repo = Repo::new();
     let (cwd, db) = (&repo.root, repo.dir.path().join("board.sqlite"));
     let o = thrust(cwd, &db, &["board", "list", "--json"]);
     assert!(o.status.success(), "{}", stderr(&o));
     let v = json_out(&thrust(cwd, &db, &["db", "check", "--json"]));
-    assert_eq!(v["schemaVersion"], 11, "{v}");
+    assert_eq!(v["schemaVersion"], 12, "{v}");
     let o = thrust(cwd, &db, &["doctor", "--json"]);
     let v: Value = serde_json::from_str(&stdout(&o)).unwrap();
-    assert_eq!(v["db"]["version"], 11, "{v}");
-    assert_eq!(v["db"]["binaryVersion"], 11, "{v}");
+    assert_eq!(v["db"]["version"], 12, "{v}");
+    assert_eq!(v["db"]["binaryVersion"], 12, "{v}");
+}
+
+#[test]
+fn the_contracts_2_commands_exit_not_implemented() {
+    let repo = Repo::new();
+    let (cwd, db) = (&repo.root, repo.dir.path().join("board.sqlite"));
+    for args in [
+        &["plan", "scaffold", "plan.json"][..],
+        &["plan", "backtest", "plan.json"],
+        &["board", "replay"],
+        &["stats", "export"],
+    ] {
+        let o = thrust(cwd, &db, args);
+        assert_eq!(o.status.code(), Some(1), "{args:?}: {}", stderr(&o));
+        assert!(
+            stderr(&o).contains("not implemented"),
+            "{args:?}: {}",
+            stderr(&o)
+        );
+    }
 }
 
 #[test]

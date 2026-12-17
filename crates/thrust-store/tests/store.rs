@@ -61,11 +61,11 @@ const V3_TABLES: &[&str] = &[
 ];
 
 #[test]
-fn fresh_db_reaches_v11() {
+fn fresh_db_reaches_v12() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("nested/dir/board.sqlite");
     let store = Store::open(&path, OpenMode::ReadWrite).unwrap();
-    assert_eq!(SCHEMA_VERSION, 11);
+    assert_eq!(SCHEMA_VERSION, 12);
     assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
     assert_eq!(meta(&store, "claim_seq").as_deref(), Some("0"));
     let (jm, fk, bt, sync): (String, i64, i64, i64) = store
@@ -951,7 +951,7 @@ fn v10_db_migrates_to_gate_rules_tests_and_checkpoints() {
         .unwrap();
     }
     let store = Store::open(&path, OpenMode::ReadWrite).unwrap();
-    assert_eq!(SCHEMA_VERSION, 11);
+    assert_eq!(SCHEMA_VERSION, 12);
     assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
     store
         .write(|tx| {
@@ -1046,12 +1046,77 @@ fn v10_db_migrates_to_gate_rules_tests_and_checkpoints() {
         })
         .unwrap();
     drop(store);
-    assert_eq!(version_of(&path), "11");
+    assert_eq!(version_of(&path), "12");
     assert_eq!(
         version_of(&thrust_store::backup_path(&path, 10)),
         "10",
         "the pre-upgrade copy is kept"
     );
+}
+
+/// v12 on a v11 file: rows kept, and the scaffold and judge-shadow tables take rows.
+#[test]
+fn v11_db_migrates_to_scaffolds_and_judge_shadow() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("board.sqlite");
+    {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        for sql in &thrust_store::MIGRATIONS[..11] {
+            c.execute_batch(sql).unwrap();
+        }
+        c.execute_batch(
+            "INSERT INTO meta (key, value) VALUES ('version', '11');
+             INSERT INTO boards (id, repo_root, title, status, created_at, updated_at, mode)
+               VALUES ('b1', '/r/.git', 't', 'running', 'x', 'x', 'worktree');",
+        )
+        .unwrap();
+    }
+    let store = Store::open(&path, OpenMode::ReadWrite).unwrap();
+    assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+    store
+        .write(|tx| {
+            assert_eq!(
+                columns(tx, "scaffolds"),
+                [
+                    "id",
+                    "board_id",
+                    "plan_hash",
+                    "ops_json",
+                    "frozen_json",
+                    "status",
+                    "created_at",
+                    "landed_at"
+                ]
+            );
+            assert_eq!(
+                columns(tx, "judge_shadow"),
+                [
+                    "id",
+                    "board_id",
+                    "task_id",
+                    "subject",
+                    "judged",
+                    "actual",
+                    "detail_json",
+                    "at"
+                ]
+            );
+            tx.execute(
+                "INSERT INTO scaffolds (board_id, plan_hash, ops_json, frozen_json, status,
+                   created_at) VALUES ('b1', 'h', '[]', '[]', 'planned', 'x')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO judge_shadow (board_id, task_id, subject, judged, actual,
+                   detail_json, at) VALUES ('b1', 't1', 's', 'allow', 'allow', '{}', 'x')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    assert_eq!(version_of(&path), "12");
+    assert_eq!(version_of(&thrust_store::backup_path(&path, 11)), "11");
 }
 
 fn version_of(path: &Path) -> String {

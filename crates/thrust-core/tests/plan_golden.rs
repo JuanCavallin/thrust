@@ -270,3 +270,39 @@ fn groups_a_disjoint_plan_into_waves() {
     assert!(r.ok);
     assert_eq!(r.waves.unwrap(), [vec!["a", "b"], vec!["c"]]);
 }
+
+#[test]
+fn interfaces_spec_is_accepted_and_returned() {
+    let mut t = task_json();
+    t["interfaces"] = json!({
+        "consumes": ["fn b() -> u8"],
+        "needs": {"fn b() -> u8": "behavior"},
+        "spec": [
+            {"kind": "fn", "name": "a", "at": "src/a.rs", "sig": "pub fn a() -> u8",
+             "implementer": "a"},
+            {"kind": "type", "name": "T", "fields": [{"name": "x", "ty": "u8"}]}
+        ]
+    });
+    let f = parse_plan_file(&json!({"tasks": [t]}).to_string()).unwrap();
+    let spec = f.tasks[0].interface_spec();
+    assert_eq!(spec.len(), 2);
+    assert_eq!(spec[0].kind, thrust_core::plan::SpecKind::Fn);
+    assert_eq!(spec[0].at.as_deref(), Some("src/a.rs"));
+    assert_eq!(spec[0].sig.as_deref(), Some("pub fn a() -> u8"));
+    assert_eq!(spec[0].implementer.as_deref(), Some("a"));
+    assert_eq!(spec[1].fields[0].ty, "u8");
+    assert_eq!(
+        f.tasks[0].consume_needs(),
+        vec![(
+            "fn b() -> u8".to_owned(),
+            thrust_core::plan::Needs::Behavior
+        )]
+    );
+}
+
+#[test]
+fn interfaces_spec_refuses_a_bad_kind() {
+    let mut t = task_json();
+    t["interfaces"] = json!({"spec": [{"kind": "nope", "name": "a"}]});
+    assert!(parse_plan_file(&json!({"tasks": [t]}).to_string()).is_err());
+}
