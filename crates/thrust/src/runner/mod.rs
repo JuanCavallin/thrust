@@ -980,7 +980,7 @@ impl Runner<'_> {
             let ours = run_id == self.run_id;
             let live = *alive
                 .entry(run_id)
-                .or_insert_with(|| ours || u32::try_from(pid).is_ok_and(crate::proc::pid_alive));
+                .or_insert_with(|| ours || crate::proc::other_pid_alive(pid));
             if !live {
                 continue;
             }

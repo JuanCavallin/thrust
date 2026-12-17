@@ -224,6 +224,12 @@ pub fn pid_alive(pid: u32) -> bool {
     sys::pid_alive(pid)
 }
 
+/// Whether a stored pid (`runs.pid`) is a running process other than this one: this process's
+/// own pid in an old row is a reused one.
+pub fn other_pid_alive(pid: i64) -> bool {
+    u32::try_from(pid).is_ok_and(|p| p != 0 && p != std::process::id() && pid_alive(p))
+}
+
 /// The names of the variables that would make a CLI bill an API account.
 pub fn billing_env_vars() -> &'static [&'static str] {
     BILLING_ENV_VARS
@@ -713,6 +719,14 @@ mod tests {
     use unix::pid_alive;
     #[cfg(windows)]
     use windows::pid_alive;
+
+    #[test]
+    fn other_pid_alive_is_false_for_this_process_and_impossible_pids() {
+        assert!(!other_pid_alive(i64::from(std::process::id())));
+        assert!(!other_pid_alive(0));
+        assert!(!other_pid_alive(-1));
+        assert!(!other_pid_alive(i64::from(u32::MAX) + 1));
+    }
 
     fn os(v: &[&str]) -> Vec<OsString> {
         v.iter().map(OsString::from).collect()

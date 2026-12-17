@@ -1501,7 +1501,7 @@ fn dead_run_sessions(svc: &Service<'_>, board_id: &str) -> R<Option<i64>> {
 
 /// Whether a `runs.pid` is a running process. This hook's own pid (a reused one) is not.
 fn runner_alive(pid: i64) -> bool {
-    u32::try_from(pid).is_ok_and(|p| p != 0 && p != std::process::id() && crate::proc::pid_alive(p))
+    crate::proc::other_pid_alive(pid)
 }
 
 /// Task ids this session was already shown as related work on the board.
