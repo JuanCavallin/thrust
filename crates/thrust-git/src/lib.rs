@@ -5,7 +5,9 @@
 //! inside a repo (any worktree, any case on Windows) to one board key.
 
 mod cmd;
+pub mod push;
 mod repo;
+pub mod snapshot;
 pub mod tree;
 pub mod worktree;
 

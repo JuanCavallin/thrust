@@ -18,6 +18,7 @@ pub mod nest;
 pub mod observations;
 pub mod outcome;
 mod proposals;
+pub mod publish;
 pub mod reeval;
 pub mod report;
 mod roles;

@@ -501,7 +501,7 @@ impl<'s> Service<'s> {
             _ => None,
         };
         let resubmit = self.unchanged_fix_resubmit(task_id, target.as_deref(), wt)?;
-        self.tx(|tx| {
+        let done = self.tx(|tx| {
             let t = must_task(tx, task_id)?;
             if t.status != TaskStatus::Running || t.claimed_by.as_deref() != Some(session) {
                 return err(Code::Conflict, "task is not held by this session");
@@ -565,7 +565,13 @@ impl<'s> Service<'s> {
                     ..Default::default()
                 },
             )
-        })
+        })?;
+        // Opt-in (`publish.remote`): the branch and any leftovers go to the remote. A failed
+        // push is noted on the task, never a failed `task done`.
+        if let (Some(w), Some(target)) = (wt, target.as_deref()) {
+            super::publish::after_done(self, &done, w, Some(target), session);
+        }
+        Ok(done)
     }
 
     /// True when `task_id` is the fix of a red gate and `task done` would send the very same

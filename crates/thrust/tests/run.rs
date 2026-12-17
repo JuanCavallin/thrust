@@ -533,9 +533,17 @@ fn plan_limit_pauses_board_until_reset() {
     let joined = statuses.join(" ");
     let paused = joined.find("paused").expect("board paused");
     assert!(joined[paused..].contains("running"), "resumed: {joined}");
-    // The first session's leftovers were stashed, not lost.
-    let stashes = git(&env.repo.root, &["stash", "list"]);
-    assert!(stashes.contains("thrust-plan-limit-a"), "{stashes}");
+    // The first session's leftovers were checkpointed, not lost.
+    let saved = git(
+        &env.repo.root,
+        &["show", "refs/thrust/checkpoints/a/1:dirty.json"],
+    );
+    assert!(saved.contains("PATH") || saved.contains("Path"), "{saved}");
+    let msg = git(
+        &env.repo.root,
+        &["log", "-1", "--format=%s", "refs/thrust/checkpoints/a/1"],
+    );
+    assert!(msg.starts_with("WIP: a attempt 1 (plan limit"), "{msg}");
     assert_eq!(env.task("a").status, TaskStatus::Done);
 }
 
@@ -696,8 +704,11 @@ fn restart_requeues_interrupted_without_attempt() {
     assert_eq!(t.status, TaskStatus::Ready, "requeued");
     assert_eq!(t.claimed_by, None);
     assert!(!wt.path.join("src/a/half.txt").exists(), "worktree reset");
-    let stashes = git(&env.repo.root, &["stash", "list"]);
-    assert!(stashes.contains("thrust-interrupted-a"), "{stashes}");
+    let saved = git(
+        &env.repo.root,
+        &["show", "refs/thrust/checkpoints/a/1:src/a/half.txt"],
+    );
+    assert_eq!(saved.trim(), "half done");
     let s = env.sessions();
     assert_eq!(
         (s[0].2.as_deref(), s[0].3, s[0].4),
@@ -1246,8 +1257,11 @@ fn step_down_requeues_the_newest_without_an_attempt() {
     assert_eq!((t.status, t.claimed_by), (TaskStatus::Ready, None));
     let wt = env.repo.root.join(".thrust").join("worktrees").join("b");
     assert!(!wt.join("wip.txt").exists(), "worktree reset");
-    let stashes = git(&env.repo.root, &["stash", "list"]);
-    assert!(stashes.contains("thrust-low-memory-b"), "{stashes}");
+    let msg = git(
+        &env.repo.root,
+        &["log", "-1", "--format=%s", "refs/thrust/checkpoints/b/1"],
+    );
+    assert!(msg.starts_with("WIP: b attempt 1 (low memory"), "{msg}");
     #[cfg(any(windows, target_os = "linux"))]
     assert!(env.session_mem_meta().is_some(), "measured");
 }
@@ -1467,8 +1481,15 @@ fn plan_limit_after_losing_the_task_does_not_pause() {
         (t.status, t.reason.as_deref()),
         (TaskStatus::Blocked, Some("by hand"))
     );
-    let stashes = git(&env.repo.root, &["stash", "list"]);
-    assert!(!stashes.contains("thrust-plan-limit-a"), "{stashes}");
+    let refs = git(
+        &env.repo.root,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/thrust/checkpoints/",
+        ],
+    );
+    assert_eq!(refs.trim(), "", "not the session's worktree to save");
 }
 
 #[test]
@@ -1495,7 +1516,7 @@ fn counters_restart_after_retry() {
 }
 
 #[test]
-fn stash_failure_is_reported() {
+fn checkpoint_failure_is_reported() {
     let env = Env::new(&[("a", "src/a/**")]);
     let svc = env.svc();
     let a = env.task("a");
@@ -1505,7 +1526,11 @@ fn stash_failure_is_reported() {
     let rec = recover::on_start(&svc, &env.board).unwrap();
     assert_eq!(rec[0].action, RecoverAction::Requeued { interruptions: 1 });
     assert!(
-        rec[0].warning.as_deref().unwrap_or("").contains("stash"),
+        rec[0]
+            .warning
+            .as_deref()
+            .unwrap_or("")
+            .contains("checkpoint"),
         "{rec:?}"
     );
 }

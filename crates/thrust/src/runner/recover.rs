@@ -4,22 +4,24 @@
 //! A session still alive is killed first when it is provably that session (Linux: it leads its
 //! own process group and its environment holds `THRUST_SESSION=<id>`; see
 //! [`kill_orphan_group`]), then waited for. Any other live pid (a reused one, or a session on a
-//! system without that proof) is left alone. For each dead one: the worktree's leftovers are stashed
-//! (`git stash push -u -m thrust-interrupted-<key>`), the task goes back to ready without
-//! counting an attempt, and the session's `interruptions` is set. A task interrupted more than
+//! system without that proof) is left alone. For each dead one: the worktree's leftovers become a
+//! checkpoint ([`checkpoint`]: a WIP commit on `refs/thrust/checkpoints/<key>/<attempt>`, the
+//! worktree reset to its parent), the task goes back to ready without counting an attempt, and
+//! the session's `interruptions` is set. A task interrupted more than
 //! [`MAX_INTERRUPTIONS`] times (since it was last retried) is blocked instead: something about
 //! it keeps killing runners.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use thrust_core::handoff::Handoff;
 use thrust_core::state::TaskStatus;
-use thrust_git::Git;
+use thrust_git::{Git, snapshot};
 use thrust_store::rusqlite::{OptionalExtension, params};
 
 use crate::clock::{Clock, iso};
 use crate::proc::{kill_orphan_group, pid_alive};
-use crate::service::Service;
+use crate::service::{Service, Task};
 
 /// Interruptions a task may have; the next one blocks it.
 pub const MAX_INTERRUPTIONS: i64 = 3;
@@ -32,7 +34,7 @@ pub struct Recovered {
     pub session_id: String,
     pub task_id: String,
     pub action: RecoverAction,
-    /// Something recovery could not do (the stash failed), for the log.
+    /// Something recovery could not do (the checkpoint failed), for the log.
     pub warning: Option<String>,
 }
 
@@ -74,7 +76,7 @@ pub fn on_start(svc: &Service<'_>, board_id: &str) -> Result<Vec<Recovered>, Str
         if let Some(p) = live
             && kill_orphan_group(p, &sid)
         {
-            // Nothing may still write to the worktree when it is stash-reset.
+            // Nothing may still write to the worktree when it is checkpointed and reset.
             let deadline = Instant::now() + ORPHAN_KILL_WAIT;
             while pid_alive(p) && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(50));
@@ -104,9 +106,14 @@ pub fn on_start(svc: &Service<'_>, board_id: &str) -> Result<Vec<Recovered>, Str
             continue;
         }
         let task = task.expect("held implies a task");
-        let warning = stash_reset(
+        let warning = checkpoint(
+            svc,
+            &task,
             Path::new(&worktree),
-            &format!("thrust-interrupted-{}", task.key),
+            &sid,
+            "interrupted (the runner went away)",
+            None,
+            true,
         )
         .err();
         // The task first, then the row: a crash in between leaves an open row on a task that
@@ -234,14 +241,180 @@ fn sum(store: &thrust_store::Store, col: &str, task_id: &str) -> Result<i64, Str
         .map_err(|e| e.to_string())
 }
 
-/// Stashes everything in `worktree` (untracked files too) under `message`, leaving it clean at
-/// HEAD. A missing worktree or nothing to stash is fine; a failing stash is the `Err` to log.
-pub fn stash_reset(worktree: &Path, message: &str) -> Result<(), String> {
+/// Characters of raw diff a checkpoint's handoff keeps (the prompt keeps far fewer).
+const DIFF_KEEP: usize = 64 * 1024;
+
+/// A saved attempt: the WIP commit and the ref that holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Checkpoint {
+    pub attempt: u32,
+    pub ref_name: String,
+    pub sha: String,
+    /// Why the attempt stopped.
+    pub reason: String,
+    pub handoff: Handoff,
+}
+
+/// `refs/thrust/checkpoints/<key>/<attempt>`.
+pub fn checkpoint_ref(key: &str, attempt: u32) -> String {
+    format!("refs/thrust/checkpoints/{key}/{attempt}")
+}
+
+/// Saves what `worktree` holds beyond HEAD (tracked and untracked files, ignored ones excluded)
+/// as a WIP commit on [`checkpoint_ref`], records it in `checkpoints` with its handoff (why it
+/// stopped, what changed, the worker's `handoff.md` or `last_text` as notes), pushes it when
+/// `publish.remote` is set, and, when `reset`, puts the worktree back at HEAD. `Ok(None)` when
+/// there is nothing beyond HEAD (or no worktree); an `Err` is for the log: whatever it says,
+/// nothing was reset without being saved first.
+pub fn checkpoint(
+    svc: &Service<'_>,
+    task: &Task,
+    worktree: &Path,
+    session: &str,
+    reason: &str,
+    last_text: Option<&str>,
+    reset: bool,
+) -> Result<Option<Checkpoint>, String> {
     if !worktree.is_dir() {
-        return Ok(());
+        return Ok(None);
     }
+    let fail =
+        |e: thrust_git::GitError| format!("could not checkpoint {}: {e}", worktree.display());
     let git = Git::new(worktree);
-    git.run(&["stash", "push", "-u", "-m", message])
-        .map(|_| ())
-        .map_err(|e| format!("could not stash {}: {e}", worktree.display()))
+    let attempt = next_attempt(svc.store(), &task.id)?;
+    let ref_name = checkpoint_ref(&task.key, attempt);
+    let message = format!("WIP: {} attempt {attempt} ({reason})", task.key);
+    let Some(snap) = snapshot::checkpoint(&git, &message, &ref_name).map_err(fail)? else {
+        if reset {
+            snapshot::reset_to_head(&git).map_err(fail)?;
+        }
+        return Ok(None);
+    };
+    // The worker's own handoff file, read before a reset can clean it away.
+    let notes = std::fs::read_to_string(
+        worktree
+            .join(thrust_core::setup::WORKER_DIR)
+            .join("handoff.md"),
+    )
+    .ok()
+    .filter(|t| !t.trim().is_empty())
+    .or_else(|| last_text.map(str::to_owned));
+    let status = svc
+        .get_task(&task.id)
+        .ok()
+        .flatten()
+        .map_or_else(|| task.status.to_string(), |t| t.status.to_string());
+    let handoff = handoff_of(&git, &snap, status, reason, attempt, &ref_name, notes);
+    let note_json = serde_json::to_string(&handoff).map_err(|e| e.to_string())?;
+    let now = iso(Clock::now());
+    svc.store()
+        .write(|tx| {
+            tx.execute(
+                "INSERT OR REPLACE INTO checkpoints
+                   (task_id, attempt, ref_name, sha, reason, note_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![task.id, attempt, ref_name, snap.sha, reason, note_json, now],
+            )?;
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
+    crate::service::publish::checkpoint(svc, task, &git, &snap.sha, session);
+    if reset {
+        snapshot::reset_to_head(&git).map_err(fail)?;
+    }
+    Ok(Some(Checkpoint {
+        attempt,
+        ref_name,
+        sha: snap.sha,
+        reason: reason.to_owned(),
+        handoff,
+    }))
+}
+
+/// The next attempt number for `task_id`'s checkpoints, from 1.
+fn next_attempt(store: &thrust_store::Store, task_id: &str) -> Result<u32, String> {
+    store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT COALESCE(MAX(attempt), 0) + 1 FROM checkpoints WHERE task_id = ?1",
+                [task_id],
+                |r| r.get::<_, u32>(0),
+            )?)
+        })
+        .map_err(|e| e.to_string())
+}
+
+/// What the snapshot changed against its parent, as a handoff. Git failures leave a field
+/// empty: the commit is saved either way.
+fn handoff_of(
+    git: &Git,
+    snap: &snapshot::Snapshot,
+    status: String,
+    reason: &str,
+    attempt: u32,
+    ref_name: &str,
+    notes: Option<String>,
+) -> Handoff {
+    // An unborn branch: everything against the empty tree.
+    let base = snap
+        .parent
+        .as_deref()
+        .unwrap_or("4b825dc642cb6eb9a060e54bf8d69288fbee4904");
+    let diff = |extra: &[&str]| -> String {
+        let mut args = vec!["diff", "--no-ext-diff", "--no-color"];
+        args.extend_from_slice(extra);
+        args.extend([base, snap.sha.as_str()]);
+        git.run(&args).map(|o| o.text()).unwrap_or_default()
+    };
+    let changed = diff(&["--name-only"])
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let mut hunks = diff(&[]);
+    if hunks.len() > DIFF_KEEP {
+        let mut cut = DIFF_KEEP;
+        while !hunks.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        hunks.truncate(cut);
+    }
+    Handoff {
+        status,
+        stopped_because: reason.to_owned(),
+        attempt,
+        changed,
+        diff_stat: diff(&["--stat"]),
+        hunks,
+        pointers: vec![format!("{ref_name} ({})", snap.sha)],
+        notes,
+        ..Handoff::default()
+    }
+}
+
+/// `task_id`'s latest checkpoint, if any.
+pub fn last_checkpoint(
+    store: &thrust_store::Store,
+    task_id: &str,
+) -> Result<Option<Checkpoint>, String> {
+    let row: Option<(u32, String, String, String, String)> = store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT attempt, ref_name, sha, reason, note_json FROM checkpoints
+                  WHERE task_id = ?1 ORDER BY attempt DESC LIMIT 1",
+                [task_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?)
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(
+        row.map(|(attempt, ref_name, sha, reason, note)| Checkpoint {
+            attempt,
+            ref_name,
+            sha,
+            reason,
+            handoff: serde_json::from_str(&note).unwrap_or_default(),
+        }),
+    )
 }

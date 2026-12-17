@@ -14,15 +14,21 @@
 //! younger than [`admit::WARMUP`]. Ticks are serialized by [`AdmitLock`] (`admit.lock` next to
 //! the DB): a runner that finds it taken skips its tick. A `Wait` reason is logged once per
 //! change. A `StepDown` (memory critically low) stops this run's newest session like a
-//! signalled stop of that one session: kill, stash-reset, task back to ready without counting
+//! signalled stop of that one session: kill, checkpoint-reset, task back to ready without counting
 //! an attempt; claiming then waits [`STEP_DOWN_WAIT`]. Each ended session's tree memory feeds
 //! the [`SessionMem`] estimate kept in `meta`. Blocked tasks whose `--until` condition holds are
 //! released at start and every [`UNBLOCK_EVERY`].
 //!
 //! The board must be in worktree mode: a session's work reaches the target only through the
 //! merge queue, which the worker's own `task done` (review) enqueues. A session that fails is
-//! blocked with its code; a plan limit stash-resets the worktree, requeues the task without
+//! blocked with its code; a plan limit checkpoint-resets the worktree, requeues the task without
 //! counting an attempt and pauses the board until the reset (at most 8 days).
+//!
+//! Checkpoints ([`recover::checkpoint`]): whenever the runner ends a session itself (kill, plan
+//! limit, interruption, startup recovery) the worktree's leftovers become a WIP commit on
+//! `refs/thrust/checkpoints/<key>/<attempt>` and the worktree is reset to its parent. A session
+//! that ends without landing its task (a block, a continuation) is checkpointed too, without a
+//! reset. The next session's prompt carries the latest checkpoint as `## Previous attempt`.
 //!
 //! A session that ends well while its task is still its own (held, or released by its own
 //! `SessionEnd` hook) never ran `task done`. When neither HEAD nor the worktree status changed
@@ -34,7 +40,8 @@
 //! Limits ([`limits`]): a session's `--max-turns` comes from its task's estimate (D8) with one
 //! spare turn per Stop block the stop check may make. A session that runs out of turns while
 //! making progress (new commits, a better test tally) gets one more session ([`TURNS_EXTENDED`]);
-//! the next one blocks the task as `MAX_TURNS`. Each tick checks every live session: over
+//! the next one blocks the task as `MAX_TURNS`. A session that times out while making progress
+//! gets the same one continuation ([`CONTINUED`]), shared with the turn extension. Each tick checks every live session: over
 //! [`limits::MAX_SESSION_TOKENS`] cost-weighted tokens or [`limits::MAX_SESSION_TOOL_CALLS`]
 //! tool calls ends it (`TOKEN_CAP`, `TOOL_CAP`); at 85% of its time, turns or tokens, or 95% of
 //! the plan window (read from every `rate_limit_event`), its worker gets one inbox message to
@@ -48,7 +55,7 @@
 //! elsewhere).
 //!
 //! SIGINT, SIGTERM and SIGHUP (Ctrl-C, Ctrl-Break and console close on Windows) stop the run:
-//! every session's tree is killed, its worktree stash-reset, its task released without counting
+//! every session's tree is killed, its worktree checkpoint-reset, its task released without counting
 //! anything, and the run closed. Sessions never outlive the runner unsupervised.
 
 pub mod admit;
@@ -93,6 +100,12 @@ pub const MAX_LAUNCH_RELAUNCHES: i64 = 2;
 pub const LAUNCH_FAILED: &str = "LAUNCH_FAILED";
 /// Outcome of a session that ran out of turns while making progress: its task gets one more.
 pub const TURNS_EXTENDED: &str = "TURNS_EXTENDED";
+/// Outcome of a session that timed out while making progress: its task gets one more session
+/// (one continuation in all, shared with [`TURNS_EXTENDED`]).
+pub const CONTINUED: &str = "CONTINUED";
+/// Characters of the previous attempt's handoff a session prompt carries: room for the
+/// handoff's 8k characters of hunks and the sections around them.
+const HANDOFF_CHARS: usize = 12_000;
 /// The sender of the runner's own inbox messages (wind-down).
 pub const RUN_SENDER: &str = "thrust-run";
 /// Sessions a task gets after one that made progress but never ran `task done`; the next such
@@ -1217,7 +1230,7 @@ impl Runner<'_> {
         let (sid, task_id, key) = (s.id.clone(), s.task_id.clone(), s.task_key.clone());
         let available = mem.map(|m| m.available);
         self.observe_memory(&s, log);
-        self.end_session(s, "stepped_down", "thrust-low-memory", log);
+        self.end_session(s, "stepped_down", "low memory", log);
         log(&format!(
             "low memory: stopped {key} ({} free)",
             available.map_or_else(|| "unknown".to_owned(), human_size)
@@ -1274,11 +1287,28 @@ impl Runner<'_> {
         };
         let verify = self.board().ok().and_then(|b| b.verify_argv());
         let files = spawn::files_line(&thrust_git::Git::new(&wt.path));
-        let context = [spawn::verify_line(verify.as_deref()), files, memory]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
+        // A read failure only leaves the section out.
+        let previous = match recover::last_checkpoint(self.store, &task.id) {
+            Ok(Some(c)) => spawn::previous_attempt(&c, HANDOFF_CHARS),
+            Ok(None) => String::new(),
+            Err(e) => {
+                log(&format!(
+                    "{}: could not read its last checkpoint: {e}",
+                    task.key
+                ));
+                String::new()
+            }
+        };
+        let context = [
+            spawn::verify_line(verify.as_deref()),
+            files,
+            memory,
+            previous,
+        ]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
         let budget = task_budget(self.opts.session.timeout, &task, &self.priors);
         let turn_cap = limits::turn_cap(
             calibrated_high(&task, &self.priors),
@@ -1362,26 +1392,23 @@ impl Runner<'_> {
     /// Ends `s` because the runner is stopping.
     fn stop_session(&mut self, s: Session, log: &mut dyn FnMut(&str)) {
         let key = s.task_key.clone();
-        self.end_session(s, "stopped", "thrust-stopped", log);
+        self.end_session(s, "stopped", "the runner stopped", log);
         log(&format!("{key}: stopped"));
     }
 
-    /// Ends `s` on the runner's initiative: kill, stash-reset (stash `<stash>-<key>`), release
-    /// (no interruption, no requeue counted), close the row with `outcome`. Best effort; the
-    /// next start recovers whatever this misses.
+    /// Ends `s` on the runner's initiative: kill, checkpoint-reset (`reason` in the WIP
+    /// commit), release (no interruption, no requeue counted), close the row with `outcome`.
+    /// Best effort; the next start recovers whatever this misses.
     fn end_session(
         &mut self,
         mut s: Session,
         outcome: &str,
-        stash: &str,
+        reason: &str,
         log: &mut dyn FnMut(&str),
     ) {
         s.kill(KILL_WAIT);
         if self.held(&s).unwrap_or(false) {
-            let stash = format!("{stash}-{}", s.task_key);
-            if let Err(e) = recover::stash_reset(&s.worktree, &stash) {
-                log(&format!("{}: {e}", s.task_key));
-            }
+            self.checkpoint(&s, reason, true, log);
             if let Err(e) = self.svc.release(&s.task_id, &s.id) {
                 log(&format!("{}: could not release: {e}", s.task_key));
             }
@@ -1401,6 +1428,41 @@ impl Runner<'_> {
             detail: String::new(),
             warnings: warning_reports(&s),
         });
+    }
+
+    /// Checkpoints `s`'s worktree ([`recover::checkpoint`]); a failure is logged.
+    fn checkpoint(&self, s: &Session, reason: &str, reset: bool, log: &mut dyn FnMut(&str)) {
+        let task = match self.svc.get_task(&s.task_id) {
+            Ok(Some(t)) => t,
+            Ok(None) => return,
+            Err(e) => {
+                log(&format!("{}: could not checkpoint: {e}", s.task_key));
+                return;
+            }
+        };
+        let tally = s
+            .last_tally()
+            .map(|t| format!("tests: {} passed, {} failed", t.passed, t.failed));
+        let why = match tally {
+            Some(t) => format!("{reason}; {t}"),
+            None => reason.to_owned(),
+        };
+        match recover::checkpoint(
+            &self.svc,
+            &task,
+            &s.worktree,
+            &s.id,
+            &why,
+            s.last_text(),
+            reset,
+        ) {
+            Ok(Some(c)) => log(&format!(
+                "{}: checkpoint {} ({})",
+                s.task_key, c.ref_name, c.sha
+            )),
+            Ok(None) => {}
+            Err(e) => log(&format!("{}: {e}", s.task_key)),
+        }
     }
 
     /// Where `s`'s task stands now that the session has ended.
@@ -1492,11 +1554,13 @@ impl Runner<'_> {
             && recover::outcomes(self.store, &s.task_id, LAUNCH_FAILED)
                 .map_err(RunError::Failed)?
                 < MAX_LAUNCH_RELAUNCHES;
+        let timed_out = failed_with("TIMEOUT");
         let extend = claim != Claim::Gone
-            && failed_with(claude::FailCode::MaxTurns.as_str())
+            && (failed_with(claude::FailCode::MaxTurns.as_str()) || timed_out)
             && s.turn_progress()
             && recover::outcomes(self.store, &s.task_id, TURNS_EXTENDED)
                 .map_err(RunError::Failed)?
+                + recover::outcomes(self.store, &s.task_id, CONTINUED).map_err(RunError::Failed)?
                 == 0;
         let (outcome, detail, requeues) = match &end {
             // Not the task's doing: back to ready without counting an attempt.
@@ -1519,14 +1583,25 @@ impl Runner<'_> {
                 } else {
                     "new commits"
                 };
-                (
-                    TURNS_EXTENDED.to_owned(),
-                    format!(
-                        "ran out of turns while making progress ({why}); the turn cap is \
-                         extended once with one more session"
-                    ),
-                    0,
-                )
+                if timed_out {
+                    (
+                        CONTINUED.to_owned(),
+                        format!(
+                            "timed out while making progress ({why}); one more session \
+                             continues it"
+                        ),
+                        0,
+                    )
+                } else {
+                    (
+                        TURNS_EXTENDED.to_owned(),
+                        format!(
+                            "ran out of turns while making progress ({why}); the turn cap is \
+                             extended once with one more session"
+                        ),
+                        0,
+                    )
+                }
             }
             End::Done if claim == Claim::Gone => ("done".to_owned(), String::new(), 0),
             End::Done => {
@@ -1539,11 +1614,7 @@ impl Runner<'_> {
                 ("PLAN_LIMIT".to_owned(), l.message.clone(), 0)
             }
             End::PlanLimit(l) => {
-                if let Err(e) =
-                    recover::stash_reset(&s.worktree, &format!("thrust-plan-limit-{}", s.task_key))
-                {
-                    log(&format!("{}: {e}", s.task_key));
-                }
+                self.checkpoint(&s, "plan limit", true, log);
                 let total = recover::plan_limit_requeues(self.store, &s.task_id)
                     .map_err(RunError::Failed)?
                     + 1;
@@ -1586,6 +1657,13 @@ impl Runner<'_> {
                 (code.clone(), detail.clone(), 0)
             }
         };
+        // A session that leaves its task unlanded (blocked, or back to ready for another
+        // session) keeps its leftovers in place but saved and viewable, with a handoff for the
+        // next attempt. Plan limits were checkpointed (and reset) above.
+        let saved = matches!(outcome.as_str(), "done" | "PLAN_LIMIT" | LAUNCH_FAILED);
+        if claim != Claim::Gone && !saved {
+            self.checkpoint(&s, &outcome, false, log);
+        }
         let now = iso(Clock::now());
         self.store
             .write(|tx| {
