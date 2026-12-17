@@ -1,8 +1,12 @@
 //! `thrust merge run`: drains the queue one item at a time, FIFO, under the merge lock, following
 //! spec §5 steps 1-8 exactly. Limits: the compare-and-swap is retried 2 times (then `stale`), a
 //! chain gets 2 fix generations (then `held`), and base results are cached per target SHA.
-//! A red gate whose output shows build infrastructure (see [`super::classify`]) is retried once
-//! with the child's CARGO_TARGET_DIR moved off the shared dir; infra again holds the item.
+//! A red gate whose output shows build infrastructure (see [`super::classify`]), and a gate that
+//! could not run at all (timeout, missing program, signal), is retried once with the child's
+//! CARGO_TARGET_DIR moved off the shared dir; failing that way again holds the item, never a fix
+//! task. A fix that fails with the same signature as the failure it was made for ends its chain.
+//! A fix for an owned red gets the failing test files in its scope. The runner beats the lock's
+//! heartbeat around every verify, so a trigger can tell a stalled runner (see [`super::lock`]).
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -16,14 +20,15 @@ use serde_json::json;
 use thrust_core::outcome::Outcome;
 use thrust_core::plan::PlannedTask;
 use thrust_core::reeval::Trigger;
+use thrust_core::scope::{Scope, to_repo_path};
 use thrust_core::state::TaskStatus;
 use thrust_git::{Git, worktree};
 use thrust_store::{Conn, EventType, Tx};
 
 use super::advance::{AdvanceError, Advanced, advance};
-use super::classify::{Infra, Verdict, classify};
+use super::classify::{Infra, Verdict, classify, failing_test_files, signature};
 use super::gate::{GateCx, GateOutcome, RUNNER_SESSION, tail_chars};
-use super::lock::MergeLock;
+use super::lock::{self, LockState, MergeLock};
 use super::queue::{self, fix_reason};
 use super::recover::{Recovered, recover_running};
 use super::{
@@ -118,7 +123,19 @@ pub fn real_verify_until(
     timeout: Duration,
     cancel: &AtomicBool,
 ) -> RunResult {
-    verify_with(argv, cwd, EnvPolicy::StripBilling, timeout, cancel)
+    verify_with(
+        argv,
+        cwd,
+        EnvPolicy::StripBilling.with_overrides(Vec::new(), runner_only_env()),
+        timeout,
+        cancel,
+    )
+}
+
+/// What a detached runner has in its env for itself only: a verify that takes a merge lock of
+/// its own (a test suite) must not look like a runner the trigger may kill.
+fn runner_only_env() -> Vec<OsString> {
+    vec![lock::DETACHED_ENV.into()]
 }
 
 /// [`real_verify_until`] with `env` set on top of the stripped env: the infra retry's executor.
@@ -137,7 +154,7 @@ pub fn real_verify_env(
             timed_out: false,
         };
     }
-    let policy = EnvPolicy::StripBilling.with_overrides(env.to_vec(), Vec::new());
+    let policy = EnvPolicy::StripBilling.with_overrides(env.to_vec(), runner_only_env());
     verify_with(argv, cwd, policy, timeout, cancel)
 }
 
@@ -206,10 +223,11 @@ pub fn drain(svc: &Service<'_>, lock: &MergeLock, once: bool) -> Result<DrainRep
 /// a dead runner's and is recovered first.
 pub fn drain_with(
     svc: &Service<'_>,
-    _lock: &MergeLock,
+    lock: &MergeLock,
     mut o: DrainOptions<'_>,
 ) -> Result<DrainReport> {
     let mut rep = DrainReport::default();
+    lock.beat();
     let running = svc.read(|c| queue::list_in(c, o.board.as_deref(), Some(ItemState::Running)))?;
     for it in &running {
         rep.recovered.push(recover_running(svc, it)?);
@@ -217,6 +235,7 @@ pub fn drain_with(
     let mut base_cache: HashMap<String, bool> = HashMap::new();
     let mut skip: Vec<String> = Vec::new();
     loop {
+        lock.beat();
         if o.stop.as_ref().is_some_and(|s| s.load(Ordering::SeqCst)) {
             rep.stopped = Some("stopped".into());
             break;
@@ -255,6 +274,7 @@ pub fn drain_with(
         }
         let mut run = Run {
             svc,
+            lock,
             o: &mut o,
             board: &board,
             repo,
@@ -308,6 +328,8 @@ enum End {
     Fix {
         kind: &'static str,
         note: String,
+        /// An owned red's failure tail, for the chain's guard and the fix's scope.
+        tail: Option<String>,
     },
     Awaiting,
     Requeued(String),
@@ -319,6 +341,7 @@ enum End {
 
 /// What step 5 decided.
 enum Gate {
+    /// A verdict; an environment failure here already had its retry.
     Ran(GateOutcome),
     /// Infra again on the retry in a clean target dir.
     Infra(Infra),
@@ -328,6 +351,7 @@ enum Gate {
 
 struct Run<'r, 'a, 's> {
     svc: &'r Service<'s>,
+    lock: &'r MergeLock,
     o: &'r mut DrainOptions<'a>,
     board: &'r Board,
     repo: Git,
@@ -364,9 +388,10 @@ impl Run<'_, '_, '_> {
     }
 
     /// Step 5 with the infra rule. A red gate whose deciding output (the task's second run, or
-    /// the base check behind a base red) is infra runs the whole gate once more with
-    /// CARGO_TARGET_DIR off the shared dir; from then on this item's gates stay clean, and infra
-    /// on a clean gate is final. A cached base result is only ever a real one.
+    /// the base check behind a base red) is infra, or a gate that could not run (an environment
+    /// failure), runs the whole gate once more with CARGO_TARGET_DIR off the shared dir; from
+    /// then on this item's gates stay clean, and infra or an environment failure on a clean gate
+    /// is final. A cached base result is only ever a real one.
     fn verify(
         &mut self,
         it: &MergeItem,
@@ -384,12 +409,14 @@ impl Run<'_, '_, '_> {
             };
             let never = AtomicBool::new(false);
             let cancel = self.o.stop.clone();
+            let lock = self.lock;
             let mut runs: Vec<(PathBuf, RunResult)> = Vec::new();
             let outcome = {
                 let plain = &mut self.o.verify;
                 let with_env = &mut self.o.verify_env;
                 let fresh = &mut self.fresh;
                 let mut rec = |a: &[String], cwd: &Path| -> RunResult {
+                    lock.beat();
                     let r = match &main {
                         Some(main) => {
                             let env = retry_env(cwd, wt, main, &it.id, fresh);
@@ -397,6 +424,7 @@ impl Run<'_, '_, '_> {
                         }
                         None => plain(a, cwd),
                     };
+                    lock.beat();
                     runs.push((cwd.to_path_buf(), r.clone()));
                     r
                 };
@@ -435,6 +463,24 @@ impl Run<'_, '_, '_> {
                 _ => None,
             };
             let Some(infra) = infra else {
+                if let GateOutcome::Env { exit } = outcome
+                    && !is_clean
+                {
+                    // The check could not run: never the task's code. Once more, clean.
+                    self.svc.tx(|tx| {
+                        Service::write_evidence(
+                            tx,
+                            &it.task_id,
+                            RUNNER_SESSION,
+                            "merge",
+                            false,
+                            &json!({ "environment": exit, "cleanTargetDir": false }),
+                        )?;
+                        Ok(())
+                    })?;
+                    *clean = true;
+                    continue;
+                }
                 return Ok(Gate::Ran(outcome));
             };
             self.svc.tx(|tx| {
@@ -590,6 +636,7 @@ impl Run<'_, '_, '_> {
                 return Ok(End::Fix {
                     kind: "merge_conflict",
                     note: conflict_note(&target, &t0, &it.branch, &wt, &paths),
+                    tail: None,
                 });
             }
             let head = commit_of(&wg, "HEAD")?;
@@ -614,12 +661,13 @@ impl Run<'_, '_, '_> {
                     return Ok(End::Fix {
                         kind: "gate_red",
                         note: red_note(&target, &t0, &it.branch, &tail),
+                        tail: Some(tail),
                     });
                 }
                 GateOutcome::BaseRed => return Ok(End::Paused(t0)),
                 GateOutcome::Env { exit } => {
                     return Ok(End::Held(format!(
-                        "environment failure: verify exited {exit} (timeout, missing program or signal); fix the environment, then thrust merge approve {}",
+                        "environment failure: verify exited {exit} (timeout, missing program or signal), again after a retry in a clean target dir; no fix task. Fix the environment, then thrust merge approve {}",
                         task.id
                     )));
                 }
@@ -654,7 +702,7 @@ impl Run<'_, '_, '_> {
                     }
                     if clean {
                         note.push(
-                            "infra: green on the retry in a clean target dir after a build-infrastructure failure"
+                            "infra: green on the retry in a clean target dir after a build-infrastructure or environment failure"
                                 .into(),
                         );
                     }
@@ -799,14 +847,16 @@ impl Run<'_, '_, '_> {
                 })?;
                 (Step::Stop(why), it2)
             }
-            End::Fix { kind, note } => match self.fix(it, task, kind, &note)? {
-                Ok((i, fk)) => {
-                    fix_task = Some(fk);
-                    (Step::Next, i)
+            End::Fix { kind, note, tail } => {
+                match self.fix(it, task, kind, &note, tail.as_deref())? {
+                    Ok((i, fk)) => {
+                        fix_task = Some(fk);
+                        (Step::Next, i)
+                    }
+                    // No fix task can be made: the item fails for good unless a person steps in.
+                    Err(why) => (Step::Next, self.hold(it, key, &why, None, Some(task))?),
                 }
-                // No fix task can be made: the item fails for good unless a person steps in.
-                Err(why) => (Step::Next, self.hold(it, key, &why, None, Some(task))?),
-            },
+            }
         };
         Ok((report(&after, task, fix_task), step))
     }
@@ -841,20 +891,38 @@ impl Run<'_, '_, '_> {
         })
     }
 
-    /// A fix task for a conflict or an owned red, or the reason none can be made (`Err`).
+    /// A fix task for a conflict or an owned red, or the reason none can be made (`Err`). For an
+    /// owned red (`tail`), a fix that failed with its predecessor's signature gets no successor,
+    /// and a new fix gets the failing test files in its scope.
     fn fix(
         &self,
         it: &MergeItem,
         task: &Task,
         kind: &'static str,
         note: &str,
+        tail: Option<&str>,
     ) -> Result<std::result::Result<(MergeItem, String), String>> {
         let planner = self.board.created_by_session.clone();
         let wt_head = task
             .review_worktree
             .as_deref()
             .and_then(|w| commit_of(&Git::new(w), "HEAD").ok());
+        let sig = tail.map(signature).filter(|s| !s.is_empty());
+        let tests = match (tail, task.review_worktree.as_deref()) {
+            (Some(t), Some(wt)) => failing_test_files(t, Path::new(wt)),
+            _ => Vec::new(),
+        };
+        let write_scope = widen_scope(&task.write_scope, &tests, self.svc.fold_case);
         self.svc.tx(|tx| {
+            if let (Some(sig), Some(_)) = (&sig, &it.fix_of)
+                && let Some((prev_key, prev)) = predecessor_signature(tx, &task.board_id, &task.key)?
+                && prev == *sig
+            {
+                return Ok(Err(format!(
+                    "{kind}: {} failed the same way as {prev_key}, so no further fix task; a person has to look",
+                    task.key
+                )));
+            }
             let root = match &it.fix_of {
                 Some(id) => must_task(tx, id)?,
                 None => task.clone(),
@@ -888,7 +956,7 @@ impl Run<'_, '_, '_> {
                 key: fix_key.clone(),
                 title: format!("Fix {} of {}", kind.replace('_', " "), task.key),
                 acceptance: task.acceptance.clone(),
-                write_scope: task.write_scope.clone(),
+                write_scope,
                 // The fix stands in for the failed task: same dependencies, never the failed
                 // task itself (that would never be done until the fix lands).
                 depends_on_keys: task.depends_on.clone(),
@@ -921,6 +989,17 @@ impl Run<'_, '_, '_> {
                 None,
                 Some(RUNNER_SESSION),
             )?;
+            if let Some(sig) = &sig {
+                // What the fix is compared against when it fails in turn.
+                Service::write_evidence(
+                    tx,
+                    &task.id,
+                    RUNNER_SESSION,
+                    "merge",
+                    false,
+                    &json!({ "redSignature": sig, "fixTask": fix_key, "testFiles": tests }),
+                )?;
+            }
             let why = fix_reason(kind, &fix_key);
             let state = if kind == "merge_conflict" {
                 ItemState::Conflict
@@ -994,6 +1073,70 @@ pub fn fix_limit(c: &Conn, board: &str) -> u32 {
     .and_then(|v| v.parse::<u32>().ok())
     .filter(|n| *n <= MAX_FIX_LIMIT)
     .unwrap_or(FIX_GENERATIONS)
+}
+
+/// `scope` plus each of `tests` it does not already cover, qualified with the scope's repo when
+/// every glob names the same one.
+fn widen_scope(scope: &[String], tests: &[String], fold_case: bool) -> Vec<String> {
+    let mut out = scope.to_vec();
+    if tests.is_empty() {
+        return out;
+    }
+    let parsed = Scope::parse(scope, fold_case).ok();
+    let repos: Vec<Option<String>> = scope
+        .iter()
+        .filter_map(|g| to_repo_path(g).ok())
+        .map(|p| p.repo().map(str::to_owned))
+        .collect();
+    let repo = match repos.first() {
+        Some(Some(r)) if repos.iter().all(|x| x.as_deref() == Some(r.as_str())) => Some(r.clone()),
+        _ => None,
+    };
+    for t in tests {
+        let raw = match &repo {
+            Some(r) => format!("{r}:{t}"),
+            None => t.clone(),
+        };
+        let Ok(p) = to_repo_path(&raw) else { continue };
+        let covered = parsed.as_ref().is_some_and(|s| s.matches(&p));
+        if !covered && !out.iter().any(|g| g == p.as_str()) {
+            out.push(p.as_str().to_owned());
+        }
+    }
+    out
+}
+
+/// The task the fix `fix_key` was made for, and the red signature recorded then: what the fix
+/// is compared against when it fails.
+fn predecessor_signature(c: &Conn, board: &str, fix_key: &str) -> Result<Option<(String, String)>> {
+    use thrust_store::rusqlite::{OptionalExtension, params};
+    let prev: Option<(String, String)> = c
+        .query_row(
+            "SELECT m.task_id, t.key FROM merge_items m JOIN tasks t ON t.id = m.task_id
+             WHERE m.board_id = ?1 AND m.state = 'red' AND m.reason = ?2
+             ORDER BY m.rowid DESC LIMIT 1",
+            params![board, fix_reason("gate_red", fix_key)],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((task_id, key)) = prev else {
+        return Ok(None);
+    };
+    let mut st = c.prepare(
+        "SELECT data_json FROM evidence WHERE task_id = ?1 AND kind = 'merge' ORDER BY id DESC",
+    )?;
+    let rows: Vec<String> = st
+        .query_map([&task_id], |r| r.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    for row in rows {
+        let v: serde_json::Value = serde_json::from_str(&row).unwrap_or_default();
+        if v["fixTask"] == fix_key
+            && let Some(s) = v["redSignature"].as_str()
+        {
+            return Ok(Some((key, s.to_owned())));
+        }
+    }
+    Ok(None)
 }
 
 fn canon(p: &Path) -> PathBuf {
@@ -1253,6 +1396,54 @@ fn cachedir_dirs(root: &Path) -> Vec<String> {
 }
 
 /// The status rows `thrust merge status` prints: every item of `board` (or all), oldest first.
+/// A running item whose runner died or stalled says so in its reason (the row is not changed).
 pub fn status(svc: &Service<'_>, board: Option<&str>) -> Result<Vec<MergeItem>> {
-    queue::list(svc, board)
+    let mut items = queue::list(svc, board)?;
+    if items.iter().any(|i| i.state == ItemState::Running) {
+        let state = lock::inspect(svc.store().path(), jiff::Timestamp::now());
+        for it in items.iter_mut().filter(|i| i.state == ItemState::Running) {
+            if let Some(why) = stall(it, &state) {
+                it.reason = Some(match it.reason.take() {
+                    Some(r) => format!("stalled: {why}; {r}"),
+                    None => format!("stalled: {why}"),
+                });
+            }
+        }
+    }
+    Ok(items)
+}
+
+/// Why a running item makes no progress, if it does not.
+fn stall(it: &MergeItem, lock: &LockState) -> Option<String> {
+    let pid = it.runner_pid.and_then(|p| u32::try_from(p).ok());
+    let runner = pid.map_or_else(|| "its runner".to_owned(), |p| format!("runner pid {p}"));
+    match lock {
+        LockState::Free => Some(format!(
+            "{runner} is gone; the next trigger (or thrust merge run) recovers the item"
+        )),
+        LockState::Dead(h) => Some(format!(
+            "the merge lock is held, but its recorded holder pid {} is gone",
+            h.pid
+        )),
+        LockState::Stalled { holder, since } => Some(format!(
+            "runner pid {} made no progress since {}; {}",
+            holder.pid,
+            crate::clock::iso(*since),
+            if holder.detached {
+                "the next trigger replaces it"
+            } else {
+                "stop it, then run thrust merge run"
+            }
+        )),
+        // Another runner holds the lock: this item's runner died, and the next drain recovers it.
+        LockState::Alive(Some(h))
+            if pid.is_some_and(|p| p != h.pid && !crate::proc::pid_alive(p)) =>
+        {
+            Some(format!(
+                "{runner} is gone; recovered once runner pid {} finishes",
+                h.pid
+            ))
+        }
+        LockState::Alive(_) => None,
+    }
 }

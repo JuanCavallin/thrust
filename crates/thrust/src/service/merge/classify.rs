@@ -5,6 +5,10 @@
 //! when the path in the message lies outside the checkout (a compile-time path baked in by a
 //! target dir shared with another checkout). Anything else is red, so a real failure still gets
 //! its fix task; a false "infra" costs one clean retry and, at worst, a held item.
+//!
+//! Also here, for an owned red: [`signature`], the failure with what changes between runs taken
+//! out (a fix chain stops when a fix fails the same way), and [`failing_test_files`], the test
+//! files a fix task needs in its scope.
 
 use std::path::Path;
 
@@ -19,6 +23,11 @@ pub enum InfraKind {
     StalePath,
     /// An insta snapshot compared against another checkout's snapshot files.
     StaleSnapshot,
+    /// The machine ran out of memory: the paging file, a failed allocation, the linker, or a
+    /// compiler the OS killed.
+    OutOfMemory,
+    /// The disk is full.
+    DiskFull,
 }
 
 impl InfraKind {
@@ -28,6 +37,8 @@ impl InfraKind {
             InfraKind::LinkerLocked => "linker_locked",
             InfraKind::StalePath => "stale_path",
             InfraKind::StaleSnapshot => "stale_snapshot",
+            InfraKind::OutOfMemory => "out_of_memory",
+            InfraKind::DiskFull => "disk_full",
         }
     }
 
@@ -38,6 +49,8 @@ impl InfraKind {
             InfraKind::LinkerLocked => "the linker could not open its output",
             InfraKind::StalePath => "a path compiled in from another checkout",
             InfraKind::StaleSnapshot => "snapshots read from another checkout",
+            InfraKind::OutOfMemory => "the machine ran out of memory",
+            InfraKind::DiskFull => "the disk is full",
         }
     }
 }
@@ -96,6 +109,22 @@ fn line_kind(
     }
     if line.contains("fatal error LNK1104") {
         return Some(InfraKind::LinkerLocked);
+    }
+    // Windows: "The paging file is too small for this operation to complete. (os error 1455)";
+    // Rust's allocator: "memory allocation of 123 bytes failed"; link.exe: LNK1102; cargo, when
+    // the OOM killer took rustc: "(signal: 9, SIGKILL: kill)".
+    if line.contains("(os error 1455)")
+        || (line.contains("memory allocation of ") && line.contains(" failed"))
+        || line.contains("fatal error LNK1102")
+        || line.contains("(signal: 9, SIGKILL: kill)")
+    {
+        return Some(InfraKind::OutOfMemory);
+    }
+    if line.contains("(os error 28)")
+        || line.contains("(os error 112)")
+        || line.contains("No space left on device")
+    {
+        return Some(InfraKind::DiskFull);
     }
     if line.contains("(os error 3)") || line.contains("(os error 267)") {
         match first_abs_path(line) {
@@ -159,7 +188,7 @@ fn first_abs_path(line: &str) -> Option<String> {
 }
 
 /// A lexically normalized absolute path: `\\?\` dropped, `.` and `..` resolved, compared
-/// case-insensitively when it has a drive letter.
+/// case-insensitively when it has a drive letter. Its parts keep their case.
 #[derive(Debug, PartialEq, Eq)]
 struct Norm {
     drive: bool,
@@ -186,7 +215,6 @@ impl Norm {
                         parts.pop();
                     }
                 }
-                s if drive => parts.push(s.to_ascii_lowercase()),
                 s => parts.push(s.to_owned()),
             }
         }
@@ -194,6 +222,234 @@ impl Norm {
     }
 
     fn within(&self, root: &Norm) -> bool {
-        self.drive == root.drive && self.parts.starts_with(&root.parts)
+        self.drive == root.drive
+            && self.parts.len() >= root.parts.len()
+            && self.parts.iter().zip(&root.parts).all(|(a, b)| {
+                if self.drive {
+                    a.eq_ignore_ascii_case(b)
+                } else {
+                    a == b
+                }
+            })
     }
+}
+
+// ---- an owned red: its signature and its test files ---------------------------------------------
+
+/// The most test files [`failing_test_files`] returns.
+pub const MAX_TEST_FILES: usize = 10;
+
+/// What a failure says failed, with what differs between two runs of the same failure taken out:
+/// colours, numbers (lines, timings, thread ids), hashes and spacing. Only the lines that name an
+/// error or a failure count, unless none does. Two red gates with the same signature failed the
+/// same way. Empty when the output says nothing.
+pub fn signature(output: &str) -> String {
+    let mut lines: Vec<String> = output.lines().map(strip_ansi).collect();
+    // A capped tail usually starts mid-line, at a different place each time.
+    if output.chars().count() >= crate::service::VERIFY_OUTPUT_TAIL && !lines.is_empty() {
+        lines.remove(0);
+    }
+    let telling: Vec<&String> = lines.iter().filter(|l| is_telling(l)).collect();
+    let pick: Vec<&String> = if telling.is_empty() {
+        lines.iter().collect()
+    } else {
+        telling
+    };
+    let mut out: Vec<String> = Vec::new();
+    for l in pick {
+        let n = normalize_line(l);
+        if !n.is_empty() && !out.contains(&n) {
+            out.push(n);
+        }
+    }
+    out.join("\n")
+}
+
+fn is_telling(line: &str) -> bool {
+    const MARKS: &[&str] = &[
+        "error",
+        "Error",
+        "ERROR",
+        "panicked at",
+        "FAILED",
+        "FAIL ",
+        "failed",
+        "Diff in",
+        "assertion",
+        "left:",
+        "right:",
+    ];
+    MARKS.iter().any(|m| line.contains(m))
+}
+
+/// `line` with each hash (7+ hex digits, one a number) as `#`, each run of digits as `N` and
+/// whitespace collapsed.
+fn normalize_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut word = String::new();
+    let flush = |word: &mut String, out: &mut String| {
+        if word.is_empty() {
+            return;
+        }
+        let hash = word.len() >= 7
+            && word.bytes().all(|c| c.is_ascii_hexdigit())
+            && word.bytes().any(|c| c.is_ascii_digit());
+        if hash {
+            out.push('#');
+        } else {
+            let mut digits = false;
+            for c in word.chars() {
+                if c.is_ascii_digit() {
+                    if !digits {
+                        out.push('N');
+                    }
+                    digits = true;
+                } else {
+                    out.push(c);
+                    digits = false;
+                }
+            }
+        }
+        word.clear();
+    };
+    let mut space = false;
+    for c in line.trim().chars() {
+        if c.is_ascii_alphanumeric() {
+            word.push(c);
+            continue;
+        }
+        flush(&mut word, &mut out);
+        if c.is_whitespace() {
+            space = true;
+            continue;
+        }
+        if space && !out.is_empty() {
+            out.push(' ');
+        }
+        space = false;
+        out.push(c);
+    }
+    flush(&mut word, &mut out);
+    out
+}
+
+/// `s` without ANSI escape sequences (`ESC [ ... <final>`).
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\u{1b}' {
+            if it.peek() == Some(&'[') {
+                it.next();
+                for f in it.by_ref() {
+                    if ('@'..='~').contains(&f) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The test files an owned red failed in, as `/`-separated paths relative to `checkout`, each an
+/// existing file there, at most [`MAX_TEST_FILES`]: where a test panicked (Rust), and test files
+/// named by a compile error (`--> path`), pytest (`FAILED path::test`) or jest (`FAIL path`).
+/// Paths outside the checkout (a dependency's source) are left out.
+pub fn failing_test_files(output: &str, checkout: &Path) -> Vec<String> {
+    let root = Norm::of(&checkout.to_string_lossy());
+    let mut out: Vec<String> = Vec::new();
+    for raw in output.lines() {
+        let line = strip_ansi(raw);
+        let l = line.trim();
+        let (cand, any_file) = if let Some(i) = l.find("panicked at ") {
+            (&l[i + "panicked at ".len()..], true)
+        } else if let Some(r) = l.strip_prefix("--> ") {
+            (r, false)
+        } else if let Some(r) = l.strip_prefix("FAILED ") {
+            (r, false)
+        } else if let Some(r) = l.strip_prefix("FAIL ") {
+            (r, false)
+        } else {
+            continue;
+        };
+        let Some(rel) = path_token(cand).and_then(|p| relative_to(&p, &root)) else {
+            continue;
+        };
+        if !(any_file || is_test_path(&rel)) || !checkout.join(&rel).is_file() {
+            continue;
+        }
+        if !out.contains(&rel) {
+            out.push(rel);
+            if out.len() >= MAX_TEST_FILES {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// The path at the start of `s`: up to `": "`, `"::"`, `" ("` or `" - "`, without a trailing
+/// `:<line>[:<col>]` or `:`.
+fn path_token(s: &str) -> Option<String> {
+    let end = [": ", "::", " (", " - "]
+        .iter()
+        .filter_map(|m| s.find(m))
+        .min()
+        .unwrap_or(s.len());
+    let mut p = s[..end].trim().trim_end_matches(':');
+    for _ in 0..2 {
+        if let Some((head, tail)) = p.rsplit_once(':')
+            && !tail.is_empty()
+            && tail.bytes().all(|c| c.is_ascii_digit())
+        {
+            p = head;
+        }
+    }
+    (!p.is_empty()).then(|| p.to_owned())
+}
+
+/// `p` as a `/`-separated path relative to `root`: an absolute path inside it, or a relative
+/// path without `..`.
+fn relative_to(p: &str, root: &Option<Norm>) -> Option<String> {
+    let parts: Vec<String> = match Norm::of(p) {
+        Some(abs) => {
+            let root = root.as_ref()?;
+            if !abs.within(root) {
+                return None;
+            }
+            abs.parts[root.parts.len()..].to_vec()
+        }
+        None => {
+            let mut parts = Vec::new();
+            for seg in p.split(['/', '\\']) {
+                match seg {
+                    "" | "." => {}
+                    ".." => return None,
+                    s => parts.push(s.to_owned()),
+                }
+            }
+            parts
+        }
+    };
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// Whether `rel` looks like a test file: under a `tests`, `test`, `__tests__` or `spec`
+/// directory, or named `test_*`, `*_test.*`, `*.test.*` or `*.spec.*`.
+fn is_test_path(rel: &str) -> bool {
+    let segs: Vec<&str> = rel.split('/').collect();
+    let Some((name, dirs)) = segs.split_last() else {
+        return false;
+    };
+    let dir = dirs
+        .iter()
+        .any(|d| matches!(*d, "tests" | "test" | "__tests__" | "spec"));
+    let name = name.to_ascii_lowercase();
+    dir || name.starts_with("test_")
+        || name.contains("_test.")
+        || name.contains(".test.")
+        || name.contains(".spec.")
 }

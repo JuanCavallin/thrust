@@ -15,7 +15,9 @@ use std::time::Duration;
 use common::*;
 use gitrepo::*;
 use thrust_board::proc::RunResult;
-use thrust_board::service::merge::classify::{InfraKind, Verdict, classify};
+use thrust_board::service::merge::classify::{
+    InfraKind, Verdict, classify, failing_test_files, signature,
+};
 use thrust_board::service::merge::lock::{Acquire, MergeLock};
 use thrust_board::service::merge::runner::{
     DrainOptions, DrainReport, EnvVerifyFn, TARGET_DIR_ENV, VerifyFn, drain_with, real_verify_env,
@@ -147,6 +149,38 @@ const OWN_ACCESS_DENIED: &str =
 called `Result::unwrap()` on an `Err` value: Access is denied. (os error 5)
 ";
 
+/// Windows ran out of commit memory while cargo started rustc.
+const OOM_PAGING: &str = "error: could not compile `thrust-board` (lib)
+
+Caused by:
+  could not execute process `rustc --crate-name thrust_board` (never executed)
+
+Caused by:
+  The paging file is too small for this operation to complete. (os error 1455)
+";
+
+/// Rust's allocator gave up.
+const OOM_ALLOC: &str = "memory allocation of 1073741824 bytes failed
+error: could not compile `thrust-board` (lib)
+";
+
+/// The OOM killer took rustc.
+const OOM_KILLED: &str = "error: could not compile `thrust-board` (lib)
+
+Caused by:
+  process didn't exit successfully: `rustc --crate-name thrust_board` (signal: 9, SIGKILL: kill)
+";
+
+const DISK_FULL: &str = "error: failed to write `target/debug/deps/x.rmeta`
+
+Caused by:
+  No space left on device (os error 28)
+";
+
+const DISK_FULL_WINDOWS: &str = "error: failed to link
+  There is not enough space on the disk. (os error 112)
+";
+
 fn kind(output: &str, wt: &str) -> Option<InfraKind> {
     match classify(output, Path::new(wt)) {
         Verdict::Infra(i) => Some(i.kind),
@@ -197,6 +231,83 @@ fn classify_real_failures_are_red() {
     assert_eq!(kind(STALE_SNAPSHOT, base), None);
     let other = r"C:\Users\juanc\Local Development\thrust\.thrust\worktrees\prompt-apply";
     assert_eq!(kind(STALE_FIXTURE, other), None);
+}
+
+#[test]
+fn classify_memory_and_disk_exhaustion_are_infra() {
+    for out in [OOM_PAGING, OOM_ALLOC, OOM_KILLED] {
+        assert_eq!(kind(out, GATE_WT), Some(InfraKind::OutOfMemory), "{out}");
+    }
+    for out in [DISK_FULL, DISK_FULL_WINDOWS] {
+        assert_eq!(kind(out, GATE_WT), Some(InfraKind::DiskFull), "{out}");
+    }
+}
+
+#[test]
+fn signature_ignores_what_differs_between_runs() {
+    let again = REAL_RED
+        .replace("(4120)", "(9)")
+        .replace("452:5", "460:9")
+        .replace("1.92s", "3.01s");
+    assert_ne!(again, REAL_RED);
+    assert_eq!(signature(&again), signature(REAL_RED));
+    let colored = REAL_RED.replace("FAILED", "\u{1b}[31mFAILED\u{1b}[0m");
+    assert_eq!(signature(&colored), signature(REAL_RED));
+    assert_ne!(signature(REAL_COMPILE), signature(REAL_RED));
+    // Another assertion is another failure.
+    let other = REAL_RED.replace("left: Held", "left: Landed");
+    assert_ne!(signature(&other), signature(REAL_RED));
+    assert_eq!(signature(""), "");
+    // Hashes in build paths do not count.
+    let a = "error: could not open `target/debug/deps/merge-93bda04de53d91d2.exe`";
+    let b = "error: could not open `target/debug/deps/merge-0c1f2e3d4a5b6c7d.exe`";
+    assert_eq!(signature(a), signature(b));
+}
+
+#[test]
+fn failing_test_files_are_the_checkouts_own_test_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for f in [
+        "crates/thrust/tests/merge.rs",
+        "crates/thrust/src/lib.rs",
+        "tests/test_x.py",
+    ] {
+        std::fs::create_dir_all(root.join(f).parent().unwrap()).unwrap();
+        std::fs::write(root.join(f), "").unwrap();
+    }
+    // Rust: where the test panicked, relative or absolute inside the checkout.
+    assert_eq!(
+        failing_test_files(REAL_RED, root),
+        vec!["crates/thrust/tests/merge.rs".to_owned()]
+    );
+    let abs = format!(
+        "thread 'x' (1) panicked at {}:3:5:\n",
+        root.join("crates")
+            .join("thrust")
+            .join("tests")
+            .join("merge.rs")
+            .display()
+    );
+    assert_eq!(
+        failing_test_files(&abs, root),
+        vec!["crates/thrust/tests/merge.rs".to_owned()]
+    );
+    // A dependency's source is not the checkout's.
+    assert!(failing_test_files(STALE_SNAPSHOT, root).is_empty());
+    // A compile error counts only in a test file.
+    assert!(failing_test_files(REAL_COMPILE, root).is_empty());
+    let compile = "error[E0425]: cannot find value `x`\n  --> crates/thrust/tests/merge.rs:3:3\n  --> crates/thrust/src/lib.rs:1:1\n";
+    assert_eq!(
+        failing_test_files(compile, root),
+        vec!["crates/thrust/tests/merge.rs".to_owned()]
+    );
+    // pytest; a file that is not there is left out.
+    let py = "FAILED tests/test_x.py::test_a - assert 1 == 2\nFAILED tests/test_gone.py::test_b\n";
+    assert_eq!(
+        failing_test_files(py, root),
+        vec!["tests/test_x.py".to_owned()]
+    );
 }
 
 #[test]
@@ -501,6 +612,105 @@ fn retry_then_hold_real_red_is_unchanged() {
     assert_eq!(item(&svc, &a).state, ItemState::Red);
     assert!(task_by_key(&svc, &b, "a-fix-1").note.is_some());
     assert!(env_calls.borrow().is_empty(), "no retry for a real red");
+}
+
+#[test]
+fn env_failure_retries_clean_then_lands() {
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let (b, a, _) = one_task(&svc, &repo);
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let env_calls: EnvCalls = Default::default();
+    // The verify timed out (exit 124): it could not run, so it runs again in a clean dir.
+    let r = run(
+        &svc,
+        &f,
+        opts(
+            plain(&calls, ran(124, "timed out after 1200000ms"), ran(0, "ok")),
+            with_env(&env_calls, ran(0, "ok"), ran(0, "ok")),
+        ),
+    );
+    let it = item(&svc, &a);
+    assert_eq!(it.state, ItemState::Landed, "{r:?}");
+    assert!(
+        it.reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("clean target dir"),
+        "{:?}",
+        it.reason
+    );
+    assert_eq!(
+        calls.borrow().len(),
+        1,
+        "an env failure is not rerun as red"
+    );
+    assert_eq!(env_calls.borrow().len(), 1);
+    assert!(no_fix_tasks(&svc, &b));
+    assert!(
+        svc.list_evidence(&a)
+            .unwrap()
+            .iter()
+            .any(|e| e.data["environment"] == serde_json::json!(124)),
+        "the retry is recorded"
+    );
+}
+
+#[test]
+fn env_failure_twice_holds_without_fix() {
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let (b, a, _) = one_task(&svc, &repo);
+    let before = repo.sha("refs/heads/main");
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let env_calls: EnvCalls = Default::default();
+    let r = run(
+        &svc,
+        &f,
+        opts(
+            plain(&calls, ran(127, "missing"), ran(0, "ok")),
+            with_env(&env_calls, ran(127, "missing"), ran(0, "ok")),
+        ),
+    );
+    let it = item(&svc, &a);
+    assert_eq!(it.state, ItemState::Held, "{r:?}");
+    let reason = it.reason.unwrap();
+    assert!(reason.contains("127"), "{reason}");
+    assert!(reason.contains("clean target dir"), "{reason}");
+    assert_eq!(env_calls.borrow().len(), 1, "one retry only");
+    assert!(no_fix_tasks(&svc, &b));
+    assert!(r.paused.is_empty());
+    assert_eq!(
+        svc.get_task(&a).unwrap().unwrap().status,
+        TaskStatus::Review
+    );
+    assert_eq!(repo.sha("refs/heads/main"), before);
+}
+
+#[test]
+fn out_of_memory_red_retries_and_never_makes_a_fix() {
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let (b, a, _) = one_task(&svc, &repo);
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let env_calls: EnvCalls = Default::default();
+    run(
+        &svc,
+        &f,
+        opts(
+            plain(&calls, ran(101, OOM_ALLOC), ran(0, "ok")),
+            with_env(&env_calls, ran(101, OOM_KILLED), ran(0, "ok")),
+        ),
+    );
+    let it = item(&svc, &a);
+    assert_eq!(it.state, ItemState::Held);
+    let reason = it.reason.unwrap();
+    assert!(reason.starts_with("infra:"), "{reason}");
+    assert!(reason.contains("out of memory"), "{reason}");
+    assert!(no_fix_tasks(&svc, &b));
 }
 
 #[test]

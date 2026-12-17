@@ -1141,7 +1141,8 @@ fn approving_a_held_item_still_parks_for_manual_approval() {
     });
     let n = Rc::new(RefCell::new(0));
     let n2 = n.clone();
-    // The first gate cannot run (exit 127): held. A person retries it.
+    // The first gate cannot run (exit 127), nor its retry in a clean target dir: held. A
+    // person retries it.
     let verify = move || -> VerifyFn<'static> {
         let n = n2.clone();
         Box::new(move |_, _| {
@@ -1153,7 +1154,14 @@ fn approving_a_held_item_still_parks_for_manual_approval() {
             }
         })
     };
-    run(&svc, &f, opts(verify()));
+    run(
+        &svc,
+        &f,
+        DrainOptions {
+            verify_env: Box::new(|_, _, _, _| ran(127, "missing")),
+            ..opts(verify())
+        },
+    );
     assert_eq!(item(&svc, &a).state, ItemState::Held);
     merge::approve(&svc, &a).unwrap();
     run(&svc, &f, opts(verify()));
@@ -1459,4 +1467,132 @@ fn land_rejects_memory_citing_missing_path() {
     let got = svc.memory_get(&m).unwrap();
     assert_eq!(got.status, MemoryStatus::Rejected);
     assert!(got.status_reason.unwrap().contains("src/a/never.txt"));
+}
+
+// ---- fix chains: the spawn guard and the red test's scope ---------------------------------------
+
+/// A cargo test failure in `tests/a_check.rs`; `run` changes what differs between runs.
+fn test_failure(run: u32, left: &str) -> String {
+    format!(
+        "running 1 test
+test a_checks ... FAILED
+
+---- a_checks stdout ----
+
+thread 'a_checks' ({}) panicked at tests\\a_check.rs:{}:5:
+assertion `left == right` failed
+  left: {left}
+ right: ok
+
+test result: FAILED. 0 passed; 1 failed; finished in {}.{}s
+
+error: test failed, to rerun pass `-p a --test a_check`
+",
+        4000 + run,
+        10 + run,
+        run,
+        run * 7
+    )
+}
+
+/// Red wherever `RED` exists, with `test_failure(n, left(n))` for the n-th red run.
+fn red_test_verify(calls: &Calls, left: fn(u32) -> String) -> VerifyFn<'static> {
+    let calls = calls.clone();
+    Box::new(move |_, cwd| {
+        calls.borrow_mut().push(cwd.to_path_buf());
+        if cwd.join("RED").exists() {
+            let n = calls.borrow().len() as u32;
+            ran(101, &test_failure(n, &left(n)))
+        } else {
+            ran(0, "ok")
+        }
+    })
+}
+
+/// Board `a` (scope `src/a/**`) done with RED and a failing test file; one drain makes a-fix-1.
+fn red_chain(svc: &Service<'_>, f: &Fixture, repo: &Repo, calls: &Calls) -> (String, PathBuf) {
+    let b = wboard(svc, repo, &[("a", "src/a/**")]);
+    let (a, wt) = done(svc, repo, &b, "a", "s1", |wt| {
+        add_commit(wt, "tests/a_check.rs", "#[test] fn a_checks() {}\n");
+        add_commit(wt, "RED", "x\n");
+    });
+    run(
+        svc,
+        f,
+        opts(red_test_verify(calls, |_| "\"red\"".to_owned())),
+    );
+    assert_eq!(item(svc, &a).reason.as_deref(), Some("gate_red → a-fix-1"));
+    (b, wt)
+}
+
+#[test]
+fn red_fix_task_gets_the_failing_test_files_in_scope() {
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let calls: Calls = Default::default();
+    let (b, _) = red_chain(&svc, &f, &repo, &calls);
+    let fix = task_by_key(&svc, &b, "a-fix-1");
+    assert_eq!(
+        fix.write_scope,
+        vec!["src/a/**".to_owned(), "tests/a_check.rs".to_owned()]
+    );
+}
+
+#[test]
+fn fix_failing_the_same_way_stops_the_chain() {
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let calls: Calls = Default::default();
+    let (b, wt) = red_chain(&svc, &f, &repo, &calls);
+    let fix = task_by_key(&svc, &b, "a-fix-1");
+    svc.start_task(&fix.id, "s2", None, &repo.root).unwrap();
+    // The fix changes something, but the test fails exactly as before (other line, thread id
+    // and timing).
+    add_commit(&wt, "src/a/try.txt", "attempt\n");
+    svc.mark_review(&fix.id, "s2", Some(&info(&wt))).unwrap();
+    run(
+        &svc,
+        &f,
+        opts(red_test_verify(&calls, |_| "\"red\"".to_owned())),
+    );
+    let it = item(&svc, &fix.id);
+    assert_eq!(it.state, ItemState::Held, "{it:?}");
+    let reason = it.reason.unwrap();
+    assert!(reason.contains("same way as a"), "{reason}");
+    assert!(
+        svc.show(&b)
+            .unwrap()
+            .tasks
+            .iter()
+            .all(|t| t.key != "a-fix-2"),
+        "no second fix"
+    );
+    assert!(
+        planner_inbox(&svc, &b)
+            .iter()
+            .any(|m| m.contains("held") && m.contains("same way"))
+    );
+}
+
+#[test]
+fn fix_failing_another_way_gets_the_next_fix() {
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let calls: Calls = Default::default();
+    let (b, wt) = red_chain(&svc, &f, &repo, &calls);
+    let fix = task_by_key(&svc, &b, "a-fix-1");
+    svc.start_task(&fix.id, "s2", None, &repo.root).unwrap();
+    add_commit(&wt, "src/a/try.txt", "attempt\n");
+    svc.mark_review(&fix.id, "s2", Some(&info(&wt))).unwrap();
+    run(
+        &svc,
+        &f,
+        opts(red_test_verify(&calls, |_| "\"closer\"".to_owned())),
+    );
+    assert_eq!(item(&svc, &fix.id).state, ItemState::Red);
+    let f2 = task_by_key(&svc, &b, "a-fix-2");
+    assert!(f2.write_scope.contains(&"tests/a_check.rs".to_owned()));
 }
