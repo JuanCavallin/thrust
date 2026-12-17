@@ -1624,3 +1624,169 @@ fn fix_failing_another_way_gets_the_next_fix() {
     let f2 = task_by_key(&svc, &b, "a-fix-2");
     assert!(f2.write_scope.contains(&"tests/a_check.rs".to_owned()));
 }
+
+// ---- a fix task: scope widening and the no-op resubmit ------------------------------------------
+
+/// The red chain with `a-fix-1` started by `s2`; returns the board, the fix task id and the worktree.
+fn started_fix(
+    svc: &Service<'_>,
+    f: &Fixture,
+    repo: &Repo,
+    calls: &Calls,
+) -> (String, String, PathBuf) {
+    let (b, wt) = red_chain(svc, f, repo, calls);
+    let fix = task_by_key(svc, &b, "a-fix-1");
+    svc.start_task(&fix.id, "s2", None, &repo.root).unwrap();
+    (b, fix.id, wt)
+}
+
+fn scope_update(task: &str, scope: &[&str]) -> thrust_board::service::NewProposal {
+    thrust_board::service::NewProposal {
+        op: thrust_board::service::ProposalOp::Update,
+        task_id: Some(task.to_owned()),
+        title: None,
+        acceptance: None,
+        write_scope: Some(scope.iter().map(|s| (*s).to_owned()).collect()),
+        depends_on_keys: Vec::new(),
+        reason: "the fix needs these".into(),
+    }
+}
+
+#[test]
+fn fix_task_test_path_proposal_is_accepted_at_once() {
+    use thrust_board::service::ProposalStatus;
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let calls: Calls = Default::default();
+    let (b, fix, _) = started_fix(&svc, &f, &repo, &calls);
+    let want = [
+        "src/a/**",
+        "tests/a_check.rs",
+        "tests/golden/expected-rust/**",
+        "tests/golden/DIVERGENCES.md",
+        "crates/x/tests/**",
+    ];
+    let p = svc
+        .propose(&b, "s2", Some(&fix), &scope_update(&fix, &want))
+        .unwrap();
+    assert_eq!(p.status, ProposalStatus::Accepted);
+    assert_eq!(p.decided_by.as_deref(), Some("system"));
+    let t = svc.get_task(&fix).unwrap().unwrap();
+    assert_eq!(t.status, TaskStatus::Running);
+    assert_eq!(t.write_scope, want.map(str::to_owned).to_vec());
+    // The planner no longer has it to decide.
+    assert!(
+        svc.proposals(&b, Some(ProposalStatus::Proposed))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn fix_task_source_path_proposal_waits_for_the_planner() {
+    use thrust_board::service::ProposalStatus;
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let calls: Calls = Default::default();
+    let (b, fix, _) = started_fix(&svc, &f, &repo, &calls);
+    let before = svc.get_task(&fix).unwrap().unwrap().write_scope;
+    let scope = [
+        "src/a/**",
+        "tests/a_check.rs",
+        "tests/x.rs",
+        "crates/x/src/**",
+    ];
+    let p = svc
+        .propose(&b, "s2", Some(&fix), &scope_update(&fix, &scope))
+        .unwrap();
+    assert_eq!(p.status, ProposalStatus::Proposed);
+    assert_eq!(svc.get_task(&fix).unwrap().unwrap().write_scope, before);
+}
+
+#[test]
+fn proposal_from_another_session_or_a_narrowing_is_not_auto_accepted() {
+    use thrust_board::service::ProposalStatus;
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let calls: Calls = Default::default();
+    let (b, fix, _) = started_fix(&svc, &f, &repo, &calls);
+    let widened = ["src/a/**", "tests/a_check.rs", "tests/golden/**"];
+    // Held by s2; a proposal from s3 stays proposed.
+    let p = svc
+        .propose(&b, "s3", Some(&fix), &scope_update(&fix, &widened))
+        .unwrap();
+    assert_eq!(p.status, ProposalStatus::Proposed);
+    // A narrowing is refused outright on a running task.
+    let e = expect_err(
+        svc.propose(
+            &b,
+            "s2",
+            Some(&fix),
+            &scope_update(&fix, &["tests/a_check.rs"]),
+        ),
+        thrust_board::service::Code::Conflict,
+    );
+    assert!(e.message.contains("is running"), "{}", e.message);
+}
+
+#[test]
+fn unchanged_fix_resubmit_is_refused_while_the_target_stands() {
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let calls: Calls = Default::default();
+    let (b, fix, wt) = started_fix(&svc, &f, &repo, &calls);
+    let e = expect_err(
+        svc.mark_review(&fix, "s2", Some(&info(&wt))),
+        thrust_board::service::Code::Conflict,
+    );
+    assert!(e.message.contains("changed nothing"), "{}", e.message);
+    assert!(e.message.contains("task block"), "{}", e.message);
+    assert_eq!(status(&svc, &fix).0, TaskStatus::Running);
+    // Nothing was enqueued by the refused attempt.
+    assert!(
+        merge::queue::list(&svc, Some(&b))
+            .unwrap()
+            .iter()
+            .all(|i| i.task_id != fix)
+    );
+}
+
+#[test]
+fn unchanged_fix_resubmit_is_allowed_once_the_target_moved() {
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let calls: Calls = Default::default();
+    let (_, fix, wt) = started_fix(&svc, &f, &repo, &calls);
+    git(
+        &repo.root,
+        &["commit", "-q", "--allow-empty", "-m", "elsewhere"],
+    );
+    svc.mark_review(&fix, "s2", Some(&info(&wt))).unwrap();
+    assert_eq!(status(&svc, &fix).0, TaskStatus::Review);
+}
+
+#[test]
+fn fix_resubmit_is_allowed_after_a_commit_or_with_uncommitted_edits() {
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let calls: Calls = Default::default();
+    let (_, fix, wt) = started_fix(&svc, &f, &repo, &calls);
+    // Uncommitted edit: the merge drain commits it as a leftover.
+    write(&wt, "src/a/try.txt", "attempt\n");
+    svc.mark_review(&fix, "s2", Some(&info(&wt))).unwrap();
+    assert_eq!(status(&svc, &fix).0, TaskStatus::Review);
+
+    let repo2 = Repo::new();
+    let f2 = setup();
+    let svc2 = f2.svc();
+    let (_, fix2, wt2) = started_fix(&svc2, &f2, &repo2, &calls);
+    add_commit(&wt2, "src/a/try.txt", "attempt\n");
+    svc2.mark_review(&fix2, "s2", Some(&info(&wt2))).unwrap();
+    assert_eq!(status(&svc2, &fix2).0, TaskStatus::Review);
+}

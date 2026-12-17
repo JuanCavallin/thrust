@@ -368,6 +368,24 @@ fn parse_op(o: &Map<String, Value>) -> Result<EditOp, Issue> {
     }
 }
 
+/// True when `task` is running and `new` (a checked scope) keeps every old glob: the one scope
+/// change a running task accepts. The live session's gate reads the scope on every call.
+fn is_widening(task: &TaskView, new: &[String]) -> bool {
+    task.status == TaskStatus::Running && task.write_scope.iter().all(|g| new.contains(g))
+}
+
+/// The globs `new` adds to a running task's scope, when the change only adds (see
+/// [`apply_edits`]); `None` for any other task or a change that drops a glob.
+pub fn scope_additions(task: &TaskView, new: &[String], fold_case: bool) -> Option<Vec<String>> {
+    let (scope, _) = check_scope(new, fold_case).ok()?;
+    is_widening(task, &scope).then(|| {
+        scope
+            .into_iter()
+            .filter(|g| !task.write_scope.contains(g))
+            .collect()
+    })
+}
+
 fn assert_forward_slashes(scope: &[String]) -> Result<(), EditError> {
     match scope.iter().find(|g| g.contains('\\')) {
         Some(g) => Err(EditError::Invalid(format!("use forward slashes: {g}"))),
@@ -440,9 +458,12 @@ pub fn apply_edits(
                 write_scope,
             } => {
                 let t = must(task_id)?;
-                assert_editable(&t.id, t.status, false)?;
                 assert_forward_slashes(write_scope)?;
                 let (scope, _) = check_scope(write_scope, fold_case).map_err(EditError::Invalid)?;
+                // A running task may only gain paths: every old glob stays.
+                if !is_widening(t, &scope) {
+                    assert_editable(&t.id, t.status, false)?;
+                }
                 draft_of(&mut drafts, t).1 = scope;
             }
             EditOp::Update(u) => {

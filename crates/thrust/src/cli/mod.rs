@@ -69,7 +69,7 @@ pub const USAGE: &str = "usage: thrust <command> [--json] [--session <id>] [--bo
   board context [--json]
   board intent --mode <m> (--explicit | --inferred)
   board report [--json]             (what landed and failed, with attempts and spend)
-  board wait [--timeout 30m]        (until no task can move on its own; exit 1 on timeout)
+  board wait [--timeout 30m]        (until no task can move on its own; exit 0 done, 1 failure, 3 needs a person, 4 timeout)
   task add --title <t> --acceptance <a> --scope <a,b> [--after <k1,k2>] [--key <k>]
            [--related <id> --reason <why>]  (needed to add past a strong match)
   task amend <id> <text>
@@ -1735,7 +1735,12 @@ impl Cx {
         };
         let p = svc.propose(&bid, &sid, from_task.as_deref(), &proposal)?;
         e.ok(&p, || {
-            format!("proposed\n{}", proposal_lines(std::slice::from_ref(&p)))
+            let head = if p.status == ProposalStatus::Accepted {
+                "accepted automatically: the scope now includes the added paths; carry on"
+            } else {
+                "proposed"
+            };
+            format!("{head}\n{}", proposal_lines(std::slice::from_ref(&p)))
         })
     }
 

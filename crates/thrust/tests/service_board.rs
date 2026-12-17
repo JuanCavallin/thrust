@@ -411,6 +411,42 @@ fn scope_or_update_on_a_running_task_is_conflict() {
 }
 
 #[test]
+fn running_task_scope_may_only_widen_and_the_event_says_so() {
+    let (f, id) = started(&[("a", &[]), ("b", &[])]);
+    let svc = f.svc();
+    let a = task_by_key(&svc, &id, "a");
+    force_status(&f.store, &a.id, "running");
+    let widen = |scope: &[&str]| {
+        svc.edit(
+            &id,
+            &[EditOp::Scope {
+                task_id: a.id.clone(),
+                write_scope: scope.iter().map(|s| (*s).to_owned()).collect(),
+            }],
+        )
+    };
+    let v = widen(&["src/a/**", "tests/**"]).unwrap();
+    let t = v.tasks.iter().find(|t| t.key == "a").unwrap();
+    assert_eq!(t.write_scope, ["src/a/**", "tests/**"]);
+    assert_eq!(t.status, TaskStatus::Running);
+    let ev = events(&f.store, &id);
+    let last = ev.iter().rev().find(|e| e.1 == "board.edited").unwrap();
+    assert_eq!(
+        last.4["widened"],
+        json!([{ "task": "a", "added": ["tests/**"] }])
+    );
+    // Dropping a glob is still a refusal, and so is overlapping a running task.
+    expect_err(widen(&["tests/**"]), Code::Conflict);
+    let b = task_by_key(&svc, &id, "b");
+    force_status(&f.store, &b.id, "running");
+    let e = expect_err(
+        widen(&["src/a/**", "tests/**", "src/b/x/**"]),
+        Code::Conflict,
+    );
+    assert!(e.message.contains(&b.id), "{}", e.message);
+}
+
+#[test]
 fn edit_unknown_task_is_not_found() {
     let (f, id) = started(&[("a", &[])]);
     let e = expect_err(

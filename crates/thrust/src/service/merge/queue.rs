@@ -120,6 +120,25 @@ pub(crate) fn fix_reason(kind: &str, fix_key: &str) -> String {
     format!("{kind} → {fix_key}")
 }
 
+/// The failed item a fix task stands in for: the newest `conflict` or `red` item whose reason
+/// names the task's key. `None` for a task that is not a fix.
+pub(crate) fn fix_parent(c: &Conn, t: &Task) -> Result<Option<MergeItem>> {
+    Ok(c.query_row(
+        &format!(
+            "SELECT {COLS} FROM merge_items
+             WHERE board_id = ?1 AND state IN ('conflict', 'red') AND (reason = ?2 OR reason = ?3)
+             ORDER BY rowid DESC LIMIT 1"
+        ),
+        rusqlite::params![
+            t.board_id,
+            fix_reason("merge_conflict", &t.key),
+            fix_reason("gate_red", &t.key)
+        ],
+        item_from,
+    )
+    .optional()?)
+}
+
 /// Inserts the item for a task that just went to review on a worktree-mode board. Runs inside
 /// `mark_review`'s transaction, so the review and its item exist together or not at all.
 pub(crate) fn enqueue(
