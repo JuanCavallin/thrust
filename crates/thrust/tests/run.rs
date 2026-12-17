@@ -257,6 +257,10 @@ fn assert_dies(pidfile: &Path) {
 
 const GIB: u64 = 1 << 30;
 
+/// The fake's step that commits work in the session's worktree: a worktree-mode `task done`
+/// refuses a branch with no change against the target.
+const WORK: &str = "commit src\n";
+
 /// A machine with 8 CPUs whose free memory is whatever `available` holds (16 GiB total).
 fn machine(available: Arc<AtomicU64>) -> Machine {
     Machine {
@@ -399,7 +403,7 @@ fn billing_env_never_reaches_child() {
     let (envp, argsp, stdinp) = (env.p("env.json"), env.p("args.json"), env.p("stdin.txt"));
     let out = env
         .command(
-            &format!("init\nenv {envp}\nargs {argsp}\nstdin {stdinp}\ndone\nresult\n"),
+            &format!("init\nenv {envp}\nargs {argsp}\nstdin {stdinp}\n{WORK}done\nresult\n"),
             &[],
         )
         .env("ANTHROPIC_API_KEY", "sk-ant-test")
@@ -671,7 +675,7 @@ fn restart_requeues_interrupted_without_attempt() {
     assert_eq!(recover::plan_limit_requeues(&env.store, &a.id).unwrap(), 0);
 
     // The next run picks it up again and finishes it.
-    let out = env.run("init\ndone\nresult\n", &[]);
+    let out = env.run(&format!("init\n{WORK}done\nresult\n"), &[]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
     assert_eq!(env.task("a").status, TaskStatus::Done);
 }
@@ -733,7 +737,9 @@ fn workers_cap_respected() {
         // Wait for the second session instead of sleeping a fixed time: starting a worker
         // (a worktree) can take longer than any sleep when the machine is busy. The dwell keeps
         // the first one in the room until the second has seen it.
-        &format!("init\nenter {dir}\nawait {dir} 2 8000\nsleep 300\nleave {dir}\ndone\nresult\n"),
+        &format!(
+            "init\nenter {dir}\nawait {dir} 2 8000\nsleep 300\nleave {dir}\n{WORK}done\nresult\n"
+        ),
         &["--workers", "2"],
     );
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
@@ -761,7 +767,7 @@ fn settings_live_in_a_private_dir_next_to_the_db() {
     std::fs::create_dir_all(&stale).unwrap();
     std::fs::write(stale.join("settings.json"), "{}").unwrap();
     let argsp = env.p("args.json");
-    let out = env.run(&format!("init\nargs {argsp}\ndone\nresult\n"), &[]);
+    let out = env.run(&format!("init\nargs {argsp}\n{WORK}done\nresult\n"), &[]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
     let args: Vec<String> =
         serde_json::from_str(&std::fs::read_to_string(env.path("args.json")).unwrap()).unwrap();
@@ -793,7 +799,7 @@ fn loose_settings_dir_is_tightened() {
     // Writable by others: another user could swap the settings (and so the hooks).
     std::fs::create_dir_all(env.run_dir()).unwrap();
     std::fs::set_permissions(env.run_dir(), std::fs::Permissions::from_mode(0o777)).unwrap();
-    let out = env.run("init\ndone\nresult\n", &[]);
+    let out = env.run(&format!("init\n{WORK}done\nresult\n"), &[]);
     // Our own dir with loose bits is tightened, not refused.
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
     let mode = std::fs::metadata(env.run_dir())
@@ -808,7 +814,7 @@ fn loose_settings_dir_is_tightened() {
 fn normal_end_kills_leftover_tree() {
     let env = Env::new(&[("a", "src/a/**")]);
     let pidfile = env.p("grandchild.pid");
-    let out = env.run(&format!("init\nchild {pidfile}\ndone\nresult\n"), &[]);
+    let out = env.run(&format!("init\nchild {pidfile}\n{WORK}done\nresult\n"), &[]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
     assert_dies(&env.path("grandchild.pid"));
 }
@@ -849,7 +855,7 @@ fn stop_request_releases_sessions_and_ends_run() {
 fn run_sets_stop_on_exit() {
     let env = Env::new(&[("a", "src/a/**")]);
     let script = env.path("script.txt");
-    std::fs::write(&script, "init\ndone\nresult\n").unwrap();
+    std::fs::write(&script, format!("init\n{WORK}done\nresult\n")).unwrap();
     let opts = env.run_options(&script);
     let stop = opts.stop.clone();
     run(&env.store, env.repo.id().fold_case, opts, &mut |_| {}).unwrap();
@@ -866,7 +872,8 @@ fn auto_workers_wait_below_the_floor_and_claim_above_it() {
     // progress), each other one waits until nothing runs.
     let low = Env::new(&tasks);
     let dir = low.p("live");
-    let script = format!("init\nenter {dir}\nawait {dir} 2 1500\nleave {dir}\ndone\nresult\n");
+    let script =
+        format!("init\nenter {dir}\nawait {dir} 2 1500\nleave {dir}\n{WORK}done\nresult\n");
     let out = low
         .command(&script, &args)
         .env("THRUST_TEST_MEM", mem(GIB))
@@ -887,7 +894,8 @@ fn auto_workers_wait_below_the_floor_and_claim_above_it() {
     // 12 GiB free: all three at once.
     let high = Env::new(&tasks);
     let dir = high.p("live");
-    let script = format!("init\nenter {dir}\nawait {dir} 3 8000\nleave {dir}\ndone\nresult\n");
+    let script =
+        format!("init\nenter {dir}\nawait {dir} 3 8000\nleave {dir}\n{WORK}done\nresult\n");
     let out = high
         .command(&script, &args)
         .env("THRUST_TEST_MEM", mem(12 * GIB))
@@ -996,7 +1004,7 @@ fn until_task_is_released_during_a_run() {
     let flag = env.repo.root.join(".git").join("go.flag");
     let script = env.path("script.txt");
     let (s, f) = (slash(&started), slash(&flag));
-    let steps = format!("init\nstdin {s}\nwaitfile {f} 30000\ndone\nresult\n");
+    let steps = format!("init\nstdin {s}\nwaitfile {f} 30000\n{WORK}done\nresult\n");
     std::fs::write(&script, steps).unwrap();
     let mut opts = env.run_options(&script);
     opts.unblock_every = Duration::from_millis(200);
@@ -1128,7 +1136,7 @@ fn recovery_leaves_an_unproven_group_leader_alone() {
 fn inherited_sighup_ignore_is_kept() {
     let env = Env::new(&[("a", "src/a/**")]);
     let script = env.path("script.txt");
-    std::fs::write(&script, "init\nsleep 2000\ndone\nresult\n").unwrap();
+    std::fs::write(&script, format!("init\nsleep 2000\n{WORK}done\nresult\n")).unwrap();
     // nohup-style: SIGHUP ignored before exec.
     let mut child = Command::new("sh")
         .args([
@@ -1157,7 +1165,7 @@ fn inherited_sighup_ignore_is_kept() {
 fn closed_output_pipes_do_not_kill_the_runner() {
     let env = Env::new(&[("a", "src/a/**")]);
     let mut child = env
-        .command("init\ndone\nresult\n", &[])
+        .command(&format!("init\n{WORK}done\nresult\n"), &[])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -1291,6 +1299,7 @@ fn session_activity_and_spend_reach_the_board() {
          tool Write {{\"file_path\":\"{wt}/src/a/new.txt\",\"content\":\"x\"}}\n\
          text Writing the file\n\
          waitfile {go} 30000\n\
+         {WORK}\
          done\n\
          result\n"
     );
@@ -1384,7 +1393,7 @@ fn prompt_carries_repo_memory() {
         assert!(svc.memory_get(&item.id).unwrap().promoted_at.is_some());
     }
     let stdinp = env.p("stdin.txt");
-    let out = env.run(&format!("init\nstdin {stdinp}\ndone\nresult\n"), &[]);
+    let out = env.run(&format!("init\nstdin {stdinp}\n{WORK}done\nresult\n"), &[]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
     let prompt = std::fs::read_to_string(env.path("stdin.txt")).unwrap();
     assert!(
@@ -1421,7 +1430,7 @@ fn skipped_task_options_reach_the_run_log_and_json() {
         })
         .unwrap();
     let out = env
-        .command("init\ndone\nresult\n", &["--json"])
+        .command(&format!("init\n{WORK}done\nresult\n"), &["--json"])
         .env("FAKE_CLAUDE_HELP_OMIT", "--effort")
         .output()
         .unwrap();

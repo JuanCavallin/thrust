@@ -118,9 +118,10 @@ fn a_landed_task_records_its_ledger_once() {
     session(&f, &svc, "rs1", &t.id, 700);
     session(&f, &svc, "rs2", &t.id, 300);
     let cmd = json!({"cmd": "cargo test"});
-    svc.record_evidence(&t.id, s, "test", true, cmd.clone())
+    // A failed run then a passing one: a failed last run would refuse the `task done`.
+    svc.record_evidence(&t.id, s, "test", false, cmd.clone())
         .unwrap();
-    svc.record_evidence(&t.id, s, "test", false, cmd).unwrap();
+    svc.record_evidence(&t.id, s, "test", true, cmd).unwrap();
     svc.mark_review(&t.id, s, Some(&info(&wt.path))).unwrap();
     drain(&svc, &f);
 
