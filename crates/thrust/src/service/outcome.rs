@@ -10,7 +10,10 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use thrust_core::outcome::{Outcome, OutcomeRecord};
+use thrust_core::outcome::{
+    Fingerprint as Config, Outcome, OutcomeRecord, PLAN_RULES_VERSION, hash_hex,
+};
+use thrust_core::setup::{Settings, model_for_tier};
 use thrust_store::{Conn, Tx, rusqlite};
 
 use super::activity::{self, OutputByKind};
@@ -71,6 +74,10 @@ pub struct Ledger {
     /// Merge items of the task, and fix tasks whose chain starts at it.
     pub merge_items: u32,
     pub fix_tasks: u32,
+    /// Wasted tool calls over the sessions (see `activity`).
+    pub wasted_turns: u32,
+    /// The config the task ran with.
+    pub config: Config,
 }
 
 /// One `task_outcomes` row with its [`Ledger`].
@@ -104,6 +111,55 @@ pub fn fingerprint(scope: &[String]) -> String {
     format!("{h:016x}")
 }
 
+/// The task's [`Config`] from the repo's `.thrust` settings and skills and the task's plan.
+fn config(c: &Conn, task: &Task) -> Config {
+    use crate::service::setup::SETTINGS_FILE;
+    use thrust_core::setup::skill::{REPO_ARCHITECTURE, SELF_TEST};
+    let root: Option<String> = c
+        .query_row(
+            "SELECT repo_root FROM boards WHERE id = ?1",
+            [&task.board_id],
+            |r| r.get(0),
+        )
+        .ok();
+    let root = root.map(std::path::PathBuf::from);
+    let settings = root
+        .as_ref()
+        .and_then(|r| std::fs::read_to_string(r.join(SETTINGS_FILE)).ok())
+        .and_then(|t| serde_json::from_str::<Settings>(&t).ok());
+    let extra = |k: &str| {
+        let v = task.plan.as_ref()?.extra.get(k)?.as_str()?;
+        Some(v.to_owned())
+    };
+    let tier = extra("tier");
+    let tm = settings
+        .as_ref()
+        .zip(tier.as_deref())
+        .and_then(|(s, t)| model_for_tier(s, t));
+    let profile_hash = settings.as_ref().map(|s| {
+        let v = serde_json::json!({"tiers": s.tiers, "gate": s.gate, "merge": s.merge});
+        hash_hex(v.to_string().as_bytes())
+    });
+    let skills: Vec<Vec<u8>> = root
+        .iter()
+        .flat_map(|r| {
+            [SELF_TEST, REPO_ARCHITECTURE]
+                .map(|n| std::fs::read(r.join(".claude/skills").join(n).join("SKILL.md")).ok())
+        })
+        .flatten()
+        .collect();
+    Config {
+        thrust_version: env!("CARGO_PKG_VERSION").to_owned(),
+        skill_hash: (!skills.is_empty()).then(|| hash_hex(&skills.concat())),
+        model: tm.map(|m| m.model.clone()),
+        effort: extra("effort").or_else(|| tm.and_then(|m| m.effort.clone())),
+        tier,
+        plan_rules_version: PLAN_RULES_VERSION,
+        profile_hash,
+        scaffold: !skills.is_empty(),
+    }
+}
+
 fn count(n: i64) -> u32 {
     u32::try_from(n.max(0)).unwrap_or(u32::MAX)
 }
@@ -124,7 +180,9 @@ pub(crate) fn ledger(c: &Conn, task: &Task) -> Result<Ledger> {
         l.first_turn_cache_read += u.first_turn_cache_read;
         l.output.add(&u.output);
         l.compactions += u.compactions;
+        l.wasted_turns += u.wasted_turns;
     }
+    l.config = config(c, task);
 
     let mut st = c.prepare(
         "SELECT st.tool, count(*),
@@ -252,6 +310,7 @@ fn outcome_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<OutcomeRecord> {
         cost_usd: r.get(10)?,
         started_at: r.get(11)?,
         at: r.get(12)?,
+        wasted_turns: 0,
     })
 }
 
@@ -261,7 +320,11 @@ pub(crate) fn list(c: &Conn, board_id: &str) -> Result<Vec<OutcomeRecord>> {
         "SELECT {COLS} FROM task_outcomes o WHERE o.board_id = ?1 ORDER BY o.at, o.rowid"
     ))?;
     let rows = st.query_map([board_id], outcome_from)?;
-    Ok(rows.collect::<std::result::Result<_, _>>()?)
+    let mut out: Vec<OutcomeRecord> = rows.collect::<std::result::Result<_, _>>()?;
+    for (r, e) in out.iter_mut().zip(load(c, board_id)?) {
+        r.wasted_turns = e.record.wasted_turns;
+    }
+    Ok(out)
 }
 
 /// The board's outcome records with their ledgers, oldest first. A missing or unreadable
@@ -274,12 +337,12 @@ pub fn load(c: &Conn, board_id: &str) -> Result<Vec<OutcomeEntry>> {
     ))?;
     let rows = st.query_map(rusqlite::params![board_id, LEDGER_KEY], |r| {
         let ledger: Option<String> = r.get(13)?;
-        Ok(OutcomeEntry {
-            record: outcome_from(r)?,
-            ledger: ledger
-                .and_then(|l| serde_json::from_str(&l).ok())
-                .unwrap_or_default(),
-        })
+        let ledger: Ledger = ledger
+            .and_then(|l| serde_json::from_str(&l).ok())
+            .unwrap_or_default();
+        let mut record = outcome_from(r)?;
+        record.wasted_turns = ledger.wasted_turns;
+        Ok(OutcomeEntry { record, ledger })
     })?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }

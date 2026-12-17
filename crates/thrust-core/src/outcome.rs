@@ -36,6 +36,36 @@ impl std::fmt::Display for Outcome {
     }
 }
 
+/// The version of the plan rules a task was planned under; bump it when the plan lints change.
+pub const PLAN_RULES_VERSION: u32 = 1;
+
+/// A stable 16-hex-digit FNV-1a hash of `bytes`.
+pub fn hash_hex(bytes: &[u8]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+/// What a task ran with: the config an outcome should be read against.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Fingerprint {
+    pub thrust_version: String,
+    /// Hash of the repo's worker skill files, when it has any.
+    pub skill_hash: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub tier: Option<String>,
+    pub plan_rules_version: u32,
+    /// Hash of the worker profile: the tiers, gate and merge settings the worker ran under.
+    pub profile_hash: Option<String>,
+    /// The repo's worker scaffold (the setup skills) was in place.
+    pub scaffold: bool,
+}
+
 /// One `task_outcomes` row. A task has at most one: a later outcome (a failed merge a person
 /// approved and that then landed) replaces the earlier one.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -61,6 +91,10 @@ pub struct OutcomeRecord {
     pub started_at: Option<String>,
     /// When the outcome was recorded.
     pub at: String,
+    /// Tool calls the sessions wasted: re-reads of unchanged files, identical failing reruns
+    /// and calls after the last green test. Kept in the task's ledger, not the row.
+    #[serde(default)]
+    pub wasted_turns: u32,
 }
 
 /// Totals over a board's outcome records.
@@ -119,6 +153,7 @@ mod tests {
             cost_usd: cost,
             started_at: None,
             at: "2026-12-16T00:00:00Z".into(),
+            wasted_turns: 0,
         }
     }
 

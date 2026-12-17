@@ -44,6 +44,12 @@ fn assistant(id: &str, out: u64, write: u64, content: Value) -> String {
     line.to_string()
 }
 
+/// A Read of the same unchanged file: the second one in a session is a wasted turn.
+fn reads(id: &str) -> Value {
+    let input = json!({"file_path": "src/a/other.rs"});
+    json!([{"type": "tool_use", "id": id, "name": "Read", "input": input}])
+}
+
 /// A headless session `id` on `task_id`, recorded through the activity collector: a thinking
 /// line and an Edit the gate denied, a compaction, then a final message.
 fn session(f: &Fixture, svc: &Service<'_>, id: &str, task_id: &str, cache_write: u64) {
@@ -70,6 +76,8 @@ fn session(f: &Fixture, svc: &Service<'_>, id: &str, task_id: &str, cache_write:
         assistant("m1", 50, cache_write, edit),
         fed.to_string(),
         String::from(r#"{"type":"system","subtype":"compact_boundary"}"#),
+        assistant("m3", 0, 0, reads("r1")),
+        assistant("m4", 0, 0, reads("r2")),
         assistant("m2", 4, 0, said),
         String::from(r#"{"type":"result","subtype":"success"}"#),
     ];
@@ -150,6 +158,15 @@ fn a_landed_task_records_its_ledger_once() {
     assert_eq!((l.sessions, l.interruptions, l.compactions), (2, 2, 2));
     assert_eq!(l.first_turn_cache_write, 1000);
     assert_eq!(l.first_turn_cache_read, 10);
+    // One re-read per session; the config is the real one.
+    assert_eq!((l.wasted_turns, e.record.wasted_turns), (2, 2));
+    let c = &l.config;
+    assert_eq!(c.thrust_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        c.plan_rules_version,
+        thrust_core::outcome::PLAN_RULES_VERSION
+    );
+    assert_eq!((c.profile_hash.clone(), c.scaffold), (None, false));
     assert_eq!(l.output.total(), 108);
     assert_eq!(l.output.final_message, 8);
     assert_eq!(l.tool_calls.get("Edit"), Some(&2));

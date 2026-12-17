@@ -23,7 +23,7 @@
 //! passed to [`Activity::observe_line`]. [`record_activity`] stores the usage in `meta` under
 //! [`USAGE_KEY`]`<run session id>`; [`load`] reads a task's sessions back.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -97,6 +97,17 @@ pub struct SessionUsage {
     pub output: OutputByKind,
     /// `system/compact_boundary` lines seen.
     pub compactions: u32,
+    /// Wasted tool calls: re-reads of unchanged files, identical failing reruns and calls after
+    /// the last green test.
+    pub wasted_turns: u32,
+}
+
+/// Entries kept in each of the wasted-turn trackers.
+const TRACK_CAP: usize = 1024;
+
+/// Whether a shell command looks like a test run.
+fn is_test_cmd(cmd: &str) -> bool {
+    cmd.to_ascii_lowercase().contains("test")
 }
 
 /// One tool call of a session.
@@ -183,6 +194,16 @@ pub struct Activity {
     cost: Option<f64>,
     text: Option<String>,
     changed: bool,
+    /// Calls awaiting a result that matters to the wasted-turn count: id -> shell command.
+    pending_cmds: HashMap<String, String>,
+    /// Files read and not written since.
+    read_seen: HashSet<String>,
+    /// Shell commands whose last run failed, with nothing written since.
+    failed_cmds: HashSet<String>,
+    wasted: u32,
+    /// A green test run was seen; calls made since it.
+    green: bool,
+    since_green: u32,
 }
 
 /// Tokens of `chars` chars of output, at four chars a token.
@@ -267,6 +288,7 @@ impl Activity {
                                 shape.other_tools = shape.other_tools.saturating_add(n);
                             }
                             let summary = self.summarize(name, input);
+                            self.track(id.as_deref(), name, input);
                             self.push(id.clone(), name, summary, now);
                         }
                         Block::Usage { id, usage } => {
@@ -368,6 +390,73 @@ impl Activity {
             first_turn_cache_read: first.cache_read,
             output,
             compactions: self.compactions,
+            wasted_turns: self.wasted_turns(),
+        }
+    }
+
+    /// Wasted tool calls so far: re-reads of unchanged files, identical failing reruns and the
+    /// calls after the last green test.
+    pub fn wasted_turns(&self) -> u32 {
+        self.wasted
+            .saturating_add(if self.green { self.since_green } else { 0 })
+    }
+
+    /// Feeds one tool call to the wasted-turn trackers.
+    fn track(&mut self, id: Option<&str>, tool: &str, input: &Value) {
+        let field = |k: &str| input.get(k).and_then(Value::as_str);
+        if self.read_seen.len() >= TRACK_CAP {
+            self.read_seen.clear();
+        }
+        if self.failed_cmds.len() >= TRACK_CAP || self.pending_cmds.len() >= TRACK_CAP {
+            self.failed_cmds.clear();
+            self.pending_cmds.clear();
+        }
+        self.since_green = self.since_green.saturating_add(1);
+        match tool {
+            "Read" => {
+                if let Some(p) = field("file_path").map(|p| self.rel(p))
+                    && !self.read_seen.insert(p)
+                {
+                    self.wasted = self.wasted.saturating_add(1);
+                }
+            }
+            t if WRITE_TOOLS.contains(&t) => {
+                let p = field("file_path").or_else(|| field("notebook_path"));
+                if let Some(p) = p.map(|p| self.rel(p)) {
+                    self.read_seen.remove(&p);
+                }
+                // A change may be what the failing command needed.
+                self.failed_cmds.clear();
+            }
+            "Bash" | "PowerShell" => {
+                if let Some(cmd) = field("command").map(|c| c.trim().to_owned()) {
+                    if self.failed_cmds.contains(&cmd) {
+                        self.wasted = self.wasted.saturating_add(1);
+                    }
+                    if let Some(id) = id {
+                        self.pending_cmds.insert(id.to_owned(), cmd);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A shell call's result: a failure arms the rerun check, a passing test run resets the
+    /// calls-after-green count.
+    fn track_result(&mut self, r: &ToolResult) {
+        let Some(cmd) = r.id.as_deref().and_then(|i| self.pending_cmds.remove(i)) else {
+            return;
+        };
+        if r.is_error {
+            self.failed_cmds.insert(cmd);
+        } else {
+            self.failed_cmds.remove(&cmd);
+            if is_test_cmd(&cmd) {
+                self.green = true;
+                self.since_green = 0;
+                self.changed = true;
+            }
         }
     }
 
@@ -423,6 +512,7 @@ impl Activity {
     }
 
     fn resolve(&mut self, r: &ToolResult) {
+        self.track_result(r);
         let Some(id) = r.id.as_deref() else { return };
         let Some(slot) = self
             .slots

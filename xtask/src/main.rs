@@ -39,10 +39,18 @@ fn ci(root: &Path) -> anyhow::Result<()> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
     for args in steps {
         eprintln!("xtask ci: cargo {}", args.join(" "));
+        let started = std::time::Instant::now();
         let status = std::process::Command::new(&cargo)
             .args(args)
             .current_dir(root)
             .status()?;
+        // One timing line per step, read back by the merge gate's ledger.
+        eprintln!(
+            "xtask ci: step {} {} {}ms",
+            args[0],
+            if status.success() { "ok" } else { "failed" },
+            started.elapsed().as_millis()
+        );
         if !status.success() {
             anyhow::bail!("cargo {} failed ({status})", args.join(" "));
         }
