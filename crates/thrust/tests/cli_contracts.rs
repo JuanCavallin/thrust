@@ -197,11 +197,15 @@ fn doctor_and_db_check_report_schema_12() {
     let o = thrust(cwd, &db, &["board", "list", "--json"]);
     assert!(o.status.success(), "{}", stderr(&o));
     let v = json_out(&thrust(cwd, &db, &["db", "check", "--json"]));
-    assert_eq!(v["schemaVersion"], 12, "{v}");
+    assert_eq!(v["schemaVersion"], thrust_store::SCHEMA_VERSION, "{v}");
     let o = thrust(cwd, &db, &["doctor", "--json"]);
     let v: Value = serde_json::from_str(&stdout(&o)).unwrap();
-    assert_eq!(v["db"]["version"], 12, "{v}");
-    assert_eq!(v["db"]["binaryVersion"], 12, "{v}");
+    assert_eq!(v["db"]["version"], thrust_store::SCHEMA_VERSION, "{v}");
+    assert_eq!(
+        v["db"]["binaryVersion"],
+        thrust_store::SCHEMA_VERSION,
+        "{v}"
+    );
 }
 
 #[test]

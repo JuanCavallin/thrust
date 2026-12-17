@@ -61,11 +61,11 @@ const V3_TABLES: &[&str] = &[
 ];
 
 #[test]
-fn fresh_db_reaches_v12() {
+fn fresh_db_reaches_v13() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("nested/dir/board.sqlite");
     let store = Store::open(&path, OpenMode::ReadWrite).unwrap();
-    assert_eq!(SCHEMA_VERSION, 12);
+    assert_eq!(SCHEMA_VERSION, 13);
     assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
     assert_eq!(meta(&store, "claim_seq").as_deref(), Some("0"));
     let (jm, fk, bt, sync): (String, i64, i64, i64) = store
@@ -397,7 +397,7 @@ fn event_row_shape() {
 #[test]
 fn event_type_names_match_node() {
     let names: Vec<&str> = EventType::ALL.iter().map(|e| e.as_str()).collect();
-    assert_eq!(names.len(), 32);
+    assert_eq!(names.len(), 37);
     assert_eq!(names[0], "board.created");
     assert_eq!(names[20], "related.shown");
     assert_eq!(
@@ -411,7 +411,7 @@ fn event_type_names_match_node() {
         ]
     );
     assert_eq!(
-        &names[26..],
+        &names[26..32],
         [
             "decision.raised",
             "decision.answered",
@@ -419,6 +419,16 @@ fn event_type_names_match_node() {
             "expansion.degraded",
             "reeval.applied",
             "reeval.error"
+        ]
+    );
+    assert_eq!(
+        &names[32..],
+        [
+            "board.autoedit",
+            "board.override",
+            "plan.forecast",
+            "session.restart",
+            "tune.changed"
         ]
     );
     for e in EventType::ALL {
@@ -546,7 +556,12 @@ fn v4_db_migrates_to_v5() {
                     "tokens_in",
                     "tokens_out",
                     "cost_usd",
-                    "last_text"
+                    "last_text",
+                    "cache_read_tokens",
+                    "cache_creation_tokens",
+                    "peak_ctx_tokens",
+                    "turns",
+                    "ctx_series_json"
                 ]
             );
             let mode: String =
@@ -951,7 +966,7 @@ fn v10_db_migrates_to_gate_rules_tests_and_checkpoints() {
         .unwrap();
     }
     let store = Store::open(&path, OpenMode::ReadWrite).unwrap();
-    assert_eq!(SCHEMA_VERSION, 12);
+    assert_eq!(SCHEMA_VERSION, 13);
     assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
     store
         .write(|tx| {
@@ -1046,7 +1061,7 @@ fn v10_db_migrates_to_gate_rules_tests_and_checkpoints() {
         })
         .unwrap();
     drop(store);
-    assert_eq!(version_of(&path), "12");
+    assert_eq!(version_of(&path), SCHEMA_VERSION.to_string());
     assert_eq!(
         version_of(&thrust_store::backup_path(&path, 10)),
         "10",
@@ -1115,8 +1130,69 @@ fn v11_db_migrates_to_scaffolds_and_judge_shadow() {
         })
         .unwrap();
     drop(store);
-    assert_eq!(version_of(&path), "12");
+    assert_eq!(version_of(&path), SCHEMA_VERSION.to_string());
     assert_eq!(version_of(&thrust_store::backup_path(&path, 11)), "11");
+}
+
+/// v13 on a v12 file: session rows kept, the context columns added as NULL (unknown, not 0),
+/// and the pre-upgrade copy kept.
+#[test]
+fn v12_db_migrates_to_session_context_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("board.sqlite");
+    {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        for sql in &thrust_store::MIGRATIONS[..12] {
+            c.execute_batch(sql).unwrap();
+        }
+        c.execute_batch(
+            "INSERT INTO meta (key, value) VALUES ('version', '12');
+             INSERT INTO boards (id, repo_root, title, status, created_at, updated_at, mode)
+               VALUES ('b1', '/r/.git', 't', 'running', 'x', 'x', 'worktree');
+             INSERT INTO runs (id, board_id, pid, started_at, workers)
+               VALUES ('r1', 'b1', 1, 'x', 1);
+             INSERT INTO run_sessions (id, run_id, task_id, worktree, started_at, tokens_in)
+               VALUES ('s1', 'r1', 't1', '/w', 'x', 7);",
+        )
+        .unwrap();
+    }
+    let store = Store::open(&path, OpenMode::ReadWrite).unwrap();
+    assert_eq!(SCHEMA_VERSION, 13);
+    assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+    store
+        .write(|tx| {
+            let cols = columns(tx, "run_sessions");
+            assert_eq!(
+                &cols[cols.len() - 5..],
+                [
+                    "cache_read_tokens",
+                    "cache_creation_tokens",
+                    "peak_ctx_tokens",
+                    "turns",
+                    "ctx_series_json"
+                ]
+            );
+            let (tokens_in, nulls): (i64, i64) = tx.query_row(
+                "SELECT tokens_in, (cache_read_tokens IS NULL) + (cache_creation_tokens IS NULL)
+                   + (peak_ctx_tokens IS NULL) + (turns IS NULL) + (ctx_series_json IS NULL)
+                 FROM run_sessions WHERE id = 's1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(tokens_in, 7, "v12 rows preserved");
+            assert_eq!(nulls, 5, "unknown is NULL, never 0");
+            tx.execute(
+                "UPDATE run_sessions SET cache_read_tokens = 100, cache_creation_tokens = 20,
+                   peak_ctx_tokens = 130, turns = 3, ctx_series_json = '[10,130,90]'
+                 WHERE id = 's1'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    assert_eq!(version_of(&path), SCHEMA_VERSION.to_string());
+    assert_eq!(version_of(&thrust_store::backup_path(&path, 12)), "12");
 }
 
 fn version_of(path: &Path) -> String {

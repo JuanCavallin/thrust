@@ -71,6 +71,13 @@ event_types! {
     ExpansionDegraded => "expansion.degraded",
     ReevalApplied => "reeval.applied",
     ReevalError => "reeval.error",
+    // Autonomy and tuning: board edits made without a person, a person overriding one, the
+    // plan's forecast, a session restarted in place, and a tuned parameter changing.
+    BoardAutoedit => "board.autoedit",
+    BoardOverride => "board.override",
+    PlanForecast => "plan.forecast",
+    SessionRestart => "session.restart",
+    TuneChanged => "tune.changed",
 }
 
 impl fmt::Display for EventType {
