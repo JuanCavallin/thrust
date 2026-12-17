@@ -280,7 +280,10 @@ fn each_attempt_gets_a_private_temp_dir_and_disjoint_ports() {
         assert_eq!(vars["TMP"], tmp);
         assert_eq!(vars["TEMP"], tmp);
         assert_eq!(Path::new(tmp), s.tmp_dir);
-        assert_eq!(s.tmp_dir, run_dir.join(&s.id).join("tmp"));
+        // The port slot's temp dir, outside the session dir: it outlives the session so Git
+        // Bash's shared `/tmp` mount never points at a removed dir.
+        assert_eq!(s.tmp_dir, spawn::slot_tmp(&env.db, s.ports.base));
+        assert!(!s.tmp_dir.starts_with(run_dir.join(&s.id)));
         assert!(s.tmp_dir.is_dir());
         let base: u16 = vars["THRUST_PORT_BASE"].as_str().unwrap().parse().unwrap();
         assert_eq!(base, s.ports.base);
@@ -300,11 +303,21 @@ fn each_attempt_gets_a_private_temp_dir_and_disjoint_ports() {
     // A's block frees with A; a new attempt may take it while B still holds its own.
     let a_base = a.ports.base;
     let a_tmp = a.tmp_dir.clone();
+    std::fs::write(a_tmp.join("left-over"), "x").unwrap();
     drop(a);
-    assert!(!a_tmp.exists(), "the temp dir goes with the session");
+    assert!(a_tmp.is_dir(), "the slot's temp dir outlives the session");
+    assert_eq!(
+        std::fs::read_dir(&a_tmp).unwrap().count(),
+        0,
+        "and is emptied when it ends"
+    );
     let cfg_c = env.config("init\nresult\n", "c", true);
     let mut c = spawn::claude_session(&cfg_c, &t, &env.wt, "s-c", "").unwrap();
     assert_eq!(c.ports.base, a_base);
+    assert_eq!(
+        c.tmp_dir, a_tmp,
+        "the next holder of the slot reuses its temp dir"
+    );
     assert_ne!(c.ports.base, b.ports.base);
     assert_eq!(finish(&mut c), End::Done);
 
