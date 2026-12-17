@@ -439,7 +439,7 @@ fn relative_to(p: &str, root: &Option<Norm>) -> Option<String> {
 
 /// Whether `rel` looks like a test file: under a `tests`, `test`, `__tests__` or `spec`
 /// directory, or named `test_*`, `*_test.*`, `*.test.*` or `*.spec.*`.
-fn is_test_path(rel: &str) -> bool {
+pub(crate) fn is_test_path(rel: &str) -> bool {
     let segs: Vec<&str> = rel.split('/').collect();
     let Some((name, dirs)) = segs.split_last() else {
         return false;

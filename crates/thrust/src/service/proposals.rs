@@ -5,12 +5,13 @@
 use rusqlite::OptionalExtension;
 use serde::Serialize;
 use serde_json::json;
-use thrust_core::edit::{EditOp, TaskView, Update, apply_edits};
+use thrust_core::edit::{EditOp, TaskView, Update, apply_edits, scope_additions};
 use thrust_core::plan::PlannedTask;
 use thrust_core::related::{RelatedQuery, RelatedTask, Strength};
 use thrust_core::state::TaskStatus;
 use thrust_store::{Conn, EventType, Tx, rusqlite};
 
+use super::merge::classify::is_test_path;
 use super::task::unique_key;
 use super::{
     BoardError, BoardView, Code, NewTask, Result, Service, bad_row, err, list_tasks, must_board,
@@ -21,6 +22,9 @@ pub const MAX_OPEN_PER_SESSION: usize = 5;
 /// The sender and `decided_by` when the caller gave no session.
 const PLANNER: &str = "planner";
 pub const MAX_OPEN_PER_BOARD: usize = 40;
+/// `decided_by` (and message sender) of a proposal the board accepted itself: a fix task's
+/// session adding test or fixture paths to its own running task's scope.
+pub const SYSTEM: &str = "system";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -272,8 +276,55 @@ impl<'s> Service<'s> {
                 p.task_id.as_deref(),
                 Some(session),
             )?;
+            if status == ProposalStatus::Proposed
+                && self.auto_accepts(tx, &board, session, from_task, p)?
+            {
+                self.accept_proposal(&id, Some(SYSTEM), None)?;
+            }
             must_proposal(tx, &id)
         })
+    }
+
+    /// Whether a fix task's own session widens its running task's scope with test or fixture
+    /// paths only, and no other running task holds them: the one proposal that needs no person.
+    /// Anything else (a title or acceptance change, a narrowing, a source path, an overlap, a
+    /// task that is not a running fix held by the proposer) waits for the planner as usual.
+    fn auto_accepts(
+        &self,
+        tx: &Tx,
+        board: &super::Board,
+        session: &str,
+        from_task: Option<&str>,
+        p: &NewProposal,
+    ) -> Result<bool> {
+        let (ProposalOp::Update, Some(task_id), Some(scope)) =
+            (p.op, p.task_id.as_deref(), p.write_scope.as_ref())
+        else {
+            return Ok(false);
+        };
+        if from_task != Some(task_id) || p.title.is_some() || p.acceptance.is_some() {
+            return Ok(false);
+        }
+        let Some(t) = super::get_task(tx, task_id)? else {
+            return Ok(false);
+        };
+        if t.status != TaskStatus::Running
+            || t.claimed_by.as_deref() != Some(session)
+            || super::merge::queue::fix_parent(tx, &t)?.is_none()
+        {
+            return Ok(false);
+        }
+        let Some(added) = scope_additions(&t.view(), scope, self.fold_case) else {
+            return Ok(false);
+        };
+        if added.is_empty()
+            || !added
+                .iter()
+                .all(|g| is_test_path(g.strip_prefix("./").unwrap_or(g)))
+        {
+            return Ok(false);
+        }
+        Ok(self.widen_conflict(tx, board, &t, &added).is_ok())
     }
 
     /// A board's proposals, oldest first; of one status when given.

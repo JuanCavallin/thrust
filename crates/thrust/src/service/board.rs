@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 use serde_json::json;
-use thrust_core::edit::{EditOp, PlanDiff, TaskChange, apply_edits, plan_diff};
+use thrust_core::edit::{EditOp, PlanDiff, TaskChange, apply_edits, plan_diff, scope_additions};
 use thrust_core::plan::{PlanFile, PlannedTask, WaveNode, check_plan, check_scope, plan_waves};
 use thrust_core::scope::Scope;
 use thrust_core::state::{BoardStatus, TaskStatus, board_can_transition};
@@ -367,6 +367,29 @@ impl<'s> Service<'s> {
             }
             let current = list_tasks(tx, id)?;
             let views: Vec<_> = current.iter().map(Task::view).collect();
+            // A running task may gain scope paths if no other running task holds them.
+            let mut widened: Vec<serde_json::Value> = Vec::new();
+            for op in ops {
+                let EditOp::Scope {
+                    task_id,
+                    write_scope,
+                } = op
+                else {
+                    continue;
+                };
+                let Some((t, v)) = current.iter().zip(&views).find(|(t, _)| t.id == *task_id)
+                else {
+                    continue;
+                };
+                let Some(added) = scope_additions(v, write_scope, self.fold_case) else {
+                    continue;
+                };
+                if added.is_empty() {
+                    continue;
+                }
+                self.widen_conflict(tx, &board, t, &added)?;
+                widened.push(json!({ "task": t.key, "added": added }));
+            }
             let changes = apply_edits(&views, ops, self.fold_case)?;
             let key_of = |task_id: &str| {
                 current
@@ -442,18 +465,15 @@ impl<'s> Service<'s> {
                     list.push(task_id.clone());
                 }
             }
-            Self::event(
-                tx,
-                id,
-                EventType::BoardEdited,
-                json!({
-                    "added": added.iter().map(|p| p.key.as_str()).collect::<Vec<_>>(),
-                    "removed": removed.iter().map(|t| key_of(t)).collect::<Vec<_>>(),
-                    "updated": updated.iter().map(|t| key_of(t)).collect::<Vec<_>>(),
-                }),
-                None,
-                None,
-            )?;
+            let mut data = json!({
+                "added": added.iter().map(|p| p.key.as_str()).collect::<Vec<_>>(),
+                "removed": removed.iter().map(|t| key_of(t)).collect::<Vec<_>>(),
+                "updated": updated.iter().map(|t| key_of(t)).collect::<Vec<_>>(),
+            });
+            if !widened.is_empty() {
+                data["widened"] = widened.into();
+            }
+            Self::event(tx, id, EventType::BoardEdited, data, None, None)?;
             Self::settle(tx, id)?;
             self.view(tx, id)
         })

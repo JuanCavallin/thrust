@@ -264,6 +264,35 @@ impl<'s> Service<'s> {
     }
 
     /// Running tasks on the other open boards of `board`'s repo.
+    /// Refuses with CONFLICT, naming the task, when the `added` globs of `task`'s widened scope
+    /// overlap the scope of another running task in the repo (any open board, this one too).
+    /// The same overlap rule as a claim.
+    pub(crate) fn widen_conflict(
+        &self,
+        c: &Conn,
+        board: &Board,
+        task: &Task,
+        added: &[String],
+    ) -> Result<()> {
+        for b in list_boards(c, Some(&board.repo_root), true)? {
+            for o in list_tasks(c, &b.id)?
+                .into_iter()
+                .filter(|o| o.status == TaskStatus::Running && o.id != task.id)
+            {
+                if self.scopes_overlap(&o.write_scope, added) {
+                    return err(
+                        Code::Conflict,
+                        format!(
+                            "cannot widen the scope of task {}: the added paths overlap running task {} on board {}",
+                            task.id, o.id, o.board_id
+                        ),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn other_running(&self, c: &Conn, board: &Board) -> Result<Vec<Task>> {
         let mut out = Vec::new();
         for other in list_boards(c, Some(&board.repo_root), true)? {
@@ -471,6 +500,7 @@ impl<'s> Service<'s> {
                 .map(|head| has_changes(Path::new(&w.worktree), target, head)),
             _ => None,
         };
+        let resubmit = self.unchanged_fix_resubmit(task_id, target.as_deref(), wt)?;
         self.tx(|tx| {
             let t = must_task(tx, task_id)?;
             if t.status != TaskStatus::Running || t.claimed_by.as_deref() != Some(session) {
@@ -504,6 +534,15 @@ impl<'s> Service<'s> {
                     // enqueue refuses every case where there is nothing to compare.
                     None => return err(Code::Conflict, "task done needs the worktree's HEAD"),
                 }
+                if resubmit {
+                    return err(
+                        Code::Conflict,
+                        format!(
+                            "task done refused: this fix changed nothing since the red merge gate and {short} has not moved, so the gate would fail the same way; commit a fix in the worktree, or run `thrust task block {} <reason>`, or propose the scope you need with `thrust task propose --update {} --scope <globs> --reason <why>`",
+                            t.id, t.id
+                        ),
+                    );
+                }
                 if last_test_failed(tx, &t.id, session)? {
                     return err(
                         Code::Conflict,
@@ -527,6 +566,43 @@ impl<'s> Service<'s> {
                 },
             )
         })
+    }
+
+    /// True when `task_id` is the fix of a red gate and `task done` would send the very same
+    /// work to the very same target tip: HEAD is the head the red gate ran, nothing is
+    /// uncommitted, and the target tip is already in the branch (so no rebase changes it).
+    /// Anything git cannot answer counts as "not a resubmit": the gate then runs as before.
+    fn unchanged_fix_resubmit(
+        &self,
+        task_id: &str,
+        target: Option<&str>,
+        wt: Option<&WorktreeInfo>,
+    ) -> Result<bool> {
+        let (Some(target), Some(w)) = (target, wt) else {
+            return Ok(false);
+        };
+        let Some(head) = w.head.as_deref().filter(|_| !w.main) else {
+            return Ok(false);
+        };
+        let Some(red) = self.read(|c| merge::queue::fix_parent(c, &must_task(c, task_id)?))? else {
+            return Ok(false);
+        };
+        let gated_red = red
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with("gate_red"));
+        if !gated_red || red.head_sha != head {
+            return Ok(false);
+        }
+        let dir = Path::new(&w.worktree);
+        if thrust_git::worktree::is_dirty(dir).unwrap_or(true) {
+            return Ok(false);
+        }
+        let git = Git::new(dir);
+        let Ok(Some(tip)) = merge::branch_sha(&git, target) else {
+            return Ok(false);
+        };
+        Ok(thrust_git::worktree::is_ancestor(&git, &tip, head).unwrap_or(false))
     }
 
     // ---- notes and evidence
