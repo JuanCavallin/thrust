@@ -7,6 +7,12 @@
 //! not visible in [`TaskSnap`], so the caller drops a repeat `Resplit` for a task that already
 //! has a pending proposal.
 
+pub mod autonomy;
+pub mod stall;
+
+pub use autonomy::{AutoEdit, AutoLimits, AutoTask, Autonomy, plan_auto};
+pub use stall::{STALL_REPLAN_AT, StallState, stall_step};
+
 use serde::Serialize;
 
 use crate::state::TaskStatus;
