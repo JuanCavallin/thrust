@@ -487,7 +487,11 @@ pub fn claude_session(
     let pid = child.child.id();
     record_warnings(&cfg.db, task, session_id, &warnings);
 
-    let prompt = prompt(task, worktree, session_id, &cfg.thrust, context);
+    let hint = std::env::var(SUB_SCOPE_HINT_ENV).is_ok_and(|v| v.trim() == "1");
+    let mut prompt = prompt(task, worktree, session_id, &cfg.thrust, context);
+    if hint {
+        prompt.push_str(&sub_scope_hint(task));
+    }
     if let Some(mut stdin) = child.child.stdin.take() {
         // A child that never reads stdin must not block the runner.
         std::thread::spawn(move || {
@@ -677,6 +681,63 @@ fn ancestor_claude_mds(worktree: &Path) -> Vec<String> {
 /// The most of a task note the prompt carries (a fix task's note holds the gate's failure
 /// tail, already capped where it is made).
 const NOTE_CAP: usize = 6000;
+
+/// `1`: a worker whose write scope splits into independent parts is told it may hand each
+/// part to a subagent (off until a benchmark shows a gain).
+pub const SUB_SCOPE_HINT_ENV: &str = "THRUST_SUBAGENT_HINT";
+
+/// The independent parts of a write scope: one per distinct literal prefix (the path segments
+/// before the first wildcard), a prefix inside another merged into it. A glob with no literal
+/// prefix (`**/*.rs`) touches every part, so there is then one part: the whole scope.
+pub fn scope_parts(scope: &[String]) -> Vec<Vec<String>> {
+    let wild = |seg: &str| seg.contains(['*', '?', '[', '{']);
+    let mut keyed: Vec<(String, &String)> = Vec::new();
+    for g in scope {
+        let segs: Vec<&str> = g.split('/').collect();
+        let mut lit: Vec<&str> = segs.iter().copied().take_while(|s| !wild(s)).collect();
+        // A literal file path stands for its directory.
+        if lit.len() == segs.len() && lit.len() > 1 {
+            lit.pop();
+        }
+        if lit.is_empty() {
+            return vec![scope.to_vec()];
+        }
+        keyed.push((lit.join("/"), g));
+    }
+    // Shorter prefixes first, so a part's root is in place before anything under it.
+    keyed.sort_by_key(|(p, _)| p.len());
+    let mut parts: Vec<(String, Vec<String>)> = Vec::new();
+    for (prefix, g) in keyed {
+        let under = |root: &str| prefix == root || prefix.starts_with(&format!("{root}/"));
+        match parts.iter_mut().find(|(root, _)| under(root)) {
+            Some((_, globs)) => globs.push(g.clone()),
+            None => parts.push((prefix, vec![g.clone()])),
+        }
+    }
+    parts.into_iter().map(|(_, g)| g).collect()
+}
+
+/// The prompt lines that offer `task`'s independent parts to subagents; empty with one part.
+pub fn sub_scope_hint(task: &Task) -> String {
+    let parts = scope_parts(&task.write_scope);
+    if parts.len() < 2 {
+        return String::new();
+    }
+    let list: Vec<String> = parts
+        .iter()
+        .map(|p| format!("  [thrust-scope:{}]", p.join(",")))
+        .collect();
+    format!(
+        "\nYour write scope splits into independent parts:\n{}\n\
+         If two or more parts each need real work, you may give each to a subagent working in \
+         parallel: first write the shared contract they meet at (types, signatures, routes) \
+         yourself, then dispatch one subagent per part with `[thrust-task:{id}]` and that \
+         part's tag in its prompt. A subagent writes only inside its part; you integrate, run \
+         the full checks and finish the task. For small parts, do the work yourself.\n",
+        list.join("\n"),
+        id = task.id,
+    )
+}
 
 /// The task as the session's prompt: what done means (acceptance, the criteria's tests, the
 /// exact interfaces), the scope, why a fix task exists (its note: the gate's failure or the
@@ -1027,6 +1088,28 @@ mod tests {
     use super::*;
     use thrust_core::plan::{Criterion, PlannedTask};
     use thrust_core::state::TaskStatus;
+
+    #[test]
+    fn scope_parts_split_on_disjoint_literal_prefixes() {
+        let v = |xs: &[&str]| xs.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            scope_parts(&v(&["web/**", "api/**", "web/src/x.ts"])),
+            vec![v(&["web/**", "web/src/x.ts"]), v(&["api/**"])]
+        );
+        assert_eq!(
+            scope_parts(&v(&["crates/a/**", "crates/b/**", "tests/a.rs"])),
+            vec![v(&["tests/a.rs"]), v(&["crates/a/**"]), v(&["crates/b/**"])]
+        );
+        assert_eq!(scope_parts(&v(&["src/**"])), vec![v(&["src/**"])]);
+        assert_eq!(
+            scope_parts(&v(&["src/**", "**/*.md"])),
+            vec![v(&["src/**", "**/*.md"])]
+        );
+        assert_eq!(
+            scope_parts(&v(&["src/a/**", "src/**"])),
+            vec![v(&["src/**", "src/a/**"])]
+        );
+    }
 
     const S: Duration = Duration::from_secs(1);
 

@@ -23,8 +23,10 @@ Worker:
 
 **Done**: on a shared board, `task verify <id>` after `task done <id>`. On a worktree board, `task done` inside the worktree enqueues the merge; no `task verify`. A failed verify or gate returns the task as running: fix, `task done` again.
 
+**Subagents**: read-only ones need nothing. A writing subagent needs `[thrust-task:<id>] [thrust-scope:<globs>]`, a disjoint part of your scope: `thrust help sub-plans`.
+
 Record progress with `task note <id> "<text>"`. Never kill `thrust run` or other sessions.
 
 You act on your own task only; ask the planner with `msg send`.
 
-**More**: `thrust help <topic>` for worktree-merge, decisions, sub-plans (deferred tasks), memory, wait and planning.
+**More**: `thrust help <topic>` for worktree-merge, decisions, sub-plans (deferred tasks, subagents), memory, wait and planning.

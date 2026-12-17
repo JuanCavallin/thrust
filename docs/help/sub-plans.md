@@ -22,3 +22,29 @@ only runs that applied something (cap 5; at the cap only degrade and escalate). 
 proposal targets a running or failed task, so `task accept` fails on it: dismiss it, `task
 cancel` the task, then plan the split together with the old task's pending dependents (their
 keys, `dependsOnKeys` moved to the split) and `plan apply` it as a replan.
+
+Subagents inside a task (split without a board):
+
+Read-only subagents (explore, search, review) need nothing: they write no file.
+
+A subagent that writes needs its own part of the task. Put both tags in its prompt:
+
+    [thrust-task:<id>] [thrust-scope:<glob>,<glob>]
+
+- The globs are a part of the task's writeScope. The gate lets that subagent write only where
+  both the task scope and its part match.
+- Parts of writing subagents that are still running may not overlap: such a dispatch is
+  refused. A part frees up when its subagent stops.
+- `[thrust-task:<id>]` alone gives the subagent the whole task scope as its part.
+- Headless, a subagent bound to no task that writes is refused; you can always make the edit
+  yourself.
+
+When it pays: the parts are independent and each is real work (frontend vs backend, an asset
+pipeline vs the app that loads it, a test suite written from the acceptance criteria vs the
+code). Write the shared contract first (types, signatures, routes, file formats), dispatch one
+subagent per part, then integrate and run the full checks yourself. Small parts: do them
+yourself; each subagent loads its own context. Parts that need their own verify, merge or
+retry belong in separate board tasks (`task propose`), not subagents.
+
+`THRUST_SUBAGENT_HINT=1` on `thrust run` lists a task's independent scope parts in the worker
+prompt.

@@ -487,3 +487,126 @@ fn commits_help_loops_and_reads_the_denied_run_needed() {
         ],
     );
 }
+
+/// Runs `thrust hook <event>` headless with `payload` (session `w1`, cwd the repo); returns
+/// the exit code and the permission decision (`none` when there is none).
+fn hook_event(env: &Env, event: &str, mut payload: Value) -> (i32, String) {
+    payload["session_id"] = json!("w1");
+    payload["cwd"] = json!(env.repo.display().to_string());
+    payload["hook_event_name"] = json!(event);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_thrust"))
+        .args(["hook", event])
+        .current_dir(&env.repo)
+        .env("THRUST_BOARD_DB", &env.db)
+        .env("THRUST_HEADLESS", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(payload.to_string().as_bytes()).unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    let d = v["hookSpecificOutput"]["permissionDecision"]
+        .as_str()
+        .unwrap_or("none")
+        .to_owned();
+    (out.status.code().unwrap_or(-1), d)
+}
+
+fn dispatch(env: &Env, prompt: &str) -> String {
+    let (code, d) = hook_event(
+        env,
+        "PreToolUse",
+        json!({ "tool_name": "Agent", "tool_input": {
+            "description": "part", "subagent_type": "general-purpose", "prompt": prompt } }),
+    );
+    assert_eq!(code, if d == "deny" { 2 } else { 0 }, "{prompt}: {d}");
+    d
+}
+
+fn start(env: &Env, agent: &str) {
+    hook_event(
+        env,
+        "SubagentStart",
+        json!({ "agent_id": agent, "agent_type": "general-purpose" }),
+    );
+}
+
+fn write_as(env: &Env, agent: &str, path: &str) -> String {
+    let file = env.repo.join(path).display().to_string();
+    hook_event(
+        env,
+        "PreToolUse",
+        json!({ "agent_id": agent, "tool_name": "Write",
+            "tool_input": { "file_path": file, "content": "x" } }),
+    )
+    .1
+}
+
+/// Implementation subagents in one headless task: each writes only its tagged part, parts of
+/// live subagents never overlap, and an untagged subagent may read but not write.
+#[test]
+fn scoped_subagents_write_only_their_part() {
+    let env = Env::new(&[("a", &["src/**"])]);
+    let a = env.id("a");
+
+    let web = format!("Build the UI. [thrust-task:{a}] [thrust-scope:src/web/**]");
+    assert_eq!(dispatch(&env, &web), "none");
+    start(&env, "ag-web");
+    assert_eq!(write_as(&env, "ag-web", "src/web/app.rs"), "allow");
+    assert_eq!(write_as(&env, "ag-web", "src/api/routes.rs"), "deny");
+
+    // A part overlapping a live subagent's is refused before anything is recorded.
+    let nested = format!("More UI. [thrust-task:{a}] [thrust-scope:src/web/forms/**]");
+    assert_eq!(dispatch(&env, &nested), "deny");
+    // A part outside the task's scope is refused.
+    let docs = format!("Docs. [thrust-task:{a}] [thrust-scope:docs/**]");
+    assert_eq!(dispatch(&env, &docs), "deny");
+
+    let api = format!("Build the API. [thrust-task:{a}] [thrust-scope:src/api/**]");
+    assert_eq!(dispatch(&env, &api), "none");
+    start(&env, "ag-api");
+    assert_eq!(write_as(&env, "ag-api", "src/api/routes.rs"), "allow");
+    assert_eq!(write_as(&env, "ag-api", "src/web/app.rs"), "deny");
+
+    // A task tag alone claims the whole task, which overlaps the live parts.
+    assert_eq!(
+        dispatch(&env, &format!("All of it. [thrust-task:{a}]")),
+        "deny"
+    );
+
+    // Untagged: reads pass, writes are refused with how to tag.
+    assert_eq!(dispatch(&env, "Look around."), "none");
+    start(&env, "ag-look");
+    let (_, read) = hook_event(
+        &env,
+        "PreToolUse",
+        json!({ "agent_id": "ag-look", "tool_name": "Read",
+            "tool_input": { "file_path": env.repo.join("src/a.rs").display().to_string() } }),
+    );
+    assert_ne!(read, "deny");
+    assert_eq!(write_as(&env, "ag-look", "src/a.rs"), "deny");
+
+    // The worker itself keeps the whole task scope.
+    let (_, own) = hook_event(
+        &env,
+        "PreToolUse",
+        json!({ "tool_name": "Write", "tool_input": {
+            "file_path": env.repo.join("src/a.rs").display().to_string(), "content": "x" } }),
+    );
+    assert_eq!(own, "allow");
+
+    // Once the UI subagent stops, its part is free again.
+    hook_event(
+        &env,
+        "SubagentStop",
+        json!({ "agent_id": "ag-web", "agent_type": "general-purpose" }),
+    );
+    assert_eq!(dispatch(&env, &nested), "none");
+}

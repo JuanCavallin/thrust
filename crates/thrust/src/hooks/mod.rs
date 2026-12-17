@@ -613,9 +613,12 @@ impl Hook<'_> {
             }
         }
         let agent_id = str_field(input, "agent_id");
-        let agent_task = match agent_id {
-            Some(a) => bound_task(&svc, session, a)?,
-            None => None,
+        let (agent_task, agent_scope) = match agent_id {
+            Some(a) => match bound(&svc, session, a)? {
+                Some(b) => (Some(b.task), b.sub_scope),
+                None => (None, None),
+            },
+            None => (None, None),
         };
         let (worktree, fold_case) = match found {
             Some((w, f)) => (Some(w), f),
@@ -635,6 +638,7 @@ impl Hook<'_> {
             worktree,
             fold_case,
             agent_task,
+            agent_scope,
         };
         let decision = decide(&call, &ctx);
         self.record_refusal(session, &call, &decision, headless, keys);
@@ -797,15 +801,28 @@ impl Hook<'_> {
         cx.svc.renew(cx.session).map_err(be)?;
         let mut actions = map_hook_event(self.event, cx.input, cx.raw);
         if self.event == "SubagentStart"
-            && let Some(task) = pending_bind(cx.svc, cx.session)?
+            && let Some(b) = pending_bind(cx.svc, cx.session)?
             && let Some(adapter::Action::Observe { data, .. }) = actions.first_mut()
             && data.get("agent_id").is_some()
         {
-            // The gate finds this subagent's task through this event (spec §6).
-            data["taskId"] = json!(task);
+            // The gate finds this subagent's task (and sub-scope) through this event (spec §6).
+            data["taskId"] = json!(b.task);
+            if let Some(globs) = b.sub_scope {
+                data["subScope"] = json!(globs);
+            }
         }
         if actions.is_empty() {
             return Ok(Outcome::default());
+        }
+        if self.event == "PreToolUse"
+            && let Some(why) = self.sub_scope_refusal(cx, &actions)?
+        {
+            // Refused before anything is recorded: no dispatch waits for a SubagentStart.
+            return Ok(if self.env.headless {
+                deny_headless(&why)
+            } else {
+                Outcome::out(deny_json(&why))
+            });
         }
         if let Some(board) = event_board(cx, &actions)? {
             apply_actions(cx.svc, &board, cx.session, actions, &mut |e| {
@@ -814,6 +831,45 @@ impl Hook<'_> {
             .map_err(be)?;
         }
         Ok(Outcome::default())
+    }
+
+    /// Why an Agent call's `[thrust-scope:...]` is refused: it shares no path with its task's
+    /// write scope, or it overlaps the sub-scope of a subagent of this session that may still
+    /// write. `None`: no sub-scope, or a valid one.
+    fn sub_scope_refusal(&self, cx: &Cx<'_>, actions: &[adapter::Action]) -> R<Option<String>> {
+        let Some((task_id, sub)) = actions.iter().find_map(|a| match a {
+            adapter::Action::Observe { data, .. } => {
+                let sub: Option<Vec<String>> = data
+                    .get("subScope")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok());
+                Some((str_field(data, "taskId")?.to_owned(), sub))
+            }
+            adapter::Action::BindAgent { .. } => None,
+        }) else {
+            return Ok(None);
+        };
+        let Some(t) = cx.svc.get_task(&task_id).map_err(be)? else {
+            return Ok(None);
+        };
+        // A task tag alone gives the subagent the whole task as its part.
+        let part = sub.unwrap_or_else(|| t.write_scope.clone());
+        let shown = part.join(",");
+        if !cx.svc.scopes_overlap(&part, &t.write_scope) {
+            return Ok(Some(format!(
+                "thrust gate: sub-scope {shown} is outside task {}'s write scope ({}); give the subagent a part of it",
+                t.key,
+                t.write_scope.join(", ")
+            )));
+        }
+        for live in live_sub_scopes(cx.svc, cx.session)? {
+            if cx.svc.scopes_overlap(&part, &live) {
+                return Ok(Some(format!(
+                    "thrust gate: part {shown} overlaps {} of a subagent still working; give parallel subagents disjoint parts of the task (`[thrust-scope:<globs>]`), or wait for it to finish",
+                    live.join(",")
+                )));
+            }
+        }
+        Ok(None)
     }
 
     fn post_tool(&self, cx: &Cx<'_>) -> R<Outcome> {
@@ -1264,11 +1320,26 @@ fn event_board(cx: &Cx<'_>, actions: &[adapter::Action]) -> R<Option<String>> {
         .map(|v| v.board.id))
 }
 
+/// A subagent's task and, when its Agent call carried `[thrust-scope:...]`, the part of the
+/// task's write scope it may write.
+#[derive(Debug, Clone, PartialEq)]
+struct Binding {
+    task: String,
+    sub_scope: Option<Vec<String>>,
+}
+
+fn binding_from(task: String, scope: Option<String>) -> Binding {
+    Binding {
+        task,
+        sub_scope: scope.and_then(|s| serde_json::from_str(&s).ok()),
+    }
+}
+
 /// The task an Agent call bound with `[thrust-task:<id>]` that no subagent has started for yet:
 /// the dispatches since the session's last SubagentStart. Only when exactly one Agent call,
 /// tagged, is waiting: with two (tagged or not) the starting subagent could be either, and the
 /// gate then falls back to its other rules.
-fn pending_bind(svc: &Service<'_>, session: &str) -> R<Option<String>> {
+fn pending_bind(svc: &Service<'_>, session: &str) -> R<Option<Binding>> {
     svc.read(|c| {
         let last: i64 = c.query_row(
             "SELECT COALESCE(MAX(rowid), 0) FROM events WHERE type = 'agent.started'
@@ -1278,18 +1349,48 @@ fn pending_bind(svc: &Service<'_>, session: &str) -> R<Option<String>> {
         )?;
         // Agent PreToolUse records `agentLabel`; SubagentStart records `agent_id`.
         let mut st = c.prepare_cached(
-            "SELECT json_extract(data_json, '$.taskId') FROM events
+            "SELECT json_extract(data_json, '$.taskId'), json_extract(data_json, '$.subScope')
+             FROM events
              WHERE type = 'agent.started' AND session_id = ?1 AND rowid > ?2
                AND json_extract(data_json, '$.agentLabel') IS NOT NULL
                AND json_extract(data_json, '$.agent_id') IS NULL",
         )?;
-        let waiting: Vec<Option<String>> = st
-            .query_map(thrust_store::rusqlite::params![session, last], |r| r.get(0))?
+        let waiting: Vec<(Option<String>, Option<String>)> = st
+            .query_map(thrust_store::rusqlite::params![session, last], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
             .collect::<Result<_, _>>()?;
         Ok(match waiting.as_slice() {
-            [Some(id)] => Some(id.clone()),
+            [(Some(id), scope)] => Some(binding_from(id.clone(), scope.clone())),
             _ => None,
         })
+    })
+    .map_err(be)
+}
+
+/// The parts of `session`'s subagents that are running (started, not stopped) and bound to a
+/// task: the `[thrust-scope:...]` part, else the whole task scope. Dispatches that have not
+/// started are left out: one that never starts must not hold its part forever.
+fn live_sub_scopes(svc: &Service<'_>, session: &str) -> R<Vec<Vec<String>>> {
+    svc.read(|c| {
+        let mut st = c.prepare_cached(
+            "SELECT json_extract(e.data_json, '$.subScope'), t.write_scope_json
+             FROM events e JOIN tasks t ON t.id = json_extract(e.data_json, '$.taskId')
+             WHERE e.type = 'agent.started' AND e.session_id = ?1
+               AND json_extract(e.data_json, '$.agent_id') IS NOT NULL
+               AND NOT EXISTS (
+                 SELECT 1 FROM events x WHERE x.type = 'agent.stopped' AND x.session_id = ?1
+                   AND x.rowid > e.rowid
+                   AND json_extract(x.data_json, '$.agent_id')
+                     = json_extract(e.data_json, '$.agent_id'))",
+        )?;
+        let rows: Vec<(Option<String>, String)> = st
+            .query_map([session], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(sub, whole)| serde_json::from_str(sub.as_deref().unwrap_or(&whole)).ok())
+            .collect())
     })
     .map_err(be)
 }
@@ -1311,21 +1412,27 @@ fn subagent_tasks(svc: &Service<'_>, session: &str) -> R<Vec<String>> {
     .map_err(be)
 }
 
-/// The task SubagentStart recorded for `agent_id`.
-fn bound_task(svc: &Service<'_>, session: &str, agent_id: &str) -> R<Option<String>> {
+/// The task (and sub-scope) SubagentStart recorded for `agent_id`.
+fn bound(svc: &Service<'_>, session: &str, agent_id: &str) -> R<Option<Binding>> {
     svc.read(|c| {
         Ok(c.query_row(
-            "SELECT json_extract(data_json, '$.taskId') FROM events
+            "SELECT json_extract(data_json, '$.taskId'), json_extract(data_json, '$.subScope')
+             FROM events
              WHERE type = 'agent.started' AND session_id = ?1
                AND json_extract(data_json, '$.agent_id') = ?2
                AND json_extract(data_json, '$.taskId') IS NOT NULL
              ORDER BY rowid DESC LIMIT 1",
             thrust_store::rusqlite::params![session, agent_id],
-            |r| r.get::<_, String>(0),
+            |r| Ok(binding_from(r.get(0)?, r.get(1)?)),
         )
         .optional()?)
     })
     .map_err(be)
+}
+
+/// The task SubagentStart recorded for `agent_id`.
+fn bound_task(svc: &Service<'_>, session: &str, agent_id: &str) -> R<Option<String>> {
+    Ok(bound(svc, session, agent_id)?.map(|b| b.task))
 }
 
 /// `observed` events with `action` that `session` recorded on `task`, and with `agent_id` when

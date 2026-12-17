@@ -172,6 +172,34 @@ pub fn task_tag(prompt: &str) -> Option<&str> {
     None
 }
 
+/// The globs of the first well-formed `[thrust-scope:<glob>,<glob>...]` in an Agent prompt: the
+/// part of its task's write scope that subagent may write. No whitespace inside the tag; at most
+/// [`SUB_SCOPE_MAX`] globs.
+pub fn scope_tag(prompt: &str) -> Option<Vec<String>> {
+    let mut rest = prompt;
+    while let Some(i) = rest.find("[thrust-scope:") {
+        let after = &rest[i + "[thrust-scope:".len()..];
+        let end = after
+            .find(|c: char| c == ']' || c.is_whitespace())
+            .unwrap_or(after.len());
+        if end > 0 && after[end..].starts_with(']') {
+            let globs: Vec<String> = after[..end]
+                .split(',')
+                .filter(|g| !g.is_empty())
+                .map(str::to_owned)
+                .collect();
+            if !globs.is_empty() && globs.len() <= SUB_SCOPE_MAX {
+                return Some(globs);
+            }
+        }
+        rest = after;
+    }
+    None
+}
+
+/// The most globs a `[thrust-scope:...]` tag may carry.
+pub const SUB_SCOPE_MAX: usize = 20;
+
 /// `raw` is the stdin text `input` was parsed from.
 pub fn map_hook_event(event: &str, input: &Value, raw: &str) -> Vec<Action> {
     let tool = str_field(input, "tool_name");
@@ -193,10 +221,15 @@ pub fn map_hook_event(event: &str, input: &Value, raw: &str) -> Vec<Action> {
                 LABEL_CAP,
             )
             .to_owned();
-            let task_id = str_field(tool_input, "prompt").and_then(task_tag);
+            let prompt = str_field(tool_input, "prompt");
+            let task_id = prompt.and_then(task_tag);
             let mut data = json!({ "agentLabel": label });
             if let Some(t) = task_id {
                 data["taskId"] = json!(t);
+                // A sub-scope narrows a task: without a task tag it means nothing.
+                if let Some(globs) = prompt.and_then(scope_tag) {
+                    data["subScope"] = json!(globs);
+                }
             }
             let started = Action::Observe {
                 ev: EventType::AgentStarted,
@@ -336,6 +369,46 @@ fn tool_input_is_object(input: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scope_tag_reads_the_first_well_formed_tag() {
+        assert_eq!(
+            scope_tag("do [thrust-scope:web/**,api/x.rs] now"),
+            Some(vec!["web/**".to_owned(), "api/x.rs".to_owned()])
+        );
+        assert_eq!(
+            scope_tag("[thrust-scope:] [thrust-scope:a/**]"),
+            Some(vec!["a/**".to_owned()])
+        );
+        assert_eq!(scope_tag("[thrust-scope:a b]"), None);
+        assert_eq!(scope_tag("[thrust-scope:a"), None);
+        assert_eq!(scope_tag("no tag"), None);
+        let many = (0..=SUB_SCOPE_MAX)
+            .map(|i| format!("d{i}/**"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            scope_tag(&format!("[thrust-scope:{}]", many.join(","))),
+            None
+        );
+    }
+
+    #[test]
+    fn agent_call_records_a_sub_scope_only_with_a_task() {
+        let input = json!({ "tool_name": "Agent", "tool_input": {
+            "prompt": "x [thrust-task:t_1] [thrust-scope:src/web/**]" } });
+        let a = map_hook_event("PreToolUse", &input, &input.to_string());
+        let Some(Action::Observe { data, .. }) = a.last() else {
+            panic!("{a:?}")
+        };
+        assert_eq!(data["subScope"], json!(["src/web/**"]));
+        let input = json!({ "tool_name": "Agent", "tool_input": {
+            "prompt": "x [thrust-scope:src/web/**]" } });
+        let a = map_hook_event("PreToolUse", &input, &input.to_string());
+        let Some(Action::Observe { data, .. }) = a.last() else {
+            panic!("{a:?}")
+        };
+        assert!(data.get("subScope").is_none());
+    }
 
     #[test]
     fn raw_members_keep_order() {

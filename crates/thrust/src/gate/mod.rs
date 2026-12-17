@@ -65,6 +65,8 @@ pub struct GateCtx {
     pub fold_case: bool,
     /// The task an `agent_id` was bound to by the Agent hook, if any.
     pub agent_task: Option<String>,
+    /// The part of `agent_task`'s write scope its Agent call gave it (`[thrust-scope:...]`).
+    pub agent_scope: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -362,6 +364,25 @@ pub fn decide(input: &PreToolUse<'_>, ctx: &GateCtx) -> Decision {
         }
     };
     let shown = task.task.write_scope.join(", ");
+    // A subagent given part of the task (`[thrust-scope:...]`) writes only there.
+    let sub = match (&ctx.agent_scope, input.agent_id) {
+        (Some(globs), Some(_)) if ctx.agent_task.as_deref() == Some(task.task.id.as_str()) => {
+            match Scope::parse(globs, ctx.fold_case) {
+                Ok(s) => Some((s, globs.join(","))),
+                Err(e) => return Decision::Unsure(format!("unreadable sub-scope: {e}")),
+            }
+        }
+        _ => None,
+    };
+    // Headless, parallel writers in one worktree must not collide: a subagent that writes
+    // must be bound to the task (its whole scope, or a part of it), which keeps live writers
+    // disjoint. Read-only subagents need no tag.
+    if ctx.headless && input.agent_id.is_some() && ctx.agent_task.is_none() {
+        return Decision::Deny(format!(
+            "thrust gate: a subagent that writes needs its own part of task {id}: dispatch it with `[thrust-task:{id}] [thrust-scope:<globs>]` in its prompt, globs inside {shown} and disjoint from other writing subagents; or make this edit yourself",
+            id = task.task.id
+        ));
+    }
     let shell = matches!(input.tool_name, "Bash" | "PowerShell");
     for (raw, p) in &paths {
         // A shell command on a directory (`rm -rf docs`, `mv src x`) touches every file in
@@ -384,6 +405,14 @@ pub fn decide(input: &PreToolUse<'_>, ctx: &GateCtx) -> Decision {
             if !scope.matches(f) {
                 return Decision::Deny(format!(
                     "thrust gate: {raw} is outside the writeScope of task {id} ({shown}). To change it, ask for the scope: `thrust task propose --update {id} --scope \"<paths>\" --reason \"<why>\"`; to keep command output, pipe it (`| tail -n 50`) instead of writing a file",
+                    id = task.task.id
+                ));
+            }
+            if let Some((s, globs)) = &sub
+                && !s.matches(f)
+            {
+                return Decision::Deny(format!(
+                    "thrust gate: {raw} is outside this subagent's part of task {id} ({globs}); leave it to the subagent or session that owns it",
                     id = task.task.id
                 ));
             }
