@@ -353,6 +353,10 @@ pub struct RepoFacts {
     pub hot_files: Vec<String>,
     /// The map's co-change pairs (the map keeps pairs, not per-file revisions).
     pub churn: ChurnStats,
+    /// Every file the map lists, sorted (`LintContext::files`: what is not there is new).
+    pub files: Vec<String>,
+    /// The map's source -> test links (`LintContext::tests_for`).
+    pub tests_for: BTreeMap<String, Vec<String>>,
 }
 
 impl RepoFacts {
@@ -388,6 +392,13 @@ impl RepoFacts {
                 pairs: m.coupling.clone(),
                 ..ChurnStats::default()
             },
+            files: {
+                let mut f: Vec<String> = m.files.iter().map(|f| f.path.clone()).collect();
+                f.sort();
+                f.dedup();
+                f
+            },
+            tests_for: m.tests_for.clone(),
         }
     }
 }
@@ -415,6 +426,8 @@ pub fn lint_out(plan: &PlanFile, repo: &RepoFacts, priors: &Priors) -> LintOut {
         priors: calibrated.as_ref(),
         spinup_min: priors.spinup_min,
         max_tasks: 0,
+        files: repo.map.then_some(&repo.files[..]),
+        tests_for: repo.map.then_some(&repo.tests_for),
     };
     let lints = planlint::lint_plan(plan, &ctx);
     let errors = lints

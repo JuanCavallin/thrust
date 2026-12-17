@@ -7,6 +7,7 @@
 use std::collections::BTreeSet;
 
 use serde::Serialize;
+use serde_json::Value;
 
 use crate::plan::{PlanFile, PlannedTask, ProblemCode, check_plan};
 use crate::scope::split_repo;
@@ -35,8 +36,116 @@ pub fn repair(plan: &mut crate::plan::PlanFile, fold_case: bool) -> Vec<Fix> {
     clean_deps(plan, &mut fixes);
     normalize_scopes(plan, &mut fixes);
     default_workflow(plan, &mut fixes);
+    fold_tests_steps(plan, &mut fixes);
     order_conflicts(plan, fold_case, &mut fixes);
     fixes
+}
+
+/// Fold every STANDALONE_TESTS_STEP task (`planlint::standalone_tests_steps`) into its one
+/// dependency, until none is left (a fold can make the next one).
+fn fold_tests_steps(plan: &mut PlanFile, fixes: &mut Vec<Fix>) {
+    for _ in 0..plan.tasks.len() {
+        let Some(&(t, d)) = crate::planlint::standalone_tests_steps(plan).first() else {
+            return;
+        };
+        fold(plan, t, d, fixes);
+    }
+}
+
+/// Task `t` merged into task `d`: its scope, criteria (a clashing id gets the folded key as a
+/// prefix), acceptance, covers, interfaces and estimate join `d`'s, and every reference to `t`
+/// (dependencies, decision `blocks`) now means `d`.
+fn fold(plan: &mut PlanFile, t: usize, d: usize, fixes: &mut Vec<Fix>) {
+    let tests = plan.tasks.remove(t);
+    let d = if d > t { d - 1 } else { d };
+    let into = plan.tasks[d].key.clone();
+    let dst = &mut plan.tasks[d];
+    for g in &tests.write_scope {
+        if !dst.write_scope.contains(g) {
+            dst.write_scope.push(g.clone());
+        }
+    }
+    if let Some(crit) = tests.criteria.clone() {
+        let have = dst.criteria.get_or_insert_with(Vec::new);
+        for mut c in crit {
+            let mut id = c.id.clone();
+            if have.iter().any(|h| h.id == id) {
+                id = format!("{}-{}", tests.key, c.id);
+                let base = id.clone();
+                let mut n = 2;
+                while have.iter().any(|h| h.id == id) {
+                    id = format!("{base}-{n}");
+                    n += 1;
+                }
+            }
+            c.id = id;
+            have.push(c);
+        }
+    }
+    if !tests.acceptance.is_empty() && tests.acceptance != dst.acceptance {
+        dst.acceptance = if dst.acceptance.is_empty() {
+            tests.acceptance.clone()
+        } else {
+            format!("{} {}", dst.acceptance, tests.acceptance)
+        };
+    }
+    let covers = dedup_strs(dst.covers().into_iter().chain(tests.covers()));
+    if !covers.is_empty() {
+        dst.extra.insert("covers".into(), Value::from(covers));
+    }
+    if dst.extra.contains_key("interfaces") || tests.extra.contains_key("interfaces") {
+        let ((c1, p1), (c2, p2)) = (dst.interfaces(), tests.interfaces());
+        let produces = dedup_strs(p1.into_iter().chain(p2));
+        let consumes: Vec<String> = dedup_strs(c1.into_iter().chain(c2))
+            .into_iter()
+            .filter(|c| !produces.contains(c))
+            .collect();
+        dst.extra.insert(
+            "interfaces".into(),
+            serde_json::json!({"consumes": consumes, "produces": produces}),
+        );
+    }
+    if let (Some(a), Some(b)) = (dst.estimate(), tests.estimate()) {
+        dst.extra.insert(
+            "estimate".into(),
+            serde_json::json!({"low": a.low + b.low, "mode": a.mode + b.mode, "high": a.high + b.high}),
+        );
+    }
+    for o in &mut plan.tasks {
+        let own = o.key.clone();
+        let deps = std::mem::take(&mut o.depends_on_keys);
+        o.depends_on_keys = dedup_strs(
+            deps.into_iter()
+                .map(|k| if k == tests.key { into.clone() } else { k })
+                .filter(|k| *k != own),
+        );
+    }
+    for dec in plan.decisions.iter_mut().flatten() {
+        let blocks = std::mem::take(&mut dec.blocks);
+        dec.blocks = dedup_strs(
+            blocks
+                .into_iter()
+                .map(|k| if k == tests.key { into.clone() } else { k }),
+        );
+    }
+    fix(
+        fixes,
+        &into,
+        format!(
+            "folded tests-only task {} into {into} (STANDALONE_TESTS_STEP)",
+            tests.key
+        ),
+    );
+}
+
+fn dedup_strs(it: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    for s in it {
+        if !v.contains(&s) {
+            v.push(s);
+        }
+    }
+    v
 }
 
 fn fix(fixes: &mut Vec<Fix>, key: &str, what: String) {
@@ -609,6 +718,58 @@ mod tests {
         let mut p = plan(tasks);
         assert_eq!(repair(&mut p, false), Vec::new());
         assert_eq!(p.tasks.last().unwrap().depends_on_keys.len(), MAX_DEPS);
+    }
+
+    #[test]
+    fn folds_a_tests_only_task_into_its_dependency() {
+        let mut core = task("core", &["src/core.rs"], &[]);
+        core.criteria = Some(vec![Criterion {
+            id: "c1".into(),
+            text: "works".into(),
+            test: Some("cargo test".into()),
+            manual: None,
+        }]);
+        let mut tests = task("core-tests", &["tests/core.rs"], &["core"]);
+        tests.criteria = core.criteria.clone();
+        tests.acceptance = "tests pass".into();
+        let mut p = plan(vec![
+            core,
+            tests,
+            task("other", &["src/other.rs"], &["core-tests"]),
+        ]);
+        // `other` depends on the tests task, so it is kept until that edge is gone.
+        assert_eq!(repair(&mut p.clone(), false), Vec::new());
+        p.tasks[2].depends_on_keys.clear();
+        p.decisions = Some(vec![PlanDecision {
+            id: "D1".into(),
+            question: "?".into(),
+            options: vec!["a".into(), "b".into()],
+            default: None,
+            touches: vec![],
+            reversible: None,
+            blocks: vec!["core-tests".into()],
+        }]);
+        let fixes = assert_idempotent(&mut p);
+        assert_eq!(keys(&p), vec!["core", "other"]);
+        let core = &p.tasks[0];
+        assert_eq!(core.write_scope, vec!["src/core.rs", "tests/core.rs"]);
+        let ids: Vec<&str> = core
+            .criteria
+            .iter()
+            .flatten()
+            .map(|c| c.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["c1", "core-tests-c1"]);
+        assert_eq!(core.acceptance, "it works tests pass");
+        assert_eq!(p.decisions.as_ref().unwrap()[0].blocks, vec!["core"]);
+        assert_eq!(
+            fixes,
+            vec![Fix {
+                key: Some("core".into()),
+                what: "folded tests-only task core-tests into core (STANDALONE_TESTS_STEP)".into()
+            }]
+        );
+        assert!(check_plan(&p.tasks, false).ok);
     }
 
     #[test]

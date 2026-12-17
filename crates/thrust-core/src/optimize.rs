@@ -46,6 +46,13 @@ pub enum Suggestion {
         b: String,
         coupling: u32,
     },
+    /// Run independent short tasks `a` and `b` as one task (one session, one merge); `a`
+    /// comes first in plan order. `gain_min` is never negative.
+    FusePar {
+        a: String,
+        b: String,
+        gain_min: f64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -66,10 +73,14 @@ const MERGE_SMALL: f64 = 0.5;
 const SPLIT_LARGE: f64 = 2.0;
 /// ...when it has at least this many criteria.
 const SPLIT_MIN_CRITERIA: usize = 4;
+/// Independent tasks both under this many minutes are fuse candidates.
+pub const FUSE_SMALL_MINUTES: f64 = 15.0;
 
-/// Merge, Split, ToWave0 and Serialize suggestions per spec 3, sorted by kind (in declaration
-/// order) then keys. Merge and Split carry the P50 gain in minutes (rounded to 0.1) and appear
-/// only when it is positive; ToWave0 and Serialize are correctness suggestions and always appear.
+/// Merge, Split, ToWave0, Serialize and FusePar suggestions per spec 3, sorted by kind (in
+/// declaration order) then keys. Merge and Split carry the P50 gain in minutes (rounded to
+/// 0.1) and appear only when it is positive; FusePar appears when the gain is not negative (one
+/// session fewer at no makespan cost); ToWave0 and Serialize are correctness suggestions and
+/// always appear.
 pub fn improve(
     tasks: &[PlannedTask],
     est: &BTreeMap<String, Estimate>,
@@ -84,6 +95,7 @@ pub fn improve(
     if let Ok(base) = p50(&nodes, workers, cost) {
         merges(&tasks, &nodes, base, workers, cost, &mut out);
         splits(&tasks, &nodes, contracts, base, workers, cost, &mut out);
+        fuse_par(&tasks, &nodes, base, workers, cost, &mut out);
     }
     to_wave0(&tasks, contracts, &mut out);
     serialize(&tasks, churn, &mut out);
@@ -97,6 +109,44 @@ fn sort_key(s: &Suggestion) -> (u8, &str, &str) {
         Suggestion::Split { key, .. } => (1, key, ""),
         Suggestion::ToWave0 { key, .. } => (2, key, ""),
         Suggestion::Serialize { a, b, .. } => (3, a, b),
+        Suggestion::FusePar { a, b, .. } => (4, a, b),
+    }
+}
+
+/// Every pair of independent tasks (neither reaches the other), both under
+/// `FUSE_SMALL_MINUTES` and not deferred, whose fusion into one task (the union of their
+/// dependencies, the sum of their draws) does not lengthen the list-scheduled P50.
+fn fuse_par(
+    tasks: &[&PlannedTask],
+    nodes: &[Node],
+    base: f64,
+    workers: u32,
+    cost: &CostModel,
+    out: &mut Vec<Suggestion>,
+) {
+    let anc = ancestors(tasks);
+    let short = |i: usize| {
+        let m = nodes[i].est.mode;
+        m.is_finite() && m < FUSE_SMALL_MINUTES && !tasks[i].deferred()
+    };
+    for i in 0..nodes.len() {
+        if !short(i) {
+            continue;
+        }
+        for j in i + 1..nodes.len() {
+            if !short(j) || anc[i].contains(&j) || anc[j].contains(&i) {
+                continue;
+            }
+            if let Some(g) = gain(base, &merged(nodes, i, j), workers, cost)
+                && g >= 0.0
+            {
+                out.push(Suggestion::FusePar {
+                    a: nodes[i].key.clone(),
+                    b: nodes[j].key.clone(),
+                    gain_min: g.max(0.0),
+                });
+            }
+        }
     }
 }
 
@@ -835,6 +885,76 @@ mod tests {
     }
 
     #[test]
+    fn fuses_two_independent_ten_minute_tasks_with_no_makespan_loss() {
+        let tasks = vec![
+            task("a", &["src/a.rs"], &[], 10.0, 1),
+            task("b", &["src/b.rs"], &[], 10.0, 1),
+        ];
+        // One worker runs them back to back anyway: fused, one spin-up (0.5) less; the first
+        // task's merge overlapped the second's work, so the merge saves nothing.
+        let s = run(&tasks, 1);
+        assert_eq!(
+            s,
+            vec![Suggestion::FusePar {
+                a: "a".into(),
+                b: "b".into(),
+                gain_min: 0.5,
+            }],
+        );
+        assert_eq!(
+            serde_json::to_value(&s[0]).unwrap(),
+            json!({"kind": "fusePar", "a": "a", "b": "b", "gain_min": 0.5})
+        );
+        // Two workers run them side by side: fusing would lengthen the makespan.
+        assert_eq!(run(&tasks, 2), Vec::new());
+        // Dependent or long tasks are not fused.
+        let dependent = vec![
+            task("a", &["src/a.rs"], &[], 10.0, 1),
+            task("b", &["src/b.rs"], &["a"], 10.0, 1),
+        ];
+        assert!(
+            !run(&dependent, 1)
+                .iter()
+                .any(|s| matches!(s, Suggestion::FusePar { .. }))
+        );
+        let longer = vec![
+            task("a", &["src/a.rs"], &[], 40.0, 2),
+            task("b", &["src/b.rs"], &[], 40.0, 2),
+        ];
+        assert_eq!(run(&longer, 1), Vec::new());
+        let long = vec![
+            task("a", &["src/a.rs"], &[], 10.0, 1),
+            task("b", &["src/b.rs"], &[], 15.0, 1),
+        ];
+        assert_eq!(run(&long, 1), Vec::new());
+    }
+
+    #[test]
+    fn tier_missing_is_a_lint_warning() {
+        use crate::planlint::{LintCode, LintContext, Severity, lint_plan};
+        let mut tiered = task("a", &["src/a.rs"], &[], 10.0, 1);
+        tiered.extra.insert("tier".into(), json!("cheap"));
+        let bare = task("b", &["src/b.rs"], &[], 10.0, 1);
+        let plan = crate::plan::PlanFile {
+            request: None,
+            verify: None,
+            workspace: None,
+            tasks: vec![tiered, bare],
+            requirements: None,
+            constraints: None,
+            decisions: None,
+        };
+        let l = lint_plan(&plan, &LintContext::default());
+        let hit: Vec<_> = l
+            .iter()
+            .filter(|l| l.code == LintCode::TierMissing)
+            .collect();
+        assert_eq!(hit.len(), 1, "{l:?}");
+        assert_eq!(hit[0].keys, vec!["b".to_string()]);
+        assert_eq!(hit[0].severity, Severity::Warn);
+    }
+
+    #[test]
     fn serializes_with_kind_tags() {
         let s = Suggestion::Split {
             key: "k".into(),
@@ -892,6 +1012,7 @@ mod tests {
                     }
                     Suggestion::Serialize { coupling, .. } => prop_assert!(*coupling >= COUPLING_WARN),
                     Suggestion::ToWave0 { key, .. } => prop_assert_eq!(key.as_str(), "t2"),
+                    Suggestion::FusePar { gain_min, .. } => prop_assert!(*gain_min >= 0.0),
                 }
             }
         }

@@ -61,11 +61,12 @@ fn repo() -> tempfile::TempDir {
     d
 }
 
-/// A planned task; `extra` fields are merged in.
+/// A planned task with a tier (so TIER_MISSING stays out of the pinned output); `extra` fields
+/// are merged in.
 fn task(key: &str, scope: &[&str], deps: &[&str], extra: Value) -> Value {
     let mut t = json!({
         "key": key, "title": format!("Do {key}"), "acceptance": "works",
-        "writeScope": scope, "dependsOnKeys": deps, "workflowId": "default",
+        "writeScope": scope, "dependsOnKeys": deps, "workflowId": "default", "tier": "standard",
     });
     if let Value::Object(m) = extra {
         for (k, v) in m {

@@ -33,6 +33,18 @@ pub enum LintCode {
     TooSmall,
     TooLarge,
     EstimateGap,
+    /// A new Rust file whose declaring module file (`mod.rs`, `lib.rs`, `main.rs` or
+    /// `<dir>.rs`) no task writes.
+    ScopeMiss,
+    /// A criterion's test file is outside its task's scope.
+    CriterionTestOutOfScope,
+    /// An in-scope source file's linked tests (the architecture map's `tests_for`) are in no
+    /// task's scope.
+    UnownedTests,
+    /// A tests-only task with a single dependency: fold it into that dependency.
+    StandaloneTestsStep,
+    /// A task without a `tier`.
+    TierMissing,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -67,6 +79,12 @@ pub struct LintContext<'a> {
     /// `TOO_SMALL_MINUTES`) is `TooSmall`. 0 when unknown.
     pub spinup_min: f64,
     pub max_tasks: usize,
+    /// The repo files the architecture map lists (`None` without a map): a literal scope path
+    /// not among them is a new file (`ScopeMiss`), and a criterion's `--test NAME` resolves
+    /// against them.
+    pub files: Option<&'a [String]>,
+    /// The architecture map's source -> test links (`ArchMap::tests_for`), for `UnownedTests`.
+    pub tests_for: Option<&'a BTreeMap<String, Vec<String>>>,
 }
 
 /// `max_tasks` when the context leaves it 0.
@@ -92,7 +110,12 @@ pub fn lint_plan(plan: &crate::plan::PlanFile, ctx: &LintContext<'_>) -> Vec<Lin
         lint_criteria(i, t, &mut out);
         lint_size(i, t, ctx, &mut out);
         lint_estimate_gap(i, t, ctx, &mut out);
+        lint_tier(i, t, &mut out);
     }
+    lint_scope_miss(&a, ctx, &mut out);
+    lint_criterion_tests(&a, ctx, &mut out);
+    lint_unowned_tests(&a, ctx, &mut out);
+    lint_standalone_tests(plan, &mut out);
     lint_contracts(&a, ctx, &mut out);
     lint_hot_files(&a, ctx, &mut out);
     lint_coupling(&a, ctx, &mut out);
@@ -621,6 +644,384 @@ fn lint_interfaces(a: &Analysis<'_>, ctx: &LintContext<'_>, out: &mut Out) {
     }
 }
 
+/// The tiers a task may name (`plan check` validates the value).
+const TIERS: &str = "local, cheap, standard or frontier";
+
+fn lint_tier(i: usize, t: &PlannedTask, out: &mut Out) {
+    if !t.extra.contains_key("tier") {
+        out.push(
+            i,
+            LintCode::TierMissing,
+            Severity::Warn,
+            vec![t.key.clone()],
+            format!(
+                "task {} has no tier: set one ({TIERS}) so the runner picks its model deliberately",
+                t.key
+            ),
+        );
+    }
+}
+
+/// A scope entry that names one file in this repo: no glob metacharacter, no `repo:` prefix,
+/// not a directory; `\` read as `/` and a leading `./` dropped.
+fn literal_path(glob: &str) -> Option<String> {
+    let g = glob.replace('\\', "/");
+    if g.contains(['*', '?', '[', '{', ':']) || g.ends_with('/') {
+        return None;
+    }
+    let mut s = g.as_str();
+    while let Some(r) = s.strip_prefix("./") {
+        s = r;
+    }
+    to_repo_path(s).ok().map(|p| p.as_str().to_owned())
+}
+
+fn dirname(p: &str) -> &str {
+    p.rsplit_once('/').map_or("", |(d, _)| d)
+}
+
+fn basename(p: &str) -> &str {
+    p.rsplit_once('/').map_or(p, |(_, b)| b)
+}
+
+/// The files that can declare Rust module file `path` (`mod x;`), most likely first; `None`
+/// for a crate root (`lib.rs`, `main.rs`, `build.rs`, `src/bin/*`), a file outside a `src`
+/// directory (integration tests, examples) or a non-Rust file.
+pub fn wiring_candidates(path: &str) -> Option<Vec<String>> {
+    let name = basename(path);
+    if !name.ends_with(".rs") || matches!(name, "lib.rs" | "main.rs" | "build.rs") {
+        return None;
+    }
+    let dir = dirname(path);
+    let segs: Vec<&str> = dir.split('/').collect();
+    let src = segs.iter().rposition(|s| *s == "src")?;
+    if segs.get(src + 1) == Some(&"bin") {
+        return None;
+    }
+    // The directory whose module file declares this one.
+    let decl = if name == "mod.rs" {
+        if src + 1 >= segs.len() {
+            return None;
+        }
+        dirname(dir)
+    } else {
+        dir
+    };
+    let mut out: Vec<String> = Vec::new();
+    let join = |d: &str, f: &str| {
+        if d.is_empty() {
+            f.to_owned()
+        } else {
+            format!("{d}/{f}")
+        }
+    };
+    if basename(decl) == "src" {
+        out.push(join(decl, "lib.rs"));
+        out.push(join(decl, "main.rs"));
+    } else {
+        out.push(join(decl, "mod.rs"));
+        out.push(format!("{decl}.rs"));
+    }
+    Some(out)
+}
+
+/// A new file (a literal scope path the map does not list) needs its declaring module file in
+/// some task's scope; a new `mod.rs` in turn needs its parent's, so nested new modules are
+/// checked level by level. Needs the map's file list.
+fn lint_scope_miss(a: &Analysis<'_>, ctx: &LintContext<'_>, out: &mut Out) {
+    let Some(files) = ctx.files else { return };
+    let known: BTreeSet<&str> = files.iter().map(String::as_str).collect();
+    let written = |p: &str| {
+        to_repo_path(p)
+            .ok()
+            .is_some_and(|rp| (0..a.tasks.len()).any(|j| a.writes(j, &rp)))
+    };
+    let mut seen: BTreeSet<(usize, String)> = BTreeSet::new();
+    for (i, t) in a.tasks.iter().enumerate() {
+        for g in &t.write_scope {
+            let Some(p) = literal_path(g) else { continue };
+            if known.contains(p.as_str()) {
+                continue;
+            }
+            let Some(cands) = wiring_candidates(&p) else {
+                continue;
+            };
+            if cands.iter().any(|c| written(c)) {
+                continue;
+            }
+            let wiring = cands
+                .iter()
+                .find(|c| known.contains(c.as_str()))
+                .unwrap_or(&cands[0])
+                .clone();
+            if !seen.insert((i, wiring.clone())) {
+                continue;
+            }
+            out.push(
+                i,
+                LintCode::ScopeMiss,
+                Severity::Error,
+                vec![t.key.clone()],
+                format!(
+                    "task {} adds {p}, but no task's scope writes {wiring}, which must declare it: add {wiring} to a scope",
+                    t.key
+                ),
+            );
+        }
+    }
+}
+
+/// A test directory or test file name by language convention (as the architecture map tells
+/// tests from sources); works on globs too (`crates/x/tests/**`).
+pub fn is_test_path(path: &str) -> bool {
+    let path = path.replace('\\', "/");
+    let mut segs: Vec<&str> = path.split('/').collect();
+    let name = segs.pop().unwrap_or_default();
+    if segs.iter().any(|s| {
+        matches!(
+            *s,
+            "tests" | "test" | "__tests__" | "__mocks__" | "testdata" | "fixtures" | "e2e"
+        )
+    }) {
+        return true;
+    }
+    name.ends_with("_test.go")
+        || name.contains(".test.")
+        || name.contains(".spec.")
+        || (name.starts_with("test_") && name.ends_with(".py"))
+        || name.ends_with("_test.py")
+        || name == "conftest.py"
+        || matches!(name, "tests.rs" | "test.rs")
+        || name.ends_with("_tests.rs")
+        || name.ends_with("_test.rs")
+}
+
+/// The test files a criterion's command runs, as groups of alternatives: a test-looking path
+/// token (`tests/x.rs`, `tests/test_x.py::case`), or `--test NAME` resolved against the
+/// map's files (`.../tests/NAME.rs`; several crates may have one, so any of them will do).
+fn criterion_test_files(cmd: &str, files: Option<&[String]>) -> Vec<Vec<String>> {
+    let tokens: Vec<&str> = cmd
+        .split_whitespace()
+        .map(|t| t.trim_matches(|c| c == '"' || c == '\''))
+        .collect();
+    let mut out = Vec::new();
+    for (k, tok) in tokens.iter().enumerate() {
+        if *tok == "--test" {
+            let (Some(name), Some(files)) = (tokens.get(k + 1), files) else {
+                continue;
+            };
+            let want = format!("tests/{name}.rs");
+            let hits: Vec<String> = files
+                .iter()
+                .filter(|f| *f == &want || f.ends_with(&format!("/{want}")))
+                .cloned()
+                .collect();
+            if !hits.is_empty() {
+                out.push(hits);
+            }
+            continue;
+        }
+        if tok.starts_with('-') {
+            continue;
+        }
+        let file = tok.split("::").next().unwrap_or_default();
+        let file = match file.rsplit_once(':') {
+            Some((f, line)) if line.chars().all(|c| c.is_ascii_digit()) => f,
+            _ => file,
+        };
+        let file = file.replace('\\', "/");
+        if !file.contains('/') || !basename(&file).contains('.') || !is_test_path(&file) {
+            continue;
+        }
+        if let Some(p) = literal_path(&file) {
+            out.push(vec![p]);
+        }
+    }
+    out
+}
+
+fn lint_criterion_tests(a: &Analysis<'_>, ctx: &LintContext<'_>, out: &mut Out) {
+    for (i, t) in a.tasks.iter().enumerate() {
+        if a.scopes[i].is_none() {
+            continue;
+        }
+        for c in t.criteria.iter().flatten() {
+            let Some(cmd) = c.test.as_deref() else {
+                continue;
+            };
+            for group in criterion_test_files(cmd, ctx.files) {
+                let inside = group
+                    .iter()
+                    .filter_map(|f| to_repo_path(f).ok())
+                    .any(|p| a.writes(i, &p));
+                if inside {
+                    continue;
+                }
+                out.push(
+                    i,
+                    LintCode::CriterionTestOutOfScope,
+                    Severity::Warn,
+                    vec![t.key.clone()],
+                    format!(
+                        "criterion {} of task {} runs {}, which is outside the task's scope: add the test file to the scope",
+                        c.id,
+                        t.key,
+                        group.join(" or ")
+                    ),
+                );
+            }
+        }
+    }
+}
+
+/// How many file names a lint message lists before "and N more".
+const LIST_MAX: usize = 5;
+
+fn listed(names: &[String]) -> String {
+    if names.len() <= LIST_MAX {
+        return names.join(", ");
+    }
+    format!(
+        "{} and {} more",
+        names[..LIST_MAX].join(", "),
+        names.len() - LIST_MAX
+    )
+}
+
+/// The tests the map links to a task's source files must be in some task's scope, or the
+/// change lands with tests nobody may update.
+fn lint_unowned_tests(a: &Analysis<'_>, ctx: &LintContext<'_>, out: &mut Out) {
+    let Some(links) = ctx.tests_for else { return };
+    let owned = |p: &RepoPath| (0..a.tasks.len()).any(|j| a.writes(j, p));
+    for (i, t) in a.tasks.iter().enumerate() {
+        let mut unowned: BTreeSet<String> = BTreeSet::new();
+        for (src, tests) in links {
+            let Ok(sp) = to_repo_path(src) else { continue };
+            if !a.writes(i, &sp) {
+                continue;
+            }
+            for test in tests {
+                if let Ok(tp) = to_repo_path(test)
+                    && !owned(&tp)
+                {
+                    unowned.insert(test.clone());
+                }
+            }
+        }
+        if unowned.is_empty() {
+            continue;
+        }
+        let names: Vec<String> = unowned.into_iter().collect();
+        out.push(
+            i,
+            LintCode::UnownedTests,
+            Severity::Warn,
+            vec![t.key.clone()],
+            format!(
+                "task {} changes sources whose tests ({}) are in no task's scope: add them to its scope",
+                t.key,
+                listed(&names)
+            ),
+        );
+    }
+}
+
+/// Every task's scope is tests only.
+fn tests_only(t: &PlannedTask) -> bool {
+    !t.write_scope.is_empty() && t.write_scope.iter().all(|g| is_test_path(g))
+}
+
+/// A request about tests themselves (`add tests for`, `raise coverage`): tests-only tasks are
+/// the point there.
+fn test_focused(request: Option<&str>) -> bool {
+    request.is_some_and(|r| {
+        r.split(|c: char| !c.is_alphanumeric())
+            .map(str::to_lowercase)
+            .any(|w| w.starts_with("test") || w == "coverage")
+    })
+}
+
+/// Shared fixtures and helpers other tests build on.
+fn writes_fixtures(t: &PlannedTask) -> bool {
+    t.write_scope.iter().any(|g| {
+        let g = g.replace('\\', "/");
+        g.split('/').any(|s| {
+            matches!(
+                s,
+                "fixtures" | "testdata" | "common" | "support" | "helpers" | "conftest.py"
+            )
+        })
+    })
+}
+
+fn integration_step(t: &PlannedTask) -> bool {
+    let words = format!("{} {}", t.key, t.title).to_lowercase();
+    words.contains("integration")
+        || words.contains("e2e")
+        || words.contains("end-to-end")
+        || t.write_scope.iter().any(|g| {
+            g.replace('\\', "/")
+                .split('/')
+                .any(|s| s == "e2e" || s == "integration")
+        })
+}
+
+/// `(tests task, its one dependency)` for every tests-only task that should be folded into
+/// the task it follows: its scope is tests only and it depends on exactly one other task of the
+/// plan. Kept apart: plans whose request is about tests, tasks that write shared fixtures or
+/// that other tasks depend on, the last integration step of the plan, deferred and audit tasks.
+/// Indices into `plan.tasks`; a dependency resolves to the first task with the key.
+pub fn standalone_tests_steps(plan: &PlanFile) -> Vec<(usize, usize)> {
+    if test_focused(plan.request.as_deref()) {
+        return Vec::new();
+    }
+    let tasks = &plan.tasks;
+    let pos = |k: &str| tasks.iter().position(|t| t.key == k);
+    let audit = |t: &PlannedTask| t.workflow_id == "audit" || t.workflow_id == "audit_plan";
+    let last_integration = tasks
+        .iter()
+        .rposition(|t| tests_only(t) && integration_step(t));
+    let mut out = Vec::new();
+    for (i, t) in tasks.iter().enumerate() {
+        if !tests_only(t) || t.deferred() || audit(t) || writes_fixtures(t) {
+            continue;
+        }
+        if last_integration == Some(i) {
+            continue;
+        }
+        let [dep] = &t.depends_on_keys[..] else {
+            continue;
+        };
+        let Some(d) = pos(dep) else { continue };
+        if d == i || pos(&t.key) != Some(i) || tasks[d].deferred() || audit(&tasks[d]) {
+            continue;
+        }
+        let depended = tasks
+            .iter()
+            .any(|o| o.depends_on_keys.iter().any(|k| *k == t.key));
+        if depended {
+            continue;
+        }
+        out.push((i, d));
+    }
+    out
+}
+
+fn lint_standalone_tests(plan: &PlanFile, out: &mut Out) {
+    for (i, d) in standalone_tests_steps(plan) {
+        let (t, dep) = (&plan.tasks[i].key, &plan.tasks[d].key);
+        out.push(
+            i,
+            LintCode::StandaloneTestsStep,
+            Severity::Warn,
+            vec![t.clone(), dep.clone()],
+            format!(
+                "task {t} only writes tests and follows only {dep}: fold it into {dep} so the tests land with the code (plan repair does this)"
+            ),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -643,7 +1044,7 @@ mod tests {
                 test: Some("cargo test".into()),
                 manual: None,
             }]),
-            extra: Map::new(),
+            extra: Map::from_iter([("tier".to_string(), json!("standard"))]),
         }
     }
 
@@ -1175,8 +1576,213 @@ mod tests {
         assert_eq!(l.last().unwrap().code, LintCode::Uncovered);
     }
 
+    fn tested(mut t: PlannedTask, test: &str) -> PlannedTask {
+        t.criteria.as_mut().unwrap()[0].test = Some(test.into());
+        t
+    }
+
+    #[test]
+    fn tier_missing() {
+        let mut t = task("a", &["src/a.rs"], &[]);
+        assert!(of(&lint(&plan(vec![t.clone()])), LintCode::TierMissing).is_empty());
+        t.extra.remove("tier");
+        let l = lint(&plan(vec![t]));
+        let hit = of(&l, LintCode::TierMissing);
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].severity, Severity::Warn);
+        assert_eq!(hit[0].keys, strs(&["a"]));
+    }
+
+    #[test]
+    fn wiring_candidates_follow_rust_modules() {
+        let w = |p: &str| wiring_candidates(p);
+        assert_eq!(
+            w("src/foo/b.rs"),
+            Some(strs(&["src/foo/mod.rs", "src/foo.rs"]))
+        );
+        assert_eq!(w("src/b.rs"), Some(strs(&["src/lib.rs", "src/main.rs"])));
+        assert_eq!(
+            w("crates/x/src/foo/mod.rs"),
+            Some(strs(&["crates/x/src/lib.rs", "crates/x/src/main.rs"]))
+        );
+        assert_eq!(
+            w("src/a/b/mod.rs"),
+            Some(strs(&["src/a/mod.rs", "src/a.rs"]))
+        );
+        for root in [
+            "src/lib.rs",
+            "src/main.rs",
+            "build.rs",
+            "src/bin/tool.rs",
+            "tests/it.rs",
+            "src/mod.rs",
+            "src/a.py",
+        ] {
+            assert_eq!(w(root), None, "{root}");
+        }
+    }
+
+    #[test]
+    fn scope_miss_needs_the_declaring_module_in_a_scope() {
+        let files = strs(&["src/lib.rs", "src/foo/mod.rs", "src/foo/a.rs"]);
+        let ctx = LintContext {
+            files: Some(&files),
+            ..LintContext::default()
+        };
+        // A new file whose mod.rs no task writes.
+        let p = plan(vec![task("b", &["src/foo/b.rs"], &[])]);
+        let l = lint_plan(&p, &ctx);
+        let hit = of(&l, LintCode::ScopeMiss);
+        assert_eq!(hit.len(), 1, "{l:?}");
+        assert_eq!(hit[0].severity, Severity::Error);
+        assert!(
+            hit[0].message.contains("src/foo/mod.rs"),
+            "{}",
+            hit[0].message
+        );
+        // Any task may write it; an existing file needs no wiring; without a map nothing is new.
+        let p = plan(vec![
+            task("b", &["src/foo/b.rs"], &[]),
+            task("w", &["src/foo/mod.rs"], &[]),
+        ]);
+        assert!(of(&lint_plan(&p, &ctx), LintCode::ScopeMiss).is_empty());
+        let p = plan(vec![task("a", &["src/foo/a.rs"], &[])]);
+        assert!(of(&lint_plan(&p, &ctx), LintCode::ScopeMiss).is_empty());
+        let p = plan(vec![task("b", &["src/foo/b.rs"], &[])]);
+        assert!(of(&lint(&p), LintCode::ScopeMiss).is_empty());
+        // A new module directory: its mod.rs is in scope, but lib.rs (which later tasks need to
+        // reach it) is not.
+        let p = plan(vec![task("m", &["src/bar/mod.rs", "src/bar/x.rs"], &[])]);
+        let l = lint_plan(&p, &ctx);
+        let hit = of(&l, LintCode::ScopeMiss);
+        assert_eq!(hit.len(), 1, "{l:?}");
+        assert!(hit[0].message.contains("src/lib.rs"), "{}", hit[0].message);
+    }
+
+    #[test]
+    fn criterion_test_out_of_scope() {
+        let files = strs(&["crates/a/tests/props.rs", "crates/b/tests/props.rs"]);
+        let ctx = LintContext {
+            files: Some(&files),
+            ..LintContext::default()
+        };
+        let p = plan(vec![
+            tested(
+                task("a", &["crates/a/src/**"], &[]),
+                "cargo test -p a --test props",
+            ),
+            tested(
+                task("b", &["src/b.rs"], &[]),
+                "pytest tests/test_b.py::test_one",
+            ),
+            tested(
+                task("c", &["crates/b/tests/**", "src/c.rs"], &[]),
+                "cargo test --test props",
+            ),
+            tested(task("d", &["src/d.rs"], &[]), "cargo test -p d optimize::"),
+        ]);
+        let l = lint_plan(&p, &ctx);
+        let hit = of(&l, LintCode::CriterionTestOutOfScope);
+        assert_eq!(
+            hit.iter().map(|h| &h.keys).collect::<Vec<_>>(),
+            vec![&strs(&["a"]), &strs(&["b"])],
+            "{hit:?}"
+        );
+        assert!(hit[0].message.contains("crates/a/tests/props.rs"));
+        assert!(hit[1].message.contains("tests/test_b.py"));
+        // Without a map `--test NAME` resolves to nothing.
+        let hit = lint(&p);
+        assert_eq!(of(&hit, LintCode::CriterionTestOutOfScope).len(), 1);
+    }
+
+    #[test]
+    fn unowned_linked_tests() {
+        let links = BTreeMap::from([
+            (
+                "src/a.rs".to_string(),
+                strs(&["tests/a.rs", "src/a/tests.rs"]),
+            ),
+            ("src/z.rs".to_string(), strs(&["tests/z.rs"])),
+        ]);
+        let ctx = LintContext {
+            tests_for: Some(&links),
+            ..LintContext::default()
+        };
+        let p = plan(vec![
+            task("a", &["src/a.rs"], &[]),
+            task("t", &["src/a/tests.rs"], &[]),
+        ]);
+        let l = lint_plan(&p, &ctx);
+        let hit = of(&l, LintCode::UnownedTests);
+        assert_eq!(hit.len(), 1, "{l:?}");
+        assert_eq!(hit[0].keys, strs(&["a"]));
+        assert!(hit[0].message.contains("tests/a.rs"));
+        assert!(!hit[0].message.contains("src/a/tests.rs"));
+        let p = plan(vec![task("a", &["src/a.rs", "tests/**", "src/a/**"], &[])]);
+        assert!(of(&lint_plan(&p, &ctx), LintCode::UnownedTests).is_empty());
+    }
+
+    #[test]
+    fn standalone_tests_step() {
+        let p = plan(vec![
+            task("core", &["src/core.rs"], &[]),
+            task("core-tests", &["tests/core.rs"], &["core"]),
+        ]);
+        let l = lint(&p);
+        let hit = of(&l, LintCode::StandaloneTestsStep);
+        assert_eq!(hit.len(), 1, "{l:?}");
+        assert_eq!(hit[0].keys, strs(&["core-tests", "core"]));
+        assert_eq!(hit[0].severity, Severity::Warn);
+        assert_eq!(standalone_tests_steps(&p), vec![(1, 0)]);
+
+        // Exceptions: a test-focused request, shared fixtures, a task others depend on, the
+        // final integration step, two dependencies.
+        let mut focused = p.clone();
+        focused.request = Some("Add tests for the core".into());
+        assert!(standalone_tests_steps(&focused).is_empty());
+        let keep = |tasks: Vec<PlannedTask>| standalone_tests_steps(&plan(tasks)).is_empty();
+        let core = || task("core", &["src/core.rs"], &[]);
+        assert!(keep(vec![
+            core(),
+            task("fx", &["tests/fixtures/**"], &["core"])
+        ]));
+        assert!(keep(vec![
+            core(),
+            task("t", &["tests/a.rs"], &["core"]),
+            task("u", &["src/u.rs"], &["t"]),
+        ]));
+        assert!(keep(vec![
+            core(),
+            task("integration", &["tests/it.rs"], &["core"])
+        ]));
+        assert!(keep(vec![
+            core(),
+            task("o", &["src/o.rs"], &[]),
+            task("t", &["tests/a.rs"], &["core", "o"]),
+        ]));
+        // Only the last integration step is kept.
+        let two = plan(vec![
+            core(),
+            task("e2e-a", &["tests/e2e/a.rs"], &["core"]),
+            task("e2e-b", &["tests/e2e/b.rs"], &["core"]),
+        ]);
+        assert_eq!(standalone_tests_steps(&two), vec![(1, 0)]);
+    }
+
     #[test]
     fn serializes_codes_screaming() {
+        for (code, want) in [
+            (LintCode::ScopeMiss, "SCOPE_MISS"),
+            (
+                LintCode::CriterionTestOutOfScope,
+                "CRITERION_TEST_OUT_OF_SCOPE",
+            ),
+            (LintCode::UnownedTests, "UNOWNED_TESTS"),
+            (LintCode::StandaloneTestsStep, "STANDALONE_TESTS_STEP"),
+            (LintCode::TierMissing, "TIER_MISSING"),
+        ] {
+            assert_eq!(serde_json::to_value(code).unwrap(), want);
+        }
         let l = Lint {
             code: LintCode::ContractsNotFirst,
             severity: Severity::Warn,
