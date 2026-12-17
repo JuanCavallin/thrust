@@ -449,13 +449,28 @@ impl<'s> Service<'s> {
 
     /// running -> review. `wt` is where the work lives, so verify runs on the work itself;
     /// without one the columns are cleared rather than left pointing at an earlier review.
-    /// On a worktree-mode board the review also enqueues a merge item, in the same transaction.
+    /// On a worktree-mode board the review also enqueues a merge item, in the same transaction,
+    /// and is refused when the branch changes nothing against the target or the session's last
+    /// recorded test run failed.
     pub fn mark_review(
         &self,
         task_id: &str,
         session: &str,
         wt: Option<&WorktreeInfo>,
     ) -> Result<Task> {
+        // Git runs outside the write transaction; the answer is used only once the enqueue checks
+        // (worktree, branch, not the target) have passed, so their messages come first.
+        let target = self.read(|c| {
+            let b = must_board(c, &must_task(c, task_id)?.board_id)?;
+            Ok(b.target_ref.filter(|_| b.mode == BoardMode::Worktree))
+        })?;
+        let changed = match (target.as_deref(), wt) {
+            (Some(target), Some(w)) if !w.main => w
+                .head
+                .as_deref()
+                .map(|head| has_changes(Path::new(&w.worktree), target, head)),
+            _ => None,
+        };
         self.tx(|tx| {
             let t = must_task(tx, task_id)?;
             if t.status != TaskStatus::Running || t.claimed_by.as_deref() != Some(session) {
@@ -467,6 +482,34 @@ impl<'s> Service<'s> {
                     BoardError::new(Code::Invalid, "the board has no target branch")
                 })?;
                 merge::queue::enqueue(tx, &t, wt, target)?;
+                let short = target.strip_prefix("refs/heads/").unwrap_or(target);
+                match changed {
+                    Some(Ok(true)) => {}
+                    Some(Ok(false)) => {
+                        return err(
+                            Code::Conflict,
+                            format!(
+                                "task done refused: the branch has no change against {short}; commit the task's work in its worktree first"
+                            ),
+                        );
+                    }
+                    Some(Err(e)) => {
+                        return err(
+                            Code::Conflict,
+                            format!(
+                                "task done refused: could not compare the branch with {short}: {e}"
+                            ),
+                        );
+                    }
+                    // enqueue refuses every case where there is nothing to compare.
+                    None => return err(Code::Conflict, "task done needs the worktree's HEAD"),
+                }
+                if last_test_failed(tx, &t.id, session)? {
+                    return err(
+                        Code::Conflict,
+                        "task done refused: this session's last test run failed; make the tests pass and run them again",
+                    );
+                }
             }
             Self::set_status(
                 tx,
@@ -860,6 +903,39 @@ impl<'s> Service<'s> {
             Ok(added)
         })
     }
+}
+
+/// True when the work at `dir` changes something against `target`: `head`'s diff from its merge
+/// base with the target, or uncommitted edits (the merge drain commits those as leftovers).
+fn has_changes(dir: &Path, target: &str, head: &str) -> std::result::Result<bool, String> {
+    let full = if target.starts_with("refs/") {
+        target.to_owned()
+    } else {
+        format!("refs/heads/{target}")
+    };
+    let range = format!("{full}...{head}");
+    thrust_git::validate_rev(&range).map_err(|e| e.to_string())?;
+    match Git::new(dir).run(&["diff", "--quiet", "--no-ext-diff", &range, "--"]) {
+        Ok(_) => {}
+        Err(thrust_git::GitError::Failed { code: Some(1), .. }) => return Ok(true),
+        Err(e) => return Err(e.to_string()),
+    }
+    thrust_git::worktree::is_dirty(dir).map_err(|e| e.to_string())
+}
+
+/// True when `session`'s most recent test evidence on the task is a failure. No test evidence
+/// at all is not a refusal: the merge gate runs the tests either way.
+fn last_test_failed(tx: &Tx, task_id: &str, session: &str) -> Result<bool> {
+    use rusqlite::OptionalExtension;
+    let ok: Option<i64> = tx
+        .query_row(
+            "SELECT ok FROM evidence WHERE task_id = ?1 AND session_id = ?2 AND kind = 'test'
+             ORDER BY id DESC LIMIT 1",
+            rusqlite::params![task_id, session],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(ok == Some(0))
 }
 
 fn evidence_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<Evidence> {

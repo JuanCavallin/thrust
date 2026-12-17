@@ -57,6 +57,106 @@ fn done_in_worktree_mode_enqueues() {
     assert_eq!(merge::queue::next(&svc, None).unwrap().as_ref(), Some(it));
 }
 
+/// A worktree-mode `task done` is refused, naming why, when the branch changes nothing against
+/// the target; the task stays running and nothing is queued. Uncommitted edits count: the drain
+/// commits them.
+#[test]
+fn done_with_an_empty_diff_is_refused() {
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let b = board(
+        &svc,
+        &repo,
+        BoardMode::Worktree,
+        Some("main"),
+        &[("a", "src/a/**")],
+        None,
+    );
+    let a = task_by_key(&svc, &b, "a");
+    let (_, wt) = svc.start_task(&a.id, "s1", None, &repo.root).unwrap();
+
+    let e = expect_err(
+        svc.mark_review(&a.id, "s1", Some(&info(&wt.path))),
+        Code::Conflict,
+    );
+    assert!(e.to_string().contains("no change against main"), "{e}");
+    assert_eq!(
+        svc.get_task(&a.id).unwrap().unwrap().status,
+        TaskStatus::Running
+    );
+    assert!(merge::queue::list(&svc, Some(&b)).unwrap().is_empty());
+
+    // A commit that is undone again leaves no change either.
+    write(&wt.path, "src/a/new.txt", "work\n");
+    commit_all(&wt.path, "work");
+    git(&wt.path, &["rm", "-q", "src/a/new.txt"]);
+    commit_all(&wt.path, "undo");
+    let e = expect_err(
+        svc.mark_review(&a.id, "s1", Some(&info(&wt.path))),
+        Code::Conflict,
+    );
+    assert!(e.to_string().contains("no change against main"), "{e}");
+
+    // The target moving on does not count as the branch's change.
+    write(&repo.root, "README.md", "moved\n");
+    commit_all(&repo.root, "main moves");
+    expect_err(
+        svc.mark_review(&a.id, "s1", Some(&info(&wt.path))),
+        Code::Conflict,
+    );
+
+    // Uncommitted work is a change.
+    write(&wt.path, "src/a/new.txt", "work\n");
+    let t = svc.mark_review(&a.id, "s1", Some(&info(&wt.path))).unwrap();
+    assert_eq!(t.status, TaskStatus::Review);
+    assert_eq!(merge::queue::list(&svc, Some(&b)).unwrap().len(), 1);
+}
+
+/// A worktree-mode `task done` is refused while the session's last recorded test run failed;
+/// a later passing run, or another session's failure, does not block it.
+#[test]
+fn done_after_a_failed_last_test_is_refused() {
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let b = board(
+        &svc,
+        &repo,
+        BoardMode::Worktree,
+        Some("main"),
+        &[("a", "src/a/**")],
+        None,
+    );
+    let a = task_by_key(&svc, &b, "a");
+    let (_, wt) = svc.start_task(&a.id, "s1", None, &repo.root).unwrap();
+    write(&wt.path, "src/a/new.txt", "work\n");
+    commit_all(&wt.path, "work");
+
+    let ev = |session: &str, ok: bool| {
+        svc.record_evidence(&a.id, session, "test", ok, serde_json::json!({}))
+            .unwrap();
+    };
+    ev("s1", true);
+    ev("s1", false);
+    let e = expect_err(
+        svc.mark_review(&a.id, "s1", Some(&info(&wt.path))),
+        Code::Conflict,
+    );
+    assert!(e.to_string().contains("last test run failed"), "{e}");
+    assert_eq!(
+        svc.get_task(&a.id).unwrap().unwrap().status,
+        TaskStatus::Running
+    );
+    assert!(merge::queue::list(&svc, Some(&b)).unwrap().is_empty());
+
+    // Another session's failure is not this session's evidence.
+    ev("s1", true);
+    ev("other", false);
+    let t = svc.mark_review(&a.id, "s1", Some(&info(&wt.path))).unwrap();
+    assert_eq!(t.status, TaskStatus::Review);
+}
+
 #[test]
 fn done_in_shared_mode_does_not() {
     let repo = Repo::new();

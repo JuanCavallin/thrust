@@ -359,6 +359,25 @@ fn mark_review_needs_the_holder_and_records_where_the_work_lives() {
     );
 }
 
+/// Shared mode is unchanged: a failed last test run and a location with no git behind it (so no
+/// diff to check) still go to review.
+#[test]
+fn shared_mode_done_ignores_a_failed_test_and_the_diff() {
+    let (f, id) = started(vec![planned("a", &[])]);
+    let svc = f.svc();
+    let t = svc.claim(&id, "s1", None, None).unwrap().unwrap();
+    svc.record_evidence(&t.id, "s1", "test", false, json!({}))
+        .unwrap();
+    let nowhere = WorktreeInfo {
+        worktree: "/w/none".into(),
+        branch: Some("feat".into()),
+        head: Some("abc".into()),
+        main: false,
+    };
+    let r = svc.mark_review(&t.id, "s1", Some(&nowhere)).unwrap();
+    assert_eq!(r.status, TaskStatus::Review);
+}
+
 #[test]
 fn notes_evidence_and_gap_free_event_seq() {
     let (f, id) = started(vec![planned("a", &[])]);
