@@ -10,22 +10,26 @@ use thrust_core::planlint::Severity;
 use thrust_core::sim::estimate::Priors;
 
 use crate::cli::*;
-use crate::service::calibrate::{RepoFacts, lint_out};
+use thrust_core::router::TierAdvice;
+
+use crate::service::calibrate::{RepoFacts, lint_out, tier_advice};
 
 impl Cx {
     pub(in crate::cli) fn plan_lint(&self, e: &Emit) -> Out {
         let file = resolve(&self.cwd, self.a.need(2, "plan file")?);
         let plan = load_plan(&file)?;
         let (repo, priors) = self.plan_context(false)?;
-        let r = lint_out(&plan, &repo, &priors);
+        let mut r = lint_out(&plan, &repo, &priors);
+        r.tier_suggestions = self.plan_tier_advice(&plan)?;
         let code = if r.ok { 0 } else { 1 };
         e.with(
             &r,
             || {
                 let map = if r.arch_map { "cached" } else { "none" };
+                let tiers = tier_text(&r.tier_suggestions);
                 if r.lints.is_empty() {
                     return format!(
-                        "plan lint clean: {} tasks (architecture map: {map})",
+                        "plan lint clean: {} tasks (architecture map: {map}){tiers}",
                         plan.tasks.len()
                     );
                 }
@@ -41,7 +45,7 @@ impl Cx {
                     })
                     .collect();
                 format!(
-                    "plan lint: {} errors, {} warnings (architecture map: {map})\n{}",
+                    "plan lint: {} errors, {} warnings (architecture map: {map})\n{}{tiers}",
                     r.errors,
                     r.warnings,
                     untrusted(&items, output::Cap::ALL)
@@ -73,6 +77,54 @@ impl Cx {
         let priors = svc.calibrate_priors(&repo.key)?;
         Ok((RepoFacts::from_map(map.as_ref()), priors))
     }
+
+    /// The tier router's suggestions for `plan` from this repo's outcomes; none without a
+    /// repository or a DB (never created here) or below the router's sample thresholds.
+    pub(in crate::cli) fn plan_tier_advice(
+        &self,
+        plan: &thrust_core::plan::PlanFile,
+    ) -> Result<Vec<TierAdvice>, CliError> {
+        let Some(repo) = self.repo()?.cloned() else {
+            return Ok(Vec::new());
+        };
+        if !db_path().exists() {
+            return Ok(Vec::new());
+        }
+        let history = self.svc()?.tier_history(&repo.key)?;
+        Ok(tier_advice(plan, &history))
+    }
+}
+
+/// The tier suggestions as text lines after a leading newline (task keys inside the untrusted
+/// block), or nothing.
+pub(in crate::cli) fn tier_text(advice: &[TierAdvice]) -> String {
+    if advice.is_empty() {
+        return String::new();
+    }
+    let items: Vec<String> = advice
+        .iter()
+        .map(|a| {
+            let s = &a.suggestion;
+            let effort = s
+                .effort
+                .as_deref()
+                .map(|e| format!(" {e}"))
+                .unwrap_or_default();
+            format!(
+                "{}: tier {}{effort} (plan {}), first try {}/{} similar past tasks",
+                a.key,
+                s.tier,
+                a.plan_tier.as_deref().unwrap_or("unset"),
+                (s.first_try_rate * s.samples as f64).round() as usize,
+                s.samples
+            )
+        })
+        .collect();
+    format!(
+        "\ntier router: {} suggestions\n{}",
+        advice.len(),
+        untrusted(&items, output::Cap::ALL)
+    )
 }
 
 /// `CRITERION_WITHOUT_TEST`, as the JSON spells it.

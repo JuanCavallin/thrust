@@ -30,6 +30,7 @@ use thrust_core::optimize::{self, Suggestion};
 use thrust_core::plan::{PlanFile, PlanReport, PlannedTask, check_plan, check_scope};
 use thrust_core::planlint::{self, Lint, LintContext, Severity};
 use thrust_core::repair::{self, Fix};
+use thrust_core::router::{self, PastTask, Shape, TierAdvice};
 use thrust_core::sim::estimate::{self, Priors, SessionSample, TaskFacts};
 use thrust_core::sim::{self, Estimate, Route, RouteInput, RouteReport, SimTask};
 use thrust_store::rusqlite;
@@ -203,6 +204,266 @@ impl Service<'_> {
             Ok(out)
         })
     }
+}
+
+/// Tasks of one [`Shape`] the token calibration needs before it predicts for that shape.
+pub const MIN_TOKEN_SAMPLES: usize = 5;
+
+/// What the repo's finished headless tasks of one [`Shape`] spent, as medians.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShapeCalibration {
+    /// [`Shape::key`].
+    pub shape: String,
+    pub samples: usize,
+    /// Tokens in plus out over the task's sessions.
+    pub tokens: u64,
+    /// The largest context any of the task's sessions reached; `None` when no session
+    /// reported one.
+    pub peak_ctx: Option<u64>,
+    /// Minutes from a session's start to its first tool step.
+    pub startup_min: Option<f64>,
+    /// The first turn's cache write over the task's sessions (the ledger's spin-up cost).
+    pub startup_tokens: Option<u64>,
+    /// Measured headless minutes / the plan's estimate mode, over the tasks that had one: the
+    /// forecast error of this shape (1 is exact, under 1 an overestimate).
+    pub estimate_ratio: Option<f64>,
+    pub estimate_samples: usize,
+}
+
+/// Token, context and startup calibration per task shape. Shapes under [`MIN_TOKEN_SAMPLES`]
+/// are left out, so an unknown shape predicts nothing.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenCalibration {
+    pub shapes: BTreeMap<String, ShapeCalibration>,
+}
+
+impl TokenCalibration {
+    fn of(t: &PlannedTask) -> String {
+        Shape::of(&t.write_scope, t.criteria.as_ref().map_or(0, Vec::len)).key()
+    }
+
+    /// The calibration of a planned task's shape, when it has enough samples.
+    pub fn for_task(&self, t: &PlannedTask) -> Option<&ShapeCalibration> {
+        self.shapes.get(&Self::of(t))
+    }
+
+    /// Predicted tokens per plan key; empty while the calibration is inactive.
+    pub fn predicted_tokens(&self, plan: &PlanFile) -> BTreeMap<String, u64> {
+        plan.tasks
+            .iter()
+            .filter_map(|t| Some((t.key.clone(), self.for_task(t)?.tokens)))
+            .collect()
+    }
+
+    /// Predicted peak context per plan key; empty while the calibration is inactive.
+    pub fn predicted_ctx(&self, plan: &PlanFile) -> BTreeMap<String, u64> {
+        plan.tasks
+            .iter()
+            .filter_map(|t| Some((t.key.clone(), self.for_task(t)?.peak_ctx?)))
+            .collect()
+    }
+}
+
+/// One finished headless task as the token calibration reads it.
+struct SpendRow {
+    shape: String,
+    tokens: u64,
+    peak_ctx: Option<u64>,
+    startup_min: Option<f64>,
+    startup_tokens: Option<u64>,
+    minutes: Option<f64>,
+    estimate_mode: Option<f64>,
+}
+
+fn median_f(mut v: Vec<f64>) -> Option<f64> {
+    v.retain(|x| x.is_finite());
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_by(f64::total_cmp);
+    let n = v.len();
+    Some(if n % 2 == 1 {
+        v[n / 2]
+    } else {
+        (v[n / 2 - 1] + v[n / 2]) / 2.0
+    })
+}
+
+fn median_u(v: Vec<u64>) -> Option<u64> {
+    median_f(v.into_iter().map(|x| x as f64).collect()).map(|m| m.round() as u64)
+}
+
+fn calibrate_tokens(rows: Vec<SpendRow>) -> TokenCalibration {
+    let mut by: BTreeMap<String, Vec<SpendRow>> = BTreeMap::new();
+    for r in rows {
+        by.entry(r.shape.clone()).or_default().push(r);
+    }
+    let mut shapes = BTreeMap::new();
+    for (shape, rows) in by {
+        if rows.len() < MIN_TOKEN_SAMPLES {
+            continue;
+        }
+        let ratios: Vec<f64> = rows
+            .iter()
+            .filter_map(|r| Some(r.minutes? / r.estimate_mode.filter(|m| *m > 0.0)?))
+            .collect();
+        let c = ShapeCalibration {
+            shape: shape.clone(),
+            samples: rows.len(),
+            tokens: median_u(rows.iter().map(|r| r.tokens).collect()).unwrap_or(0),
+            peak_ctx: median_u(rows.iter().filter_map(|r| r.peak_ctx).collect()),
+            startup_min: median_f(rows.iter().filter_map(|r| r.startup_min).collect()),
+            startup_tokens: median_u(rows.iter().filter_map(|r| r.startup_tokens).collect()),
+            estimate_samples: ratios.len(),
+            estimate_ratio: median_f(ratios),
+        };
+        shapes.insert(shape, c);
+    }
+    TokenCalibration { shapes }
+}
+
+impl Service<'_> {
+    /// The repo's finished non-fix tasks with an outcome, as the tier router reads them: shape,
+    /// planned tier and effort, and whether they landed on the first gate attempt with no fix
+    /// task.
+    pub fn tier_history(&self, repo_key: &str) -> Result<Vec<PastTask>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT t.plan_json, t.write_scope_json,
+                        o.outcome = 'landed' AND o.attempts <= 1 AND NOT EXISTS (
+                          SELECT 1 FROM merge_items m WHERE m.fix_of = t.id AND m.task_id <> t.id)
+                 FROM task_outcomes o JOIN tasks t ON t.id = o.task_id
+                 JOIN boards b ON b.id = o.board_id
+                 WHERE b.repo_root = ?1 AND o.fix_of IS NULL ORDER BY o.at, o.rowid",
+            )?;
+            let rows = st.query_map(rusqlite::params![repo_key], |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, bool>(2)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (plan_json, scope_json, first_try) = row?;
+                let plan: Option<Value> = plan_json.and_then(|p| serde_json::from_str(&p).ok());
+                let s = |k: &str| {
+                    plan.as_ref()
+                        .and_then(|p| p.get(k))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                };
+                out.push(PastTask {
+                    shape: stored_shape(plan.as_ref(), &scope_json),
+                    tier: s("tier"),
+                    effort: s("effort"),
+                    first_try,
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    /// Token, context and startup calibration from the repo's done tasks that ran headless.
+    pub fn token_calibration(&self, repo_key: &str) -> Result<TokenCalibration> {
+        let rows = self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT t.plan_json, t.write_scope_json,
+                        SUM(rs.tokens_in + rs.tokens_out), MAX(rs.peak_ctx_tokens),
+                        SUM((julianday(rs.ended_at) - julianday(rs.started_at)) * 1440.0),
+                        (SELECT (julianday(MIN(st.at)) - julianday(f.started_at)) * 1440.0
+                           FROM run_sessions f JOIN run_steps st ON st.session_id = f.id
+                           WHERE f.task_id = t.id
+                             AND f.started_at = (SELECT MIN(started_at) FROM run_sessions
+                                                 WHERE task_id = t.id)),
+                        (SELECT value FROM meta WHERE key = ?2 || t.id)
+                 FROM tasks t JOIN boards b ON b.id = t.board_id
+                 JOIN run_sessions rs ON rs.task_id = t.id
+                 WHERE b.repo_root = ?1 AND t.status = 'done' AND rs.ended_at IS NOT NULL
+                 GROUP BY t.id ORDER BY t.id",
+            )?;
+            let rows = st.query_map(
+                rusqlite::params![repo_key, super::outcome::LEDGER_KEY],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<i64>>(2)?,
+                        r.get::<_, Option<i64>>(3)?,
+                        r.get::<_, Option<f64>>(4)?,
+                        r.get::<_, Option<f64>>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                    ))
+                },
+            )?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (plan_json, scope_json, tokens, peak, minutes, startup, ledger) = row?;
+                let plan: Option<Value> = plan_json.and_then(|p| serde_json::from_str(&p).ok());
+                let estimate_mode = plan
+                    .as_ref()
+                    .and_then(|p| p.pointer("/estimate/mode"))
+                    .and_then(Value::as_f64);
+                let startup_tokens = ledger
+                    .and_then(|l| serde_json::from_str::<Value>(&l).ok())
+                    .and_then(|l| l.get("firstTurnCacheWrite").and_then(Value::as_u64))
+                    .filter(|n| *n > 0);
+                out.push(SpendRow {
+                    shape: stored_shape(plan.as_ref(), &scope_json).key(),
+                    tokens: u64::try_from(tokens.unwrap_or(0)).unwrap_or(0),
+                    peak_ctx: peak.and_then(|p| u64::try_from(p).ok()),
+                    startup_min: startup.filter(|m| *m >= 0.0),
+                    startup_tokens,
+                    minutes: minutes.filter(|m| *m > 0.0),
+                    estimate_mode,
+                });
+            }
+            Ok(out)
+        })?;
+        Ok(calibrate_tokens(rows))
+    }
+}
+
+/// The router's shape of a stored task.
+fn stored_shape(plan: Option<&Value>, scope_json: &str) -> Shape {
+    let criteria = plan
+        .and_then(|p| p.get("criteria"))
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let scope: Vec<String> = serde_json::from_str(scope_json).unwrap_or_default();
+    Shape::of(&scope, criteria)
+}
+
+/// The router's suggestion for each plan task (first task per key) that has one and whose
+/// suggestion differs from the plan's tier or effort. Empty while the router is inactive.
+pub fn tier_advice(plan: &PlanFile, history: &[PastTask]) -> Vec<TierAdvice> {
+    if history.len() < router::MIN_SIMILAR {
+        return Vec::new();
+    }
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for t in &plan.tasks {
+        if !seen.insert(t.key.as_str()) {
+            continue;
+        }
+        let shape = Shape::of(&t.write_scope, t.criteria.as_ref().map_or(0, Vec::len));
+        let Some(suggestion) = router::suggest(&shape, history) else {
+            continue;
+        };
+        let s = |k: &str| t.extra.get(k).and_then(Value::as_str).map(str::to_owned);
+        let a = TierAdvice {
+            key: t.key.clone(),
+            plan_tier: s("tier"),
+            plan_effort: s("effort"),
+            suggestion,
+        };
+        if a.changes_plan() {
+            out.push(a);
+        }
+    }
+    out
 }
 
 /// A task event that starts or stops its running time, in epoch milliseconds.
@@ -413,6 +674,9 @@ pub struct LintOut {
     /// A cached architecture map informed contracts, hot files and coupling.
     pub arch_map: bool,
     pub lints: Vec<Lint>,
+    /// The tier router's suggestions that differ from the plan (absent while it is inactive).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tier_suggestions: Vec<TierAdvice>,
 }
 
 pub fn lint_out(plan: &PlanFile, repo: &RepoFacts, priors: &Priors) -> LintOut {
@@ -440,6 +704,7 @@ pub fn lint_out(plan: &PlanFile, repo: &RepoFacts, priors: &Priors) -> LintOut {
         warnings: lints.len() - errors,
         arch_map: repo.map,
         lints,
+        tier_suggestions: Vec::new(),
     }
 }
 
@@ -499,6 +764,9 @@ pub struct RouteOut {
     pub workers_cap: u32,
     /// Where `workers_cap` came from.
     pub workers_cap_source: WorkersCapSource,
+    /// The tier router's suggestions that differ from the plan (absent while it is inactive).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tier_suggestions: Vec<TierAdvice>,
 }
 
 /// Where `plan route`'s worker cap came from.
@@ -634,6 +902,7 @@ pub fn route_out(
         estimates,
         workers_cap: cap,
         workers_cap_source: source,
+        tier_suggestions: Vec::new(),
     })
 }
 

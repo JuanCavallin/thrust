@@ -21,7 +21,8 @@ impl Cx {
         let opts = self.route_opts()?;
         let plan = load_plan(&file)?;
         let (repo, priors) = self.plan_context(true)?;
-        let r = route_out(&plan, &repo, &priors, opts, self.fold_case())?;
+        let mut r = route_out(&plan, &repo, &priors, opts, self.fold_case())?;
+        r.tier_suggestions = self.plan_tier_advice(&plan)?;
         e.ok(&r, || route_text(&r))
     }
 
@@ -102,7 +103,7 @@ fn route_text(r: &RouteOut) -> String {
     }
     items.extend(r.suggestions.iter().map(suggestion));
     lines.push(untrusted(&items, output::Cap::ALL));
-    lines.join("\n")
+    lines.join("\n") + &super::lint::tier_text(&r.tier_suggestions)
 }
 
 fn workers_word(n: u32) -> String {
