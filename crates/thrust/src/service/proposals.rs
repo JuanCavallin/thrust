@@ -245,8 +245,8 @@ impl<'s> Service<'s> {
             tx.execute(
                 "INSERT INTO task_proposals (id, board_id, op, task_id, title, acceptance, \
                  write_scope_json, depends_on_json, reason, proposed_by, proposed_from_task, \
-                 status, duplicate_of, possible_duplicate_of, created_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                 status, duplicate_of, possible_duplicate_of, created_at, created_by) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                 rusqlite::params![
                     id,
                     board_id,
@@ -263,6 +263,7 @@ impl<'s> Service<'s> {
                     duplicate_of,
                     possible,
                     at,
+                    self.provider.name(),
                 ],
             )?;
             Self::event(
@@ -383,18 +384,25 @@ impl<'s> Service<'s> {
                         .map(|t| t.key)
                         .collect();
                     let title = p.title.clone().unwrap_or_default();
-                    self.add_task(
-                        &p.board_id,
-                        &NewTask {
-                            key: unique_key(&title, &taken),
-                            title,
-                            acceptance: p.acceptance.clone().unwrap_or_default(),
-                            write_scope: p.write_scope.clone().unwrap_or_default(),
-                            depends_on_keys: p.depends_on_keys.clone(),
-                        },
-                        by,
-                        related,
+                    let provider = tx.query_row(
+                        "SELECT created_by FROM task_proposals WHERE id=?1",
+                        [id],
+                        |r| super::executor_col(r, 0),
                     )?;
+                    Service::new(self.store, self.fold_case)
+                        .with_routing(Some(provider), self.executor)
+                        .add_task(
+                            &p.board_id,
+                            &NewTask {
+                                key: unique_key(&title, &taken),
+                                title,
+                                acceptance: p.acceptance.clone().unwrap_or_default(),
+                                write_scope: p.write_scope.clone().unwrap_or_default(),
+                                depends_on_keys: p.depends_on_keys.clone(),
+                            },
+                            by,
+                            related,
+                        )?;
                 }
                 ProposalOp::Update => {
                     self.edit(&p.board_id, &update_ops(&p))?;

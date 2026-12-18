@@ -400,6 +400,13 @@ impl Cx {
                 }
             }
         }
+        for key in ["provider", "executor"] {
+            if let Some(value) = self.a.value(key) {
+                for argv in &mut out.argv {
+                    argv.extend([format!("--{key}"), value.to_owned()]);
+                }
+            }
+        }
         out.commands = out.argv.iter().map(|a| command_line(a)).collect();
 
         if self.a.has("yes") {
@@ -1248,6 +1255,10 @@ mod tests {
             review_head: None,
             created_at: String::new(),
             updated_at: String::new(),
+            running_with: None,
+            display_status: None,
+            created_by: Default::default(),
+            executor: Default::default(),
             claim_token: None,
         }
     }

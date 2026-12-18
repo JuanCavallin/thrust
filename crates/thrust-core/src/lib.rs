@@ -8,6 +8,7 @@ pub mod coupling;
 pub mod digest;
 pub mod edit;
 pub mod execmode;
+pub mod executor;
 pub mod failures;
 pub mod glob;
 pub mod handoff;

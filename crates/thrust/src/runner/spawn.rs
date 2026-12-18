@@ -292,6 +292,8 @@ struct TimedOut {
 
 /// A running session. [`Session::poll`] pumps its output and says when it has ended.
 pub struct Session {
+    pub executor: thrust_core::executor::Executor,
+    codex: Option<super::codex::Client>,
     pub id: String,
     pub task_id: String,
     pub task_key: String,
@@ -456,7 +458,14 @@ pub fn claude_session(
     session_id: &str,
     context: &str,
 ) -> std::io::Result<Session> {
-    start(cfg, task, worktree, session_id, context, false)
+    worker_session(
+        cfg,
+        task,
+        worktree,
+        session_id,
+        context,
+        thrust_core::executor::Executor::Claude,
+    )
 }
 
 /// Resumes session `session_id` on `task` (`--resume` in place of `--session-id`), with every
@@ -467,7 +476,15 @@ pub fn claude_resume(
     worktree: &Path,
     session_id: &str,
 ) -> std::io::Result<Session> {
-    start(cfg, task, worktree, session_id, "", true)
+    start(
+        cfg,
+        task,
+        worktree,
+        session_id,
+        "",
+        true,
+        thrust_core::executor::Executor::Claude,
+    )
 }
 
 /// The variable naming the thrust-board plugin's directory for `--plugin-dir` (in the
@@ -610,6 +627,17 @@ pub fn claim_ports(db: &Path, owner: &Path) -> std::io::Result<PortBlock> {
     )))
 }
 
+pub fn worker_session(
+    cfg: &SessionConfig,
+    task: &Task,
+    worktree: &Path,
+    session_id: &str,
+    context: &str,
+    executor: thrust_core::executor::Executor,
+) -> std::io::Result<Session> {
+    start(cfg, task, worktree, session_id, context, false, executor)
+}
+
 fn start(
     cfg: &SessionConfig,
     task: &Task,
@@ -617,7 +645,9 @@ fn start(
     session_id: &str,
     context: &str,
     resume: bool,
+    executor: thrust_core::executor::Executor,
 ) -> std::io::Result<Session> {
+    let codex = executor == thrust_core::executor::Executor::Codex;
     let root = settings_root(&cfg.db, &task.board_id);
     private_dir(&root)?;
     let settings_dir = root.join(session_id);
@@ -634,6 +664,178 @@ fn start(
         return Err(e);
     }
     empty_dir(&tmp_dir);
+    let (argv, mut warnings) = if codex {
+        (super::codex::argv(cfg, session_id), Vec::new())
+    } else {
+        claude_argv(cfg, task, worktree, session_id, resume, &settings_dir)?
+    };
+    let mut extra: Vec<(OsString, OsString)> = cfg.env.clone();
+    extra.extend([
+        ("THRUST_PROVIDER".into(), executor.name().into()),
+        ("THRUST_HEADLESS".into(), "1".into()),
+        ("THRUST_SESSION".into(), session_id.into()),
+        ("THRUST_BOARD_DB".into(), cfg.db.clone().into_os_string()),
+        ("TMP".into(), tmp_dir.clone().into_os_string()),
+        ("TEMP".into(), tmp_dir.clone().into_os_string()),
+        ("TMPDIR".into(), tmp_dir.clone().into_os_string()),
+        ("THRUST_PORT_BASE".into(), ports.base.to_string().into()),
+        ("THRUST_PORTS".into(), ports.range().into()),
+    ]);
+    if codex && let Some(parent) = cfg.thrust.parent() {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        if let Ok(path) = std::env::join_paths(
+            std::iter::once(parent.to_owned()).chain(std::env::split_paths(&path)),
+        ) {
+            extra.push(("PATH".into(), path));
+        }
+    }
+    // A Rust repo builds in its slot's warm target dir, not a cold one in the new worktree.
+    if !super::cargo_env::is_set(&extra, "CARGO_TARGET_DIR") {
+        let slot = (ports.base - PORT_START) / PORT_BLOCK;
+        if let Some(target) = super::cargo_env::slot_target(worktree, slot) {
+            match super::cargo_env::prepare(&target, worktree) {
+                Ok(()) => extra.push(("CARGO_TARGET_DIR".into(), target.into_os_string())),
+                Err(e) => warnings.push(OptionWarning {
+                    option: "target",
+                    detail: format!("the warm target dir is not used: {e}"),
+                }),
+            }
+        }
+    }
+    // The prompt before the spawn: required parts over their budget start no session.
+    let (prompt, manifest) = if resume {
+        (resume_prompt(task), None)
+    } else {
+        let (off, unknown) = ctx_off();
+        if !unknown.is_empty() {
+            warnings.push(OptionWarning {
+                option: "context",
+                detail: format!(
+                    "{CTX_OFF_ENV} names no section {}; it takes {}",
+                    unknown.join(", "),
+                    SWITCHABLE.map(Section::name).join(", ")
+                ),
+            });
+        }
+        let sections = worker_sections_at(&cfg.db, task, worktree, &off);
+        let mut effective = task.clone();
+        effective.executor = executor;
+        match build_prompt(
+            &effective,
+            worktree,
+            session_id,
+            &cfg.thrust,
+            context,
+            &sections,
+            &off,
+        ) {
+            Ok(b) => {
+                let mut prompt = b.text;
+                if std::env::var(SUB_SCOPE_HINT_ENV).is_ok_and(|v| v.trim() == "1") {
+                    prompt.push_str(&sub_scope_hint(task));
+                }
+                (prompt, Some(b.manifest))
+            }
+            Err(e) => {
+                ports.release();
+                let _ = std::fs::remove_dir_all(&settings_dir);
+                return Err(std::io::Error::other(e));
+            }
+        }
+    };
+    // Before the spawn: anything different at the end is the session's doing.
+    let start_state = WorkState::read(worktree);
+    let mut child = match spawn_tree(&argv, worktree, &EnvPolicy::StripBilling, &extra) {
+        Ok(c) => c,
+        Err(e) => {
+            ports.release();
+            let _ = std::fs::remove_dir_all(&settings_dir);
+            return Err(e);
+        }
+    };
+    let pid = child.child.id();
+    record_warnings(&cfg.db, task, session_id, &warnings);
+
+    let client = if codex {
+        Some(super::codex::Client::new(
+            child.child.stdin.take().expect("piped stdin"),
+            worktree,
+            prompt,
+        ))
+    } else {
+        if let Some(mut stdin) = child.child.stdin.take() {
+            // A child that never reads stdin must not block the runner.
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(prompt.as_bytes());
+            });
+        }
+        None
+    };
+    let (tx, rx) = mpsc::channel();
+    let mut open_pipes = 0;
+    if let Some(out) = child.child.stdout.take() {
+        pump(
+            out,
+            MAX_LINE_BYTES,
+            tx.clone(),
+            Msg::Stdout,
+            (!codex).then(|| child.killer()),
+        );
+        open_pipes += 1;
+    }
+    if let Some(err) = child.child.stderr.take() {
+        pump(err, STDERR_LINE_BYTES, tx, Msg::Stderr, None);
+        open_pipes += 1;
+    }
+    Ok(Session {
+        executor,
+        codex: client,
+        id: session_id.to_owned(),
+        task_id: task.id.clone(),
+        task_key: task.key.clone(),
+        worktree: worktree.to_path_buf(),
+        pid,
+        child,
+        rx,
+        open_pipes,
+        stream: Stream::default(),
+        activity: Activity::new(Some(&worktree.to_string_lossy())),
+        budget: Budget::new(cfg.timeout, Instant::now()),
+        abort: None,
+        timed_out: None,
+        result: None,
+        limit: None,
+        exited: None,
+        settings_dir,
+        tmp_dir,
+        ports,
+        peak_mem: None,
+        mem_sampled: None,
+        warnings,
+        manifest,
+        prefix_hash: prefix_hash(task),
+        start_state,
+        last_text: None,
+        turn_cap: cfg.turn_cap,
+        turns: 0,
+        last_msg: None,
+        tool_calls: 0,
+        model_output: false,
+        window: None,
+        tallies: None,
+        capped: None,
+        wound_down: false,
+    })
+}
+
+fn claude_argv(
+    cfg: &SessionConfig,
+    task: &Task,
+    worktree: &Path,
+    session_id: &str,
+    resume: bool,
+    settings_dir: &Path,
+) -> std::io::Result<(Vec<OsString>, Vec<OptionWarning>)> {
     let settings = settings_dir.join("settings.json");
     std::fs::write(&settings, settings_json(&cfg.thrust, worktree).to_string())?;
     // The repo's worker MCP profile when it has one, else thrust's own server alone.
@@ -711,144 +913,9 @@ fn start(
         argv.extend(args.into_iter().map(OsString::from));
         warnings.extend(skipped);
     }
-    let mut extra: Vec<(OsString, OsString)> = cfg.env.clone();
-    extra.extend([
-        ("THRUST_HEADLESS".into(), "1".into()),
-        ("THRUST_SESSION".into(), session_id.into()),
-        ("THRUST_BOARD_DB".into(), cfg.db.clone().into_os_string()),
-        ("TMP".into(), tmp_dir.clone().into_os_string()),
-        ("TEMP".into(), tmp_dir.clone().into_os_string()),
-        ("TMPDIR".into(), tmp_dir.clone().into_os_string()),
-        ("THRUST_PORT_BASE".into(), ports.base.to_string().into()),
-        ("THRUST_PORTS".into(), ports.range().into()),
-    ]);
-    // A Rust repo builds in its slot's warm target dir, not a cold one in the new worktree.
-    if !super::cargo_env::is_set(&extra, "CARGO_TARGET_DIR") {
-        let slot = (ports.base - PORT_START) / PORT_BLOCK;
-        if let Some(target) = super::cargo_env::slot_target(worktree, slot) {
-            match super::cargo_env::prepare(&target, worktree) {
-                Ok(()) => extra.push(("CARGO_TARGET_DIR".into(), target.into_os_string())),
-                Err(e) => warnings.push(OptionWarning {
-                    option: "target",
-                    detail: format!("the warm target dir is not used: {e}"),
-                }),
-            }
-        }
-    }
-    // The prompt before the spawn: required parts over their budget start no session.
-    let (prompt, manifest) = if resume {
-        (resume_prompt(task), None)
-    } else {
-        let (off, unknown) = ctx_off();
-        if !unknown.is_empty() {
-            warnings.push(OptionWarning {
-                option: "context",
-                detail: format!(
-                    "{CTX_OFF_ENV} names no section {}; it takes {}",
-                    unknown.join(", "),
-                    SWITCHABLE.map(Section::name).join(", ")
-                ),
-            });
-        }
-        let sections = worker_sections_at(&cfg.db, task, worktree, &off);
-        match build_prompt(
-            task,
-            worktree,
-            session_id,
-            &cfg.thrust,
-            context,
-            &sections,
-            &off,
-        ) {
-            Ok(b) => {
-                let mut prompt = b.text;
-                if std::env::var(SUB_SCOPE_HINT_ENV).is_ok_and(|v| v.trim() == "1") {
-                    prompt.push_str(&sub_scope_hint(task));
-                }
-                (prompt, Some(b.manifest))
-            }
-            Err(e) => {
-                ports.release();
-                let _ = std::fs::remove_dir_all(&settings_dir);
-                return Err(std::io::Error::other(e));
-            }
-        }
-    };
-    // Before the spawn: anything different at the end is the session's doing.
-    let start_state = WorkState::read(worktree);
-    let mut child = match spawn_tree(&argv, worktree, &EnvPolicy::StripBilling, &extra) {
-        Ok(c) => c,
-        Err(e) => {
-            ports.release();
-            let _ = std::fs::remove_dir_all(&settings_dir);
-            return Err(e);
-        }
-    };
-    let pid = child.child.id();
-    record_warnings(&cfg.db, task, session_id, &warnings);
-
-    if let Some(mut stdin) = child.child.stdin.take() {
-        // A child that never reads stdin must not block the runner.
-        std::thread::spawn(move || {
-            let _ = stdin.write_all(prompt.as_bytes());
-        });
-    }
-    let (tx, rx) = mpsc::channel();
-    let mut open_pipes = 0;
-    if let Some(out) = child.child.stdout.take() {
-        pump(
-            out,
-            MAX_LINE_BYTES,
-            tx.clone(),
-            Msg::Stdout,
-            Some(child.killer()),
-        );
-        open_pipes += 1;
-    }
-    if let Some(err) = child.child.stderr.take() {
-        pump(err, STDERR_LINE_BYTES, tx, Msg::Stderr, None);
-        open_pipes += 1;
-    }
-    Ok(Session {
-        id: session_id.to_owned(),
-        task_id: task.id.clone(),
-        task_key: task.key.clone(),
-        worktree: worktree.to_path_buf(),
-        pid,
-        child,
-        rx,
-        open_pipes,
-        stream: Stream::default(),
-        activity: Activity::new(Some(&worktree.to_string_lossy())),
-        budget: Budget::new(cfg.timeout, Instant::now()),
-        abort: None,
-        timed_out: None,
-        result: None,
-        limit: None,
-        exited: None,
-        settings_dir,
-        tmp_dir,
-        ports,
-        peak_mem: None,
-        mem_sampled: None,
-        warnings,
-        manifest,
-        prefix_hash: prefix_hash(task),
-        start_state,
-        last_text: None,
-        turn_cap: cfg.turn_cap,
-        turns: 0,
-        last_msg: None,
-        tool_calls: 0,
-        model_output: false,
-        window: None,
-        tallies: None,
-        capped: None,
-        wound_down: false,
-    })
+    Ok((argv, warnings))
 }
 
-/// The prompt of a resumed session: its transcript already holds the task.
 pub fn resume_prompt(task: &Task) -> String {
     format!(
         "Resume task {key}: carry on from where you stopped, then finish as your first \
@@ -1120,20 +1187,37 @@ pub fn prompt(
     } else {
         format!("\n{context}\n")
     };
+    let (edits, finish) = match task.executor {
+        thrust_core::executor::Executor::Claude => (
+            "Change files with the Edit and \
+         Write tools: the gate cannot tell what a script writes, so it denies one that edits \
+         files. Save turns: make independent calls together in one reply (read several files \
+         at once; write a module and its tests together).",
+            format!(
+                "When the acceptance is met, finish in one command: run its tests, commit your \
+         changes with git (`git add` the changed files by name), then \"{exe}\" task done {id} --session {sid}, chained with &&.",
+                id = task.id,
+                sid = session_id
+            ),
+        ),
+        thrust_core::executor::Executor::Codex => (
+            "Use apply_patch for edits. Use the thrust MCP server for board operations. Check msg_inbox for wind-down requests.",
+            format!(
+                "When the acceptance is met, run the tests, then call task_done with taskId {} and commitPaths listing each changed file relative to the worktree. Thrust will commit those files and submit for review.",
+                task.id
+            ),
+        ),
+    };
     format!(
         "You are a headless thrust worker. Work on exactly one task, then stop.\n\n\
          Task {key}: {title}\n\
          Acceptance: {acceptance}\n\
          {spec}\
          Write scope (edits outside it are denied): {scope}\n{note}\n\
-         Work only in {wt}. Read only what the task needs. Change files with the Edit and \
-         Write tools: the gate cannot tell what a script writes, so it denies one that edits \
-         files. Save turns: make independent calls together in one reply (read several files \
-         at once; write a module and its tests together).\n\
+         Work only in {wt}. Read only what the task needs. {edits}\n\
          If you find needed work outside your write scope, propose it with the `task_propose` \
          tool. Record durable repo facts with the `memory_propose` tool, citing the files.\n\
-         When the acceptance is met, finish in one command: run its tests, commit your \
-         changes with git (`git add` the changed files by name), then \"{exe}\" task done {id} --session {sid}, chained with &&.\n\
+         {finish}\n\
          Once it succeeds, end with a one-line reply: the board already records what landed.\n\
          {context}",
         key = task.key,
@@ -1141,8 +1225,6 @@ pub fn prompt(
         acceptance = task.acceptance,
         scope = task.write_scope.join(", "),
         wt = worktree.display(),
-        id = task.id,
-        sid = session_id,
     )
 }
 
@@ -2030,6 +2112,35 @@ impl Session {
         loop {
             match self.rx.try_recv() {
                 Ok(Msg::Stdout(line)) => {
+                    if let Some(client) = self.codex.as_mut() {
+                        self.budget.line();
+                        match client.receive(line) {
+                            Ok((event, window)) => {
+                                if window.is_some() {
+                                    self.window = window;
+                                }
+                                if let Some(ev) = event {
+                                    let finished = matches!(
+                                        ev,
+                                        StreamEvent::Result { .. } | StreamEvent::PlanLimit(_)
+                                    );
+                                    self.observe(ev);
+                                    if finished {
+                                        self.child.kill_tree();
+                                    } else if self
+                                        .turn_cap
+                                        .is_some_and(|cap| self.turns >= u64::from(cap))
+                                    {
+                                        self.stop_for("MAX_TURNS", "Codex turn cap reached");
+                                    }
+                                }
+                            }
+                            Err(reason) => {
+                                self.stop_for("CODEX_PROTOCOL", reason);
+                            }
+                        }
+                        continue;
+                    }
                     match api_retry(&line.text) {
                         Some(delay) => self.budget.retry(Instant::now(), delay),
                         None => self.budget.line(),
@@ -2265,6 +2376,9 @@ impl Session {
             return End::PlanLimit(l.clone());
         }
         let tail_limit = || {
+            if self.codex.is_some() {
+                return None;
+            }
             self.stream
                 .tail_plan_limit(Clock::now(), &TimeZone::system())
         };
@@ -2391,6 +2505,10 @@ mod tests {
             review_head: None,
             created_at: String::new(),
             updated_at: String::new(),
+            running_with: None,
+            display_status: None,
+            created_by: Default::default(),
+            executor: Default::default(),
             claim_token: None,
         }
     }

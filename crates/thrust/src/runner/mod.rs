@@ -22,7 +22,7 @@
 //! The board must be in worktree mode: a session's work reaches the target only through the
 //! merge queue, which the worker's own `task done` (review) enqueues. A session that fails is
 //! blocked with its code; a plan limit checkpoint-resets the worktree, requeues the task without
-//! counting an attempt and pauses the board until the reset (at most 8 days).
+//! counting an attempt and pauses that provider until reset (at most 8 days).
 //!
 //! A board a person pauses (`board pause`): the sessions running finish, but no new session and no
 //! merge gate starts ([`crate::service::merge::held_by_pause`]), and the run ends once idle. The
@@ -50,7 +50,7 @@
 //! [`limits::MAX_SESSION_TOKENS`] cost-weighted tokens or [`limits::MAX_SESSION_TOOL_CALLS`]
 //! tool calls ends it (`TOKEN_CAP`, `TOOL_CAP`); at 85% of its time, turns or tokens, or 95% of
 //! the plan window (read from every `rate_limit_event`), its worker gets one inbox message to
-//! stop starting work and write a handoff. Above 95% of the plan window nothing new is
+//! stop starting work and write a handoff. At 95% of the plan window no new work for that provider is
 //! admitted until the window resets. A session that died before the model said anything is
 //! relaunched up to [`MAX_LAUNCH_RELAUNCHES`] times without counting an attempt
 //! ([`LAUNCH_FAILED`]).
@@ -71,6 +71,10 @@ pub mod admit;
 pub mod cap;
 pub mod cargo_env;
 pub mod claude;
+pub mod codex;
+pub mod events;
+pub mod providers;
+use thrust_core::executor::{Executor, OnLimit, route};
 pub mod limits;
 pub mod mode;
 mod pattern;
@@ -228,6 +232,12 @@ pub struct RunOptions {
     /// Free disk on the build volume: under its threshold no session and no merge gate starts
     /// (`THRUST_MIN_FREE_DISK_GB`, default 10 GiB).
     pub disk: DiskGuard,
+    /// Whether a CLI is installed and logged in to a subscription ([`providers::connected`]);
+    /// asked before offering a usage handoff to it.
+    pub connected: fn(Executor, &std::path::Path) -> bool,
+    /// The person's standing answer to a usage handoff (`--on-usage-limit`, else the repo's
+    /// `usage.onLimit`, else `ask`).
+    pub on_limit: OnLimit,
 }
 
 impl RunOptions {
@@ -247,6 +257,8 @@ impl RunOptions {
             caps: SessionCaps::default(),
             continuation: recover::continuation_enabled(),
             disk: DiskGuard::live(),
+            connected: providers::connected,
+            on_limit: OnLimit::Ask,
         }
     }
 }
@@ -280,6 +292,7 @@ pub struct StepDownReport {
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionReport {
+    pub executor: Executor,
     pub session_id: String,
     pub task_id: String,
     pub task_key: String,
@@ -675,9 +688,8 @@ struct Runner<'s> {
     priors: Priors,
     /// The latest plan-window reading of any session, and until when it holds (its stated
     /// reset, or [`GENERIC_RATE_LIMIT_BACKOFF`] after it was read when it states none).
-    window: Option<(PlanWindow, Timestamp)>,
-    /// Whether the closed plan window was logged (once per closing).
-    window_logged: bool,
+    windows: std::collections::HashMap<Executor, (PlanWindow, Timestamp)>,
+    prompt: Option<(i64, std::sync::mpsc::Receiver<bool>)>,
     /// Whether the person's pause of the board was logged (once per pause).
     pause_logged: bool,
     awake: KeepAwake,
@@ -824,8 +836,8 @@ pub fn run(
         last_load_error: None,
         claim_after: None,
         priors,
-        window: None,
-        window_logged: false,
+        windows: Default::default(),
+        prompt: None,
         pause_logged: false,
         awake: KeepAwake::default(),
     };
@@ -884,6 +896,7 @@ impl Runner<'_> {
                 let end = self.active[i].poll();
                 // Before `finish`, so an ended session's final tokens and cost land too.
                 self.record_activity(i);
+                self.read_window(i, log)?;
                 match end {
                     Some(end) => {
                         let s = self.active.remove(i);
@@ -920,6 +933,7 @@ impl Runner<'_> {
                 continue;
             }
 
+            self.poll_prompt(log);
             self.admit(log)?;
             self.awake.set(!self.active.is_empty());
 
@@ -948,7 +962,7 @@ impl Runner<'_> {
                 let waiting_reset = status == BoardStatus::Paused && paused_until.is_some();
                 let claimable = status == BoardStatus::Running
                     && !self.stop_claiming
-                    && self.next_ready()?.is_some();
+                    && !self.ready_tasks(false)?.is_empty();
                 if !waiting_reset && !claimable {
                     return Ok(());
                 }
@@ -984,13 +998,15 @@ impl Runner<'_> {
     /// longest remaining chain first ([`admit::order_ready`]). A task whose session is still
     /// active is not one of them: its `SessionEnd` hook releases it before the process exits,
     /// and the runner decides what happens next only once it has reaped it.
-    fn ready_tasks(&self) -> Result<Vec<String>, RunError> {
+    fn ready_tasks(&self, available_only: bool) -> Result<Vec<String>, RunError> {
+        let pauses = self.svc.pauses(&self.board_id).map_err(failed)?;
         let view = self.svc.show(&self.board_id).map_err(failed)?;
         let chain: Vec<admit::ChainTask> = view
             .tasks
             .into_iter()
             .map(|t| admit::ChainTask {
                 ready: t.status == TaskStatus::Ready
+                    && (!available_only || route(t.executor, &pauses).is_some())
                     && !self.skip.contains(&t.id)
                     && !self.active.iter().any(|s| s.task_id == t.id),
                 open: !matches!(t.status, TaskStatus::Done | TaskStatus::Cancelled),
@@ -1003,30 +1019,121 @@ impl Runner<'_> {
         Ok(admit::order_ready(&chain))
     }
 
-    /// Whether the plan window is too full to admit a session at `now`.
-    fn window_closed(&self, now: Timestamp) -> bool {
-        self.window_now(now)
-            .is_some_and(|w| w.utilization >= limits::WINDOW_CLOSED_AT)
+    fn pause_executor(
+        &mut self,
+        provider: Executor,
+        until: Timestamp,
+        reason: &str,
+        log: &mut dyn FnMut(&str),
+    ) -> Result<(), RunError> {
+        let pauses = self.svc.pauses(&self.board_id).map_err(failed)?;
+        let available = reason != "auth"
+            && pauses.is_empty()
+            && (self.active.iter().any(|s| s.executor == provider.other())
+                || (self.opts.connected)(provider.other(), &self.opts.cwd));
+        let settled = self
+            .svc
+            .pause_provider(
+                &self.board_id,
+                provider,
+                &iso(until),
+                reason,
+                available.then_some(self.opts.on_limit),
+            )
+            .map_err(failed)?;
+        let (other, at) = (provider.other().name(), iso(until));
+        match settled {
+            Some((_, "accepted")) => log(&format!(
+                "{} paused ({reason}); its tasks continue with {other} until {at} (usage.onLimit switch)",
+                provider.name()
+            )),
+            Some((_, "declined")) => log(&format!(
+                "{} paused ({reason}); its tasks wait for {at} (usage.onLimit wait)",
+                provider.name()
+            )),
+            _ => {}
+        }
+        if let Some((id, "pending")) = settled {
+            let msg = format!(
+                "{} paused ({}). Continue with {} until {}? [y/N]  thrust handoff answer {id} accept|decline --board {}",
+                provider.name(),
+                reason,
+                other,
+                at,
+                self.board_id
+            );
+            log(&msg);
+            use std::io::IsTerminal;
+            if self.prompt.is_none()
+                && std::io::stdin().is_terminal()
+                && std::io::stderr().is_terminal()
+            {
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.prompt = Some((id, rx));
+                std::thread::spawn(move || {
+                    let mut answer = String::new();
+                    if std::io::stdin().read_line(&mut answer).is_ok_and(|n| n > 0) {
+                        let _ = tx.send(matches!(
+                            answer.trim().to_ascii_lowercase().as_str(),
+                            "y" | "yes"
+                        ));
+                    }
+                });
+            }
+        }
+        Ok(())
     }
 
-    /// The plan-window reading, while it holds.
-    fn window_now(&self, now: Timestamp) -> Option<PlanWindow> {
-        self.window
-            .filter(|(_, until)| now < *until)
-            .map(|(w, _)| w)
+    fn poll_prompt(&mut self, log: &mut dyn FnMut(&str)) {
+        if let Some((id, rx)) = &self.prompt {
+            match rx.try_recv() {
+                Ok(answer) => {
+                    if let Err(e) = self.svc.answer_handoff(&self.board_id, *id, answer) {
+                        log(&e.to_string())
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(_) => {}
+            }
+            self.prompt = None;
+        }
+    }
+
+    fn read_window(&mut self, i: usize, log: &mut dyn FnMut(&str)) -> Result<(), RunError> {
+        let provider = self.active[i].executor;
+        let now = Clock::now();
+        if let Some(w) = self.active[i].take_plan_window() {
+            let until = w
+                .resets_at
+                .unwrap_or(now + GENERIC_RATE_LIMIT_BACKOFF)
+                .min(now + MAX_PAUSE);
+            if w.utilization >= limits::WINDOW_CLOSED_AT && until > now {
+                if !self.windows.get(&provider).is_some_and(|(old, end)| {
+                    old.utilization >= limits::WINDOW_CLOSED_AT && *end > now
+                }) {
+                    log(&format!(
+                        "{} plan window {}% used: no new sessions until {}",
+                        provider.name(),
+                        (w.utilization * 100.).round() as u64,
+                        iso(until)
+                    ));
+                }
+                self.pause_executor(provider, until, "low_usage", log)?;
+            }
+            self.windows.insert(provider, (w, until));
+        }
+        Ok(())
     }
 
     /// The live check of session `i`: takes its plan-window reading, stops it over a hard cap,
     /// and asks its worker once to wind down near its limits or the plan window's.
     fn check_limits(&mut self, i: usize, log: &mut dyn FnMut(&str)) {
         let now = Clock::now();
-        if let Some(w) = self.active[i].take_plan_window() {
-            // A stated reset already past means the window has reset: the reading holds no
-            // longer. Without one it holds for the default backoff.
-            let until = w.resets_at.unwrap_or(now + GENERIC_RATE_LIMIT_BACKOFF);
-            self.window = Some((w, until));
-        }
-        let window = self.window_now(now).map(|w| w.utilization);
+        let window = self
+            .windows
+            .get(&self.active[i].executor)
+            .filter(|(_, end)| *end > now)
+            .map(|(w, _)| w.utilization);
         let caps = self.opts.caps;
         let s = &mut self.active[i];
         let used = s.spend();
@@ -1049,10 +1156,6 @@ impl Runner<'_> {
             Ok(_) => log(&format!("{key}: asked to wind down: {reason}")),
             Err(e) => log(&format!("{key}: could not ask to wind down: {e}")),
         }
-    }
-
-    fn next_ready(&self) -> Result<Option<String>, RunError> {
-        Ok(self.ready_tasks()?.into_iter().next())
     }
 
     /// Free memory, read at most once per [`MEM_EVERY`].
@@ -1113,20 +1216,6 @@ impl Runner<'_> {
     /// One admission decision: start what [`admit::decide`] allows, log a new wait reason, or
     /// step down. A step-down is checked even while claiming is off (paused, cooling down).
     fn admit(&mut self, log: &mut dyn FnMut(&str)) -> Result<(), RunError> {
-        let now = Clock::now();
-        let window_closed = self.window_closed(now);
-        if window_closed && !self.window_logged {
-            if let Some((w, until)) = self.window {
-                log(&format!(
-                    "plan window {}% used: no new sessions until {}",
-                    (w.utilization * 100.0).round() as u64,
-                    iso(until)
-                ));
-            }
-            self.window_logged = true;
-        } else if !window_closed {
-            self.window_logged = false;
-        }
         let status = self.board()?.status;
         // A person's pause (a plan-limit pause is the runner's own, handled by `drive`): the
         // sessions running finish, nothing new starts, no merge gate starts either.
@@ -1141,7 +1230,6 @@ impl Runner<'_> {
             });
         }
         let claiming = !self.stop_claiming
-            && !window_closed
             && self.claim_after.is_none_or(|t| Instant::now() >= t)
             && status == BoardStatus::Running;
         if !claiming && self.active.len() < 2 {
@@ -1174,7 +1262,7 @@ impl Runner<'_> {
             }
         };
         let ready = if claiming {
-            self.ready_tasks()?
+            self.ready_tasks(true)?
         } else {
             Vec::new()
         };
@@ -1372,6 +1460,15 @@ impl Runner<'_> {
     }
 
     fn start(&mut self, task_id: &str, log: &mut dyn FnMut(&str)) -> Result<(), RunError> {
+        let Some(t) = self.svc.get_task(task_id).map_err(failed)? else {
+            return Ok(());
+        };
+        let Some(executor) = route(
+            t.executor,
+            &self.svc.pauses(&self.board_id).map_err(failed)?,
+        ) else {
+            return Ok(());
+        };
         let sid = uuid::Uuid::new_v4().to_string();
         let (task, wt) =
             match self
@@ -1385,6 +1482,14 @@ impl Runner<'_> {
                     return Ok(());
                 }
             };
+        if route(
+            task.executor,
+            &self.svc.pauses(&self.board_id).map_err(failed)?,
+        ) != Some(executor)
+        {
+            self.svc.release(&task.id, &sid).map_err(failed)?;
+            return Ok(());
+        }
         // Repo memory is a worker-context section of the spawn (`spawn::worker_sections`), so
         // `THRUST_CTX_OFF=memory` can switch it off and the manifest measures it.
         let verify = self.board().ok().and_then(|b| b.verify_argv());
@@ -1412,11 +1517,28 @@ impl Runner<'_> {
             }
         };
         let files = spawn::files_line(&thrust_git::Git::new(&wt.path));
-        let context = [spawn::verify_line(verify.as_deref()), files, previous]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
+        let clean_handoff = self
+            .store
+            .read(|c| {
+                Ok(c.query_row(
+            "SELECT handoff_json FROM run_sessions WHERE task_id=?1 ORDER BY rowid DESC LIMIT 1",
+            [&task.id],|r|r.get::<_,Option<String>>(0)).optional()?.flatten())
+            })
+            .map_err(failed)?
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .and_then(|h| thrust_core::handoff::render(&h, HANDOFF_CHARS).ok())
+            .map(|h| format!("## Previous attempt\n{h}"))
+            .unwrap_or_default();
+        let context = [
+            spawn::verify_line(verify.as_deref()),
+            files,
+            previous,
+            clean_handoff,
+        ]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
         let budget = task_budget(self.opts.session.timeout, &task, &self.priors);
         let turn_cap = limits::turn_cap(
             calibrated_high(&task, &self.priors),
@@ -1442,14 +1564,19 @@ impl Runner<'_> {
         if !cargo_env::is_set(&cfg.env, "CARGO_INCREMENTAL") {
             cfg.env.push(("CARGO_INCREMENTAL".into(), "0".into()));
         }
-        let session = match spawn::claude_session(&cfg, &task, &wt.path, &sid, &context) {
+        let session = match spawn::worker_session(&cfg, &task, &wt.path, &sid, &context, executor) {
             Ok(s) => s,
             Err(e) => {
                 // Not the task's fault: give it back and stop trying it in this run.
                 let _ = self.svc.release(&task.id, &sid);
                 self.skip.insert(task.id.clone());
-                log(&format!("{}: cannot start claude: {e}", task.key));
+                log(&format!(
+                    "{}: cannot start {}: {e}",
+                    task.key,
+                    executor.name()
+                ));
                 self.report.sessions.push(SessionReport {
+                    executor,
                     session_id: sid,
                     task_id: task.id,
                     task_key: task.key,
@@ -1464,8 +1591,8 @@ impl Runner<'_> {
             .write(|tx| {
                 tx.execute(
                     "INSERT INTO run_sessions (id, run_id, task_id, pid, worktree, started_at,
-                                               prompt_prefix_hash)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                                               prompt_prefix_hash, executor)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                     params![
                         sid,
                         self.run_id,
@@ -1473,19 +1600,21 @@ impl Runner<'_> {
                         session.pid,
                         wt.path.display().to_string(),
                         iso(Clock::now()),
-                        session.prefix_hash
+                        session.prefix_hash,
+                        executor.name()
                     ],
                 )?;
                 Ok(())
             })
             .map_err(failed)?;
         log(&format!(
-            "{}: session {sid} started in {} (budget {}s active, {}s wall){}",
+            "{}: session {sid} started in {} (budget {}s active, {}s wall){} with {}",
             task.key,
             wt.path.display(),
             session.budget.budget().as_secs(),
             session.budget.wall_cap().as_secs(),
-            turn_cap.map_or_else(String::new, |n| format!(", turn cap {n}"))
+            turn_cap.map_or_else(String::new, |n| format!(", turn cap {n}")),
+            executor.name()
         ));
         if let Some(m) = &session.manifest {
             spawn::record_manifest(self.svc.store().path(), &task, &sid, m);
@@ -1539,6 +1668,7 @@ impl Runner<'_> {
             Ok(())
         });
         self.report.sessions.push(SessionReport {
+            executor: s.executor,
             session_id: s.id.clone(),
             task_id: s.task_id.clone(),
             task_key: s.task_key.clone(),
@@ -1578,6 +1708,28 @@ impl Runner<'_> {
                 "{}: checkpoint {} ({})",
                 s.task_key, c.ref_name, c.sha
             )),
+            Ok(None) if matches!(reason, "usage handoff" | "plan limit") => {
+                // Clean worktrees have no checkpoint commit. Keep the same bounded
+                // handoff format without fabricating a Git ref.
+                let handoff = thrust_core::handoff::Handoff {
+                    status: "paused_usage".into(),
+                    stopped_because: why,
+                    notes: s.last_text().map(str::to_owned),
+                    ..Default::default()
+                };
+                if let Err(e) = self.store.write(|tx| {
+                    tx.execute(
+                        "UPDATE run_sessions SET handoff_json=?2 WHERE id=?1",
+                        params![
+                            s.id,
+                            serde_json::to_string(&handoff).expect("handoff serializes")
+                        ],
+                    )?;
+                    Ok(())
+                }) {
+                    log(&format!("{}: cannot save handoff: {e}", s.task_key));
+                }
+            }
             Ok(None) => {}
             Err(e) => log(&format!("{}: {e}", s.task_key)),
         }
@@ -1680,7 +1832,20 @@ impl Runner<'_> {
                 .map_err(RunError::Failed)?
                 + recover::outcomes(self.store, &s.task_id, CONTINUED).map_err(RunError::Failed)?
                 == 0;
+        let winding_down = self
+            .svc
+            .pauses(&self.board_id)
+            .map_err(failed)?
+            .iter()
+            .any(|p| p.provider == s.executor);
         let (outcome, detail, requeues) = match &end {
+            End::Done if winding_down && claim != Claim::Gone => {
+                self.checkpoint(&s, "usage handoff", true, log);
+                if claim == Claim::Held {
+                    self.svc.release(&s.task_id, &s.id).map_err(failed)?;
+                }
+                ("USAGE_HANDOFF".to_owned(), "paused for usage".to_owned(), 0)
+            }
             // Not the task's doing: back to ready without counting an attempt.
             End::Failed { detail, .. } if relaunch => {
                 if claim == Claim::Held {
@@ -1765,13 +1930,21 @@ impl Runner<'_> {
                         self.svc.release(&s.task_id, &s.id).map_err(failed)?;
                     }
                     let until = pause_until(l, Clock::now());
-                    let later =
-                        read_pause(self.store, &self.board_id)?.map_or(until, |u| u.max(until));
-                    write_pause(self.store, &self.board_id, Some(later))?;
-                    if self.board()?.status == BoardStatus::Running {
-                        self.svc.pause(&self.board_id).map_err(failed)?;
-                    }
-                    log(&format!("plan limit: board paused until {}", iso(later)));
+                    let auth = [
+                        "failed to authenticate",
+                        "claude auth login",
+                        "please run /login",
+                        "codex login",
+                    ]
+                    .iter()
+                    .any(|p| l.message.to_lowercase().contains(p));
+                    let reason = if auth { "auth" } else { "usage_limit" };
+                    self.pause_executor(s.executor, until, reason, log)?;
+                    log(&format!(
+                        "{}: {reason} paused until {}",
+                        s.executor.name(),
+                        iso(until)
+                    ));
                 }
                 ("PLAN_LIMIT".to_owned(), l.message.clone(), 1)
             }
@@ -1792,7 +1965,10 @@ impl Runner<'_> {
         // A session that leaves its task unlanded (blocked, or back to ready for another
         // session) keeps its leftovers in place but saved and viewable, with a handoff for the
         // next attempt. Plan limits were checkpointed (and reset) above.
-        let saved = matches!(outcome.as_str(), "done" | "PLAN_LIMIT" | LAUNCH_FAILED);
+        let saved = matches!(
+            outcome.as_str(),
+            "done" | "PLAN_LIMIT" | "USAGE_HANDOFF" | LAUNCH_FAILED
+        );
         if claim != Claim::Gone && !saved {
             self.checkpoint(&s, &outcome, false, log);
         }
@@ -1809,6 +1985,7 @@ impl Runner<'_> {
             .map_err(failed)?;
         log(&format!("{}: {outcome} {detail}", s.task_key));
         self.report.sessions.push(SessionReport {
+            executor: s.executor,
             session_id: s.id.clone(),
             task_id: s.task_id.clone(),
             task_key: s.task_key.clone(),
@@ -1917,7 +2094,8 @@ fn install_stop_handlers() -> Vec<String> {
 
 const USAGE: &str = concat!(
     "usage: thrust run --board <id> [--workers N|auto|auto:N] [--reserve <size>]",
-    " [--session-mem <size>] [--turn-cap N] [--timeout 30m] [--mode sprint|overnight] [--json]",
+    " [--session-mem <size>] [--turn-cap N] [--timeout 30m] [--mode sprint|overnight]",
+    " [--on-usage-limit ask|switch|wait] [--json]",
 );
 
 /// Applies the execution mode, when there is one, to `opts`: `--mode`, else `run.mode` in the
@@ -1961,6 +2139,15 @@ fn apply_mode(
     Ok(Some(r.to_string()))
 }
 
+/// `usage.onLimit` in the repo's `.thrust/settings.json`; `ask` when the file, the key or valid
+/// JSON is missing.
+pub fn standing_policy(root: &Path) -> OnLimit {
+    std::fs::read_to_string(root.join(crate::service::setup::SETTINGS_FILE))
+        .ok()
+        .and_then(|t| serde_json::from_str::<thrust_core::setup::Settings>(&t).ok())
+        .map_or(OnLimit::Ask, |s| s.usage.on_limit)
+}
+
 /// `thrust run ...`: exit 0 when the run ends, 1 when it is refused or aborted, 2 on usage.
 pub fn cli(argv: &[String]) -> i32 {
     let mut board = None;
@@ -1971,6 +2158,7 @@ pub fn cli(argv: &[String]) -> i32 {
     let mut turn_cap = None;
     let mut timeout = Duration::from_secs(30 * 60);
     let mut json = false;
+    let mut on_limit = None;
     let usage = |m: &str| {
         say_err!("thrust run: {m}\n{USAGE}");
         2
@@ -2002,6 +2190,10 @@ pub fn cli(argv: &[String]) -> i32 {
             "--timeout" => match it.next().and_then(|v| parse_timeout(v)) {
                 Some(d) => timeout = d,
                 None => return usage("--timeout needs a duration like 30m"),
+            },
+            "--on-usage-limit" => match it.next().and_then(|v| OnLimit::parse(v)) {
+                Some(p) => on_limit = Some(p),
+                None => return usage("--on-usage-limit must be ask, switch or wait"),
             },
             "--json" => json = true,
             other => return usage(&format!("unknown argument {other}")),
@@ -2083,6 +2275,20 @@ pub fn cli(argv: &[String]) -> i32 {
             return 1;
         }
     }
+    // A standing answer is the person's: a worker session may neither give nor inherit one.
+    let worker = ["THRUST_HEADLESS", "THRUST_SESSION"]
+        .iter()
+        .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()));
+    opts.on_limit = match on_limit {
+        Some(_) if worker => {
+            return usage("only a user can set --on-usage-limit");
+        }
+        Some(p) => p,
+        None if worker => OnLimit::Ask,
+        None => repo
+            .as_ref()
+            .map_or(OnLimit::Ask, |r| standing_policy(&r.toplevel)),
+    };
     let mut log = |line: &str| say_err!("thrust run: {line}");
     for h in install_stop_handlers() {
         log(&format!(
@@ -2124,6 +2330,24 @@ pub fn cli(argv: &[String]) -> i32 {
 mod tests {
     use super::*;
     use limits::{LimitScope, LimitSource};
+
+    #[test]
+    fn the_standing_policy_comes_from_settings_else_ask() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(standing_policy(dir.path()), OnLimit::Ask, "no file");
+        std::fs::create_dir_all(dir.path().join(".thrust")).unwrap();
+        let file = dir.path().join(crate::service::setup::SETTINGS_FILE);
+        for (text, want) in [
+            (r#"{"usage":{"onLimit":"switch"}}"#, OnLimit::Switch),
+            (r#"{"version":1,"usage":{"onLimit":"wait"}}"#, OnLimit::Wait),
+            (r#"{"version":1}"#, OnLimit::Ask),
+            (r#"{"usage":{"onLimit":"always"}}"#, OnLimit::Ask),
+            ("not json", OnLimit::Ask),
+        ] {
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(standing_policy(dir.path()), want, "{text}");
+        }
+    }
 
     fn limit(reset_at: Option<Timestamp>) -> PlanLimit {
         PlanLimit {

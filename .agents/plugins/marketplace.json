@@ -1,0 +1,20 @@
+{
+  "name": "thrust",
+  "interface": {
+    "displayName": "Thrust"
+  },
+  "plugins": [
+    {
+      "name": "thrust-board-codex",
+      "source": {
+        "source": "local",
+        "path": "./plugins/thrust-board-codex"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

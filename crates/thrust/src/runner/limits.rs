@@ -232,9 +232,9 @@ pub const MAX_SESSION_TOOL_CALLS: u64 = 300;
 /// The share of a session's time, turns or tokens at which its worker is asked to wind down.
 pub const WIND_DOWN_AT: f64 = 0.85;
 /// The plan window's utilization at which every worker is asked to wind down.
-pub const WINDOW_WIND_DOWN_AT: f64 = 0.95;
+pub const WINDOW_WIND_DOWN_AT: f64 = thrust_core::executor::LOW_USAGE;
 /// Above this plan-window utilization the runner admits no new sessions.
-pub const WINDOW_CLOSED_AT: f64 = 0.95;
+pub const WINDOW_CLOSED_AT: f64 = thrust_core::executor::LOW_USAGE;
 /// End codes of a session stopped by a hard cap.
 pub const TOKEN_CAP: &str = "TOKEN_CAP";
 pub const TOOL_CAP: &str = "TOOL_CAP";

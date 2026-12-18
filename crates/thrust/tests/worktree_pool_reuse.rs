@@ -145,6 +145,7 @@ fn thrust_setup(root: &Path, db: &Path, args: &[&str]) -> (i32, String, String) 
         .current_dir(root)
         .env("THRUST_BOARD_DB", db)
         .env("THRUST_CLAUDE_BIN", root.join("no-claude-here"))
+        .env("THRUST_CODEX_BIN", "thrust-no-such-codex")
         .env_remove("THRUST_ASCII")
         .output()
         .unwrap();

@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "thrust": {
+      "command": "thrust",
+      "args": [
+        "mcp"
+      ],
+      "env": {
+        "THRUST_PROVIDER": "codex"
+      }
+    }
+  }
+}

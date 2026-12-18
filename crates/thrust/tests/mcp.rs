@@ -118,7 +118,9 @@ fn task_id(cwd: &Path, db: &Path, key: &str) -> String {
         .to_owned()
 }
 
-const TOOLS: [&str; 32] = [
+const TOOLS: [&str; 34] = [
+    "task_add",
+    "task_update",
     "board_show",
     "board_map",
     "board_report",

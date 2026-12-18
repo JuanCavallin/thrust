@@ -54,7 +54,7 @@ use crate::service::{
     authorize, mode_state, unique_key,
 };
 use args::{Args, UsageError, list};
-use output::{Cap, JsNum, clean, json_line, summary, summary_until, task_line, untrusted};
+use output::{Cap, JsNum, clean, json_line, summary, task_line, untrusted};
 
 const MESSAGE_CAP: Cap = Cap::MESSAGES;
 
@@ -555,7 +555,16 @@ impl Cx {
 
     fn svc(&self) -> Result<Service<'_>, CliError> {
         let fold = self.fold_case();
-        Ok(Service::new(self.store()?, fold))
+        let parse = |key| {
+            self.a
+                .value(key)
+                .map(|v| {
+                    thrust_core::executor::Executor::parse(v)
+                        .ok_or_else(|| usage(format!("--{key} must be claude or codex")))
+                })
+                .transpose()
+        };
+        Ok(Service::new(self.store()?, fold).with_routing(parse("provider")?, parse("executor")?))
     }
 
     fn session(&self) -> Result<String, CliError> {
@@ -588,6 +597,33 @@ impl Cx {
             "check" => BoardAction::TaskCheck.as_str().to_owned(),
             _ => format!("{group}.{}", cmd.replace('-', "_")),
         };
+        if group == "handoff" {
+            let svc = self.svc()?;
+            let board = self.board_id(&svc)?;
+            if cmd == "answer" {
+                if self.a.has("session")
+                    || std::env::var_os("THRUST_HEADLESS").is_some()
+                    || std::env::var_os("THRUST_SESSION").is_some()
+                {
+                    return Err(usage("only a user can answer a handoff"));
+                }
+                let id = self
+                    .a
+                    .need(2, "handoff id")?
+                    .parse()
+                    .map_err(|_| usage("expected numeric handoff id"))?;
+                let accept = match self.a.need(3, "accept or decline")? {
+                    "accept" => true,
+                    "decline" => false,
+                    _ => return Err(usage("expected accept or decline")),
+                };
+                svc.answer_handoff(&board, id, accept)?;
+            } else if cmd != "list" {
+                return Err(usage("expected handoff list or answer"));
+            }
+            let pauses = svc.pauses(&board)?;
+            return e.ok(&pauses, || handoff_lines(&pauses));
+        }
         if group == "ui" {
             return self.ui(&cmd);
         }
@@ -977,8 +1013,15 @@ impl Cx {
             let open = svc.proposals(&id, Some(ProposalStatus::Proposed))?.len();
             let until = svc.unblock_conditions(&id)?;
             let nest = svc.nesting(&id)?;
-            return e.ok(&NestedView::new(&v, &nest), || {
-                let text = summary_until(&v, open, &until);
+            let pauses = svc.pauses(&id)?;
+            svc.annotate_routing(&mut v, &pauses)?;
+            let mut view = NestedView::new(&v, &nest);
+            view.usage_pauses = &pauses;
+            return e.ok(&view, || {
+                let mut text = output::summary_routing(&v, open, &until, &pauses);
+                if !pauses.is_empty() {
+                    text.push_str(&format!("\n{}", handoff_lines(&pauses)));
+                }
                 match nest_line(&nest) {
                     Some(line) => format!("{text}\n{line}"),
                     None => text,
@@ -1710,12 +1753,12 @@ impl Cx {
                 write_scope: list(Some(scope)),
             });
         }
-        if ops.is_empty() {
+        if ops.is_empty() && !self.a.has("executor") {
             return Err(usage(
-                "nothing to update: pass --title, --acceptance or --scope",
+                "nothing to update: pass --title, --acceptance, --scope or --executor",
             ));
         }
-        let v = svc.edit(&bid, &ops)?;
+        let v = svc.edit_routing(&bid, &id, &ops)?;
         e.ok(&v, || summary(&v))
     }
 
@@ -1988,6 +2031,8 @@ impl Cx {
 /// board serializes exactly as [`BoardView`] does.
 #[derive(Serialize)]
 struct NestedView<'a> {
+    #[serde(rename = "usagePauses", skip_serializing_if = "<[_]>::is_empty")]
+    usage_pauses: &'a [thrust_core::executor::UsagePause],
     board: NestedBoard<'a>,
     tasks: &'a [Task],
     counts: crate::service::Counts,
@@ -2005,6 +2050,37 @@ struct NestedBoard<'a> {
     depth: u32,
 }
 
+fn handoff_lines(pauses: &[thrust_core::executor::UsagePause]) -> String {
+    if pauses.is_empty() {
+        return "No active usage pauses".into();
+    }
+    pauses
+        .iter()
+        .map(|p| {
+            format!(
+                "{}  {} paused ({}) until {}  handoff to {}: {}{}{}",
+                p.id,
+                p.provider.name(),
+                p.reason,
+                p.until,
+                p.provider.other().name(),
+                p.decision,
+                match p.decided_by.as_deref() {
+                    Some("policy") => " (usage.onLimit)",
+                    Some(_) => " (by the user)",
+                    None => "",
+                },
+                if p.decision == "pending" {
+                    format!("  thrust handoff answer {} accept|decline", p.id)
+                } else {
+                    String::new()
+                }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn is_root_depth(d: &u32) -> bool {
     *d == 0
 }
@@ -2012,6 +2088,7 @@ fn is_root_depth(d: &u32) -> bool {
 impl<'a> NestedView<'a> {
     fn new(v: &'a BoardView, n: &'a Nesting) -> Self {
         NestedView {
+            usage_pauses: &[],
             board: NestedBoard {
                 board: &v.board,
                 parent_task_id: n.parent_task_id.as_deref(),

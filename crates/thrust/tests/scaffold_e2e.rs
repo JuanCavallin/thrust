@@ -125,6 +125,7 @@ fn a_scaffolded_board_lands_parallel_consumers_without_a_wiring_conflict() {
         env: vec![("FAKE_CLAUDE_SCRIPT".into(), script_path.into())],
     };
     let mut o = RunOptions::new(board.clone(), session, repo.root.clone());
+    o.connected = |_, _| false;
     o.workers = Workers::Fixed(2);
     // The host's free disk is nobody's business here.
     o.disk = thrust_board::proc::DiskGuard::off();

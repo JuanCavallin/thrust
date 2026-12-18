@@ -83,12 +83,17 @@ impl Env {
             .current_dir(&self.repo.root)
             .env("THRUST_BOARD_DB", &self.db)
             .env("THRUST_CLAUDE_BIN", fake_claude::fake_claude())
+            .env("THRUST_CODEX_BIN", fake_claude::fake_claude())
             .env("FAKE_CLAUDE_SCRIPT", &script_path)
             // The admission reads the host's free memory and CPUs; pin a roomy machine so a
             // real run on the same box cannot change a test's worker count.
             .env("THRUST_TEST_MEM", format!("{},{}", 64 * GIB, 64 * GIB))
             .env("THRUST_TEST_CPUS", "8")
             .env_remove("THRUST_RUN_RESERVE")
+            // A test run from inside a worker session must still act as the person's run.
+            .env_remove("THRUST_SESSION")
+            .env_remove("THRUST_HEADLESS")
+            .env_remove("THRUST_PROVIDER")
             .stdin(Stdio::null());
         c
     }
@@ -135,6 +140,7 @@ impl Env {
             self.session_config(script),
             self.repo.root.clone(),
         );
+        o.connected = |_, _| false;
         o.workers = Workers::Fixed(1);
         // The host's free disk is nobody's business here.
         o.disk = thrust_board::proc::DiskGuard::off();
@@ -533,9 +539,160 @@ fn headless_gate_denies_outside_scope_e2e() {
 }
 
 #[test]
-fn plan_limit_pauses_board_until_reset() {
+fn mixed_board_uses_one_runner_and_preserves_creator() {
+    use thrust_core::executor::Executor;
+    let env = Env::new(&[("a", "src/a/**"), ("b", "src/b/**")]);
+    let b = env.task("b");
+    env.svc()
+        .with_routing(None, Some(Executor::Codex))
+        .edit_routing(&env.board, &b.id, &[])
+        .unwrap();
+    let out = env
+        .command("init\ncommit src/a\ndone\nresult\n", &["--workers", "2"])
+        .env("OPENAI_API_KEY", "must-strip")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(env.task("b").created_by, Executor::Claude);
+    assert_eq!(env.task("b").executor, Executor::Codex);
+    assert_eq!(env.task("b").status, TaskStatus::Done, "{}", text(&out));
+    assert_eq!(env.task("a").status, TaskStatus::Done, "{}", text(&out));
+    assert_eq!(env.sessions().len(), 2);
+}
+
+#[test]
+fn approval_transfers_checkpoint_and_keeps_task() {
+    let env = Env::new(&[("b", "src/b/**")]);
+    let reset = jiff::Timestamp::now().as_second() + 60;
+    let script = format!("init\ntext handoff notes\nlimit Claude AI usage limit reached|{reset}\n");
+    let mut child = env
+        .command(&script, &[])
+        .env("FAKE_CODEX_PROMPT", env.path("codex.txt"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    loop {
+        if let Some(p) = env.svc().pauses(&env.board).unwrap().first() {
+            assert_eq!(p.decision, "pending");
+            env.svc().answer_handoff(&env.board, p.id, true).unwrap();
+            assert!(env.svc().answer_handoff(&env.board, p.id, true).is_err());
+            break;
+        }
+        assert!(child.try_wait().unwrap().is_none() && started.elapsed() < Duration::from_secs(25));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(env.task("b").status, TaskStatus::Done, "{}", text(&out));
+    let sessions = env.sessions();
+    assert_eq!(sessions.len(), 2);
+    assert_eq!(sessions[0].1, sessions[1].1);
+    assert_eq!(sessions[0].2.as_deref(), Some("PLAN_LIMIT"));
+    assert!(
+        std::fs::read_to_string(env.path("codex.txt"))
+            .unwrap()
+            .contains("Previous attempt")
+    );
+}
+
+/// The executors of the board's run sessions, oldest first.
+fn session_executors(env: &Env) -> Vec<String> {
+    env.store
+        .read(|c| {
+            let mut st =
+                c.prepare("SELECT executor FROM run_sessions ORDER BY started_at, rowid")?;
+            Ok(st
+                .query_map([], |r| r.get(0))?
+                .collect::<Result<Vec<String>, _>>()?)
+        })
+        .unwrap()
+}
+
+#[test]
+fn switch_policy_hands_off_without_asking() {
+    let env = Env::new(&[("b", "src/b/**")]);
+    let reset = jiff::Timestamp::now().as_second() + 60;
+    let script = format!("init\ntext handoff notes\nlimit Claude AI usage limit reached|{reset}\n");
+    let out = env
+        .command(&script, &["--on-usage-limit", "switch"])
+        .env("FAKE_CODEX_PROMPT", env.path("codex.txt"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("continue with codex"), "{}", text(&out));
+    assert!(!text(&out).contains("[y/N]"), "no question: {}", text(&out));
+    let p = env.svc().pauses(&env.board).unwrap();
+    assert_eq!(
+        (p[0].decision.as_str(), p[0].decided_by.as_deref()),
+        ("accepted", Some("policy"))
+    );
+    assert_eq!(env.task("b").status, TaskStatus::Done, "{}", text(&out));
+    assert_eq!(session_executors(&env), ["claude", "codex"]);
+    assert!(
+        std::fs::read_to_string(env.path("codex.txt"))
+            .unwrap()
+            .contains("Previous attempt")
+    );
+}
+
+#[test]
+fn wait_policy_keeps_the_task_on_its_cli() {
     let env = Env::new(&[("a", "src/a/**")]);
-    let reset = jiff::Timestamp::now().as_second() + 3;
+    // Slack for a loaded machine, as in plan_limit_pauses_provider_until_reset.
+    let reset = jiff::Timestamp::now().as_second() + 8;
+    let marker = env.p("first");
+    let script = format!(
+        "init\nenv dirty.json\nfirst {marker} limit Claude AI usage limit reached|{reset}\ndone\nresult\n"
+    );
+    let out = env.run(&script, &["--on-usage-limit", "wait"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("usage.onLimit wait"), "{}", text(&out));
+    let decided: (String, Option<String>) = env
+        .store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT decision, decided_by FROM usage_pauses WHERE board_id=?1",
+                [&env.board],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(decided, ("declined".to_owned(), Some("policy".to_owned())));
+    assert_eq!(
+        env.task("a").status,
+        TaskStatus::Done,
+        "{:?}\n{}",
+        env.task("a").reason,
+        text(&out)
+    );
+    assert_eq!(session_executors(&env), ["claude", "claude"]);
+}
+
+#[test]
+fn only_a_person_sets_the_usage_policy() {
+    let env = Env::new(&[("a", "src/a/**")]);
+    for (k, v) in [("THRUST_SESSION", "w1"), ("THRUST_HEADLESS", "1")] {
+        let out = env
+            .command("init\n", &["--on-usage-limit", "switch"])
+            .env(k, v)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{k}: {}", text(&out));
+        assert!(text(&out).contains("only a user"), "{}", text(&out));
+    }
+    let out = env.run("init\n", &["--on-usage-limit", "always"]);
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    assert!(text(&out).contains("ask, switch or wait"), "{}", text(&out));
+    assert!(env.sessions().is_empty(), "nothing ran");
+}
+
+#[test]
+fn plan_limit_pauses_provider_until_reset() {
+    let env = Env::new(&[("a", "src/a/**")]);
+    // Slack for a loaded machine: a reset already past when the limit lands records no pause.
+    let reset = jiff::Timestamp::now().as_second() + 8;
     let marker = env.p("first");
     let script = format!(
         "init\nenv dirty.json\nfirst {marker} limit Claude AI usage limit reached|{reset}\ndone\nresult\n"
@@ -552,23 +709,18 @@ fn plan_limit_pauses_board_until_reset() {
     assert_eq!(outcomes, ["PLAN_LIMIT", "done"], "{}", text(&out));
     assert_eq!(s[0].4, 1, "one plan-limit requeue");
     assert_eq!(s[0].3, 0, "not an interruption");
-    // Paused, then running again.
-    let statuses: Vec<String> = env
+    let provider: String = env
         .store
         .read(|c| {
-            let mut st = c.prepare(
-                "SELECT data_json FROM events WHERE board_id = ?1 AND type = 'board.status'
-                  ORDER BY seq",
-            )?;
-            let rows = st
-                .query_map([&env.board], |r| r.get::<_, String>(0))?
-                .collect::<Result<_, _>>()?;
-            Ok(rows)
+            Ok(c.query_row(
+                "SELECT provider FROM usage_pauses WHERE board_id=?1 AND reason='usage_limit'",
+                [&env.board],
+                |r| r.get(0),
+            )?)
         })
         .unwrap();
-    let joined = statuses.join(" ");
-    let paused = joined.find("paused").expect("board paused");
-    assert!(joined[paused..].contains("running"), "resumed: {joined}");
+    assert_eq!(provider, "claude");
+    assert_eq!(env.pause_meta(), None);
     // The first session's leftovers were checkpointed, not lost.
     let saved = git(
         &env.repo.root,
@@ -1703,6 +1855,7 @@ fn inherited_sighup_ignore_is_kept() {
         .current_dir(&env.repo.root)
         .env("THRUST_BOARD_DB", &env.db)
         .env("THRUST_CLAUDE_BIN", fake_claude::fake_claude())
+        .env("THRUST_CODEX_BIN", "thrust-no-such-codex")
         .env("FAKE_CLAUDE_SCRIPT", &script)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

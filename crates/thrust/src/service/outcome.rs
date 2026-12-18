@@ -520,6 +520,10 @@ mod tests {
             review_head: None,
             created_at: "x".into(),
             updated_at: "x".into(),
+            running_with: None,
+            display_status: None,
+            created_by: Default::default(),
+            executor: Default::default(),
             claim_token: None,
         };
         let item = MergeItem {

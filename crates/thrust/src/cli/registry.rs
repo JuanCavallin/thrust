@@ -251,10 +251,26 @@ const COMMANDS: &[Cmd] = &[
     },
     Cmd {
         usage: &[
-            "task add --title <t> --acceptance <a> --scope <a,b> [--after <k1,k2>] [--key <k>]",
+            "handoff list | answer <id> accept|decline [--board <id>]  (usage handoffs; people only)",
+        ],
+        ..Cmd::NONE
+    },
+    Cmd {
+        usage: &[
+            "task add [--provider claude|codex] [--executor claude|codex] --title <t> --acceptance <a>",
+            "         --scope <a,b> [--after <k1,k2>] [--key <k>]",
             "         [--related <id> --reason <why>]  (needed to add past a strong match)",
         ],
-        values: &["acceptance", "scope", "after", "key", "related", "reason"],
+        values: &[
+            "provider",
+            "executor",
+            "acceptance",
+            "scope",
+            "after",
+            "key",
+            "related",
+            "reason",
+        ],
         ..Cmd::NONE
     },
     Cmd {
@@ -262,7 +278,9 @@ const COMMANDS: &[Cmd] = &[
         ..Cmd::NONE
     },
     Cmd {
-        usage: &["task update <id> [--title <t>] [--acceptance <a>] [--scope <a,b>] | rm <id>"],
+        usage: &[
+            "task update <id> [--executor claude|codex] [--title <t>] [--acceptance <a>] [--scope <a,b>] | rm <id>",
+        ],
         ..Cmd::NONE
     },
     Cmd {
@@ -376,11 +394,11 @@ const COMMANDS: &[Cmd] = &[
     Cmd {
         usage: &[
             "run --board <id> [--workers N|auto|auto:N] [--reserve <size>] [--session-mem <size>]",
-            "    [--turn-cap N] [--timeout 30m] [--mode sprint|overnight]",
-            "    [--json]   (headless claude sessions; a mode presets workers and continuation,",
-            "                flags and settings win; docs/operations.md)",
+            "    [--turn-cap N] [--timeout 30m] [--mode sprint|overnight] [--on-usage-limit ask|switch|wait]",
+            "    [--json]   (headless Claude Code and Codex sessions; a mode presets workers and",
+            "                continuation, flags and settings win; docs/operations.md)",
         ],
-        own: &["reserve", "turn-cap"],
+        own: &["reserve", "turn-cap", "on-usage-limit"],
         ..Cmd::NONE
     },
     Cmd {
@@ -578,7 +596,7 @@ mod tests {
     /// that kind goes here; a single such command in a gated group goes in [`UNGATED`].
     const UNGATED_GROUPS: &[&str] = &[
         "ui", "gate", "tune", "setup", "skill", "db", "doctor", "stats", "failures", "run", "mcp",
-        "help",
+        "help", "handoff",
     ];
     const UNGATED: &[&str] = &["board.map", "board.replay", "plan.recall", "plan.score"];
 

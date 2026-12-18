@@ -107,6 +107,7 @@ impl Env {
             env: vec![("FAKE_CLAUDE_SCRIPT".into(), script_path.into())],
         };
         let mut o = RunOptions::new(self.board.clone(), cfg, self.repo.root.clone());
+        o.connected = |_, _| false;
         o.workers = Workers::Fixed(1);
         // The host's free disk is nobody's business here.
         o.disk = thrust_board::proc::DiskGuard::off();

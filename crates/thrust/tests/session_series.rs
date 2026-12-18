@@ -64,6 +64,7 @@ impl Env {
             .current_dir(&self.repo.root)
             .env("THRUST_BOARD_DB", &self.db)
             .env("THRUST_CLAUDE_BIN", fake_claude::fake_claude())
+            .env("THRUST_CODEX_BIN", "thrust-no-such-codex")
             .env("FAKE_CLAUDE_SCRIPT", &path)
             .env(
                 "THRUST_TEST_MEM",

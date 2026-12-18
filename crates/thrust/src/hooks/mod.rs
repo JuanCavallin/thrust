@@ -278,7 +278,28 @@ pub fn handle_raw(event: &str, input: &str, env: &HookEnv) -> Outcome {
             Err(e) => Err(format!("hook stdin is not JSON: {e}")),
         }
     };
-    let r = parsed.and_then(|v| Hook { event, env }.handle(&v, input));
+    let r = parsed.and_then(|mut v| {
+        if env.headless && std::env::var("THRUST_PROVIDER").as_deref() == Ok("codex") {
+            v["session_id"] = Value::String(
+                std::env::var("THRUST_SESSION").map_err(|_| "missing Codex worker session")?,
+            );
+        }
+        let hook = Hook { event, env };
+        if matches!(event, "PreToolUse" | "PostToolUse") && v["tool_name"] == "apply_patch" {
+            let paths = patch_paths(v["tool_input"]["command"].as_str().ok_or("missing patch")?)?;
+            let mut out = Outcome::default();
+            for path in paths {
+                v["tool_name"] = Value::String("Write".into());
+                v["tool_input"] = serde_json::json!({"file_path":path});
+                out = hook.handle(&v, &v.to_string())?;
+                if out.exit != 0 || out.stdout.contains("\"deny\"") {
+                    break;
+                }
+            }
+            return Ok(out);
+        }
+        hook.handle(&v, input)
+    });
     match r {
         Ok(o) => o,
         Err(msg) => {
@@ -289,6 +310,37 @@ pub fn handle_raw(event: &str, input: &str, env: &HookEnv) -> Outcome {
 }
 
 type R<T> = Result<T, String>;
+
+fn patch_paths(patch: &str) -> R<Vec<String>> {
+    let mut paths = Vec::new();
+    for line in patch.lines() {
+        let line = line.trim();
+        if !line.starts_with("***")
+            || matches!(
+                line,
+                "*** Begin Patch" | "*** End Patch" | "*** End of File"
+            )
+        {
+            continue;
+        }
+        let path = [
+            "*** Update File:",
+            "*** Add File:",
+            "*** Delete File:",
+            "*** Move to:",
+        ]
+        .iter()
+        .find_map(|prefix| line.strip_prefix(prefix))
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .ok_or("unknown patch header")?;
+        paths.push(path.to_owned());
+    }
+    if paths.is_empty() {
+        return Err("patch has no target files".into());
+    }
+    Ok(paths)
+}
 
 fn be(e: BoardError) -> String {
     e.to_string()
@@ -1284,6 +1336,16 @@ impl Hook<'_> {
                     }
                     Ok(None) => {}
                     Err(e) => self.log(&e),
+                }
+                match svc.pauses(&v.board.id) {
+                    Ok(p) => {
+                        let b = context::handoffs_block(&self.env.cli, &v.board.id, &p);
+                        if !b.is_empty() {
+                            ctx.push('\n');
+                            ctx.push_str(&b);
+                        }
+                    }
+                    Err(e) => self.log(&e.to_string()),
                 }
             }
             ctx

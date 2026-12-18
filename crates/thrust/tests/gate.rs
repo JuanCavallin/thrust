@@ -1469,3 +1469,68 @@ fn refusals_are_recorded_and_grouped() {
         "{text}"
     );
 }
+
+fn patch(files: &[(&str, &str)]) -> Value {
+    let body: String = files
+        .iter()
+        .map(|(op, path)| format!("*** {op} File: {path}\n+x\n"))
+        .collect();
+    json!({ "command": format!("*** Begin Patch\n{body}*** End Patch\n") })
+}
+
+#[test]
+fn codex_apply_patch_judges_every_target_file() {
+    let env = Env::new(&[("a", &["src/a.ts"])], "planner");
+    env.claim("w1", "a");
+    let (code, out) = env.pre("w1", "apply_patch", patch(&[("Update", "src/a.ts")]), &[]);
+    assert_eq!((code, decision(&out)), (0, None), "{out}");
+    // One file out of scope denies the whole patch, whichever position it is in.
+    for files in [
+        [("Update", "src/a.ts"), ("Add", "src/b.ts")],
+        [("Delete", "README.md"), ("Update", "src/a.ts")],
+    ] {
+        let (_, out) = env.pre("w1", "apply_patch", patch(&files), &[]);
+        assert_eq!(decision(&out).as_deref(), Some("deny"), "{files:?}: {out}");
+    }
+    // A patch the gate cannot read fails closed for a headless worker.
+    let bogus = json!({ "command": "*** Begin Patch\n*** Rename File: x\n*** End Patch\n" });
+    let (code, out) = env.pre("w1", "apply_patch", bogus, HEADLESS);
+    assert_eq!(
+        (code, decision(&out).as_deref()),
+        (2, Some("deny")),
+        "{out}"
+    );
+}
+
+#[test]
+fn headless_codex_hooks_act_as_the_runner_session() {
+    let env = Env::new(&[("a", &["src/a.ts"])], "planner");
+    env.claim("w1", "a");
+    // Codex reports its own thread id; the runner's THRUST_SESSION is the claimant.
+    let codex = &[
+        ("THRUST_HEADLESS", "1"),
+        ("THRUST_PROVIDER", "codex"),
+        ("THRUST_SESSION", "w1"),
+    ];
+    let (code, out) = env.pre("codex-thread", "Edit", edit("src/b.ts"), codex);
+    assert_eq!(
+        (code, decision(&out).as_deref()),
+        (2, Some("deny")),
+        "{out}"
+    );
+    assert!(out.contains("outside the writeScope"), "{out}");
+    let (_, out) = env.pre("codex-thread", "Edit", edit("src/a.ts"), codex);
+    assert_ne!(decision(&out).as_deref(), Some("deny"), "{out}");
+    // Without the runner's session a Codex worker is not trusted.
+    let (code, out) = env.pre(
+        "codex-thread",
+        "Edit",
+        edit("src/a.ts"),
+        &[("THRUST_HEADLESS", "1"), ("THRUST_PROVIDER", "codex")],
+    );
+    assert_eq!(
+        (code, decision(&out).as_deref()),
+        (2, Some("deny")),
+        "{out}"
+    );
+}

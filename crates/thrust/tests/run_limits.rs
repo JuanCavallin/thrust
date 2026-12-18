@@ -130,6 +130,8 @@ impl Env {
         o.workers = Workers::Fixed(1);
         // The host's free disk is nobody's business here.
         o.disk = thrust_board::proc::DiskGuard::off();
+        // Never probe the developer's own CLI logins.
+        o.connected = |_, _| false;
         o.machine = Machine {
             memory: Arc::new(|| {
                 Some(MemInfo {

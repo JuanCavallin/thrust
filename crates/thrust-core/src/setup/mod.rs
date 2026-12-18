@@ -365,6 +365,19 @@ pub struct WorktreeSettings {
     pub pool: bool,
 }
 
+/// What the runner does when a CLI nears or hits its usage limit.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct UsageSettings {
+    pub on_limit: crate::executor::OnLimit,
+}
+
+impl UsageSettings {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// `.thrust/settings.json`. Missing fields take their defaults when read.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -381,6 +394,9 @@ pub struct Settings {
     pub gate: GateSettings,
     pub merge: MergeSettings,
     pub worktrees: WorktreeSettings,
+    /// Written only when it differs from the default (`ask`).
+    #[serde(skip_serializing_if = "UsageSettings::is_default")]
+    pub usage: UsageSettings,
 }
 
 impl Default for Settings {
@@ -396,6 +412,7 @@ impl Default for Settings {
             gate: GateSettings::default(),
             merge: MergeSettings::default(),
             worktrees: WorktreeSettings::default(),
+            usage: UsageSettings::default(),
         }
     }
 }

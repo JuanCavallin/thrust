@@ -2,7 +2,7 @@
 //! Titles, notes and messages are other sessions' text and appear only inside untrusted blocks;
 //! the ids, statuses and rules around them are ours. A port of board-lite's `context.ts`.
 
-use thrust_core::state::TaskStatus;
+use thrust_core::{executor::UsagePause, state::TaskStatus};
 
 use crate::cli::output::{Cap, collapse, slice_utf16, untrusted};
 use crate::service::{BoardView, Message, Proposal, Role, RouteMode, Task};
@@ -124,6 +124,27 @@ pub fn proposals_block(open: &[Proposal], cli: &str) -> String {
         ));
     }
     out
+}
+
+/// Usage handoffs on `board` that wait for the user, one line each; empty when none wait.
+/// Every field is the runner's own, so nothing here is untrusted text.
+pub fn handoffs_block(cli: &str, board: &str, pauses: &[UsagePause]) -> String {
+    pauses
+        .iter()
+        .filter(|p| p.decision == "pending")
+        .map(|p| {
+            format!(
+                "Usage handoff {} waits for the user: {} is paused ({}) until {}. Ask whether to continue its tasks with {} until then; on their word run `{cli} handoff answer {} accept|decline --board {board}`.",
+                p.id,
+                p.provider.name(),
+                p.reason,
+                p.until,
+                p.provider.other().name(),
+                p.id
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Past attempts a bound worker is shown at SessionStart.
@@ -418,6 +439,10 @@ mod tests {
             review_head: None,
             created_at: String::new(),
             updated_at: String::new(),
+            running_with: None,
+            display_status: None,
+            created_by: Default::default(),
+            executor: Default::default(),
             claim_token: None,
         }
     }

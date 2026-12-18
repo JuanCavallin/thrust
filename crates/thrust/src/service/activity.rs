@@ -43,7 +43,10 @@ use thrust_store::{Conn, rusqlite};
 
 use super::{Result, Service};
 use crate::clock;
-use crate::runner::claude::{Block, StreamEvent, ToolResult, Usage, clip};
+use crate::runner::{
+    claude::clip,
+    events::{Block, StreamEvent, ToolResult, Usage},
+};
 use thrust_core::reeval::knee::{CtxBin, add_turn};
 
 /// Steps kept in memory and, per session, in `run_steps`.

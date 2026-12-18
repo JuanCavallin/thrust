@@ -77,6 +77,7 @@ pub const WORKER_TOOLS: &[&str] = &[
     "task_propose",
     "memory_propose",
     "msg_send",
+    "msg_inbox",
 ];
 
 /// No tool takes more than a few KB of arguments; a client that sends more is broken or
@@ -227,6 +228,15 @@ impl Server {
                                 .is_some_and(|n| WORKER_TOOLS.contains(&n))
                     })
                     .collect();
+                let mut tools = tools;
+                if self.headless
+                    && let Some(done) = tools.iter_mut().find(|t| t["name"] == "task_done")
+                {
+                    done["inputSchema"]["properties"]["commitPaths"] = json!({
+                        "type":"array","items":{"type":"string"},
+                        "description":"Optional explicit worktree files to commit before review, for sandboxed workers."
+                    });
+                }
                 ok(id, json!({ "tools": tools }))
             }
             "tools/call" => match self.call(&params) {
@@ -250,10 +260,22 @@ impl Server {
             Some(Value::Object(m)) => m,
             Some(_) => return Err("arguments must be an object".to_owned()),
         };
+        if self.headless && !WORKER_TOOLS.contains(&name) {
+            return Ok(tools::error_result(
+                "FORBIDDEN: worker tool unavailable",
+                &[],
+            ));
+        }
         if tools::is_plan_tool(name) {
             return Ok(plan::call(&self.cwd, self.session.as_deref(), name, args));
         }
-        let mut argv = match tools::argv(name, args) {
+        let mut args = args.clone();
+        let paths = if self.headless && name == "task_done" {
+            args.remove("commitPaths")
+        } else {
+            None
+        };
+        let mut argv = match tools::argv(name, &args) {
             Ok(Some(a)) => a,
             Ok(None) => return Err(format!("Unknown tool: {name}")),
             Err(e) => return Err(e.0),
@@ -261,17 +283,109 @@ impl Server {
         if let Some(s) = &self.session {
             argv.push("--session".to_owned());
             argv.push(s.clone());
-        } else if !matches!(
-            name,
-            "board_show" | "board_map" | "task_related" | "memory_ls" | "memory_show"
-        ) {
+        } else if !matches!(name, "task_add" | "task_update")
+            && !matches!(
+                name,
+                "board_show" | "board_map" | "task_related" | "memory_ls" | "memory_show"
+            )
+        {
             return Ok(tools::error_result(
                 "INVALID: no session; set THRUST_SESSION in this server's environment",
                 &[],
             ));
         }
+        if let Some(paths) = paths {
+            let task = args
+                .get("taskId")
+                .and_then(Value::as_str)
+                .ok_or("expected taskId")?;
+            let sid = self.session.as_deref().ok_or("worker session missing")?;
+            if let Err(e) = commit_files(&self.cwd, sid, task, &paths) {
+                return Ok(tools::error_result(
+                    "Could not commit the scoped files",
+                    &[e],
+                ));
+            }
+        }
         Ok(run_command(&self.cwd, &argv))
     }
+}
+
+/// Git's metadata is read-only in a Codex workspace sandbox. Authorize each
+/// named file using the ordinary worker gate before staging anything. Never
+/// permit a directory, pathspec or an unrelated staged change into the commit.
+fn commit_files(cwd: &Path, sid: &str, task: &str, paths: &Value) -> Result<(), String> {
+    use crate::hooks::{HookEnv, handle_raw, open_store};
+    let env = HookEnv::from_process();
+    if !env.headless {
+        return Err("worker required".into());
+    }
+    let store = open_store(&env.db)?.ok_or("board unavailable")?;
+    let worktree=store.read(|c|Ok(c.query_row(
+        "SELECT s.worktree FROM run_sessions s JOIN tasks t ON t.id=s.task_id
+         WHERE s.id=?1 AND s.task_id=?2 AND t.claimed_by=s.id AND t.status='running' AND s.ended_at IS NULL",
+        [sid,task],|r|r.get::<_,String>(0))?)).map_err(|_|"no active claim")?;
+    if cwd
+        .canonicalize()
+        .ok()
+        .is_none_or(|p| Some(p) != Path::new(&worktree).canonicalize().ok())
+    {
+        return Err("not the claimed worktree".into());
+    }
+    let mut files = Vec::new();
+    for value in paths.as_array().ok_or("expected commitPaths array")? {
+        let path = value.as_str().ok_or("expected file name")?;
+        if path.is_empty()
+            || path.contains(['\\', ':', '\0'])
+            || path.split('/').any(|p| matches!(p, "" | "." | ".."))
+            || cwd.join(path).is_dir()
+        {
+            return Err("expected a relative file path".into());
+        }
+        let request =
+            json!({"session_id":sid,"cwd":cwd,"tool_name":"Write","tool_input":{"file_path":path}});
+        let result = handle_raw("PreToolUse", &request.to_string(), &env);
+        if result.exit != 0 || !result.stdout.contains("\"permissionDecision\":\"allow\"") {
+            return Err("file outside the approved task scope".into());
+        }
+        files.push(path);
+    }
+    if files.is_empty() {
+        return Err("empty file list".into());
+    }
+    let git = thrust_git::Git::new(cwd);
+    // Check exact names from Git too. A missing directory path could otherwise
+    // stage all deleted descendants.
+    let names = git
+        .run(&[
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ])
+        .map_err(|e| e.to_string())?;
+    if files
+        .iter()
+        .any(|p| !names.stdout.split(|b| *b == 0).any(|n| n == p.as_bytes()))
+    {
+        return Err("file does not match an exact worktree entry".into());
+    }
+    let mut add = vec!["--literal-pathspecs", "add", "--"];
+    add.extend_from_slice(&files);
+    git.run(&add).map_err(|e| e.to_string())?;
+    let message = format!("Complete Thrust task {task}");
+    let mut commit = vec![
+        "--literal-pathspecs",
+        "commit",
+        "--only",
+        "-m",
+        &message,
+        "--",
+    ];
+    commit.extend_from_slice(&files);
+    git.run(&commit).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 fn run_command(cwd: &Path, argv: &[String]) -> Value {

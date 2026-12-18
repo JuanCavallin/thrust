@@ -1624,6 +1624,9 @@ export class Panel {
             </Text>,
           )}
           <Text bold>{fullText(task.title)}</Text>
+          {task.createdBy && fact('Created by', task.createdBy)}
+          {task.executor && fact(task.runningWith ? 'Running with' : 'Executor', task.runningWith || task.executor)}
+          {task.usagePaused && fact('Waiting', 'Paused for usage · thrust handoff list')}
           {fact('Owner', task.owner ? tagOf(task) + (task.headless ? ' · headless' : '') : 'Unassigned')}
           {details(task)}
           {fact('Branch', task.branch)}

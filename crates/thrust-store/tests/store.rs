@@ -563,7 +563,9 @@ fn v4_db_migrates_to_v5() {
                     "peak_ctx_tokens",
                     "turns",
                     "ctx_series_json",
-                    "prompt_prefix_hash"
+                    "prompt_prefix_hash",
+                    "executor",
+                    "handoff_json"
                 ]
             );
             let mode: String =
@@ -1162,9 +1164,9 @@ fn v12_db_migrates_to_session_context_columns() {
     store
         .write(|tx| {
             let cols = columns(tx, "run_sessions");
-            // v13's five columns, then v16's prompt prefix hash.
             assert_eq!(
-                &cols[cols.len() - 6..cols.len() - 1],
+                // The v12 columns, in order; later migrations append after them.
+                &cols[cols.iter().position(|c| c == "cache_read_tokens").unwrap()..][..5],
                 [
                     "cache_read_tokens",
                     "cache_creation_tokens",
@@ -1269,10 +1271,8 @@ fn v15_db_gains_the_prompt_prefix_hash_column() {
     assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
     store
         .write(|tx| {
-            assert_eq!(
-                columns(tx, "run_sessions").last().map(String::as_str),
-                Some("prompt_prefix_hash")
-            );
+            // Later migrations append after it.
+            assert!(columns(tx, "run_sessions").contains(&"prompt_prefix_hash".to_owned()));
             let (tokens_in, hash): (i64, Option<String>) = tx.query_row(
                 "SELECT tokens_in, prompt_prefix_hash FROM run_sessions WHERE id = 's1'",
                 [],
@@ -1350,4 +1350,46 @@ fn backup_skips_fresh_files_and_keeps_an_existing_copy() {
     std::fs::write(&bak, b"earlier backup").unwrap();
     drop(Store::open(&path, OpenMode::ReadWrite).unwrap());
     assert_eq!(std::fs::read(&bak).unwrap(), b"earlier backup");
+}
+
+#[test]
+fn v16_db_migrates_existing_tasks_to_claude() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("board.sqlite");
+    {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        for sql in &thrust_store::MIGRATIONS[..16] {
+            c.execute_batch(sql).unwrap();
+        }
+        c.execute_batch(
+            "INSERT INTO meta (key, value) VALUES ('version', '16');
+             INSERT INTO boards (id, repo_root, title, status, created_at, updated_at)
+               VALUES ('b1', '/r/.git', 't', 'running', 'x', 'x');
+             INSERT INTO tasks (id, board_id, key, title, acceptance, write_scope_json,
+               depends_on_json, status, created_at, updated_at)
+               VALUES ('t1', 'b1', 'a', 'A', 'ok', '[]', '[]', 'ready', 'x', 'x');",
+        )
+        .unwrap();
+    }
+    let store = Store::open(&path, OpenMode::ReadWrite).unwrap();
+    assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+    store
+        .write(|tx| {
+            let (by, ex): (String, String) = tx.query_row(
+                "SELECT created_by, executor FROM tasks WHERE id = 't1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!((by.as_str(), ex.as_str()), ("claude", "claude"));
+            assert!(
+                tx.execute("UPDATE tasks SET executor = 'gemini' WHERE id = 't1'", [])
+                    .is_err()
+            );
+            let pause = "INSERT INTO usage_pauses (board_id, provider, until_at, reason, decision)
+                         VALUES ('b1', 'codex', 'z', ?1, 'pending')";
+            tx.execute(pause, ["usage_limit"])?;
+            assert!(tx.execute(pause, ["quota"]).is_err());
+            Ok(())
+        })
+        .unwrap();
 }

@@ -319,6 +319,10 @@ fn task(extra: Value) -> Task {
         review_head: None,
         created_at: String::new(),
         updated_at: String::new(),
+        running_with: None,
+        display_status: None,
+        created_by: Default::default(),
+        executor: Default::default(),
         claim_token: None,
     }
 }

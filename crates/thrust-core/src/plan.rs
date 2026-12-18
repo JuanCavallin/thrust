@@ -12,7 +12,7 @@ use crate::scope::{Scope, overlaps, split_repo, to_repo_path};
 
 /// Task fields the plan carries verbatim for `board push` (checked, never interpreted here,
 /// except by the [`PlannedTask`] helpers that read the planner's fields).
-pub const EXTRA_FIELDS: [&str; 11] = [
+pub const EXTRA_FIELDS: [&str; 12] = [
     "tier",
     "effort",
     "skills",
@@ -24,6 +24,7 @@ pub const EXTRA_FIELDS: [&str; 11] = [
     "interfaces",
     "estimate",
     "expand",
+    "executor",
 ];
 
 /// One acceptance criterion of a planned task.
@@ -645,6 +646,7 @@ fn check_extra(name: &str, v: &Value) -> Result<(), Issue> {
         "effort" => check_enum(name, some, &["low", "medium", "high", "xhigh", "max"]),
         "skills" => check_str_array(name, some, (0, 20), (0, usize::MAX)).map(drop),
         "agent" => check_str(name, some, 0, 64).map(drop),
+        "executor" => check_enum(name, some, &["claude", "codex"]),
         "subagents" => check_str_array(name, some, (0, 4), (0, usize::MAX)).map(drop),
         "designRefs" => {
             for (i, r) in check_array(name, some, 0, 20)?.iter().enumerate() {
@@ -820,6 +822,7 @@ fn parse_planned_task_with(v: &Value, min_workflow: usize) -> Result<PlannedTask
         "interfaces",
         "estimate",
         "expand",
+        "executor",
     ] {
         let Some(x) = o.get(name) else { continue };
         if name == "criteria" {
