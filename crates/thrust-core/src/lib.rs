@@ -30,5 +30,6 @@ pub mod sim;
 pub mod state;
 pub mod subplan;
 pub mod treecaps;
+pub mod tuning;
 pub mod unblock;
 pub mod weaken;

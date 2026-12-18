@@ -144,10 +144,24 @@ fn config(c: &Conn, task: &Task) -> Config {
         .as_ref()
         .zip(tier.as_deref())
         .and_then(|(s, t)| model_for_tier(s, t));
-    let profile_hash = settings.as_ref().map(|s| {
-        let v = serde_json::json!({"tiers": s.tiers, "gate": s.gate, "merge": s.merge});
-        hash_hex(v.to_string().as_bytes())
-    });
+    // Active tuned parameters change the profile too (docs/tuning.md); a repo that never
+    // tuned keeps its hash.
+    let tuning = root
+        .as_deref()
+        .and_then(super::calibrate::tuning::config_part);
+    let profile_hash = match (settings.as_ref(), tuning) {
+        (None, None) => None,
+        (s, t) => {
+            let mut v = s.map_or(
+                serde_json::json!({}),
+                |s| serde_json::json!({"tiers": s.tiers, "gate": s.gate, "merge": s.merge}),
+            );
+            if let Some(t) = t {
+                v["tuning"] = t.into();
+            }
+            Some(hash_hex(v.to_string().as_bytes()))
+        }
+    };
     let skills: Vec<Vec<u8>> = root
         .iter()
         .flat_map(|r| {
