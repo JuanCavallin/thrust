@@ -76,6 +76,14 @@ pub struct Ledger {
     pub fix_tasks: u32,
     /// Wasted tool calls over the sessions (see `activity`).
     pub wasted_turns: u32,
+    /// Cache reads and writes summed over the sessions that recorded them; `None` when none
+    /// did (unknown, not zero).
+    pub cache_read_tokens: Option<u64>,
+    pub cache_creation_tokens: Option<u64>,
+    /// The largest context any session reached, when one recorded it.
+    pub peak_ctx_tokens: Option<u64>,
+    /// Model turns summed over the sessions that recorded them.
+    pub turns: Option<u32>,
     /// The config the task ran with.
     pub config: Config,
 }
@@ -157,7 +165,25 @@ fn config(c: &Conn, task: &Task) -> Config {
         plan_rules_version: PLAN_RULES_VERSION,
         profile_hash,
         scaffold: !skills.is_empty(),
+        ctx_off: ctx_off(c, &task.id),
     }
+}
+
+/// The switched-off context sections of the task's latest session with a context manifest
+/// (`runner::spawn::record_manifest`); empty when none was recorded or it cannot be read.
+fn ctx_off(c: &Conn, task_id: &str) -> Vec<String> {
+    let data: Option<String> = c
+        .query_row(
+            "SELECT data_json FROM events WHERE task_id = ?1 AND type = 'observed'
+               AND json_extract(data_json, '$.action') = ?2
+             ORDER BY at DESC, seq DESC LIMIT 1",
+            rusqlite::params![task_id, crate::runner::spawn::MANIFEST_ACTION],
+            |r| r.get(0),
+        )
+        .ok();
+    data.and_then(|d| serde_json::from_str::<serde_json::Value>(&d).ok())
+        .and_then(|v| serde_json::from_value(v.get("off")?.clone()).ok())
+        .unwrap_or_default()
 }
 
 fn count(n: i64) -> u32 {
@@ -181,6 +207,19 @@ pub(crate) fn ledger(c: &Conn, task: &Task) -> Result<Ledger> {
         l.output.add(&u.output);
         l.compactions += u.compactions;
         l.wasted_turns += u.wasted_turns;
+        let sum = |to: &mut Option<u64>, v: Option<u64>| {
+            if let Some(v) = v {
+                *to = Some(to.unwrap_or(0).saturating_add(v));
+            }
+        };
+        sum(&mut l.cache_read_tokens, s.cache_read_tokens);
+        sum(&mut l.cache_creation_tokens, s.cache_creation_tokens);
+        if let Some(p) = s.peak_ctx_tokens {
+            l.peak_ctx_tokens = Some(l.peak_ctx_tokens.map_or(p, |q| q.max(p)));
+        }
+        if let Some(t) = s.turns {
+            l.turns = Some(l.turns.unwrap_or(0).saturating_add(t));
+        }
     }
     l.config = config(c, task);
 
@@ -376,6 +415,46 @@ mod tests {
         assert_ne!(a, fingerprint(&scope(&["src/a.rs"])));
         // Pinned: the hash must not drift between releases.
         assert_eq!(fingerprint(&[]), "cbf29ce484222325");
+    }
+
+    #[test]
+    fn ctx_off_comes_from_the_latest_context_manifest() {
+        use thrust_store::{EventType, OpenMode, Store};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Store::open(&dir.path().join("b.sqlite"), OpenMode::ReadWrite).unwrap();
+        crate::clock::install(&mut db);
+        let off = |db: &Store| db.read(|c| Ok(ctx_off(c, "t"))).unwrap();
+        assert!(off(&db).is_empty(), "no manifest: every section on");
+        for (sid, data) in [
+            (
+                "s0",
+                serde_json::json!({"action": "run-warning", "off": ["x"]}),
+            ),
+            (
+                "s1",
+                serde_json::json!({"action": "context-manifest", "off": ["memory"]}),
+            ),
+            (
+                "s2",
+                serde_json::json!({"action": "context-manifest", "off": ["archmap", "memory"]}),
+            ),
+        ] {
+            db.write(|tx| {
+                tx.append_event("b", EventType::Observed, Some("t"), Some(sid), data.clone())?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert_eq!(off(&db), ["archmap", "memory"]);
+        let config = Config {
+            ctx_off: off(&db),
+            ..Config::default()
+        };
+        let v = serde_json::to_value(&config).unwrap();
+        assert_eq!(v["ctxOff"], serde_json::json!(["archmap", "memory"]));
+        let none = serde_json::to_value(Config::default()).unwrap();
+        assert!(none.get("ctxOff").is_none(), "{none}");
     }
 
     #[test]

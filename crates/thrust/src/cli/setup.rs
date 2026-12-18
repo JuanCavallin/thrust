@@ -100,7 +100,10 @@ impl Cx {
         let settings = setup::settings(&g.root, &g.report, &args.answers);
         let written = if args.write {
             let mut files = vec![
-                (setup::SETTINGS_FILE, setup::render_settings_json(&settings)),
+                (
+                    setup::SETTINGS_FILE,
+                    setup::settings_json(&g.root, &settings),
+                ),
                 (setup::ARCH_FILE, g.architecture_md.clone()),
             ];
             if args.skills {

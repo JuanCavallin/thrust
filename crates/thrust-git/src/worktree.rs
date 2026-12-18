@@ -43,6 +43,15 @@ pub fn add(repo: &Git, path: &Path, branch: &str, base: &str) -> Result<(), GitE
     Ok(())
 }
 
+/// `git worktree add --detach -- <path> <rev>`: a detached checkout of `rev` at `path`, on no
+/// branch. Fails if `path` is a non-empty directory.
+pub fn add_detached(repo: &Git, path: &Path, rev: &str) -> Result<(), GitError> {
+    validate_rev(rev)?;
+    let p = path_str(path)?;
+    repo.run_admin(&["worktree", "add", "-q", "--detach", "--", p, rev])?;
+    Ok(())
+}
+
 /// Removes the linked worktree at `path`, even if it is dirty: uncommitted work in it is
 /// lost. Unless `keep_branch`, its branch is then force-deleted (`branch -D`), which also
 /// drops commits not merged anywhere. A relative `path` is taken against `repo`'s cwd.

@@ -36,7 +36,7 @@ const MAX_BOARDS: usize = 10;
 const REQUEST_CAP: usize = 4000;
 
 /// The rules every plan meets. The first is the one the others serve.
-pub(in crate::cli) const RULES: [&str; 11] = [
+pub(in crate::cli) const RULES: [&str; 12] = [
     "One agent is the default, and a board must beat it. `plan route` simulates one session \
      against 1 to N workers (each task costs a session spin-up, its own context's tokens and a \
      turn in the serial merge queue, calibrated from the repo's runs); only a `board` or `skeleton` route justifies several tasks. \
@@ -46,8 +46,13 @@ pub(in crate::cli) const RULES: [&str; 11] = [
      or file format that two tasks share is written by a wave-0 task (no dependencies) whose \
      `interfaces.produces` lists the exact signatures, e.g. `pub fn route(input: \
      &RouteInput<'_>) -> Result<RouteReport, SimError>`. Each consumer copies those strings \
-     verbatim into `interfaces.consumes` and depends on the producer. No task invents an \
-     interface another task relies on.",
+     verbatim into `interfaces.consumes`. No task invents an interface another task relies on. \
+     Shared items go in `interfaces.spec` (`kind`, `name`, `at` the file it lives in, `sig`, \
+     `implementer` the task key): the scaffold creates them as stubs before any task starts, so \
+     a consumer depends on the implementer only for `interfaces.needs` `behavior` (its tests \
+     run the producer's code); a `compile` consume (the default) needs no edge. The scaffold \
+     lints (SPEC_INVALID, SPEC_INCOMPLETE, SPEC_UNOWNED, STUB_MULTI_OWNER, STUB_UNOWNED, \
+     CONTRACT_UNIMPLEMENTED, SCAFFOLD_TOO_BIG, FOUNDATION_CHAIN) must pass.",
     "Every criterion names a runnable test. `criteria[].test` is a command or test file that \
      fails before the work and passes after (`cargo test -p <crate> --test <file>`, `npm test \
      -- <path>`). Use `\"test\": null` with `\"manual\": true` only when no command can check \
@@ -65,7 +70,12 @@ pub(in crate::cli) const RULES: [&str; 11] = [
      raise`, which decides by code whether anyone is asked.",
     "Estimates. Give each task `estimate: {\"low\", \"mode\", \"high\"}` in minutes of agent \
      work. A mode under 5 is too small (merge it), over 120 too large (split it by criterion, \
-     contract or layer); the whole plan stays under 8 hours.",
+     contract or layer); the whole plan stays under 8 hours. Every mode also stays within the \
+     runner's per-session cap (preflight EstimateOverSession): a task planned at 55 minutes \
+     under a 30 minute cap sat blocked for 79. `effort` tracks tokens: in thrust's history \
+     `low` used about 0.15M, `medium` 3.2M and `high` 8.8M (median, 11 tasks).",
+    "A fast check. Set `verify` (the full test command) and a fast `check` argv the merge gate \
+     runs first, e.g. [\"cargo\", \"check\"] (preflight NoFastCheck when they are missing).",
     "Narrow, disjoint write scopes. `writeScope` lists forward-slash globs for exactly the files \
      the task writes, its tests included; start from the map's modules. Tasks that can run at \
      the same time never overlap; tasks whose scopes overlap or whose files change together \
@@ -89,9 +99,10 @@ pub(in crate::cli) const SECTIONS: [&str; 6] = [
     "`decisions`: each open choice with `options`, `default`, `touches`, `reversible`, `blocks`.",
     "`tasks[]`: `key`, `title`, `acceptance`, `writeScope`, `dependsOnKeys`, `workflowId` \
      (\"default\"), `criteria` [{`id`, `text`, `test`}], `covers`, `interfaces` {`consumes`, \
-     `produces`}, `estimate` {`low`, `mode`, `high`}, and `expand` only for a deferred node. At \
+     `produces`, `spec`, `needs`}, `estimate` {`low`, `mode`, `high`}, and `expand` only for a deferred node. At \
      most 32 tasks, no dependency cycles.",
-    "`verify` (optional): the board's verify command as an argv array, e.g. [\"cargo\", \"test\"].",
+    "`verify` (optional): the board's verify command as an argv array, e.g. [\"cargo\", \"test\"]; \
+     `check` (optional) a fast argv the merge gate runs first.",
 ];
 
 /// The planning angles: guidance for drafting, not steps.

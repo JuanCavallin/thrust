@@ -318,6 +318,16 @@ pub fn parse_plan_check(json: &str) -> Result<Option<Vec<String>>, PlanError> {
     check_argv(v.get("check"))
 }
 
+/// The plan's optional `title`, the board's title before `request` (a request is often the
+/// whole ask, cut to length). Like `check`, not a [`PlanFile`] field, so plans built in code keep
+/// their shape; read from the same text. `None` for a task array, a missing, non-string or blank
+/// `title`.
+pub fn parse_plan_title(json: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(json).ok()?;
+    let t = v.get("title")?.as_str()?.trim();
+    (!t.is_empty()).then(|| t.to_owned())
+}
+
 /// `check`: absent or `null`, else a non-empty array of non-empty strings.
 fn check_argv(v: Option<&Value>) -> Result<Option<Vec<String>>, PlanError> {
     let Some(v) = v.filter(|v| !v.is_null()) else {
