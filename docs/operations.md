@@ -12,9 +12,15 @@ when the runner dies they all die. Start it where nothing else will end it:
   of a Claude Code session or an IDE task that may be closed or restarted.
 - From a script, start it detached (on Windows, `Win32_Process.Create` through WMI, or
   `Start-Process`) and send its output to a log file, so it is not a child of the tool shell.
-- To free memory or stop work, use `thrust board pause` and wait for the run to exit. Never kill
-  `thrust run`: that kills every session and leaves tasks to be requeued. `thrust board resume`,
-  then start the run again.
+- To free memory or stop work, use `thrust board pause` and wait for the run to exit. Sessions
+  already running finish; no new session and no merge gate starts, and finished tasks wait in the
+  merge queue (`thrust merge status`) until the board resumes. Never kill `thrust run`: that kills
+  every session and leaves tasks to be requeued. `thrust board resume`, then start the run again.
+- A session the runner stops (low memory, Ctrl-C) leaves its work as a WIP commit on
+  `refs/thrust/checkpoints/<key>/<attempt>`, never in `git stash`. The next session of that task
+  starts with that work restored in its worktree and says so in its brief. A branch whose tip is a
+  WIP commit is refused by `task done` and held by the merge queue, as is a diff that removes
+  lines outside the task's scope that landed work changed since the task started.
 - Leave `CARGO_TARGET_DIR` and `CARGO_BUILD_JOBS` unset in the run's environment. The runner
   gives each worker slot its own warm target dir (`<git dir>/thrust-target/w<slot>`) and splits
   the CPUs between the slots; a value you set is kept and shared, which fails on Windows when one

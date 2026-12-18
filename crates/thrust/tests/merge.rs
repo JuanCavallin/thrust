@@ -203,7 +203,7 @@ fn a_paused_board_starts_no_merge_gate() {
     svc.pause(&b).unwrap();
     let calls: Calls = Default::default();
     let r = run(&svc, &f, opts(red_file_verify(&calls)));
-    assert_eq!(r.board_paused, [b.clone()], "{r:?}");
+    assert_eq!(r.board_paused, std::slice::from_ref(&b), "{r:?}");
     assert!(r.items.is_empty(), "{r:?}");
     assert!(calls.borrow().is_empty(), "no gate ran");
     assert_eq!(item(&svc, &a).state, ItemState::Queued);
