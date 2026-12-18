@@ -158,7 +158,8 @@ impl Cx {
         }
         // The route needs a valid plan and refuses an invalid one with its problems.
         let (facts, priors) = self.plan_context(true)?;
-        let routed = route_out(&plan, &facts, &priors, RouteOpts::default(), fold)?;
+        let tuning = self.plan_route_tuning(&plan)?;
+        let routed = route_out(&plan, &facts, &priors, RouteOpts::default(), &tuning, fold)?;
         let route = match routed.report.route {
             Route::Single => "single",
             Route::Board { .. } => "board",

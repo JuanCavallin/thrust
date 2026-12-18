@@ -21,7 +21,8 @@ impl Cx {
         let opts = self.route_opts()?;
         let plan = load_plan(&file)?;
         let (repo, priors) = self.plan_context(true)?;
-        let mut r = route_out(&plan, &repo, &priors, opts, self.fold_case())?;
+        let tuning = self.plan_route_tuning(&plan)?;
+        let mut r = route_out(&plan, &repo, &priors, opts, &tuning, self.fold_case())?;
         r.tier_suggestions = self.plan_tier_advice(&plan)?;
         e.ok(&r, || route_text(&r))
     }
@@ -90,6 +91,11 @@ fn route_text(r: &RouteOut) -> String {
         count(EstimateSource::Default),
         if r.arch_map { "yes" } else { "none" }
     ));
+    if !r.tuned.is_empty() {
+        // Registry values are numbers (`tuning::accepts`), so they print as they are.
+        let set: Vec<String> = r.tuned.iter().map(|(k, v)| format!("{k} = {v}")).collect();
+        lines.push(format!("tuning: {}", set.join(", ")));
+    }
     lines.push("reasons:".to_owned());
     lines.extend(rep.reasons.iter().map(|s| format!("  {s}")));
     lines.push(match r.suggestions.len() {

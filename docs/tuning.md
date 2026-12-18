@@ -13,15 +13,22 @@ manifest. `thrust tune ls` lists them, `tune show <param>` shows one with its ev
 | `restart.knee_tokens` | none | 30 pairs | the restart policy (docs/continuation.md); a `meta` knee wins |
 | `preflight.session_cap_min` | 133.3 (400 turns at 3 a minute) | 10 | preflight's estimate finding |
 | `preflight.context_cap_tokens` | none | 10 | preflight's context findings (`THRUST_PREFLIGHT_CONTEXT_CAP` until wired) |
-| `route.cp_share_single` | 0.7 | read-only | `sim` route |
-| `route.min_gain` | 0.15 | read-only | `sim` route |
-| `route.coupling_single` | 60 | read-only | `sim` route |
-| `cost.spinup_tokens` | 20000 | read-only | the cost model |
-| `cost.merge_gate_min` | 3.0 | read-only | the cost model |
+| `route.cp_share_single` | 0.7 | 10 | `plan route`: one session when the critical path carries more than this share of the work (0 to 1) |
+| `route.min_gain` | 0.15 | 10 | `plan route`: the best board must beat one session's P50 by this share (0 to 1) |
+| `route.coupling_single` | 60 | 10 | `plan route`: one session at or above this scope coupling (1 or more) |
+| `cost.spinup_tokens` | 20000 | 10 | `plan route`'s cost model; replaces the history-calibrated spin-up tokens |
+| `cost.merge_gate_min` | 3.0 | 10 | `plan route`'s cost model; replaces the history-calibrated merge gate (0 or more) |
 | `lint.block` | [] | read-only | plan lint; reads `.thrust/lint-policy.json` (`plan backtest --write-policy`) |
 
-The `route.*` and `cost.*` parameters are listed read-only until `sim` takes its thresholds as
-input; promoting one is refused. `lint.block` shows the lint policy file; edit it through
+`sim::route` takes the `route.*` thresholds as input (`RouteThresholds`), and `plan route`,
+`plan apply` and the MCP `plan_route` tool read them here, so they can be promoted. Each is read
+only while active; inactive, the default above is used and the route is what it always was.
+`cost.*` replaces the value the repo's own runs calibrated (`Priors::cost_model`) only while
+active; inactive, the calibrated value (or the default, without history) stays. Promoting a value
+the parameter cannot take (a share over 1, a negative gate, a string) is refused, so a promotion
+is never silently ignored. When a route used any, `plan route --json` lists them under `tuned`.
+An unreadable `.thrust/tuning.json` changes nothing for the route; `tune ls` reports it.
+`lint.block` is read-only: it shows the lint policy file; edit it through
 `plan backtest --write-policy`.
 
 Each parameter has a `default`, a `value`, a `source` (`research` or `measured`), the

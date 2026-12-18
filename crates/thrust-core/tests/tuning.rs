@@ -54,8 +54,15 @@ fn v1_lists_every_parameter_with_its_default() {
         assert!(names.contains(&n), "{n}");
     }
     assert_eq!(r.params["restart.knee_tokens"].effective(), &Value::Null);
-    for n in ["route.min_gain", "cost.spinup_tokens", "lint.block"] {
-        assert!(r.params[n].read_only, "{n}");
+    assert!(r.params["lint.block"].read_only);
+    for n in [
+        "route.cp_share_single",
+        "route.min_gain",
+        "route.coupling_single",
+        "cost.spinup_tokens",
+        "cost.merge_gate_min",
+    ] {
+        assert!(!r.params[n].read_only, "{n} is an input of sim now");
     }
     assert!(!r.any_active());
 }
@@ -98,7 +105,7 @@ fn promotion_needs_six_pairs_an_interval_above_zero_no_loss_and_the_manifest() {
         check_promotion(&p, &forged, &m),
         Err(Refusal::ManifestMismatch)
     );
-    let ro = registry_v1().params["route.min_gain"].clone();
+    let ro = registry_v1().params["lint.block"].clone();
     assert_eq!(
         check_promotion(&ro, &evidence(better(8)), &m),
         Err(Refusal::ReadOnly)
@@ -108,6 +115,48 @@ fn promotion_needs_six_pairs_an_interval_above_zero_no_loss_and_the_manifest() {
         s.interval.0 > 0.0 && s.p_value.unwrap() <= 1.0 / 128.0,
         "{s:?}"
     );
+}
+
+#[test]
+fn the_sim_thresholds_promote_only_values_sim_takes() {
+    let m = manifest();
+    let with = |name: &str, value: Value| {
+        let mut ev = evidence(better(8));
+        ev.value = value;
+        check_promotion(&registry_v1().params[name], &ev, &m).map(|_| ())
+    };
+    for (name, ok, bad) in [
+        (
+            "route.cp_share_single",
+            json!(0.8),
+            vec![json!(0), json!(1.5), json!("a")],
+        ),
+        (
+            "route.min_gain",
+            json!(0.25),
+            vec![json!(-0.1), json!(2), json!(null)],
+        ),
+        (
+            "route.coupling_single",
+            json!(40),
+            vec![json!(0), json!(0.5), json!(-3)],
+        ),
+        (
+            "cost.spinup_tokens",
+            json!(12_000),
+            vec![json!(-1), json!(1.5)],
+        ),
+        (
+            "cost.merge_gate_min",
+            json!(0.5),
+            vec![json!(-1.0), json!("x")],
+        ),
+    ] {
+        assert_eq!(with(name, ok), Ok(()), "{name}");
+        for v in bad {
+            assert_eq!(with(name, v.clone()), Err(Refusal::BadValue), "{name} {v}");
+        }
+    }
 }
 
 #[test]

@@ -14,7 +14,7 @@ use thrust_core::sim::estimate::Priors;
 use crate::cli::*;
 use thrust_core::router::TierAdvice;
 
-use crate::service::calibrate::{RepoFacts, lint_out, tier_advice};
+use crate::service::calibrate::{RepoFacts, RouteTuning, lint_out, tier_advice};
 
 impl Cx {
     pub(in crate::cli) fn plan_lint(&self, e: &Emit) -> Out {
@@ -108,6 +108,22 @@ impl Cx {
         }
         let history = self.svc()?.tier_history(&repo.key)?;
         Ok(tier_advice(plan, &history))
+    }
+
+    /// The registry's active `route.*` and `cost.*` parameters and the repo's context failure
+    /// curve for `plan route`; today's route (no repository, or nothing active or recorded).
+    /// The DB is never created: without one only the registry file is read.
+    pub(in crate::cli) fn plan_route_tuning(
+        &self,
+        plan: &thrust_core::plan::PlanFile,
+    ) -> Result<RouteTuning, CliError> {
+        let Some(repo) = self.repo()?.cloned() else {
+            return Ok(RouteTuning::default());
+        };
+        if !db_path().exists() {
+            return Ok(RouteTuning::from_registry(&repo.toplevel));
+        }
+        Ok(self.svc()?.route_tuning(&repo.toplevel, &repo.key, plan)?)
     }
 }
 

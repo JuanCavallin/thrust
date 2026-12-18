@@ -84,7 +84,7 @@ pub struct Param {
     pub active: bool,
     /// Pairs the evidence needs before the value is used.
     pub min_samples: u32,
-    /// Listed only: no consumer takes it as input yet, so it cannot be promoted.
+    /// Listed only: no consumer takes it as input, so it cannot be promoted.
     pub read_only: bool,
     pub about: String,
 }
@@ -120,6 +120,23 @@ pub struct Registry {
     pub params: BTreeMap<String, Param>,
 }
 
+/// Whether `value` is one the parameter `name`'s consumer takes. Parameters without a rule here
+/// accept anything (their consumer ignores what it cannot read). Used to refuse a promotion
+/// that would be silently ignored, and by the consumers of the numeric parameters.
+pub fn accepts(name: &str, value: &Value) -> bool {
+    let num = value.as_f64().filter(|x| x.is_finite());
+    match name {
+        "route.cp_share_single" => num.is_some_and(|x| x > 0.0 && x <= 1.0),
+        "route.min_gain" => num.is_some_and(|x| (0.0..=1.0).contains(&x)),
+        "route.coupling_single" => value
+            .as_u64()
+            .is_some_and(|x| (1..=u64::from(u32::MAX)).contains(&x)),
+        "cost.spinup_tokens" => value.as_u64().is_some(),
+        "cost.merge_gate_min" => num.is_some_and(|x| x >= 0.0),
+        _ => true,
+    }
+}
+
 /// The v1 parameters with their research defaults.
 pub fn registry_v1() -> Registry {
     use serde_json::json;
@@ -149,35 +166,35 @@ pub fn registry_v1() -> Registry {
             "route.cp_share_single",
             json!(0.7),
             10,
-            true,
+            false,
             "critical-path share over which route picks one session",
         ),
         Param::new(
             "route.min_gain",
             json!(0.15),
             10,
-            true,
+            false,
             "share a board must beat one session by",
         ),
         Param::new(
             "route.coupling_single",
             json!(60),
             10,
-            true,
+            false,
             "scope coupling at which route picks one session",
         ),
         Param::new(
             "cost.spinup_tokens",
             json!(20_000),
             10,
-            true,
+            false,
             "tokens one session spends on its spin-up",
         ),
         Param::new(
             "cost.merge_gate_min",
             json!(3.0),
             10,
-            true,
+            false,
             "minutes one merge holds the queue",
         ),
         Param::new(
@@ -326,6 +343,7 @@ pub enum Refusal {
     IntervalIncludesZero,
     LandedLoss { baseline: u32, candidate: u32 },
     ManifestMismatch,
+    BadValue,
 }
 
 impl std::fmt::Display for Refusal {
@@ -348,6 +366,7 @@ impl std::fmt::Display for Refusal {
             Refusal::ManifestMismatch => f.write_str(
                 "the manifest hash does not match the boards, outcomes and config as they are now",
             ),
+            Refusal::BadValue => f.write_str("the value is not one this parameter takes"),
         }
     }
 }
@@ -361,6 +380,9 @@ pub fn check_promotion(
 ) -> Result<PairedStats, Refusal> {
     if param.read_only {
         return Err(Refusal::ReadOnly);
+    }
+    if !accepts(&param.name, &ev.value) {
+        return Err(Refusal::BadValue);
     }
     if ev.pairs.len() < MIN_PAIRS {
         return Err(Refusal::TooFewPairs { n: ev.pairs.len() });

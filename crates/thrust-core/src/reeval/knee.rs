@@ -53,8 +53,10 @@ fn rate(turns: u64, wasted: u64) -> f64 {
     }
 }
 
-/// Whether bin `lo` is over the early rate of the sessions that reached it.
-fn lifted(sessions: &[Vec<CtxBin>], lo: u64) -> bool {
+/// The pooled wasted-turn rate of bin `lo` and the early-turn (first bin) rate of the same
+/// sessions, over the sessions that reached `lo` past their first bin; `None` when the bin is
+/// thin (under [`KNEE_MIN_BIN_TURNS`] turns) or those sessions have no early turns.
+fn pooled(sessions: &[Vec<CtxBin>], lo: u64) -> Option<(f64, f64)> {
     let (mut turns, mut wasted, mut early_turns, mut early_wasted) = (0u64, 0u64, 0u64, 0u64);
     for s in sessions {
         let Some(b) = s.iter().find(|b| b.lo == lo) else {
@@ -70,17 +72,19 @@ fn lifted(sessions: &[Vec<CtxBin>], lo: u64) -> bool {
         early_wasted += u64::from(first.wasted);
     }
     if turns < u64::from(KNEE_MIN_BIN_TURNS) || early_turns == 0 {
-        return false;
+        return None;
     }
-    let (r, early) = (rate(turns, wasted), rate(early_turns, early_wasted));
-    r > 0.0 && r >= KNEE_LIFT * early
+    Some((rate(turns, wasted), rate(early_turns, early_wasted)))
 }
 
-/// The lowest context size where the wasted-turn rate stays at least [`KNEE_LIFT`] times the
-/// same sessions' early-turn rate for two consecutive bins; `None` under [`KNEE_MIN_SESSIONS`]
-/// sessions (a session with no turns does not count) or when no two bins in a row qualify.
-pub fn knee(sessions: &[Vec<CtxBin>]) -> Option<u64> {
-    let sessions: Vec<Vec<CtxBin>> = sessions
+/// Whether bin `lo` is over the early rate of the sessions that reached it.
+fn lifted(sessions: &[Vec<CtxBin>], lo: u64) -> bool {
+    pooled(sessions, lo).is_some_and(|(r, early)| r > 0.0 && r >= KNEE_LIFT * early)
+}
+
+/// The sessions that count (some turn), each with its bins sorted by `lo`.
+fn counted(sessions: &[Vec<CtxBin>]) -> Vec<Vec<CtxBin>> {
+    sessions
         .iter()
         .filter(|s| s.iter().any(|b| b.turns > 0))
         .map(|s| {
@@ -88,7 +92,14 @@ pub fn knee(sessions: &[Vec<CtxBin>]) -> Option<u64> {
             s.sort_by_key(|b| b.lo);
             s
         })
-        .collect();
+        .collect()
+}
+
+/// The lowest context size where the wasted-turn rate stays at least [`KNEE_LIFT`] times the
+/// same sessions' early-turn rate for two consecutive bins; `None` under [`KNEE_MIN_SESSIONS`]
+/// sessions (a session with no turns does not count) or when no two bins in a row qualify.
+pub fn knee(sessions: &[Vec<CtxBin>]) -> Option<u64> {
+    let sessions = counted(sessions);
     if sessions.len() < KNEE_MIN_SESSIONS {
         return None;
     }
@@ -103,6 +114,27 @@ pub fn knee(sessions: &[Vec<CtxBin>]) -> Option<u64> {
         }
     }
     None
+}
+
+/// For each bin from `from` up that is not thin, `(lo, excess)`: how far its pooled wasted-turn
+/// rate is above the early-turn rate of the same sessions, floored at 0. The sessions are
+/// counted as [`knee`] counts them, with no minimum.
+pub fn excess_by_bin(sessions: &[Vec<CtxBin>], from: u64) -> Vec<(u64, f64)> {
+    let sessions = counted(sessions);
+    let mut los: Vec<u64> = sessions
+        .iter()
+        .flatten()
+        .map(|b| b.lo)
+        .filter(|&lo| lo >= from)
+        .collect();
+    los.sort_unstable();
+    los.dedup();
+    los.into_iter()
+        .filter_map(|lo| {
+            let (r, early) = pooled(&sessions, lo)?;
+            Some((lo, (r - early).max(0.0)))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -155,6 +187,33 @@ mod tests {
         let mut s: Vec<_> = (0..30).map(|_| session(2, 10, |_| 1)).collect();
         s.push(session(6, 5, |b| if b >= 2 { 5 } else { 0 }));
         assert_eq!(knee(&s), None);
+    }
+
+    #[test]
+    fn excess_is_the_rate_over_the_early_rate_from_a_bin_up() {
+        // 1 turn in 10 wasted early, then 2, 3, 4 and 5 in bins 3 to 6; bin 1 is better than
+        // early (0 wasted), so its excess floors at 0.
+        let w = |b: u64| match b {
+            0 => 1,
+            1 => 0,
+            2 => 1,
+            _ => b as u32 - 1,
+        };
+        let s: Vec<_> = (0..30).map(|_| session(7, 10, w)).collect();
+        let ex = excess_by_bin(&s, 2 * KNEE_BIN_TOKENS);
+        let los: Vec<u64> = ex.iter().map(|e| e.0).collect();
+        assert_eq!(los, [20_000, 30_000, 40_000, 50_000, 60_000]);
+        let want = [0.0, 0.1, 0.2, 0.3, 0.4];
+        for ((_, got), want) in ex.iter().zip(want) {
+            assert!((got - want).abs() < 1e-9, "{ex:?}");
+        }
+        // The first bin is the early rate itself, so it has no sessions past it.
+        let all = excess_by_bin(&s, 0);
+        assert_eq!(all[0], (10_000, 0.0), "better than early floors at 0");
+        // A thin bin is left out: one session reaches the top bin with 5 turns.
+        let mut s = s;
+        s.push(session(9, 5, |_| 5));
+        assert!(excess_by_bin(&s, 0).iter().all(|e| e.0 < 70_000));
     }
 
     #[test]
