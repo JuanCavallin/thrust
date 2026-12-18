@@ -1,0 +1,706 @@
+//! The plan scaffold (ADR 0002): the contract items, `todo!` stubs, `mod` lines and ignored
+//! placeholder tests a plan's `interfaces.spec` implies, previewed or landed on a target branch.
+//!
+//! Landing builds the ops in a temporary detached worktree at the target's tip, refuses files no
+//! `mod` chain reaches (`SCAFFOLD_ORPHAN`), runs the board's check (else `cargo check
+//! --all-targets`) and clippy `-D warnings` on the affected crates, commits `chore(scaffold):
+//! <board>` with a `Thrust-Scaffold: <board> <plan-hash>` trailer and moves the target by
+//! compare-and-swap. Any failure, or a target that moved, removes the worktree, records
+//! `scaffold.failed` with the stage and the output tail, and leaves the target as it was: the
+//! board then runs without a scaffold. A landed row (or the trailer on the target) with the same
+//! plan hash makes a rerun a no-op.
+//!
+//! Off by default for `plan apply`: `"scaffold": true` (or `{"scaffold": {"enabled": true}}`) in
+//! the main worktree's `.thrust/settings.json` turns it on.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+
+use serde::Serialize;
+use serde_json::{Value, json};
+use thrust_core::archmap::{self, SourceFile};
+use thrust_core::outcome::hash_hex;
+use thrust_core::plan::PlanFile;
+use thrust_core::scaffold::locate::unreachable_files;
+use thrust_core::scaffold::{FileOp, OpKind, RepoView, Role, ScaffoldPlan, ops, rust};
+use thrust_git::{Git, worktree};
+use thrust_store::{EventType, rusqlite};
+
+use super::merge::advance::{AdvanceError, advance};
+use super::merge::{WORKTREES_DIR, ensure_excluded, git_err, main_worktree};
+use super::{BoardError, Code, DEFAULT_VERIFY_TIMEOUT, Result, Service, VERIFY_OUTPUT_TAIL};
+use crate::clock;
+use crate::proc::{EnvPolicy, RunSpec, run_bounded};
+
+/// `.thrust/settings.json`, relative to the main worktree.
+const SETTINGS_FILE: &str = ".thrust/settings.json";
+/// The trailer that marks a scaffold commit.
+pub const TRAILER: &str = "Thrust-Scaffold";
+/// The board label in the trailer of a scaffold landed without a board.
+const NO_BOARD: &str = "-";
+
+/// Whether the scaffold is on for `plan apply` in the repo whose main worktree is `main`.
+/// Off when the file, the key or valid JSON is missing.
+pub fn enabled(main: &Path) -> bool {
+    let Some(v) = std::fs::read_to_string(main.join(SETTINGS_FILE))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+    else {
+        return false;
+    };
+    match v.get("scaffold") {
+        Some(Value::Bool(b)) => *b,
+        Some(o) => o.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+        None => false,
+    }
+}
+
+/// A stable hash of the plan as parsed (16 hex digits).
+pub fn plan_hash(plan: &PlanFile) -> String {
+    hash_hex(&serde_json::to_vec(plan).expect("a plan serializes"))
+}
+
+/// What happened to a scaffold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    /// Only shown (`plan scaffold` without `--write`).
+    Preview,
+    /// The plan's spec implies no file op.
+    Empty,
+    /// Committed and the target moved to it.
+    Landed,
+    /// The same plan hash already landed: nothing to do.
+    Unchanged,
+    /// A stage failed; the target is as it was.
+    Failed,
+}
+
+impl Status {
+    fn as_str(self) -> &'static str {
+        match self {
+            Status::Preview => "preview",
+            Status::Empty => "empty",
+            Status::Landed => "landed",
+            Status::Unchanged => "unchanged",
+            Status::Failed => "failed",
+        }
+    }
+}
+
+/// One file op, without its text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpOut {
+    pub path: String,
+    pub kind: &'static str,
+    pub role: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+}
+
+impl OpOut {
+    fn of(op: &FileOp) -> OpOut {
+        OpOut {
+            path: op.path.clone(),
+            kind: match op.kind {
+                OpKind::Create => "create",
+                OpKind::Append => "append",
+                OpKind::Replace => "replace",
+            },
+            role: match op.role {
+                Role::Source => "source",
+                Role::Test => "test",
+                Role::Module => "module",
+                Role::Manifest => "manifest",
+            },
+            owner: op.owner.clone(),
+        }
+    }
+}
+
+/// `plan scaffold --json`, and the `scaffold` section of `plan apply --json`.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScaffoldOut {
+    pub status: Status,
+    pub plan_hash: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub board_id: Option<String>,
+    /// The branch the scaffold lands on.
+    pub target: String,
+    /// The target's tip the ops were made against.
+    pub base: String,
+    pub ops: Vec<OpOut>,
+    /// Paths no task may write once the scaffold lands.
+    pub frozen: Vec<String>,
+    /// The scaffold commit (landed, or found for an unchanged rerun).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// The stage that failed: generate, worktree, write, orphan, check, clippy, commit or
+    /// advance.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    /// The failure's message or the failing command's output tail.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tail: Option<String>,
+}
+
+/// Where a scaffold lands and what checks it.
+pub struct LandCx<'a> {
+    /// The repo (any of its worktrees).
+    pub git: &'a Git,
+    /// The board the scaffold is for: its row and events are recorded there.
+    pub board_id: Option<&'a str>,
+    /// The branch to land on.
+    pub target: &'a str,
+    /// The board's check argv; `cargo check --all-targets` when `None`.
+    pub check: Option<Vec<String>>,
+    /// The longest the check and clippy may each run.
+    pub timeout: Duration,
+}
+
+/// The repo's files at `rev` (repo-relative, `/`-separated).
+fn files_at(git: &Git, rev: &str) -> Result<Vec<String>> {
+    thrust_git::validate_rev(rev).map_err(git_err)?;
+    let out = git
+        .run(&["ls-tree", "-r", "-z", "--name-only", "--full-tree", rev])
+        .map_err(git_err)?;
+    Ok(out
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|e| !e.is_empty())
+        .map(|e| String::from_utf8_lossy(e).into_owned())
+        .collect())
+}
+
+/// The text of `path` at `rev`, or `None` when it is missing or not UTF-8.
+fn read_at(git: &Git, rev: &str, path: &str) -> Option<String> {
+    let spec = format!("{rev}:{path}");
+    let out = git.run(&["cat-file", "blob", &spec]).ok()?;
+    String::from_utf8(out.stdout).ok()
+}
+
+/// The commit `rev` names.
+fn commit_of(git: &Git, rev: &str) -> Result<String> {
+    thrust_git::validate_rev(rev).map_err(git_err)?;
+    let spec = format!("{rev}^{{commit}}");
+    Ok(git
+        .run(&["rev-parse", "--verify", "-q", &spec])
+        .map_err(git_err)?
+        .text()
+        .trim()
+        .to_owned())
+}
+
+/// The scaffold of `plan` over the tree at `rev`.
+pub fn generate_at(git: &Git, rev: &str, plan: &PlanFile) -> Result<ScaffoldPlan> {
+    let files = files_at(git, rev)?;
+    let repo = RepoView { files };
+    rust::generate(plan, &repo, &|p: &str| read_at(git, rev, p))
+        .map_err(|e| BoardError::new(Code::Invalid, format!("scaffold: {e}")))
+}
+
+/// `plan scaffold` without `--write`: the ops at the tip of `target`.
+pub fn preview(git: &Git, target: &str, plan: &PlanFile) -> Result<ScaffoldOut> {
+    let base = commit_of(git, target)?;
+    let sp = generate_at(git, &base, plan)?;
+    Ok(ScaffoldOut {
+        status: if sp.ops.is_empty() {
+            Status::Empty
+        } else {
+            Status::Preview
+        },
+        plan_hash: plan_hash(plan),
+        board_id: None,
+        target: target.to_owned(),
+        base,
+        ops: sp.ops.iter().map(OpOut::of).collect(),
+        frozen: sp.frozen,
+        commit: None,
+        stage: None,
+        tail: None,
+    })
+}
+
+/// A repo-relative path that stays inside the worktree.
+fn safe_rel(p: &str) -> bool {
+    !p.is_empty()
+        && !p.contains('\\')
+        && Path::new(p)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+}
+
+/// The source root (`.../src`) of a file below one, if any.
+fn src_root(path: &str) -> Option<&str> {
+    match path.rfind("/src/") {
+        Some(i) => Some(&path[..i + 4]),
+        None => path.starts_with("src/").then_some("src"),
+    }
+}
+
+/// Files the ops create below a source root that no `mod` chain from a crate root reaches,
+/// over the tree `files` with the post-op texts in `after` (else read through `read`).
+fn orphans(
+    files: &BTreeSet<String>,
+    after: &BTreeMap<String, String>,
+    created: &[String],
+    read: &dyn Fn(&str) -> Option<String>,
+) -> Vec<String> {
+    let roots: BTreeSet<&str> = created.iter().filter_map(|c| src_root(c)).collect();
+    if roots.is_empty() {
+        return Vec::new();
+    }
+    let in_roots: Vec<&String> = files
+        .iter()
+        .filter(|f| f.ends_with(".rs") && roots.iter().any(|r| f.starts_with(&format!("{r}/"))))
+        .collect();
+    let facts: Vec<_> = in_roots
+        .iter()
+        .map(|p| {
+            let text = after
+                .get(p.as_str())
+                .cloned()
+                .or_else(|| read(p))
+                .unwrap_or_default();
+            archmap::extract(
+                &SourceFile {
+                    path: p,
+                    text: &text,
+                },
+                files,
+            )
+        })
+        .collect();
+    let under: Vec<String> = created
+        .iter()
+        .filter(|c| src_root(c).is_some())
+        .cloned()
+        .collect();
+    unreachable_files(&facts, &under)
+}
+
+/// The packages whose files the ops touch: the `[package]` name of the nearest manifest above
+/// each path. `None` when one has no named package (a virtual manifest or none): lint them all.
+fn affected_packages(
+    files: &BTreeSet<String>,
+    paths: &[String],
+    git: &Git,
+    rev: &str,
+) -> Option<Vec<String>> {
+    let mut out = BTreeSet::new();
+    for p in paths {
+        let mut dir = Path::new(p).parent();
+        let mut name = None;
+        while let Some(d) = dir {
+            let ds = d.to_string_lossy().replace('\\', "/");
+            let manifest = if ds.is_empty() {
+                "Cargo.toml".to_owned()
+            } else {
+                format!("{ds}/Cargo.toml")
+            };
+            if files.contains(&manifest) {
+                let text = read_at(git, rev, &manifest).unwrap_or_default();
+                name = archmap::parse_manifest(&manifest, &text).and_then(|m| m.name);
+                break;
+            }
+            dir = d.parent();
+        }
+        out.insert(name?);
+    }
+    Some(out.into_iter().collect())
+}
+
+/// A stage's failure: its name and message.
+struct Fail {
+    stage: &'static str,
+    tail: String,
+}
+
+fn fail(stage: &'static str, tail: impl Into<String>) -> Fail {
+    Fail {
+        stage,
+        tail: tail.into(),
+    }
+}
+
+/// The last [`VERIFY_OUTPUT_TAIL`] characters of `s`.
+fn tail(s: &str) -> String {
+    super::merge::gate::tail_chars(s, VERIFY_OUTPUT_TAIL).to_owned()
+}
+
+/// Runs `argv` in `dir`; a non-zero exit is the stage's failure with the output tail.
+/// With no `CARGO_TARGET_DIR` set, the check builds in the main worktree's `target/` when it
+/// exists, so a scaffold of a big workspace reuses its dependencies' build.
+fn run_stage(
+    stage: &'static str,
+    argv: &[String],
+    dir: &Path,
+    main: &Path,
+    timeout: Duration,
+) -> std::result::Result<(), Fail> {
+    let mut env = EnvPolicy::StripBilling;
+    let shared = main.join("target");
+    if std::env::var_os("CARGO_TARGET_DIR").is_none() && shared.is_dir() {
+        env = env.with_overrides(
+            vec![(OsString::from("CARGO_TARGET_DIR"), shared.into_os_string())],
+            Vec::new(),
+        );
+    }
+    let r = run_bounded(RunSpec {
+        argv: argv.iter().map(OsString::from).collect(),
+        cwd: dir.to_path_buf(),
+        env,
+        stdin: None,
+        timeout,
+        output_cap: crate::proc::DEFAULT_OUTPUT_CAP,
+    });
+    if r.exit == 0 {
+        Ok(())
+    } else {
+        let head = format!("`{}` exited {}", argv.join(" "), r.exit);
+        Err(fail(stage, format!("{head}\n{}", tail(&r.output_tail))))
+    }
+}
+
+/// The commit on `target` whose message carries this plan hash's trailer, if any.
+fn landed_commit(git: &Git, target: &str, hash: &str) -> Option<String> {
+    let grep = format!("--grep=^{TRAILER}: .* {hash}$");
+    let out = git
+        .run(&["log", "-1", "--format=%H", &grep, target, "--"])
+        .ok()?;
+    let sha = out.text().trim().to_owned();
+    (!sha.is_empty()).then_some(sha)
+}
+
+impl Service<'_> {
+    /// A landed scaffold row with `hash` on a board of `repo_root`: its board and commit.
+    fn landed_row(&self, repo_root: &str, hash: &str) -> Result<Option<(String, Option<String>)>> {
+        self.read(|c| {
+            let mut st = c.prepare(
+                "SELECT s.board_id, s.ops_json FROM scaffolds s JOIN boards b ON b.id = s.board_id
+                 WHERE b.repo_root = ?1 AND s.plan_hash = ?2 AND s.status = 'landed'
+                 ORDER BY s.id DESC LIMIT 1",
+            )?;
+            let row = st
+                .query_row(rusqlite::params![repo_root, hash], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .ok();
+            Ok(row.map(|(b, ops)| {
+                let commit = serde_json::from_str::<Value>(&ops)
+                    .ok()
+                    .and_then(|v| v.get("commit").and_then(Value::as_str).map(str::to_owned));
+                (b, commit)
+            }))
+        })
+    }
+
+    /// Records a scaffold's row and its `scaffold.landed` or `scaffold.failed` event.
+    fn record_scaffold(&self, board_id: &str, out: &ScaffoldOut) -> Result<()> {
+        let ops = json!({ "ops": out.ops, "commit": out.commit, "base": out.base });
+        let frozen = serde_json::to_string(&out.frozen).expect("strings serialize");
+        self.tx(|tx| {
+            let now = clock::iso(Service::now(tx)?);
+            let landed = (out.status == Status::Landed).then(|| now.clone());
+            tx.execute(
+                "INSERT INTO scaffolds (board_id, plan_hash, ops_json, frozen_json, status,
+                 created_at, landed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![
+                    board_id,
+                    out.plan_hash,
+                    ops.to_string(),
+                    frozen,
+                    out.status.as_str(),
+                    now,
+                    landed
+                ],
+            )?;
+            let (ev, data) = match out.status {
+                Status::Landed => (
+                    EventType::ScaffoldLanded,
+                    json!({
+                        "planHash": out.plan_hash, "commit": out.commit, "target": out.target,
+                        "base": out.base, "ops": out.ops.len(), "frozen": out.frozen,
+                    }),
+                ),
+                Status::Failed => (
+                    EventType::ScaffoldFailed,
+                    json!({
+                        "planHash": out.plan_hash, "stage": out.stage, "tail": out.tail,
+                        "target": out.target, "base": out.base,
+                    }),
+                ),
+                _ => return Ok(()),
+            };
+            Service::event(tx, board_id, ev, data, None, None)?;
+            Ok(())
+        })
+    }
+
+    /// The paths a landed scaffold of `board_id` froze (empty when none landed).
+    pub fn scaffold_frozen(&self, board_id: &str) -> Result<Vec<String>> {
+        self.read(|c| {
+            let json: Option<String> = c
+                .query_row(
+                    "SELECT frozen_json FROM scaffolds WHERE board_id = ?1 AND status = 'landed'
+                     ORDER BY id DESC LIMIT 1",
+                    [board_id],
+                    |r| r.get(0),
+                )
+                .ok();
+            Ok(json
+                .and_then(|j| serde_json::from_str(&j).ok())
+                .unwrap_or_default())
+        })
+    }
+
+    /// The ops of the landed scaffold of `board_id`, when one landed.
+    pub fn scaffold_ops(&self, board_id: &str) -> Result<Vec<OpOut>> {
+        self.read(|c| {
+            let json: Option<String> = c
+                .query_row(
+                    "SELECT ops_json FROM scaffolds WHERE board_id = ?1 AND status = 'landed'
+                     ORDER BY id DESC LIMIT 1",
+                    [board_id],
+                    |r| r.get(0),
+                )
+                .ok();
+            let Some(v) = json.and_then(|j| serde_json::from_str::<Value>(&j).ok()) else {
+                return Ok(Vec::new());
+            };
+            let ops = v
+                .get("ops")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            Ok(ops
+                .iter()
+                .filter_map(|o| {
+                    let s = |k: &str| o.get(k).and_then(Value::as_str);
+                    Some(OpOut {
+                        path: s("path")?.to_owned(),
+                        kind: static_kind(s("kind")?),
+                        role: static_role(s("role")?),
+                        owner: s("owner").map(str::to_owned),
+                    })
+                })
+                .collect())
+        })
+    }
+
+    /// Lands the scaffold of `plan` on `cx.target` (see the module docs). Never moves the
+    /// target on a failure; the outcome says which stage failed. Errors only when the store
+    /// cannot be read or written.
+    pub fn land_scaffold(&self, cx: &LandCx<'_>, plan: &PlanFile) -> Result<ScaffoldOut> {
+        let hash = plan_hash(plan);
+        let mut out = ScaffoldOut {
+            status: Status::Failed,
+            plan_hash: hash.clone(),
+            board_id: cx.board_id.map(str::to_owned),
+            target: cx.target.to_owned(),
+            base: String::new(),
+            ops: Vec::new(),
+            frozen: Vec::new(),
+            commit: None,
+            stage: None,
+            tail: None,
+        };
+        let repo_root = match cx.board_id {
+            Some(b) => self.get_board(b)?.map(|b| b.repo_root),
+            None => None,
+        };
+        let prior = match &repo_root {
+            Some(r) => self.landed_row(r, &hash)?,
+            None => None,
+        };
+        if let Some((_, commit)) = prior {
+            out.status = Status::Unchanged;
+            out.commit = commit;
+            return Ok(out);
+        }
+        if let Some(sha) = landed_commit(cx.git, cx.target, &hash) {
+            out.status = Status::Unchanged;
+            out.commit = Some(sha);
+            return Ok(out);
+        }
+        match self.land_inner(cx, plan, &mut out) {
+            Ok(()) => {}
+            Err(f) => {
+                out.status = Status::Failed;
+                out.commit = None;
+                out.stage = Some(f.stage.to_owned());
+                out.tail = Some(f.tail);
+            }
+        }
+        if let Some(b) = cx.board_id
+            && out.status != Status::Unchanged
+        {
+            self.record_scaffold(b, &out)?;
+        }
+        Ok(out)
+    }
+
+    fn land_inner(
+        &self,
+        cx: &LandCx<'_>,
+        plan: &PlanFile,
+        out: &mut ScaffoldOut,
+    ) -> std::result::Result<(), Fail> {
+        let git = cx.git;
+        let base = commit_of(git, cx.target).map_err(|e| fail("generate", e.message))?;
+        out.base = base.clone();
+        let files: BTreeSet<String> = files_at(git, &base)
+            .map_err(|e| fail("generate", e.message))?
+            .into_iter()
+            .collect();
+        let read = |p: &str| read_at(git, &base, p);
+        let repo = RepoView {
+            files: files.iter().cloned().collect(),
+        };
+        let sp = rust::generate(plan, &repo, &read).map_err(|e| fail("generate", e.to_string()))?;
+        out.ops = sp.ops.iter().map(OpOut::of).collect();
+        out.frozen = sp.frozen.clone();
+        if sp.ops.is_empty() {
+            out.status = Status::Empty;
+            return Ok(());
+        }
+        if let Some(bad) = sp.ops.iter().find(|o| !safe_rel(&o.path)) {
+            return Err(fail(
+                "generate",
+                format!("op path outside the repo: {}", bad.path),
+            ));
+        }
+        // The files the ops touch, before and after.
+        let touched: BTreeSet<&str> = sp.ops.iter().map(|o| o.path.as_str()).collect();
+        let before: BTreeMap<String, String> = touched
+            .iter()
+            .filter(|p| files.contains(**p))
+            .map(|p| ((*p).to_owned(), read(p).unwrap_or_default()))
+            .collect();
+        let after = ops::apply(&before, &sp.ops);
+        let created: Vec<String> = sp
+            .ops
+            .iter()
+            .filter(|o| o.kind == OpKind::Create && !files.contains(&o.path))
+            .map(|o| o.path.clone())
+            .collect();
+        let mut all = files.clone();
+        all.extend(created.iter().cloned());
+        let orphan = orphans(&all, &after, &created, &read);
+        if !orphan.is_empty() {
+            return Err(fail(
+                "orphan",
+                format!(
+                    "SCAFFOLD_ORPHAN: no `mod` chain from a crate root reaches {}",
+                    orphan.join(", ")
+                ),
+            ));
+        }
+        let paths: Vec<String> = touched.iter().map(|p| (*p).to_owned()).collect();
+        let packages = affected_packages(&all, &paths, git, &base);
+
+        let main = main_worktree(git).map_err(|e| fail("worktree", e.message))?;
+        ensure_excluded(git, &[format!("/{WORKTREES_DIR}/")])
+            .map_err(|e| fail("worktree", e.message))?;
+        let short: String = out.plan_hash.chars().take(12).collect();
+        let dir = main.join(WORKTREES_DIR).join(format!(".scaffold-{short}"));
+        if dir.exists() {
+            let _ = worktree::remove(git, &dir, true);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        let _ = git.run_admin(&["worktree", "prune"]);
+        worktree::add_detached(git, &dir, &base).map_err(|e| fail("worktree", e.to_string()))?;
+        let r = build_and_commit(cx, &dir, &main, &after, packages.as_deref(), out);
+        let _ = worktree::remove(git, &dir, true);
+        let sha = r?;
+        match advance(git, cx.target, &base, &sha) {
+            Ok(_) => {
+                out.status = Status::Landed;
+                out.commit = Some(sha);
+                Ok(())
+            }
+            Err(AdvanceError::Moved | AdvanceError::TargetMovedInWorktree) => Err(fail(
+                "advance",
+                format!("the target {} moved since {base}", cx.target),
+            )),
+            Err(e) => Err(fail("advance", e.to_string())),
+        }
+    }
+}
+
+fn static_kind(s: &str) -> &'static str {
+    match s {
+        "create" => "create",
+        "replace" => "replace",
+        _ => "append",
+    }
+}
+
+fn static_role(s: &str) -> &'static str {
+    match s {
+        "test" => "test",
+        "module" => "module",
+        "manifest" => "manifest",
+        _ => "source",
+    }
+}
+
+/// Writes `after` into the worktree at `dir`, checks, lints and commits it. The commit's sha.
+fn build_and_commit(
+    cx: &LandCx<'_>,
+    dir: &Path,
+    main: &Path,
+    after: &BTreeMap<String, String>,
+    packages: Option<&[String]>,
+    out: &ScaffoldOut,
+) -> std::result::Result<String, Fail> {
+    for (rel, text) in after {
+        let p: PathBuf = dir.join(rel);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| fail("write", format!("{rel}: {e}")))?;
+        }
+        std::fs::write(&p, text.replace("\r\n", "\n"))
+            .map_err(|e| fail("write", format!("{rel}: {e}")))?;
+    }
+    let check = cx.check.clone().unwrap_or_else(|| {
+        ["cargo", "check", "--all-targets"]
+            .map(str::to_owned)
+            .to_vec()
+    });
+    run_stage("check", &check, dir, main, cx.timeout)?;
+    let mut clippy: Vec<String> = ["cargo", "clippy", "--all-targets"]
+        .map(str::to_owned)
+        .to_vec();
+    for p in packages.unwrap_or_default() {
+        clippy.extend(["-p".to_owned(), p.clone()]);
+    }
+    clippy.extend(["--", "-D", "warnings"].map(str::to_owned));
+    run_stage("clippy", &clippy, dir, main, cx.timeout)?;
+
+    let wg = Git::new(dir);
+    let board = out.board_id.as_deref().unwrap_or(NO_BOARD);
+    let msg = format!(
+        "chore(scaffold): {board}\n\nContract items, stubs, mod lines and placeholder tests from the plan's interfaces.spec.\n\n{TRAILER}: {board} {}\n",
+        out.plan_hash
+    );
+    // Only the files the ops wrote: a check may leave a lock file or build output behind.
+    let mut add: Vec<&str> = vec!["add", "--"];
+    add.extend(after.keys().map(String::as_str));
+    wg.run(&add).map_err(|e| fail("commit", e.to_string()))?;
+    wg.run(&["commit", "-q", "-m", &msg])
+        .map_err(|e| fail("commit", e.to_string()))?;
+    let sha = wg
+        .run(&["rev-parse", "HEAD"])
+        .map_err(|e| fail("commit", e.to_string()))?
+        .text()
+        .trim()
+        .to_owned();
+    Ok(sha)
+}
+
+/// The scaffold timeout: the verify default.
+pub const DEFAULT_TIMEOUT: Duration = DEFAULT_VERIFY_TIMEOUT;

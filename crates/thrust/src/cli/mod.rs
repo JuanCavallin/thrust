@@ -34,7 +34,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use thrust_core::edit::{EditOp, Update, parse_edit_ops_value};
 use thrust_core::map::{MapTask, layout, render_json, render_text};
-use thrust_core::plan::{PlanError, PlanFile, check_plan, parse_plan_check, parse_plan_file};
+use thrust_core::plan::{
+    PlanError, PlanFile, check_plan, parse_plan_check, parse_plan_file, parse_plan_title,
+};
 use thrust_core::related::{RelatedHit, RelatedQuery};
 use thrust_git::{Git, RepoId};
 use thrust_store::{OpenMode, Store, StoreError};
@@ -121,7 +123,9 @@ pub const USAGE: &str = "usage: thrust <command> [--json] [--session <id>] [--bo
   gate refusals [--since 7d] [--json]   (what the scope gate refused, grouped)
   gate review [--since <dur>] [--json]  (calls the tiered gate judged, to confirm or overrule)
   gate rules [rm <id>] [--json]         (the gate rules this repo learned)
-  plan scaffold <file> | backtest <file>   (not implemented yet)
+  plan scaffold <file> [--write] [--board <id> | --target <branch>]
+              (the interfaces.spec stubs; --write checks and lands them on the target)
+  plan backtest <file>              (not implemented yet)
   board replay [<boardId>] [--policy workers=N,drop=compile|all,gate=batch|tiered] [--json]
                (the board's recorded run replayed in sim, recorded policy beside the variant)
   stats export                      (not implemented yet)
@@ -380,6 +384,11 @@ fn load_plan_with_check(path: &Path) -> Result<(PlanFile, Option<Vec<String>>), 
     let plan = parse_plan_file(&text).map_err(invalid)?;
     let check = parse_plan_check(&text).map_err(invalid)?;
     Ok((plan, check))
+}
+
+/// The plan file's optional `title` (`parse_plan_title`); `None` when it cannot be read.
+fn plan_title(path: &Path) -> Option<String> {
+    parse_plan_title(&std::fs::read_to_string(path).ok()?)
 }
 
 /// An io error by its kind (`entity not found`): the same words on every platform, where the
@@ -675,7 +684,6 @@ impl Cx {
         }
         // Contracts 2: parsed and dispatched, their work lands with their tasks.
         let stub = match action_name.as_str() {
-            "plan.scaffold" => Some(crate::service::scaffold::run()),
             "plan.backtest" => Some(crate::service::backtest::run()),
             "stats.export" => Some(crate::service::stats::run()),
             _ => None,
@@ -851,6 +859,7 @@ impl Cx {
             A::PlanRoute => self.plan_route(&e),
             A::PlanPrompt => self.plan_prompt(&e),
             A::PlanApply => self.plan_apply(&e),
+            A::PlanScaffold => self.plan_scaffold(&e),
             A::PlanReeval => self.plan_reeval(&e),
             A::PlanSubplan => self.plan_subplan(&e),
             A::DecisionRaise => self.decision_raise(&e),
@@ -937,11 +946,16 @@ impl Cx {
             return Err(usage("--approval auto|manual needs --mode worktree"));
         }
         let svc = self.svc()?;
+        let title = self
+            .a
+            .value("title")
+            .map(str::to_owned)
+            .or_else(|| plan_title(&file));
         let mut v = svc.create_board_with_check(
             &repo,
             &plan,
             check.as_deref(),
-            self.a.value("title"),
+            title.as_deref(),
             &file_name(&file),
             mode,
             target.as_deref(),
@@ -976,14 +990,13 @@ impl Cx {
         }
         let sid = self.session()?;
         let svc = self.svc()?;
-        let v = svc.create_child_board(
-            repo,
-            plan,
-            self.a.value("title"),
-            &file_name(file),
-            parent,
-            &sid,
-        )?;
+        let title = self
+            .a
+            .value("title")
+            .map(str::to_owned)
+            .or_else(|| plan_title(file));
+        let v =
+            svc.create_child_board(repo, plan, title.as_deref(), &file_name(file), parent, &sid)?;
         if check.is_some() {
             svc.set_board_check(&v.board.id, check)?;
         }

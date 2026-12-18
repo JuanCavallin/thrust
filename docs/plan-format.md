@@ -22,9 +22,14 @@ riskiest edge cases, each naming its criterion) and `decisions` (`{ "id", "quest
 Each task: `key`, `title`, `acceptance` (checkable from tests and git), `writeScope` (narrow
 globs; concurrent tasks disjoint), `dependsOnKeys`, `criteria` (`{ "id", "text", "test" }`,
 each test a runnable command inside the task's scope), `covers`, `interfaces` (`{ "consumes",
-"produces" }`, exact signatures; contract writers run first), `estimate` (`{ "low", "mode",
-"high" }` minutes; mode 5 to 120, total under 8 hours), `tier`, and optional `effort`, `skills`,
-`agent`, `expand` (`{ "mode": "deferred" }` only when the breakdown waits on unlanded work).
+"produces", "spec", "needs" }`, exact signatures; contract writers run first), `estimate` (`{
+"low", "mode", "high" }` minutes; mode 5 to 120 and within the session cap, total under 8 hours),
+`tier`, and optional `effort`, `skills`, `agent`, `expand` (`{ "mode": "deferred" }` only when
+the breakdown waits on unlanded work).
+
+**Scaffold**: shared items go in `interfaces.spec` (`kind`, `name`, `at`, `sig`,
+`implementer`); the scaffold stubs them, so consumers depend on the implementer only for
+`needs: behavior`. Its lints (`SPEC_*`, `STUB_*`) must pass.
 
 **Tier rule**: `frontier` for contracts, new design and cross-crate work; `cheap` for tasks that
 only add tests, docs or wiring; `standard` otherwise (`local` only when settings map one).
@@ -68,9 +73,22 @@ and every field in full: `docs/plan-format.md`.
   test file that proves it (`null` with `"manual": true` only when no command can check it). An
   edit that changes `acceptance` drops the criteria unless the same edit sets them.
 - `covers`: the requirement ids the task meets.
-- `interfaces`: `{ "consumes": [...], "produces": [...] }`, exact signatures. A task that writes
-  a shared contract (type, schema, command shape, file format) runs first and lists its
-  signatures in `produces`; consumers copy them verbatim into `consumes` and depend on it.
+- `interfaces`: `{ "consumes": [...], "produces": [...], "spec": [...], "needs": {...} }`, exact
+  signatures. A task that writes a shared contract (type, schema, command shape, file format)
+  runs first and lists its signatures in `produces`; consumers copy them verbatim into
+  `consumes`.
+  - `spec` (at most 50): the shared items as data, `{ "kind", "name", "at", "sig", "fields",
+    "implementer" }`. `kind` is `fn`, `type`, `trait`, `cliCommand` or `httpRoute`; `at` is the
+    repo file the item lives in (a `.rs` path inside the implementer's scope); `sig` the exact
+    `pub` signature; `fields` (`{ "name", "ty" }`) a struct's fields; `implementer` the key of
+    the task that fills it in. With the scaffold on, `plan apply` writes each item (a `todo!`
+    stub for a fn), its `mod` lines and ignored placeholder tests for the criteria, checks them
+    and commits them on the target before the board starts. Rust only; other kinds are checked,
+    not generated.
+  - `needs`: consume signature -> `compile` (the default) or `behavior`. A `compile` consume
+    codes against the stub and needs no dependency (`plan repair` drops the edge); a consume
+    whose tests run the producer's code is `behavior`, keeps the edge, and its producer must
+    have a test.
 - `estimate`: `{ "low", "mode", "high" }` in minutes of agent work, `0 <= low <= mode <= high`.
   `plan route` uses these, else the repo's history.
 - `tier`: `local`, `cheap`, `standard` or `frontier`; `.thrust/settings.json` `tiers` maps each
@@ -115,6 +133,14 @@ on an error. `plan check` reports `SCOPE_CONFLICT` and schema problems first.
 | `CONSUME_UNPRODUCED` | A consumed interface no task produces or specifies. |
 | `SPEC_INCOMPLETE`, `SPEC_UNOWNED` | An `interfaces.spec` entry lacks a signature, location or implementer, or its file is in no task's scope. |
 | `BEHAVIOR_UNTESTED` | A `behavior` consume whose producer has no test. |
+| `SPEC_INVALID` | An `interfaces.spec` entry with a bad name, a signature that does not parse, a fn or route without exactly one implementer, or an `at` outside the repo or not `.rs`. |
+| `CONTRACT_UNIMPLEMENTED` | A spec entry whose implementer is not a task of the plan. |
+| `STUB_MULTI_OWNER`, `STUB_UNOWNED` | A stub's `at` file is in several tasks' scopes, or outside its implementer's scope. |
+| `FROZEN_FILE_IN_SCOPE` | A scope writes a file the landed scaffold froze (contract items no task owns). |
+| `SCAFFOLD_TOO_BIG` | A wave-0 wiring task over 8 scope entries or 6 criteria in scaffold mode. |
+| `FOUNDATION_CHAIN` | One-task waves in a row, each depending on the last, in scaffold mode: fold them or mark the consumes `needs: compile`. |
+| `HIGH_FANOUT_HELPER` | A task that 3 or more tasks, and 60% of the plan, depend on directly: specify what they use in `spec`. |
+| `BEHAVIOR_DEP_MISSING` | A consumer's criterion calls a producer's stub but its consume is not `needs: behavior`. |
 | `HOT_FILE`, `COUPLED_SCOPES` | Concurrent tasks touch a hotspot, or files that change together. |
 | `SCOPE_MISS` | A new Rust file whose declaring module file (`mod.rs`, `lib.rs`, `main.rs` or `<dir>.rs`) no task writes. |
 | `UNREACHABLE_FILE` | A new Rust file no declared module reaches. |
