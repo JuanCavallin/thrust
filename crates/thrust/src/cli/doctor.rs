@@ -6,6 +6,12 @@
 //! (default 10 GiB): the runner starts no session or merge gate there, and a full disk fails
 //! links and leaves hung compilers behind.
 //!
+//! When `CARGO_TARGET_DIR` is set it reads the uplifted dep-info files (`<target>/debug/*.d`,
+//! `<target>/release/*.d`: cargo writes the absolute source paths there) and warns when they point
+//! into another checkout of the same repo. Cargo hashes workspace path packages relative to the
+//! workspace, so two checkouts building into one target dir swap artifacts and a build sees the
+//! other tree's modules. Best-effort: a dir nothing was built into yet raises nothing.
+//!
 //! On Windows it also says whether `.thrust/worktrees`, the cargo target dir and `CARGO_HOME`
 //! sit on a Dev Drive and whether Defender's performance mode is on. Those are recommendations
 //! only (`recommendations`): they never fail the doctor. A volume `fsutil devdrv query` will not
@@ -15,8 +21,10 @@
 //! Exit 1 on an error (git missing or too old, a DB this binary cannot use); warnings exit 0.
 //! The DB is opened read-only and never created or migrated.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -50,6 +58,7 @@ pub struct Report {
     pub long_paths: LongPaths,
     pub dev_drive: DevDrive,
     pub disk: Disk,
+    pub target_dir: TargetDir,
     /// Performance advice; never an error or a warning.
     pub recommendations: Vec<String>,
     pub errors: Vec<String>,
@@ -132,6 +141,16 @@ pub struct Disk {
     pub min_bytes: u64,
     /// Free space is known and under the threshold.
     pub low: bool,
+}
+
+/// `CARGO_TARGET_DIR` and the other checkouts of this repo whose builds it holds.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetDir {
+    /// `CARGO_TARGET_DIR` as set; `null` when it is not.
+    pub path: Option<String>,
+    /// Other checkouts of this repo that dep-info files in the dir point into.
+    pub shared_with: Vec<String>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -247,6 +266,20 @@ pub fn diagnose(cwd: &Path, db: &Path) -> Report {
         ));
     }
 
+    let target_dir = probe_target_dir(cwd);
+    if !target_dir.shared_with.is_empty() {
+        warnings.push(format!(
+            "CARGO_TARGET_DIR ({}) holds builds of another checkout of this repo ({}); cargo can reuse artifacts built from the wrong tree and swap modules between checkouts. Give each checkout its own target dir",
+            super::output::clean(target_dir.path.as_deref().unwrap_or_default(), 200),
+            target_dir
+                .shared_with
+                .iter()
+                .map(|p| super::output::clean(p, 200))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+
     Report {
         ok: errors.is_empty(),
         version: env!("CARGO_PKG_VERSION"),
@@ -259,6 +292,7 @@ pub fn diagnose(cwd: &Path, db: &Path) -> Report {
         long_paths,
         dev_drive,
         disk,
+        target_dir,
         recommendations,
         errors,
         warnings,
@@ -373,6 +407,17 @@ impl Report {
                 super::output::clean(&self.disk.path, 200)
             ),
         });
+        if let Some(p) = &self.target_dir.path {
+            lines.push(format!(
+                "cargo target dir: {}{}",
+                super::output::clean(p, 200),
+                if self.target_dir.shared_with.is_empty() {
+                    ""
+                } else {
+                    " (shared with another checkout)"
+                }
+            ));
+        }
         for r in &self.recommendations {
             lines.push(format!("recommend: {r}"));
         }
@@ -716,6 +761,147 @@ fn probe_disk(cwd: &Path) -> Disk {
     }
 }
 
+/// Dep-info files read per profile dir, and the bytes read from each. Cargo uplifts a handful
+/// (`thrust.d`, `libthrust_board.d`), a few KB each.
+const DEP_INFO_FILES: usize = 16;
+const DEP_INFO_BYTES: u64 = 1 << 20;
+
+/// The other checkouts of this repo whose sources the uplifted dep-info files under `target`
+/// name. Cheap and best-effort: a missing dir, an unreadable file or a path outside any
+/// checkout of this repo is skipped.
+fn probe_target_dir(cwd: &Path) -> TargetDir {
+    let Some(set) = std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) else {
+        return TargetDir {
+            path: None,
+            shared_with: Vec::new(),
+        };
+    };
+    let dir = cwd.join(set);
+    let shared_with = thrust_git::repo_key(cwd)
+        .ok()
+        .flatten()
+        .map(|repo| other_checkouts(&dir, &repo))
+        .unwrap_or_default();
+    TargetDir {
+        path: Some(dir.display().to_string()),
+        shared_with,
+    }
+}
+
+fn other_checkouts(target: &Path, repo: &thrust_git::RepoId) -> Vec<String> {
+    let norm = |p: &Path| thrust_git::normalize_repo_path(&p.to_string_lossy(), cfg!(windows));
+    let (target_n, own) = (norm(target), norm(&repo.toplevel));
+    let mut by_dir: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+    let mut found: Vec<(String, PathBuf)> = Vec::new();
+    for profile in ["debug", "release"] {
+        let files = std::fs::read_dir(target.join(profile))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "d"))
+            .take(DEP_INFO_FILES);
+        for file in files {
+            let mut text = Vec::new();
+            let read = std::fs::File::open(&file)
+                .and_then(|f| f.take(DEP_INFO_BYTES).read_to_end(&mut text));
+            if read.is_err() {
+                continue;
+            }
+            for path in dep_info_paths(&String::from_utf8_lossy(&text)) {
+                let path = clean_path(&path);
+                let Some(parent) = path.parent() else {
+                    continue;
+                };
+                // The target's own outputs are not sources, and one answer serves a directory.
+                if norm(&path).starts_with(&target_n) {
+                    continue;
+                }
+                let root = by_dir
+                    .entry(parent.to_path_buf())
+                    .or_insert_with(|| checkout_of(&path, &repo.key))
+                    .clone();
+                if let Some(root) = root {
+                    let n = norm(&root);
+                    if n != own && !found.iter().any(|(f, _)| *f == n) {
+                        found.push((n, root));
+                    }
+                }
+            }
+        }
+    }
+    found
+        .into_iter()
+        .map(|(_, p)| p.display().to_string())
+        .collect()
+}
+
+/// The absolute paths in a dep-info file (`target: dep dep ...`, then one `dep:` line per
+/// dep). Whitespace separates them and a backslash before a space is part of the name, as in
+/// `C:\Users\me\My\ Repo\src\lib.rs`. Targets and `dep:` lines lose their trailing colon;
+/// relative paths cannot be placed and are dropped.
+fn dep_info_paths(text: &str) -> Vec<PathBuf> {
+    fn push(tok: &mut String, out: &mut Vec<PathBuf>) {
+        let t = tok.strip_suffix(':').unwrap_or(tok);
+        let p = Path::new(t);
+        if p.is_absolute() {
+            out.push(p.to_path_buf());
+        }
+        tok.clear();
+    }
+    let mut out = Vec::new();
+    let mut tok = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.peek() == Some(&' ') => {
+                tok.push(' ');
+                chars.next();
+            }
+            c if c.is_whitespace() => push(&mut tok, &mut out),
+            c => tok.push(c),
+        }
+    }
+    push(&mut tok, &mut out);
+    out
+}
+
+/// `p` with `.` and `..` resolved lexically (dep-info keeps `cli\../../docs/x.md` from an
+/// `include_str!`).
+fn clean_path(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            c => out.push(c.as_os_str()),
+        }
+    }
+    out
+}
+
+/// The root of the checkout that holds `file`, when the nearest `.git` above it belongs to the
+/// repo whose normalized git common dir is `key` (a main checkout's `.git` dir, or a linked
+/// worktree's `.git` file, `gitdir: <common>/worktrees/<name>`). No git process is spawned.
+fn checkout_of(file: &Path, key: &str) -> Option<PathBuf> {
+    for a in file.ancestors().skip(1) {
+        let dot = a.join(".git");
+        let common = if dot.is_dir() {
+            dot
+        } else if let Ok(text) = std::fs::read_to_string(&dot) {
+            let gitdir = text.lines().find_map(|l| l.strip_prefix("gitdir:"))?.trim();
+            a.join(gitdir).parent()?.parent()?.to_path_buf()
+        } else {
+            continue;
+        };
+        let n = thrust_git::normalize_repo_path(&common.to_string_lossy(), cfg!(windows));
+        return (n == key).then(|| a.to_path_buf());
+    }
+    None
+}
+
 /// The paths doctor checks: the repo's `.thrust/worktrees`, the cargo target dir
 /// (`CARGO_TARGET_DIR`, else `<repo>/target`) and `CARGO_HOME` (else `~/.cargo`).
 fn dev_drive_paths(cwd: &Path) -> Vec<(&'static str, PathBuf)> {
@@ -869,6 +1055,71 @@ mod tests {
         assert_eq!(a.len(), 2, "{a:?}");
         assert!(a[0].starts_with("put worktrees on a Dev Drive"), "{a:?}");
         assert!(dev_drive_advice(&DevDrive::default()).is_empty());
+    }
+
+    #[test]
+    fn dep_info_keeps_escaped_spaces_and_drops_relative_paths() {
+        let root = if cfg!(windows) {
+            r"C:\My\ Repo"
+        } else {
+            "/my\\ repo"
+        };
+        let sep = std::path::MAIN_SEPARATOR;
+        let text = format!(
+            "{root}{sep}target{sep}debug{sep}x.exe: {root}{sep}src{sep}lib.rs crates{sep}rel.rs\r\n\
+             {root}{sep}src{sep}lib.rs:\r\n"
+        );
+        let paths = dep_info_paths(&text);
+        let own = if cfg!(windows) {
+            r"C:\My Repo"
+        } else {
+            "/my repo"
+        };
+        assert_eq!(
+            paths,
+            vec![
+                Path::new(own).join("target").join("debug").join("x.exe"),
+                Path::new(own).join("src").join("lib.rs"),
+                Path::new(own).join("src").join("lib.rs"),
+            ],
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn checkouts_are_told_from_other_repos_by_their_git_common_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = tmp.path().join("main");
+        let wt = tmp.path().join("wt");
+        let other = tmp.path().join("other");
+        for d in [&main, &wt, &other] {
+            std::fs::create_dir_all(d.join("src")).unwrap();
+        }
+        std::fs::create_dir_all(main.join(".git").join("worktrees").join("wt")).unwrap();
+        std::fs::create_dir_all(other.join(".git")).unwrap();
+        let common = main.join(".git");
+        std::fs::write(
+            wt.join(".git"),
+            format!(
+                "gitdir: {}\n",
+                common.join("worktrees").join("wt").display()
+            ),
+        )
+        .unwrap();
+        let key = thrust_git::normalize_repo_path(&common.to_string_lossy(), cfg!(windows));
+        assert_eq!(
+            checkout_of(&main.join("src").join("a.rs"), &key),
+            Some(main.clone())
+        );
+        assert_eq!(
+            checkout_of(&wt.join("src").join("a.rs"), &key),
+            Some(wt.clone())
+        );
+        assert_eq!(checkout_of(&other.join("src").join("a.rs"), &key), None);
+        assert_eq!(
+            checkout_of(&tmp.path().join("nowhere").join("a.rs"), &key),
+            None
+        );
     }
 
     #[test]

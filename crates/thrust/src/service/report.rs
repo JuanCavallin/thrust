@@ -1183,7 +1183,7 @@ fn load_rules(c: &Conn, board_id: &str) -> Result<Vec<GateRule>> {
         Ok(GateRule {
             shape: r.get(0)?,
             verdict: r.get(1)?,
-            kind: if source.to_ascii_lowercase().contains("pin") {
+            kind: if crate::gate::rules::is_pinned(&source) {
                 "pinned".to_owned()
             } else {
                 "promoted".to_owned()

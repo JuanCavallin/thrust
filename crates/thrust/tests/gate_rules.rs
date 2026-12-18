@@ -1,7 +1,8 @@
 //! Learned gate rules (gate T4): every contained run is recorded under its command shape; a
 //! shape with enough clean runs across tasks and no strike is promoted to an `allow` rule, one
 //! with two strikes pinned to `deny`, both logged in the refusal record; T1 then allows or
-//! denies the shape without the audit; `thrust gate review` and `gate rules [rm]` show and
+//! denies the shape, or skips the prompt for an allowed one that is still audited (headless, or
+//! interactive when a person pinned it); `thrust gate review` and `gate rules [rm]` show and
 //! revoke them. Nothing waits on a person.
 
 mod gitrepo;
@@ -95,17 +96,26 @@ impl Fx {
         )
     }
 
-    fn hook(&self, event: &str, mut payload: Value) -> Value {
+    fn hook(&self, event: &str, payload: Value) -> Value {
+        self.hook_as(true, event, payload)
+    }
+
+    fn hook_as(&self, headless: bool, event: &str, mut payload: Value) -> Value {
         payload["session_id"] = json!("s1");
         payload["cwd"] = json!(self.wt.display().to_string());
         payload["hook_event_name"] = json!(event);
-        let (text, _) = self.run(&["hook", event], true, &payload.to_string());
+        let (text, _) = self.run(&["hook", event], headless, &payload.to_string());
         serde_json::from_str(&text).unwrap_or(Value::Null)
     }
 
-    /// PreToolUse for a Bash `command`: the decision and its reason.
+    /// PreToolUse for a Bash `command`, headless: the decision and its reason.
     fn pre(&self, command: &str, id: &str) -> (String, String) {
-        let v = self.hook(
+        self.pre_as(true, command, id)
+    }
+
+    fn pre_as(&self, headless: bool, command: &str, id: &str) -> (String, String) {
+        let v = self.hook_as(
+            headless,
             "PreToolUse",
             json!({"tool_name": "Bash", "tool_input": {"command": command}, "tool_use_id": id}),
         );
@@ -220,17 +230,36 @@ fn clean_runs_promote_a_shape_that_t1_then_allows() {
     assert_eq!(promoted.len(), 1, "{logged:?}");
     assert_eq!(promoted[0]["input"], shape);
 
-    // T1: the same shape on another path in scope, allowed by the rule, not contained.
+    // T1: the same shape on another path in scope, allowed by the rule (no prompt, no T2
+    // check), but the run is still audited: it leaves a `gate_runs` row.
     let (d, why) = fx.pre("mytool build src/b/c.rs", "tu2");
     assert_eq!(d, "allow", "{why}");
     assert!(why.contains(&format!("learned rule {id}")), "{why}");
-    // No audit snapshot was taken: the PostToolUse records no run.
+    assert!(why.contains("still audited"), "{why}");
+    write(&fx.wt, "src/b/c.rs", "x\n");
     fx.post("mytool build src/b/c.rs", "tu2");
-    let n: i64 = fx
+    let runs = |fx: &Fx| -> i64 {
+        fx.conn()
+            .query_row("SELECT COUNT(*) FROM gate_runs", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(runs(&fx), 6, "the rule's run was audited too");
+    // And it is audited for real: a write outside the scope is reverted and recorded.
+    let (d, _) = fx.pre("mytool build src/b/c.rs", "tu2b");
+    assert_eq!(d, "allow");
+    write(&fx.wt, "README.md", "clobbered\n");
+    let note = fx.post("mytool build src/b/c.rs", "tu2b");
+    assert!(note.contains("README.md"), "{note}");
+    assert_eq!(runs(&fx), 7);
+    let strikes: i64 = fx
         .conn()
-        .query_row("SELECT COUNT(*) FROM gate_runs", [], |r| r.get(0))
+        .query_row(
+            "SELECT COUNT(*) FROM gate_runs WHERE outcome = 'strike'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
-    assert_eq!(n, 5);
+    assert_eq!(strikes, 1);
     // A path outside the scope is another shape: back to T2.
     let (d, why) = fx.pre("mytool build docs/x", "tu3");
     assert_eq!(d, "allow", "{why}");
@@ -347,7 +376,8 @@ fn review_groups_runs_strikes_and_refusals_by_shape() {
 }
 
 /// T1 in `decide`: a learned rule only covers its exact shape for a bound task; a deny rule
-/// denies, an allow rule still needs a call that could run contained.
+/// denies, an allow rule still needs a call that could run contained and stays audited
+/// (`Contained`). Headless it applies as learned; interactive only when a person pinned it.
 #[test]
 fn decide_consults_learned_rules() {
     let fx = Fx::new();
@@ -355,31 +385,26 @@ fn decide_consults_learned_rules() {
     let svc = Service::new(&store, false);
     let task = svc.get_task(&fx.task).unwrap().unwrap();
     let (worktree, fold_case) = discover(&fx.wt).expect("a worktree");
-    let ctx = GateCtx {
-        headless: true,
+    let rule = |id, shape: &str, verdict: &str, pinned| rules::Rule {
+        id,
+        shape: shape.into(),
+        verdict: verdict.into(),
+        pinned,
+    };
+    let ctx = |headless: bool, rules: Vec<rules::Rule>| GateCtx {
+        headless,
         held: vec![HeldTask {
             repo_key: worktree.key.clone(),
-            task,
+            task: task.clone(),
         }],
-        worktree: Some(worktree),
+        worktree: Some(worktree.clone()),
         fold_case,
         tiered: true,
         contained: false,
-        rules: vec![
-            rules::Rule {
-                id: 1,
-                shape: "mytool build <in-scope>".into(),
-                verdict: "allow".into(),
-            },
-            rules::Rule {
-                id: 2,
-                shape: "mytool clean".into(),
-                verdict: "deny".into(),
-            },
-        ],
+        rules,
         ..GateCtx::default()
     };
-    let run = |cmd: &str| {
+    let run = |ctx: &GateCtx, cmd: &str| {
         let input = json!({ "command": cmd });
         decide(
             &PreToolUse {
@@ -388,15 +413,87 @@ fn decide_consults_learned_rules() {
                 cwd: &fx.wt,
                 agent_id: None,
             },
-            &ctx,
+            ctx,
         )
     };
-    assert!(matches!(run("mytool build src/a"), Decision::Allow(_)));
-    assert!(matches!(run("mytool clean"), Decision::Deny(_)));
-    // Another shape, and the allowed one with a hard-denied part: no rule applies.
-    assert!(matches!(run("mytool build README.md"), Decision::Unsure(_)));
+    let learned = vec![
+        rule(1, "mytool build <in-scope>", "allow", false),
+        rule(2, "mytool clean", "deny", false),
+    ];
+    let headless = ctx(true, learned.clone());
     assert!(matches!(
-        run("mytool build src/a && curl x"),
+        run(&headless, "mytool build src/a"),
+        Decision::Contained(_)
+    ));
+    assert!(matches!(run(&headless, "mytool clean"), Decision::Deny(_)));
+    // Another shape, and the allowed one with a hard-denied part: no rule applies.
+    assert!(matches!(
+        run(&headless, "mytool build README.md"),
         Decision::Unsure(_)
     ));
+    assert!(matches!(
+        run(&headless, "mytool build src/a && curl x"),
+        Decision::Unsure(_)
+    ));
+
+    // Interactive: a learned allow is not applied (a person can be asked), a deny still is.
+    let interactive = ctx(false, learned);
+    assert!(matches!(
+        run(&interactive, "mytool build src/a"),
+        Decision::Unsure(_)
+    ));
+    assert!(matches!(
+        run(&interactive, "mytool clean"),
+        Decision::Deny(_)
+    ));
+    // ...unless a person pinned it.
+    let pinned = ctx(
+        false,
+        vec![rule(3, "mytool build <in-scope>", "allow", true)],
+    );
+    match run(&pinned, "mytool build src/a") {
+        Decision::Contained(why) => assert!(why.contains("learned rule 3"), "{why}"),
+        d => panic!("{d:?}"),
+    }
+}
+
+/// A person pins a rule by giving it a source that says so: an interactive session then follows
+/// it (still audited); an unpinned learned allow falls back to T2, which also audits.
+#[test]
+fn interactive_sessions_follow_a_learned_allow_only_when_pinned() {
+    let fx = Fx::new();
+    let shape = "mytool build <in-scope>";
+    fx.history(shape, "clean", 5, "t-other");
+    // The sixth run promotes it.
+    fx.pre("mytool build src/a", "tu1");
+    fx.post("mytool build src/a", "tu1");
+    let id = fx.rules()[0].0;
+
+    let (d, why) = fx.pre_as(false, "mytool build src/b", "tu2");
+    assert_eq!(d, "allow", "{why}");
+    assert!(
+        why.contains("run contained"),
+        "unpinned: T2, not the rule: {why}"
+    );
+    fx.post("mytool build src/b", "tu2");
+
+    fx.conn()
+        .execute(
+            "UPDATE gate_rules SET source = 'pinned by hand' WHERE id = ?1",
+            [id],
+        )
+        .unwrap();
+    let (d, why) = fx.pre_as(false, "mytool build src/b", "tu3");
+    assert_eq!(d, "allow", "{why}");
+    assert!(why.contains(&format!("learned rule {id}")), "{why}");
+    assert!(
+        why.contains("pinned") && why.contains("still audited"),
+        "{why}"
+    );
+    fx.post("mytool build src/b", "tu3");
+    let n: i64 = fx
+        .conn()
+        .query_row("SELECT COUNT(*) FROM gate_runs", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 8, "5 history, tu1, tu2 and tu3 are all on record");
 }

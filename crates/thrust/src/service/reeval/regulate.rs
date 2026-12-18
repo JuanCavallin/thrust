@@ -33,7 +33,7 @@ use thrust_store::{Conn, EventType, Tx, rusqlite, rusqlite::OptionalExtension};
 
 use super::{REEVAL_SESSION, generation, live};
 use crate::clock::{Clock, iso, parse_iso};
-use crate::service::{Result, Service, list_tasks, must_board};
+use crate::service::{Result, Service, get_task, list_tasks, must_board};
 
 /// Minutes between two stall steps of one task: [`STALL_REPLAN_AT`] steps without progress pass
 /// the re-evaluation's resplit threshold ([`STALL_MINUTES`]), so a stall it asks about is one
@@ -453,22 +453,24 @@ impl Service<'_> {
         })?;
         for e in edits {
             let AutoEdit::AddEdge { task, after, why } = &e;
-            let Some(t) = self.get_task(task)? else {
-                continue;
-            };
-            let mut deps = t.depends_on.clone();
-            if !deps.contains(after) {
-                deps.push(after.clone());
-            }
-            self.edit(
-                board_id,
-                &[EditOp::Update(Update {
-                    task_id: task.clone(),
-                    depends_on: Some(deps),
-                    ..Default::default()
-                })],
-            )?;
-            self.tx(|tx| {
+            // The edit and its audit event are one transaction: an edit the audit failed to
+            // record would otherwise stay behind unaudited (a nested `edit` joins this one).
+            let applied = self.tx(|tx| {
+                let Some(t) = get_task(tx, task)? else {
+                    return Ok(false);
+                };
+                let mut deps = t.depends_on.clone();
+                if !deps.contains(after) {
+                    deps.push(after.clone());
+                }
+                self.edit(
+                    board_id,
+                    &[EditOp::Update(Update {
+                        task_id: task.clone(),
+                        depends_on: Some(deps),
+                        ..Default::default()
+                    })],
+                )?;
                 Self::event(
                     tx,
                     board_id,
@@ -485,9 +487,12 @@ impl Service<'_> {
                     }),
                     Some(task),
                     Some(REEVAL_SESSION),
-                )
+                )?;
+                Ok(true)
             })?;
-            report.edits.push(e);
+            if applied {
+                report.edits.push(e);
+            }
         }
         Ok(report)
     }

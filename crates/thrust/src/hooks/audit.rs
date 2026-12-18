@@ -8,12 +8,15 @@
 //! outside the task's writeScope and scratch is restored from HEAD, or deleted when it is new,
 //! and named back to the model with the way to ask for the scope; a `gate_runs` row (`clean` or
 //! `strike`, keyed by [`crate::gate::rules::shape`]) records the run. What was changed before
-//! the call is never touched, and a subagent's sub-scope is never grounds for a revert.
+//! the call is never touched, unless the call changed it again: [`before`] fingerprints the
+//! paths that were dirty and out of scope ([`tiers::fingerprints`]; no other file is read) and
+//! [`finish`] treats one whose content differs afterwards as newly changed. A subagent's
+//! sub-scope is never grounds for a revert.
 //! [`at_stop`] finishes the audit of calls whose PostToolUse never came and blocks the stop
 //! while out-of-scope changes remain; `task done` refuses on the same check
 //! ([`crate::gate::tiers::remaining`]).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -58,6 +61,11 @@ pub(super) fn before(
         .ok_or("the call has no tool_use_id to key its audit by")?;
     let (task, root) = gate::contained_task(ctx)?;
     let changes = tiers::status(&root)?;
+    // A dirty path outside the scope stays the call's business if the call changes it again.
+    let prints = tiers::fingerprints(
+        &root,
+        &tiers::out_of_scope(&changes, &task.task.write_scope, ctx.fold_case)?,
+    );
     let snap = json!({
         "task": task.task.id,
         "repo": task.repo_key,
@@ -71,6 +79,7 @@ pub(super) fn before(
             .and_then(Value::as_str)
             .unwrap_or(""),
         "changes": changes,
+        "prints": prints,
     });
     let k = key(session, id);
     svc.tx(|tx| {
@@ -293,11 +302,27 @@ fn finish(
         return Err(format!("the worktree {} is gone", root.display()));
     }
 
+    // Snapshots from before fingerprints existed have none: paths only, as they were.
+    let prints: BTreeMap<String, String> = snap
+        .get("prints")
+        .and_then(|p| serde_json::from_value(p.clone()).ok())
+        .unwrap_or_default();
     let seen: HashSet<&str> = before.iter().map(|c| c.path.as_str()).collect();
     let now = tiers::status(&root)?;
+    // Paths dirty before whose content moved: read only those that were fingerprinted.
+    let dirty: Vec<Change> = now
+        .iter()
+        .filter(|c| prints.contains_key(&c.path))
+        .cloned()
+        .collect();
+    let again: HashSet<String> = tiers::fingerprints(&root, &dirty)
+        .into_iter()
+        .filter(|(p, h)| prints.get(p) != Some(h))
+        .map(|(p, _)| p)
+        .collect();
     let new: Vec<Change> = now
         .into_iter()
-        .filter(|c| !seen.contains(c.path.as_str()))
+        .filter(|c| !seen.contains(c.path.as_str()) || again.contains(&c.path))
         .collect();
     let out = tiers::out_of_scope(&new, &task.write_scope, fold)?;
     let outset: HashSet<&str> = out.iter().map(|c| c.path.as_str()).collect();

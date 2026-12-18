@@ -139,7 +139,7 @@ items would mostly die with their board. The lab's board → project promotion i
 - `thrust memory propose --kind k --title ... --body ... --path <p>...` and MCP tool
   `thrust_memory_propose`. Workers (on their own running task) and planners.
   - At least one cited path, each repo-relative and passing the base spec's path containment.
-  - Lands `quarantined`. Caps: 5 per session, 40 per board. Title ≤ 120 chars, body ≤ 1 KiB.
+  - Lands `quarantined`. Caps: 5 per (session, bound task), a 20-per-session ceiling over all its tasks (dispatched subagents share their planner's session), 40 per board. Title ≤ 120 chars, body ≤ 1 KiB.
   - Duplicate check with `find_related_with` against the repo's non-rejected items: a strong match
     increments that item's `reinforced` and returns it (no new row); otherwise a new row.
   - No contradiction detection (that was a judge method).

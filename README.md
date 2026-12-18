@@ -44,9 +44,11 @@ cargo build --release
     branch `thrust/<board>/<key>` from the target's tip). Work and commit there, then run
     `thrust task done <id>` from inside it: that enqueues a merge item. `task done` in the main
     checkout is refused, since the queue commits, rebases and resets the recorded worktree.
-  - `thrust merge run [--board <id>] [--once]` drains the queue: rebase onto the target, run the
-    board's verify, then fast-forward the target. Conflicts and red verifies become fix tasks.
-    `TaskCompleted` and `Stop` hooks start it in the background; it is safe to run by hand.
+  - `thrust merge run [--board <id>] [--once] [--force]` drains the queue: rebase onto the target,
+    run the board's verify, then fast-forward the target. Conflicts and red verifies become fix
+    tasks. `TaskCompleted` and `Stop` hooks start it in the background; it is safe to run by hand.
+    A board you paused with `board pause` keeps its items queued until `board resume`; `--force`
+    gates them anyway, for draining the queue by hand.
   - `thrust merge status` lists items. With `--approval manual`, a green item waits for
     `thrust merge approve <taskId>` (or `thrust merge reject <taskId> <reason>`).
   - `task verify` does not apply: the merge queue's verify is the gate.

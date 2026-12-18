@@ -17,7 +17,7 @@
 - CLI argv grammar is board-lite's: a repeated flag's last value wins, so list flags are comma lists (`--scope a,b`, `--paths a,b`, `--after k1,k2`), like `task add` and `task related`. (This replaces the spec's `--scope <glob>...` / `--path <p>...` notation.)
 - Every new command: `--json` form, an MCP tool in `crates/thrust/src/mcp/tools.rs` (names follow the table's style: `task_propose`, `memory_propose`, ...; this replaces the spec's `thrust_memory_propose`), role-gate entries, a line in `USAGE`.
 - Untrusted text (titles, acceptance, reasons, memory title/body, session ids) appears in human output and injected context only inside `<untrusted-board-content>` with `<` escaped (`crate::cli::output::untrusted`).
-- Caps: proposals 5 open per session, 40 open per board. Memory 5 per session, 40 per board; title ≤ 120 chars; body ≤ 1024 bytes; injection ≤ 6 items and ≤ 1600 chars of item text (400 tokens × 4 chars).
+- Caps: proposals 5 open per session, 40 open per board. Memory 5 per (session, bound task) with a 20-per-session ceiling, 40 per board; title ≤ 120 chars; body ≤ 1024 bytes; injection ≤ 6 items and ≤ 1600 chars of item text (400 tokens × 4 chars).
 - Git calls go through `thrust_git::Git` (fixed flags, hooks off). Nothing here runs in `PreToolUse`.
 - Every commit passes `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace`.
 - New behavior has no TS counterpart: list it under a new `## Additions (memory and proposals)` heading in `tests/golden/DIVERGENCES.md`; existing golden scenarios must still pass unchanged.

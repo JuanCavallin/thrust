@@ -12,13 +12,17 @@
 //! may run in the task's own worktree when nothing in it points outside that worktree and no
 //! program is on the hard-deny list ([`hard_deny`]). The hook snapshots `git status` before it
 //! and, after it, restores whatever it newly changed outside the writeScope and scratch
-//! ([`status`], [`out_of_scope`], [`revert`]); the sub-scope of a subagent never counts.
+//! ([`status`], [`out_of_scope`], [`revert`]); the sub-scope of a subagent never counts. A path
+//! that was already dirty out of scope is fingerprinted by content ([`fingerprints`]) so that
+//! changing it again counts like changing a clean one; no other file is read.
 //!
 //! T3: what is still refused says how to go on ([`reroute`]).
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use thrust_core::outcome::hash_hex;
 use thrust_core::scope::{Scope, to_repo_path};
 
 use super::shell::{self, Dialect};
@@ -812,6 +816,54 @@ pub fn out_of_scope(
         .collect())
 }
 
+/// Files over this size are fingerprinted by size and mtime instead of being read.
+const FINGERPRINT_READ_MAX: u64 = 16 << 20;
+
+/// A content fingerprint of each of `changes`' files in the worktree at `root`, keyed by path:
+/// a hash of the bytes, `absent` for a deleted file, the link target for a symlink. The audit
+/// takes them before a call for the paths already dirty and out of scope, and again after it,
+/// so a file that was dirty and changed once more is seen as changed. Only the paths given are
+/// read (the hook's budget): callers pass dirty paths and nothing else.
+pub fn fingerprints(root: &Path, changes: &[Change]) -> BTreeMap<String, String> {
+    changes
+        .iter()
+        .map(|c| (c.path.clone(), fingerprint(root, &c.path)))
+        .collect()
+}
+
+fn fingerprint(root: &Path, rel: &str) -> String {
+    let rel = rel.trim_end_matches('/');
+    let p = if cfg!(windows) {
+        root.join(rel.replace('/', "\\"))
+    } else {
+        root.join(rel)
+    };
+    let meta = match std::fs::symlink_metadata(&p) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return "absent".to_owned(),
+        Err(e) => return format!("unreadable:{}", e.kind()),
+    };
+    if meta.is_symlink() {
+        let target = std::fs::read_link(&p).map(|t| t.display().to_string());
+        return format!("link:{}", hash_hex(target.unwrap_or_default().as_bytes()));
+    }
+    if meta.is_dir() {
+        return "dir".to_owned();
+    }
+    if meta.len() > FINGERPRINT_READ_MAX {
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        return format!("big:{}:{mtime}", meta.len());
+    }
+    match std::fs::read(&p) {
+        Ok(bytes) => hash_hex(&bytes),
+        Err(e) => format!("unreadable:{}", e.kind()),
+    }
+}
+
 /// What a stop or `task done` may not leave in the worktree at `root`: the out-of-scope
 /// changes, except untracked files under protected directories (agent and board config that
 /// never lands).
@@ -893,6 +945,30 @@ mod tests {
                 ("docs/x.md", false, false),
             ]
         );
+    }
+
+    #[test]
+    fn fingerprints_follow_content_not_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/a.md"), "one\n").unwrap();
+        let ch = |p: &str| Change {
+            path: p.to_owned(),
+            in_head: true,
+            tracked: true,
+        };
+        let paths = [ch("docs/a.md"), ch("docs/gone.md")];
+        let first = fingerprints(root, &paths);
+        assert_eq!(first["docs/gone.md"], "absent");
+        // The same bytes written again read the same; different bytes do not.
+        std::fs::write(root.join("docs/a.md"), "one\n").unwrap();
+        assert_eq!(fingerprints(root, &paths), first);
+        std::fs::write(root.join("docs/a.md"), "two\n").unwrap();
+        let second = fingerprints(root, &paths);
+        assert_ne!(second["docs/a.md"], first["docs/a.md"]);
+        // Only the paths asked for are read.
+        assert_eq!(second.len(), 2);
     }
 
     #[test]

@@ -392,6 +392,12 @@ fn the_manifest_measures_every_part_and_the_switch_leaves_one_out() {
     // Another session of the same task: the same parts, the same hashes.
     let again = build("s2", &[]);
     assert_eq!(again.manifest, all.manifest);
+    // The prefix hash the runner stores for a session is the task part's hash.
+    assert_eq!(all.manifest.sections[0].hash, spawn::prefix_hash(&main));
+    assert_ne!(
+        spawn::prefix_hash(&main),
+        spawn::prefix_hash(&env.task("dep"))
+    );
 
     // Memory off: only that section differs, and the manifest says so.
     let off = build("s1", &[Section::Memory]);
@@ -564,4 +570,86 @@ fn a_run_records_the_manifest_with_the_switch() {
             .any(|d| d["action"] == "run-warning" && d["option"] == "context"),
         "{data:?}"
     );
+}
+
+/// A run stores each session's prompt prefix hash, so the board report's cache view groups by it
+/// instead of showing every session as `unrecorded`.
+#[test]
+fn a_run_stores_the_prompt_prefix_hash_the_report_groups_by() {
+    let repo = Repo::new();
+    let db = repo.dir.path().join("board.sqlite");
+    let mut store = Store::open(&db, OpenMode::ReadWrite).unwrap();
+    clock::install(&mut store);
+    let board = {
+        let svc = Service::new(&store, repo.id().fold_case);
+        gitrepo::board(
+            &svc,
+            &repo,
+            BoardMode::Worktree,
+            Some("main"),
+            &[("a", "src/a/**")],
+            Some(&["git", "--version"]),
+        )
+    };
+    let task_id: String = store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT id FROM tasks WHERE board_id = ?1 AND key = 'a'",
+                params![board],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    let task = Service::new(&store, repo.id().fold_case)
+        .get_task(&task_id)
+        .unwrap()
+        .unwrap();
+    let script = repo.dir.path().join("script.txt");
+    std::fs::write(&script, "init\ncommit src\ndone\nresult\n").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_thrust"))
+        .args(["run", "--board", &board, "--workers", "1"])
+        .args(["--session-mem", "512M"])
+        .current_dir(&repo.root)
+        .env("THRUST_BOARD_DB", &db)
+        .env("THRUST_CLAUDE_BIN", fake_claude::fake_claude())
+        .env("FAKE_CLAUDE_SCRIPT", &script)
+        .env(
+            "THRUST_TEST_MEM",
+            format!("{},{}", 64u64 << 30, 64u64 << 30),
+        )
+        .env("THRUST_TEST_CPUS", "8")
+        .env_remove("THRUST_RUN_RESERVE")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stored: Vec<Option<String>> = store
+        .read(|c| {
+            let mut st = c.prepare("SELECT prompt_prefix_hash FROM run_sessions")?;
+            let rows = st.query_map([], |r| r.get(0))?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .unwrap();
+    let want = spawn::prefix_hash(&task);
+    assert_eq!(stored, [Some(want.clone())], "one session, hash stored");
+
+    let report = std::process::Command::new(env!("CARGO_BIN_EXE_thrust"))
+        .args(["board", "report", "--board", &board, "--json"])
+        .current_dir(&repo.root)
+        .env("THRUST_BOARD_DB", &db)
+        .output()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&report.stdout).unwrap();
+    let groups: Vec<&str> = v["cache"]["byPrefix"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no cache view in {v}"))
+        .iter()
+        .map(|g| g["group"].as_str().unwrap())
+        .collect();
+    assert_eq!(groups, [want.as_str()], "{v}");
 }
