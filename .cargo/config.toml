@@ -1,2 +1,9 @@
 [alias]
 xtask = "run --quiet --package xtask --"
+
+[env]
+# Tests and `cargo run` never wait on the host's free disk: the runner holds sessions and merge
+# gates under THRUST_MIN_FREE_DISK_GB (default 10 GiB, docs/operations.md), and a CI volume that
+# the build itself fills would hold the tests for no reason. The hold has its own tests with
+# scripted probes. An installed `thrust` is not affected.
+THRUST_MIN_FREE_DISK_GB = "0"

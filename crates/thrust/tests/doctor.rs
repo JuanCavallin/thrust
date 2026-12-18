@@ -173,11 +173,12 @@ const GIB: u64 = 1 << 30;
 fn doctor_warns_when_the_build_volume_is_low_on_disk() {
     let home = tempfile::tempdir().unwrap();
     let low = (3 * GIB).to_string();
-    let (code, out, err) = doctor(
-        home.path(),
-        &[("THRUST_TEST_DISK", low.as_str())],
-        &["--json"],
-    );
+    // The repo's cargo config switches the check off for tests; these ask for the default.
+    let env = [
+        ("THRUST_TEST_DISK", low.as_str()),
+        ("THRUST_MIN_FREE_DISK_GB", "10"),
+    ];
+    let (code, out, err) = doctor(home.path(), &env, &["--json"]);
     // A warning, not an error: the exit stays 0.
     assert_eq!(code, 0, "{out} {err}");
     let v = json(&out);
@@ -187,7 +188,7 @@ fn doctor_warns_when_the_build_volume_is_low_on_disk() {
     let warnings = v["warnings"].to_string();
     assert!(warnings.contains("low disk: 3G free"), "{warnings}");
     assert!(warnings.contains("THRUST_MIN_FREE_DISK_GB"), "{warnings}");
-    let (_, text, _) = doctor(home.path(), &[("THRUST_TEST_DISK", low.as_str())], &[]);
+    let (_, text, _) = doctor(home.path(), &env, &[]);
     assert!(text.contains("disk: 3G free"), "{text}");
     assert!(text.contains("warning: low disk"), "{text}");
 }
@@ -198,7 +199,10 @@ fn doctor_stays_quiet_with_room_to_spare_or_with_the_check_off() {
     let roomy = (64 * GIB).to_string();
     let (_, out, _) = doctor(
         home.path(),
-        &[("THRUST_TEST_DISK", roomy.as_str())],
+        &[
+            ("THRUST_TEST_DISK", roomy.as_str()),
+            ("THRUST_MIN_FREE_DISK_GB", "10"),
+        ],
         &["--json"],
     );
     let v = json(&out);

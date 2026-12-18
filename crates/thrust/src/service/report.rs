@@ -2090,10 +2090,24 @@ mod tests {
             "LINK : fatal error LNK1318: Unexpected PDB error; LIMIT (12) 'x.pdb'",
             "build_script_build.exe : fatal error LNK1108: cannot write file at 0x30000",
             "bash.exe: warning: could not find /tmp, please create!",
+            "error: linking with `link.exe` failed: exit code: 1108",
+            "error: linking with `link.exe` failed: exit code: 1140",
             "Blocking waiting for file lock on build directory\ntimed out after 1200000ms",
         ] {
             assert_eq!(classify(Some(out), s), RedClass::Infra, "{out}");
         }
+        // A real linker error is the code's own, whatever the exit code.
+        assert_eq!(
+            classify(
+                Some("error: linking with `link.exe` failed: exit code: 1120"),
+                s
+            ),
+            RedClass::Semantic
+        );
+        // A test panicked, but the stale /tmp warning in its output is what failed it, not the
+        // task: infra beats the panic location (outside the scope here).
+        let stale = "thread 'shim' panicked at crates\\thrust\\tests\\plugin_shim.rs:277:5:\nstderr: bash.exe: warning: could not find /tmp, please create\n";
+        assert_eq!(classify(Some(stale), s), RedClass::Infra);
         assert_eq!(
             classify(Some("Diff in crates/a/src/x.rs at line 3"), s),
             RedClass::Format

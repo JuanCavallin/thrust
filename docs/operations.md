@@ -52,14 +52,16 @@ build-dir lock, which blocks every later build. Per-worker target dirs run to se
   (`CARGO_TARGET_DIR` when set, else the repo's volume) is under 10 GiB. Set
   `THRUST_MIN_FREE_DISK_GB` to move the threshold; `0` turns the check off. It logs the hold
   once and goes on when space is back. `thrust doctor` shows the free space and warns under the
-  threshold.
+  threshold. This repo's `.cargo/config.toml` sets it to `0` for `cargo test` and `cargo run`,
+  so tests never depend on the host's disk.
 - Sessions the runner spawns get `CARGO_INCREMENTAL=0` (a value the run already sets is kept):
   incremental artifacts double a build's disk use.
 - The cargo calls the runner makes before a session (`cargo metadata`, `cargo clean -p`) are
   killed, process tree and all, after 5 minutes; the merge gate's verify has its own 20 minute
   timeout. A timeout counts as infrastructure, not as a failing task.
 - A gate verify that fails on build infrastructure (link.exe out of memory, disk or PDB limits,
-  a full disk, rustc killed for memory, the stale Git Bash `/tmp` mount, a timeout) is retried
+  a full disk, rustc killed for memory, rustc's `linking with link.exe failed: exit code: N`
+  for N in 1102, 1104, 1108, 1140, 1180 or 1318, the stale Git Bash `/tmp` mount, a timeout) is retried
   twice in a clean target dir, after 15 s and then 30 s, and the item is then held as `infra:`.
   It never becomes a `*-fix-N` task. `thrust merge approve <task>` runs it again once the
   environment is fixed. `thrust board report` counts these reds as `infra`.

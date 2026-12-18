@@ -149,6 +149,11 @@ fn line_kind(
     if after_remove && (line.contains("(os error 5)") || line.contains("(os error 32)")) {
         return Some(InfraKind::LockedFile);
     }
+    // rustc's own summary prints link.exe's exit code, which is the LNK number, without the
+    // `LNK` text: "error: linking with `link.exe` failed: exit code: 1108".
+    if let Some(kind) = link_exit_kind(line) {
+        return Some(kind);
+    }
     if line.contains("fatal error LNK1104") {
         return Some(InfraKind::LinkerLocked);
     }
@@ -206,6 +211,23 @@ fn line_kind(
         return Some(InfraKind::StaleSnapshot);
     }
     None
+}
+
+/// The infra kind of rustc's `linking with `link.exe` failed: exit code: N` line. Only the codes
+/// of memory, disk and locked-file failures count (1102, 1104, 1108, 1140, 1180, 1318); any
+/// other exit (1120 and 2019 are unresolved symbols) is the code's own error.
+fn link_exit_kind(line: &str) -> Option<InfraKind> {
+    let rest = line
+        .split_once("linking with `link.exe` failed: exit code: ")?
+        .1;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    match digits.parse::<u32>().ok()? {
+        1102 => Some(InfraKind::OutOfMemory),
+        1104 => Some(InfraKind::LinkerLocked),
+        1108 | 1140 | 1318 => Some(InfraKind::LinkerResources),
+        1180 => Some(InfraKind::DiskFull),
+        _ => None,
+    }
 }
 
 /// Whether `path` lies outside `root`; with no usable root nothing is outside.

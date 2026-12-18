@@ -298,6 +298,59 @@ fn classify_linker_resource_failures_are_infra() {
     assert_eq!(kind(LNK1104, GATE_WT), Some(InfraKind::LinkerLocked));
 }
 
+/// What rustc prints for a failed link on its own line (real, from the board-2 gate reds of
+/// worktree-pool and preflight-core): the LNK number is only the exit code.
+const LINK_EXIT_1108: &str = "error: linking with `link.exe` failed: exit code: 1108\n";
+const LINK_EXIT_1140: &str = "error: linking with `link.exe` failed: exit code: 1140\n";
+
+#[test]
+fn classify_rustcs_link_exit_codes_for_resources_and_locks_are_infra() {
+    for (code, want) in [
+        (1102, InfraKind::OutOfMemory),
+        (1104, InfraKind::LinkerLocked),
+        (1108, InfraKind::LinkerResources),
+        (1140, InfraKind::LinkerResources),
+        (1180, InfraKind::DiskFull),
+        (1318, InfraKind::LinkerResources),
+    ] {
+        let out = format!(
+            "  = note: some arguments are omitted\n\nerror: linking with `link.exe` failed: exit code: {code}\r\n\nerror: could not compile `thrust-board` (lib test) due to 1 previous error\n"
+        );
+        assert_eq!(kind(&out, GATE_WT), Some(want), "{out}");
+    }
+    assert_eq!(
+        kind(LINK_EXIT_1108, GATE_WT),
+        Some(InfraKind::LinkerResources)
+    );
+    assert_eq!(
+        kind(LINK_EXIT_1140, GATE_WT),
+        Some(InfraKind::LinkerResources)
+    );
+}
+
+#[test]
+fn classify_other_link_failures_stay_red() {
+    // Unresolved symbols and missing libraries are the code's own errors.
+    for code in [1120, 1181, 1561, 2001, 2019] {
+        let out = format!("error: linking with `link.exe` failed: exit code: {code}\n");
+        assert_eq!(kind(&out, GATE_WT), None, "{out}");
+    }
+    assert_eq!(
+        kind(
+            "error: linking with `link.exe` failed: exit code: \n",
+            GATE_WT
+        ),
+        None
+    );
+}
+
+#[test]
+fn classify_stale_tmp_mount_is_infra_even_when_a_test_panicked() {
+    // A panic location is in the output, and so is the warning: the warning decides.
+    let out = "thread 'shim_is_silent_in_headless_sessions' (20988) panicked at crates\\thrust\\tests\\plugin_shim.rs:277:5:\nassertion `left == right` failed\n  left: \"bash.exe: warning: could not find /tmp, please create\"\n right: \"\"\n";
+    assert_eq!(kind(out, GATE_WT), Some(InfraKind::StaleTmp));
+}
+
 #[test]
 fn classify_stale_tmp_mount_is_infra() {
     assert_eq!(kind(STALE_TMP, GATE_WT), Some(InfraKind::StaleTmp));
