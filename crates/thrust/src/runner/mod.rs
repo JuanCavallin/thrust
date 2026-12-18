@@ -864,6 +864,7 @@ impl Runner<'_> {
             }
             if last_unblock.is_none_or(|t| t.elapsed() >= self.opts.unblock_every) {
                 self.release_satisfied(log);
+                self.regulate(log);
                 last_unblock = Some(Instant::now());
             }
 
@@ -1029,6 +1030,29 @@ impl Runner<'_> {
             )),
             Ok(_) => {}
             Err(e) => log(&format!("could not re-check blocked tasks: {e}")),
+        }
+    }
+
+    /// The regulation tick (docs/autonomy.md): stall triggers and, on a Bounded board, its
+    /// automatic edits. A failure is logged and never stops the run.
+    fn regulate(&self, log: &mut dyn FnMut(&str)) {
+        match self.svc.regulate_tick(&self.board_id) {
+            Ok(r) => {
+                for t in &r.stalled {
+                    if let thrust_core::reeval::Trigger::Stalled { task, minutes } = t {
+                        log(&format!(
+                            "task {task} made no progress for {minutes} minutes: re-evaluated"
+                        ));
+                    }
+                }
+                for e in &r.edits {
+                    let thrust_core::reeval::autonomy::AutoEdit::AddEdge { task, after, why } = e;
+                    log(&format!(
+                        "autonomy: task {task} now waits for {after} ({why})"
+                    ));
+                }
+            }
+            Err(e) => log(&format!("could not run the regulation tick: {e}")),
         }
     }
 
