@@ -3,6 +3,13 @@
 //! at the target's tip in a scratch detached worktree to tell owned red from base red. Exit 124,
 //! 127 or 128 means the check could not run: an environment failure, held for a person.
 //!
+//! When a red's cargo output names its failing tests ([`rerun_targets`]), only those are rerun,
+//! up to [`TEST_RERUNS`] times (`cargo nextest run --retries` when cargo-nextest is on PATH,
+//! else `cargo test <target> -- <ids> --exact`), and the base check runs only them too, cached
+//! per tip. A green rerun is flaky; when the verify stops at the first failing target (no
+//! `--no-fail-fast`), one whole run first says the targets it never reached are green. Output
+//! without test ids (a build error, a doctest, a non-cargo verify) takes the whole-verify path.
+//!
 //! Speed: a verify result is kept in `verify_cache` under the tree it ran on and a key of the
 //! argv plus the hashes of `rust-toolchain.toml` and `Cargo.lock` as they are on disk (either may
 //! be ignored, so outside the tree). A known green skips the task's verify; the base check is
@@ -21,6 +28,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use thrust_core::commands::{self, Commands, Selection};
+use thrust_core::digest::{RerunTarget, rerun_targets, run_counts};
 use thrust_git::{Git, worktree};
 use thrust_store::rusqlite::{self, OptionalExtension};
 
@@ -141,44 +149,306 @@ pub fn run(cx: &mut GateCx<'_, '_>, item: &MergeItem) -> Result<GateOutcome> {
     if is_env_failure(exit) {
         return Ok(GateOutcome::Env { exit });
     }
-    let second = run_one(cx, item, cx.worktree, &sha, 2)?;
-    if second.r.exit == 0 {
+    let flaky = |cx: &GateCx<'_, '_>, tests: Option<&[String]>| {
         cx.svc.tx(|tx| {
-            Service::write_evidence(
-                tx,
-                &item.task_id,
-                RUNNER_SESSION,
-                "merge",
-                true,
-                &json!({ "flaky": true, "sha": sha, "firstExit": first.r.exit }),
-            )?;
+            let mut data = json!({ "flaky": true, "sha": sha, "firstExit": first.r.exit });
+            if let Some(t) = tests {
+                data["tests"] = json!(t);
+            }
+            Service::write_evidence(tx, &item.task_id, RUNNER_SESSION, "merge", true, &data)?;
             Ok(())
-        })?;
-        return Ok(GateOutcome::Green { sha, flaky: true });
-    }
-    let exit = second.r.exit;
-    if is_env_failure(exit) {
-        return Ok(GateOutcome::Env { exit });
-    }
-    let base_green = match cx.base_cache.get(cx.t0).copied() {
-        Some(g) => {
-            let t0 = cx.t0.to_owned();
-            cached_step(cx, item, "base", g, &t0, 0, Instant::now())?;
-            g
+        })
+    };
+    // The failing tests alone, when the output names them; else (or when the rerun cannot say)
+    // the whole verify again.
+    let targets = rerun_targets(&first.r.output_tail);
+    let mut red: Option<(String, Option<Vec<RerunTarget>>)> = None;
+    if let Some(t) = &targets {
+        match targeted(cx, item, &sha, t)? {
+            Targeted::Green => {
+                // A verify that stops at the first failing target never ran the rest: one
+                // whole run says the rest is green too.
+                if fails_slow(cx.argv) {
+                    flaky(cx, Some(&ids(t)))?;
+                    return Ok(GateOutcome::Green { sha, flaky: true });
+                }
+            }
+            Targeted::Red => red = Some((first.r.output_tail.clone(), Some(t.clone()))),
+            Targeted::Env(exit) => return Ok(GateOutcome::Env { exit }),
+            Targeted::Unusable => {}
         }
-        None => match check_base(cx, item, &repo_key)? {
-            Base::Verdict(g) => g,
-            // A check that cannot run keeps the failure: a person looks.
+    }
+    let (red_tail, base_targets) = match red {
+        Some(r) => r,
+        None => {
+            let second = run_one(cx, item, cx.worktree, &sha, 2)?;
+            if second.r.exit == 0 {
+                flaky(cx, None)?;
+                return Ok(GateOutcome::Green { sha, flaky: true });
+            }
+            let exit = second.r.exit;
+            if is_env_failure(exit) {
+                return Ok(GateOutcome::Env { exit });
+            }
+            (second.r.output_tail, None)
+        }
+    };
+    let mut base = None;
+    if let Some(t) = &base_targets {
+        base = match targeted_base(cx, item, &repo_key, t)? {
+            Base::Verdict(g) => Some(g),
             Base::Env(exit) => return Ok(GateOutcome::Env { exit }),
+            Base::Unusable => None,
+        };
+    }
+    let base_green = match base {
+        Some(g) => g,
+        None => match cx.base_cache.get(cx.t0).copied() {
+            Some(g) => {
+                let t0 = cx.t0.to_owned();
+                cached_step(cx, item, "base", g, &t0, 0, Instant::now())?;
+                g
+            }
+            None => match check_base(cx, item, &repo_key)? {
+                Base::Verdict(g) => g,
+                // A check that cannot run keeps the failure: a person looks.
+                Base::Env(exit) => return Ok(GateOutcome::Env { exit }),
+                Base::Unusable => unreachable!("a whole base check always gives a verdict"),
+            },
         },
     };
     if base_green {
         Ok(GateOutcome::OwnedRed {
-            tail: tail_chars(&second.r.output_tail, VERIFY_OUTPUT_TAIL).to_owned(),
+            tail: tail_chars(&red_tail, VERIFY_OUTPUT_TAIL).to_owned(),
         })
     } else {
         Ok(GateOutcome::BaseRed)
     }
+}
+
+/// How many times a failing test is rerun in the task's worktree.
+pub const TEST_RERUNS: u32 = 2;
+
+/// Whether `cargo-nextest` is on PATH: targeted reruns then use `cargo nextest run --retries`.
+pub fn nextest_on_path() -> bool {
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path)
+        .any(|d| d.join("cargo-nextest").is_file() || d.join("cargo-nextest.exe").is_file())
+}
+
+/// Whether the verify runs every test target even when one fails (`--no-fail-fast`), so a
+/// failing target's green rerun leaves nothing untested.
+fn fails_slow(argv: &[String]) -> bool {
+    argv.iter().any(|a| a == "--no-fail-fast")
+}
+
+fn ids(targets: &[RerunTarget]) -> Vec<String> {
+    targets.iter().flat_map(|t| t.tests.clone()).collect()
+}
+
+/// Where a targeted run is: the task's worktree (reruns until green), or the target's tip
+/// (once each).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Where {
+    Task,
+    Base,
+}
+
+/// The argv that runs just `t`'s tests: `cargo nextest run` (retrying in the task's worktree)
+/// when cargo-nextest is on PATH, else `cargo test <selector> -- <ids> --exact`.
+pub fn rerun_argv(t: &RerunTarget, nextest: bool, at_base: bool) -> Vec<String> {
+    let mut argv: Vec<String> = vec!["cargo".into()];
+    if nextest {
+        argv.extend(["nextest".into(), "run".into(), "--no-fail-fast".into()]);
+        if at_base {
+            // A test the task added is not at the base: none to run is no base red.
+            argv.push("--no-tests=pass".into());
+        } else {
+            argv.push(format!("--retries={}", TEST_RERUNS - 1));
+        }
+        argv.extend(t.selector.iter().cloned());
+        let filter: Vec<String> = t.tests.iter().map(|id| format!("test(={id})")).collect();
+        argv.extend(["-E".into(), filter.join(" | ")]);
+    } else {
+        argv.push("test".into());
+        argv.extend(t.selector.iter().cloned());
+        argv.push("--".into());
+        argv.extend(t.tests.iter().cloned());
+        argv.push("--exact".into());
+    }
+    argv
+}
+
+enum Targeted {
+    /// Every target's tests passed.
+    Green,
+    /// Some target's tests failed every time.
+    Red,
+    /// A run timed out or was killed.
+    Env(i32),
+    /// A run's output does not show the tests ran (a wrong selector, a missing cargo): the
+    /// whole verify decides instead.
+    Unusable,
+}
+
+/// Runs the failing tests of each target in `cwd`: in the task's worktree up to
+/// [`TEST_RERUNS`] times until green (one nextest run retries itself), at the base once.
+fn targeted_in(
+    cx: &mut GateCx<'_, '_>,
+    item: &MergeItem,
+    cwd: &Path,
+    sha: &str,
+    targets: &[RerunTarget],
+    at: Where,
+) -> Result<Targeted> {
+    let nextest = nextest_on_path();
+    let tries = if nextest || at == Where::Base {
+        1
+    } else {
+        TEST_RERUNS
+    };
+    let mut all_green = true;
+    for t in targets {
+        let argv = rerun_argv(t, nextest, at == Where::Base);
+        let mut green = false;
+        for attempt in 1..=tries {
+            let s = slotted(cx, &argv, cwd);
+            let step = if at == Where::Base {
+                "base"
+            } else {
+                "verify_rerun"
+            };
+            let counts = run_counts(&s.r.output_tail);
+            let ok = s.r.exit == 0;
+            cx.svc.tx(|tx| {
+                super::record_gate_step(
+                    tx,
+                    &item.id,
+                    &GateStep {
+                        step,
+                        ok,
+                        ms: s.ms,
+                        cached: false,
+                        detail: json!({
+                            "exit": s.r.exit,
+                            "sha": sha,
+                            "targeted": true,
+                            "argv": argv,
+                            "tests": t.tests,
+                            "attempt": attempt,
+                            "slot": s.slot,
+                            "slotWaitMs": s.wait_ms,
+                        }),
+                    },
+                )
+            })?;
+            // Per-test results (the flake signal) are advisory, as for a whole run.
+            let _ = crate::service::timings::record_gate_output(
+                cx.svc,
+                &item.id,
+                step,
+                &s.r.output_tail,
+                s.ms,
+                s.r.exit,
+            );
+            if s.r.exit == EXIT_SPAWN {
+                return Ok(Targeted::Unusable);
+            }
+            if is_env_failure(s.r.exit) {
+                return Ok(Targeted::Env(s.r.exit));
+            }
+            // Green counts when tests ran (or, at the base, when the command passed: a test
+            // the task added is not there); red only when the output shows a test failed.
+            let usable = match (ok, counts) {
+                (true, Some((run, _))) => run > 0 || at == Where::Base,
+                (true, None) => at == Where::Base,
+                (false, Some((_, failed))) => failed > 0,
+                (false, None) => false,
+            };
+            if !usable {
+                return Ok(Targeted::Unusable);
+            }
+            if ok {
+                green = true;
+                break;
+            }
+        }
+        if !green {
+            all_green = false;
+            if at == Where::Task {
+                // One target red after every rerun is red enough.
+                break;
+            }
+        }
+    }
+    Ok(if all_green {
+        Targeted::Green
+    } else {
+        Targeted::Red
+    })
+}
+
+/// The failing tests rerun in the task's worktree.
+fn targeted(
+    cx: &mut GateCx<'_, '_>,
+    item: &MergeItem,
+    sha: &str,
+    targets: &[RerunTarget],
+) -> Result<Targeted> {
+    let wt = cx.worktree;
+    targeted_in(cx, item, wt, sha, targets, Where::Task)
+}
+
+/// The failing tests alone at the target's tip `t0`: from `verify_cache` (keyed by the tip's
+/// tree and the targeted argvs) or the per-drain cache when this tip ran them before, else a
+/// run at the base. A red that reads as build infrastructure is never kept.
+fn targeted_base(
+    cx: &mut GateCx<'_, '_>,
+    item: &MergeItem,
+    repo_key: &str,
+    targets: &[RerunTarget],
+) -> Result<Base> {
+    let nextest = nextest_on_path();
+    let argvs: Vec<Vec<String>> = targets
+        .iter()
+        .map(|t| rerun_argv(t, nextest, true))
+        .collect();
+    let flat = vec!["targeted".to_owned(), json!(argvs).to_string()];
+    let t0 = cx.t0.to_owned();
+    let drain_key = format!("{t0} {}", flat[1]);
+    if let Some(g) = cx.base_cache.get(&drain_key).copied() {
+        cached_step(cx, item, "base", g, &t0, 0, Instant::now())?;
+        return Ok(Base::Verdict(g));
+    }
+    let key = base_key(cx.repo, cx.t0, &flat);
+    if let Some(k) = &key {
+        let t = Instant::now();
+        if let Some((ok, ms)) = lookup(cx.svc, repo_key, k)? {
+            cached_step(cx, item, "base", ok, &t0, ms, t)?;
+            cx.base_cache.insert(drain_key, ok);
+            return Ok(Base::Verdict(ok));
+        }
+    }
+    let started = Instant::now();
+    let (r, _) = at_base(cx, |cx, dir| {
+        targeted_in(cx, item, dir, &t0, targets, Where::Base)
+    })?;
+    let ms = ms_since(started);
+    let ok = match r {
+        Targeted::Green => true,
+        Targeted::Red => false,
+        Targeted::Env(exit) => return Ok(Base::Env(exit)),
+        Targeted::Unusable => return Ok(Base::Unusable),
+    };
+    // Red at the base came from test output (`failed > 0`), never from a build that broke, so
+    // the verdict is kept.
+    cx.base_cache.insert(drain_key, ok);
+    if let Some(k) = &key {
+        remember(cx.svc, repo_key, k, ok, ms)?;
+    }
+    Ok(Base::Verdict(ok))
 }
 
 /// The file in the worktree's git dir that says setup ran there, holding the setup argv.
@@ -290,6 +560,8 @@ fn repo_step(
 enum Base {
     Verdict(bool),
     Env(i32),
+    /// A targeted check whose output does not show the tests ran.
+    Unusable,
 }
 
 /// Green or red at the target's tip `t0`: from `verify_cache` when this tip was checked before,
@@ -305,7 +577,10 @@ fn check_base(cx: &mut GateCx<'_, '_>, item: &MergeItem, repo_key: &str) -> Resu
             return Ok(Base::Verdict(ok));
         }
     }
-    let (run, dir) = run_at_base(cx, item)?;
+    let (run, dir) = at_base(cx, |cx, dir| {
+        let t0 = cx.t0.to_owned();
+        run_one(cx, item, dir, &t0, 3)
+    })?;
     if is_env_failure(run.r.exit) {
         return Ok(Base::Env(run.r.exit));
     }
@@ -572,15 +847,17 @@ fn run_one(
     Ok(Timed { r, ms })
 }
 
-/// Verify at `t0`: in the pool's persistent base slot when the pool is on and the slot is free,
-/// else in a scratch detached worktree, removed afterwards. Returns the run and where it ran.
-fn run_at_base(cx: &mut GateCx<'_, '_>, item: &MergeItem) -> Result<(Timed, PathBuf)> {
+/// `f` run at `t0`: in the pool's persistent base slot when the pool is on and the slot is free,
+/// else in a scratch detached worktree, removed afterwards. Returns its result and where it ran.
+fn at_base<T>(
+    cx: &mut GateCx<'_, '_>,
+    f: impl FnOnce(&mut GateCx<'_, '_>, &Path) -> Result<T>,
+) -> Result<(T, PathBuf)> {
     let main = main_worktree(cx.repo)?;
     if pool::enabled(&main)
         && let Some(slot) = pool::base_slot(cx.repo, &main, cx.t0)
     {
-        let t0 = cx.t0.to_owned();
-        let r = run_one(cx, item, &slot.path, &t0, 3);
+        let r = f(cx, &slot.path);
         return Ok((r?, slot.path.clone()));
     }
     let short: String = cx.t0.chars().take(12).collect();
@@ -593,8 +870,7 @@ fn run_at_base(cx: &mut GateCx<'_, '_>, item: &MergeItem) -> Result<(Timed, Path
     cx.repo
         .run_admin(&["worktree", "add", "-q", "--detach", "--", &p, cx.t0])
         .map_err(git_err)?;
-    let t0 = cx.t0.to_owned();
-    let r = run_one(cx, item, &dir, &t0, 3);
+    let r = f(cx, &dir);
     let _ = worktree::remove(cx.repo, &dir, true);
     Ok((r?, dir))
 }
