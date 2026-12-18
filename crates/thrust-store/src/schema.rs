@@ -204,6 +204,32 @@ pub const MIGRATIONS: &[&str] = &[
    ALTER TABLE run_sessions ADD COLUMN peak_ctx_tokens INTEGER;
    ALTER TABLE run_sessions ADD COLUMN turns INTEGER;
    ALTER TABLE run_sessions ADD COLUMN ctx_series_json TEXT;"#,
+    // v14: learning. `failure_signatures` one row per (signature, task) a gate-red, infra or
+    // refusal record named, with its failing tests and whether they were flaky;
+    // `failure_resolutions` a task that hit a signature and landed: the sha, the paths it
+    // changed (with their blobs then, to tell when they change again) and the tests that
+    // flipped; `failure_exposures` which known failure a task was shown, once. Memory items
+    // gain their evidence tier, the item that superseded them and a downvote count.
+    r#"CREATE TABLE failure_signatures (
+     id INTEGER PRIMARY KEY, repo_root TEXT NOT NULL, signature TEXT NOT NULL,
+     kind TEXT NOT NULL CHECK(kind IN ('gate_red','infra','refusal')),
+     task_id TEXT NOT NULL, board_id TEXT, tests_json TEXT NOT NULL DEFAULT '[]',
+     flaky INTEGER NOT NULL DEFAULT 0, source TEXT, at TEXT NOT NULL,
+     UNIQUE(repo_root, signature, task_id));
+   CREATE INDEX failure_signatures_task ON failure_signatures(task_id);
+   CREATE TABLE failure_resolutions (
+     id INTEGER PRIMARY KEY, repo_root TEXT NOT NULL, signature TEXT NOT NULL,
+     task_id TEXT NOT NULL, commit_sha TEXT NOT NULL, paths_json TEXT NOT NULL,
+     blobs_json TEXT NOT NULL DEFAULT '{}', tests_flipped_json TEXT NOT NULL DEFAULT '[]',
+     failed_reuse INTEGER NOT NULL DEFAULT 0, at TEXT NOT NULL,
+     UNIQUE(repo_root, signature, task_id));
+   CREATE TABLE failure_exposures (
+     task_id TEXT NOT NULL, repo_root TEXT NOT NULL, signature TEXT NOT NULL,
+     at TEXT NOT NULL, PRIMARY KEY(task_id, repo_root, signature));
+   ALTER TABLE memory_items ADD COLUMN source TEXT NOT NULL DEFAULT 'agent'
+     CHECK (source IN ('agent','failure','cochange','outcome'));
+   ALTER TABLE memory_items ADD COLUMN superseded_by TEXT NULL;
+   ALTER TABLE memory_items ADD COLUMN downvotes INTEGER NOT NULL DEFAULT 0;"#,
 ];
 
 /// The schema version this binary writes.
