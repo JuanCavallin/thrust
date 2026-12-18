@@ -1,0 +1,25 @@
+{
+  "source": {
+    "boardTask": "merge-holds",
+    "commit": "feat(merge): holds for weakened tests, diff size and new lock sources; lockfile regeneration and format-only fixer"
+  },
+  "base": "a10ca7dcc07e63afb198d89efde14ce0a71b3c0f",
+  "merge": "978c304a97e1949a12c2dfa011e3b605d2c9bdac",
+  "hidden": [
+    "crates/thrust/tests/merge_holds.rs"
+  ],
+  "tests": [
+    [
+      "cargo",
+      "test",
+      "-p",
+      "thrust-board",
+      "--test",
+      "merge_holds"
+    ]
+  ],
+  "caps": {
+    "maxWallSec": 3600,
+    "maxCostUsd": 10.0
+  }
+}

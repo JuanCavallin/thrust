@@ -1,0 +1,25 @@
+{
+  "source": {
+    "boardTask": "scaffold-locate",
+    "commit": "feat(scaffold): declaring parent and reachability for new Rust files"
+  },
+  "base": "4c4c4e30f35623b598f121f8f6a3d6a002cdcb22",
+  "merge": "e73c9ef7b9303102fce4ccb792c1c95dbde3ca80",
+  "hidden": [
+    "crates/thrust-core/tests/scaffold_locate.rs"
+  ],
+  "tests": [
+    [
+      "cargo",
+      "test",
+      "-p",
+      "thrust-core",
+      "--test",
+      "scaffold_locate"
+    ]
+  ],
+  "caps": {
+    "maxWallSec": 3600,
+    "maxCostUsd": 10.0
+  }
+}

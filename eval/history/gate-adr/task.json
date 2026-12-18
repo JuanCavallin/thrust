@@ -1,0 +1,25 @@
+{
+  "source": {
+    "boardTask": "gate-adr",
+    "commit": "docs(adr): tiered command gate with check-and-revert"
+  },
+  "base": "b845f826cde9a9873b578d013158ca185ff8e102",
+  "merge": "cf9e390267496667b8a3af85777e0d362baf4175",
+  "hidden": [
+    "crates/thrust/tests/docs_adr.rs"
+  ],
+  "tests": [
+    [
+      "cargo",
+      "test",
+      "-p",
+      "thrust-board",
+      "--test",
+      "docs_adr"
+    ]
+  ],
+  "caps": {
+    "maxWallSec": 3600,
+    "maxCostUsd": 10.0
+  }
+}

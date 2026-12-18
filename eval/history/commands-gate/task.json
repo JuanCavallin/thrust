@@ -1,0 +1,25 @@
+{
+  "source": {
+    "boardTask": "commands-gate",
+    "commit": "feat(gate): commands.json setup and related-test selection in the merge gate"
+  },
+  "base": "5afcf2e495d4889161a98512dad7d226b00368d2",
+  "merge": "66b9f5cd02a5b6db34ef058492f35586f62efd75",
+  "hidden": [
+    "crates/thrust/tests/merge_commands.rs"
+  ],
+  "tests": [
+    [
+      "cargo",
+      "test",
+      "-p",
+      "thrust-board",
+      "--test",
+      "merge_commands"
+    ]
+  ],
+  "caps": {
+    "maxWallSec": 3600,
+    "maxCostUsd": 10.0
+  }
+}

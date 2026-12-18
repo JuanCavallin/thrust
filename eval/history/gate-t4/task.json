@@ -1,0 +1,26 @@
+{
+  "source": {
+    "boardTask": "gate-t4",
+    "commit": "feat(gate): learned rules from contained runs, gate review and gate rules"
+  },
+  "base": "ba95ace88e000dce8349aa66546f0561681a1a57",
+  "merge": "2115893b21e20e0e9c7b05d98ef920aae26a779e",
+  "hidden": [
+    "crates/thrust/tests/gate_rules.rs",
+    "crates/thrust/tests/gate_t2.rs"
+  ],
+  "tests": [
+    [
+      "cargo",
+      "test",
+      "-p",
+      "thrust-board",
+      "--test",
+      "gate_rules"
+    ]
+  ],
+  "caps": {
+    "maxWallSec": 3600,
+    "maxCostUsd": 10.0
+  }
+}

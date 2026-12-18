@@ -8,6 +8,6 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
-
-[dev-dependencies]
+# `xtask eval` reads plans, fixtures, arms and stream-json.
 serde_json.workspace = true
+

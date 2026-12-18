@@ -1,0 +1,25 @@
+{
+  "source": {
+    "boardTask": "sig-spec",
+    "commit": "feat(scaffold): interfaces.spec checks and the Rust signature lexer"
+  },
+  "base": "d29b612f5a6a177c3bf16bef44f1a23c61020e2c",
+  "merge": "4c4c4e30f35623b598f121f8f6a3d6a002cdcb22",
+  "hidden": [
+    "crates/thrust-core/tests/scaffold_spec.rs"
+  ],
+  "tests": [
+    [
+      "cargo",
+      "test",
+      "-p",
+      "thrust-core",
+      "--test",
+      "scaffold_spec"
+    ]
+  ],
+  "caps": {
+    "maxWallSec": 3600,
+    "maxCostUsd": 10.0
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "source": {
+    "boardTask": "scaffold-lints",
+    "commit": "feat(scaffold): scaffold-mode plan lints and repairs"
+  },
+  "base": "8283d16d932c10e2e074ae7786a68fb48853b1c3",
+  "merge": "d3b14dc5d1fbdced012ac0e101eb72a4a804c24c",
+  "hidden": [
+    "crates/thrust-core/tests/scaffold_lints.rs"
+  ],
+  "tests": [
+    [
+      "cargo",
+      "test",
+      "-p",
+      "thrust-core",
+      "--test",
+      "scaffold_lints"
+    ]
+  ],
+  "caps": {
+    "maxWallSec": 3600,
+    "maxCostUsd": 10.0
+  }
+}

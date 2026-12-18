@@ -1,0 +1,25 @@
+{
+  "source": {
+    "boardTask": "hooks-channel",
+    "commit": "feat(hooks): deliver unread board messages through PostToolUse"
+  },
+  "base": "b572608763656e3145dec92cf9ee0f88534c6c03",
+  "merge": "4772d45d68279328e4bcbcae4a389f14d050f0c6",
+  "hidden": [
+    "crates/thrust/tests/hooks_channel.rs"
+  ],
+  "tests": [
+    [
+      "cargo",
+      "test",
+      "-p",
+      "thrust-board",
+      "--test",
+      "hooks_channel"
+    ]
+  ],
+  "caps": {
+    "maxWallSec": 3600,
+    "maxCostUsd": 10.0
+  }
+}

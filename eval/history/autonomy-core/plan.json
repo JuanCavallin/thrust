@@ -1,0 +1,64 @@
+{
+  "request": "Bounded autonomy policy and stall counter (pure)",
+  "verify": [
+    "cargo",
+    "test",
+    "--workspace"
+  ],
+  "tasks": [
+    {
+      "key": "autonomy-core",
+      "title": "Bounded autonomy policy and stall counter (pure)",
+      "acceptance": "thrust-core gains reeval/autonomy.rs and reeval/stall.rs (declared from reeval.rs): Autonomy (default Manual), AutoLimits, the pure plan_auto that returns ordering-edge edits for sibling conflicts only in Bounded mode and within the caps, and stall_step, a counter that rises on no progress and falls on progress and asks for a re-evaluation at 3. Manual mode returns nothing.",
+      "writeScope": [
+        "crates/thrust-core/src/reeval.rs",
+        "crates/thrust-core/src/reeval/autonomy.rs",
+        "crates/thrust-core/src/reeval/stall.rs",
+        "crates/thrust-core/tests/autonomy.rs",
+        "crates/thrust/tests/cli_reeval.rs"
+      ],
+      "dependsOnKeys": [],
+      "workflowId": "default",
+      "criteria": [
+        {
+          "id": "C1",
+          "text": "Manual mode returns no edits",
+          "test": "cargo test -p thrust-core --test autonomy manual_returns_nothing"
+        },
+        {
+          "id": "C2",
+          "text": "Bounded mode adds one edge for an unordered overlapping pair, respects both caps, never creates a cycle and never touches a running task",
+          "test": "cargo test -p thrust-core --test autonomy autonomy_never_cycles_or_touches_running"
+        },
+        {
+          "id": "C3",
+          "text": "Stall score reaches 3 after three no-progress steps, falls by 1 on progress, and asks once",
+          "test": "cargo test -p thrust-core --test autonomy stall_emits_once"
+        }
+      ],
+      "covers": [
+        "R1",
+        "R2",
+        "R3"
+      ],
+      "estimate": {
+        "high": 60,
+        "low": 25,
+        "mode": 40
+      },
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "pub enum Autonomy { Manual, Bounded }",
+          "pub struct AutoLimits { pub max_per_generation: u32, pub max_per_board: u32 }",
+          "pub struct AutoTask { pub id: String, pub status: crate::state::TaskStatus, pub deps: Vec<String>, pub scope: Vec<String> }",
+          "pub enum AutoEdit { AddEdge { task: String, after: String, why: String } }",
+          "pub fn plan_auto(mode: Autonomy, limits: &AutoLimits, applied: u32, tasks: &[AutoTask], conflicts: &[(String, String)]) -> Vec<AutoEdit>",
+          "pub struct StallState { pub score: i32, pub asked: bool }",
+          "pub const STALL_REPLAN_AT: i32 = 3;",
+          "pub fn stall_step(s: StallState, progressed: bool) -> (StallState, bool)"
+        ]
+      }
+    }
+  ]
+}

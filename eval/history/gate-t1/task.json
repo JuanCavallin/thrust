@@ -1,0 +1,27 @@
+{
+  "source": {
+    "boardTask": "gate-t1",
+    "commit": "feat(gate): T1 declared commands, runner profiles and board CLI, with T3 reroute text"
+  },
+  "base": "659cf7b5f27d336392cad67599a4e42ffb2f6880",
+  "merge": "5afcf2e495d4889161a98512dad7d226b00368d2",
+  "hidden": [
+    "crates/thrust/tests/fixtures/gate_corpus.json",
+    "crates/thrust/tests/gate_corpus.rs",
+    "crates/thrust/tests/gate_tiers.rs"
+  ],
+  "tests": [
+    [
+      "cargo",
+      "test",
+      "-p",
+      "thrust-board",
+      "--test",
+      "gate_tiers"
+    ]
+  ],
+  "caps": {
+    "maxWallSec": 3600,
+    "maxCostUsd": 10.0
+  }
+}
