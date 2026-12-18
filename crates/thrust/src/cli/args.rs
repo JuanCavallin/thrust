@@ -89,6 +89,8 @@ const BOOL_FLAGS: &[&str] = &[
     // setup
     "force",
     "skills",
+    // memory ls: the shadow judge's scores
+    "judge",
 ];
 
 /// A usage error: printed with the usage text, exit 2.
