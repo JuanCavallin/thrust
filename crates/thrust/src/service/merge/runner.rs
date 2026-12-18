@@ -1115,7 +1115,8 @@ impl Run<'_, '_, '_> {
 
     /// A fix task for a conflict or an owned red, or the reason none can be made (`Err`). For an
     /// owned red (`tail`), a fix that failed with its predecessor's signature gets no successor,
-    /// and a new fix gets the failing test files in its scope.
+    /// and a new fix gets the failing test files in its scope. Every fix also gets the stub and
+    /// placeholder test files the board's scaffold gave the task.
     fn fix(
         &self,
         it: &MergeItem,
@@ -1130,10 +1131,21 @@ impl Run<'_, '_, '_> {
             .as_deref()
             .and_then(|w| commit_of(&Git::new(w), "HEAD").ok());
         let sig = tail.map(signature).filter(|s| !s.is_empty());
-        let tests = match (tail, task.review_worktree.as_deref()) {
+        let mut tests = match (tail, task.review_worktree.as_deref()) {
             (Some(t), Some(wt)) => failing_test_files(t, Path::new(wt)),
             _ => Vec::new(),
         };
+        // The stub and placeholder test files the board's scaffold gave the task: the fix
+        // finishes them.
+        let root = crate::service::scaffold::root_key(&task.key);
+        for op in self.svc.scaffold_ops(&task.board_id)? {
+            if op.owner.as_deref() == Some(root)
+                && matches!(op.role, "source" | "test")
+                && !tests.contains(&op.path)
+            {
+                tests.push(op.path);
+            }
+        }
         let write_scope = widen_scope(&task.write_scope, &tests, self.svc.fold_case);
         self.svc.tx(|tx| {
             if let (Some(sig), Some(_)) = (&sig, &it.fix_of)

@@ -98,6 +98,8 @@ pub struct GateCtx {
     /// The repo's active learned rules ([`tiers::rules`]): loaded for a shell call when the
     /// tiers or T2 are on.
     pub rules: Vec<rules::Rule>,
+    /// Repo paths the held tasks' boards' landed scaffolds froze (ADR 0002): no task owns them.
+    pub frozen: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -746,6 +748,12 @@ pub fn decide(input: &PreToolUse<'_>, ctx: &GateCtx) -> Decision {
             // unless staged; a staged file is judged like any other.
             if shell && !*stage && tiers::is_scratch(f.as_str()) {
                 continue;
+            }
+            if !scope.matches(f) && ctx.frozen.iter().any(|z| z == f.as_str()) {
+                return Decision::Deny(format!(
+                    "thrust gate: {raw} was frozen by the board's scaffold: it holds shared contract items no task owns. If task {id} must change it, ask with the `scope_request` tool (`thrust task scope-request {id} --path {f} --kind <kind> --why <why>`)",
+                    id = task.task.id
+                ));
             }
             if !scope.matches(f) {
                 return Decision::Deny(format!(

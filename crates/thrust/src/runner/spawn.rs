@@ -1239,7 +1239,12 @@ pub enum Section {
     ArchmapSlice,
     Observations,
     Memory,
+    /// The task's scaffold stubs, placeholders and the stubs it codes against: never dropped.
+    Scaffold,
 }
+
+/// The scaffold section's cap.
+const SCAFFOLD_CAP: usize = 4_000;
 
 impl Section {
     /// The name in [`CTX_OFF_ENV`] and in the manifest.
@@ -1250,6 +1255,7 @@ impl Section {
             Section::ArchmapSlice => "archmap",
             Section::Observations => "observations",
             Section::Memory => "memory",
+            Section::Scaffold => "scaffold",
         }
     }
 }
@@ -1758,6 +1764,95 @@ fn slice_section(task: &Task, map: &thrust_core::archmap::ArchMap, fold_case: bo
     )
 }
 
+/// A stub another task implements that `task` codes against: its signature, file and
+/// implementer.
+pub struct ConsumedStub {
+    pub sig: String,
+    pub at: String,
+    pub implementer: String,
+}
+
+/// Whether the consume string `c` names the spec entry `name`/`sig`: the same signature, or the
+/// name as a whole word.
+fn consumes_spec(c: &str, name: &str, sig: &str) -> bool {
+    let c = c.trim();
+    if c == sig.trim() {
+        return true;
+    }
+    c.match_indices(name).any(|(i, _)| {
+        let ident = |ch: Option<char>| ch.is_some_and(|ch| ch.is_alphanumeric() || ch == '_');
+        !ident(c[..i].chars().next_back()) && !ident(c[i + name.len()..].chars().next())
+    })
+}
+
+/// The stubs of unfinished tasks that `task` consumes, when the board's scaffold landed.
+fn consumed_stubs(svc: &Service<'_>, task: &Task) -> crate::service::Result<Vec<ConsumedStub>> {
+    let Some(plan) = &task.plan else {
+        return Ok(Vec::new());
+    };
+    let consumes = plan.interfaces().0;
+    if consumes.is_empty() || svc.scaffold_ops(&task.board_id)?.is_empty() {
+        return Ok(Vec::new());
+    }
+    let root = crate::service::scaffold::root_key(&task.key);
+    let mut out = Vec::new();
+    for t in svc.show(&task.board_id)?.tasks {
+        if t.status == thrust_core::state::TaskStatus::Done
+            || crate::service::scaffold::root_key(&t.key) == root
+        {
+            continue;
+        }
+        let Some(p) = &t.plan else { continue };
+        for spec in p.interface_spec() {
+            let (Some(sig), Some(at), Some(imp)) = (&spec.sig, &spec.at, &spec.implementer) else {
+                continue;
+            };
+            if imp != &t.key || !consumes.iter().any(|c| consumes_spec(c, &spec.name, sig)) {
+                continue;
+            }
+            out.push(ConsumedStub {
+                sig: sig.clone(),
+                at: at.clone(),
+                implementer: imp.clone(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// The scaffold section: the task's own stubs and placeholder tests (path:line) and the stubs it
+/// codes against. Empty when there are none.
+pub fn scaffold_section(
+    mine: &[crate::service::scaffold::Marker],
+    consumed: &[ConsumedStub],
+) -> String {
+    use crate::service::scaffold::MarkerKind;
+    let mut lines = Vec::new();
+    for m in mine {
+        lines.push(match &m.kind {
+            MarkerKind::Stub => format!("your stub: {}:{} (replace the todo!)", m.path, m.line),
+            MarkerKind::Placeholder { criterion } => format!(
+                "your placeholder test: {}:{} for {criterion} (write it, remove the ignore)",
+                m.path, m.line
+            ),
+            MarkerKind::Allow => format!("your allow marker: {}:{} (drop it)", m.path, m.line),
+        });
+    }
+    for c in consumed {
+        lines.push(format!(
+            "you code against: {} (in {}, by {}; it panics until that task lands)",
+            c.sig, c.at, c.implementer
+        ));
+    }
+    capped_section(
+        "## Scaffold\nThe board's scaffold landed stubs before this task started. Fill in your \
+         stubs and placeholder tests; `task done` refuses while they remain. Stubs you code \
+         against panic until their implementer lands: your tests must not call them.",
+        &lines,
+        SCAFFOLD_CAP,
+    )
+}
+
 /// The worker context's optional sections for `task` in `worktree`: repo memory, its
 /// dependencies' notes and changed paths, the interfaces they merged, the archmap slice for its
 /// scope and the board's observations. A section in `off` is not built; one that cannot be read
@@ -1813,7 +1908,20 @@ pub fn worker_sections(
     } else {
         String::new()
     };
+    let own = task
+        .plan
+        .as_ref()
+        .map(crate::service::scaffold::implemented_files)
+        .unwrap_or_default();
+    let mine = crate::service::scaffold::markers(
+        worktree,
+        crate::service::scaffold::root_key(&task.key),
+        &own,
+    )
+    .unwrap_or_default();
+    let consumed = consumed_stubs(svc, task).unwrap_or_default();
     vec![
+        (Section::Scaffold, scaffold_section(&mine, &consumed)),
         (Section::Memory, memory),
         (Section::Dependencies, deps_section(&deps)),
         (Section::Interfaces, interfaces),

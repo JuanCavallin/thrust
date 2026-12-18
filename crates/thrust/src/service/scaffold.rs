@@ -704,3 +704,199 @@ fn build_and_commit(
 
 /// The scaffold timeout: the verify default.
 pub const DEFAULT_TIMEOUT: Duration = DEFAULT_VERIFY_TIMEOUT;
+
+/// What a scaffold marker left in a worktree is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MarkerKind {
+    /// `todo!("thrust-scaffold:<key>")`: a stub to fill in.
+    Stub,
+    /// `#[ignore = "thrust-scaffold:<key>:<criterion>"]`: a placeholder test to write and
+    /// un-ignore.
+    Placeholder { criterion: String },
+    /// `#[allow(dead_code)] // thrust-scaffold` in a file the task implements.
+    Allow,
+}
+
+/// One scaffold marker of a task: where it is and what it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Marker {
+    pub path: String,
+    /// 1-based.
+    pub line: u32,
+    pub kind: MarkerKind,
+}
+
+impl Marker {
+    /// `path:line (stub)`, `path:line (placeholder c1)` or `path:line (allow marker)`.
+    pub fn describe(&self) -> String {
+        let what = match &self.kind {
+            MarkerKind::Stub => "stub".to_owned(),
+            MarkerKind::Placeholder { criterion } => format!("placeholder test {criterion}"),
+            MarkerKind::Allow => "allow marker".to_owned(),
+        };
+        format!("{}:{} ({what})", self.path, self.line)
+    }
+}
+
+/// The key a fix task stands in for: `a` for `a-fix-2`, else `key` itself.
+pub fn root_key(key: &str) -> &str {
+    match key.rsplit_once("-fix-") {
+        Some((root, n))
+            if !root.is_empty() && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            root_key(root)
+        }
+        _ => key,
+    }
+}
+
+/// The files `task` implements: the `at` of each `interfaces.spec` entry whose implementer is
+/// it (or, for a fix, the task it stands in for).
+pub fn implemented_files(task: &thrust_core::plan::PlannedTask) -> Vec<String> {
+    let mut out: Vec<String> = task
+        .interface_spec()
+        .into_iter()
+        .filter(|s| {
+            s.implementer
+                .as_deref()
+                .is_some_and(|i| i == task.key || i == root_key(&task.key))
+        })
+        .filter_map(|s| s.at.map(|a| a.replace('\\', "/")))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The markers of task `key` in `git grep -z -n` output (`path\0line\0text` per line): its own
+/// stubs and placeholders, and allow markers in `own_files` or on one of its stubs.
+pub fn parse_markers(grep: &str, key: &str, own_files: &[String]) -> Vec<Marker> {
+    let stub = format!("\"{}:{key}\")", rust::MARKER);
+    let placeholder = format!("#[ignore = \"{}:{key}:", rust::MARKER);
+    let allow = format!("// {}", rust::MARKER);
+    let mut out = Vec::new();
+    let mut allows = Vec::new();
+    for rec in grep.lines() {
+        let mut f = rec.splitn(3, '\0');
+        let (Some(path), Some(line), Some(text)) = (f.next(), f.next(), f.next()) else {
+            continue;
+        };
+        let Ok(line) = line.parse::<u32>() else {
+            continue;
+        };
+        let t = text.trim();
+        let path = path.replace('\\', "/");
+        if t.contains("todo!(") && t.contains(&stub) {
+            out.push(Marker {
+                path,
+                line,
+                kind: MarkerKind::Stub,
+            });
+        } else if let Some(rest) = t.strip_prefix(&placeholder) {
+            let criterion = rest.split('"').next().unwrap_or_default().to_owned();
+            out.push(Marker {
+                path,
+                line,
+                kind: MarkerKind::Placeholder { criterion },
+            });
+        } else if t.starts_with("#[allow(") && t.ends_with(&allow) {
+            allows.push(Marker {
+                path,
+                line,
+                kind: MarkerKind::Allow,
+            });
+        }
+    }
+    // A stub's allow marker sits two lines above its `todo!` (the attribute, the fn head).
+    let stubs: BTreeSet<(String, u32)> = out
+        .iter()
+        .filter(|m| m.kind == MarkerKind::Stub)
+        .map(|m| (m.path.clone(), m.line))
+        .collect();
+    out.extend(
+        allows.into_iter().filter(|m| {
+            own_files.contains(&m.path) || stubs.contains(&(m.path.clone(), m.line + 2))
+        }),
+    );
+    out
+}
+
+/// The scaffold markers of task `key` left in the worktree at `dir` (tracked and untracked
+/// Rust files). `Err` when git cannot search it.
+pub fn markers(
+    dir: &Path,
+    key: &str,
+    own_files: &[String],
+) -> std::result::Result<Vec<Marker>, String> {
+    let grep = Git::new(dir).run(&[
+        "grep",
+        "-z",
+        "-n",
+        "-I",
+        "--untracked",
+        "-F",
+        "-e",
+        rust::MARKER,
+        "--",
+        "*.rs",
+    ]);
+    match grep {
+        Ok(o) => {
+            // `-z` ends each field with NUL; records stay one per line.
+            let text = String::from_utf8_lossy(&o.stdout).into_owned();
+            Ok(parse_markers(&text, key, own_files))
+        }
+        Err(thrust_git::GitError::Failed { code: Some(1), .. }) => Ok(Vec::new()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `git grep -z -n` records from `(path, line, text)`.
+    fn records(recs: &[(&str, u32, &str)]) -> String {
+        recs.iter()
+            .map(|(p, l, t)| format!("{p}\0{l}\0{t}\n"))
+            .collect()
+    }
+
+    #[test]
+    fn markers_are_the_tasks_own() {
+        let grep = records(&[
+            ("src/route.rs", 3, "    todo!(\"thrust-scaffold:router\")"),
+            ("src/route.rs", 1, "#[allow(dead_code)] // thrust-scaffold"),
+            ("src/route.rs", 7, "#[allow(dead_code)] // thrust-scaffold"),
+            ("src/other.rs", 4, "    todo!(\"thrust-scaffold:router-2\")"),
+            ("src/other.rs", 1, "#[allow(dead_code)] // thrust-scaffold"),
+            (
+                "tests/route.rs",
+                2,
+                "#[ignore = \"thrust-scaffold:router:c1\"]",
+            ),
+            (
+                "tests/route.rs",
+                7,
+                "#[ignore = \"thrust-scaffold:routerx:c1\"]",
+            ),
+        ]);
+        let m = parse_markers(&grep, "router", &[]);
+        let got: Vec<String> = m.iter().map(Marker::describe).collect();
+        assert_eq!(
+            got,
+            [
+                "src/route.rs:3 (stub)",
+                "tests/route.rs:2 (placeholder test c1)",
+                "src/route.rs:1 (allow marker)",
+            ]
+        );
+        // An allow marker in a file the task implements counts without a stub left.
+        let m = parse_markers(
+            &records(&[("src/other.rs", 1, "#[allow(dead_code)] // thrust-scaffold")]),
+            "router",
+            &["src/other.rs".to_owned()],
+        );
+        assert_eq!(m.len(), 1);
+    }
+}

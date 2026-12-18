@@ -491,14 +491,39 @@ impl<'s> Service<'s> {
     ) -> Result<Task> {
         // Git runs outside the write transaction; the answer is used only once the enqueue checks
         // (worktree, branch, not the target) have passed, so their messages come first.
-        let (target, scope) = self.read(|c| {
+        let (target, scope, key, own) = self.read(|c| {
             let t = must_task(c, task_id)?;
             let b = must_board(c, &t.board_id)?;
+            let own = t
+                .plan
+                .as_ref()
+                .map(super::scaffold::implemented_files)
+                .unwrap_or_default();
             Ok((
                 b.target_ref.filter(|_| b.mode == BoardMode::Worktree),
                 t.write_scope,
+                t.key,
+                own,
             ))
         })?;
+        // The scaffold's markers this task (or the task a fix stands in for) must clear first.
+        let markers = match (target.as_deref(), wt) {
+            (Some(_), Some(w)) if !w.main => {
+                let dir = Path::new(&w.worktree);
+                let root = super::scaffold::root_key(&key);
+                let mut found = super::scaffold::markers(dir, &key, &own);
+                if root != key
+                    && let Ok(m) = &mut found
+                {
+                    match super::scaffold::markers(dir, root, &own) {
+                        Ok(more) => m.extend(more),
+                        Err(e) => found = Err(e),
+                    }
+                }
+                Some(found)
+            }
+            _ => None,
+        };
         // With contained runs on (ADR 0001, T2), what a worker changed outside its scope must
         // be gone before review: the same audit the Stop hook runs.
         let left = match (target.as_deref(), wt) {
@@ -550,6 +575,36 @@ impl<'s> Service<'s> {
                         return err(
                             Code::Conflict,
                             format!("task done refused: could not audit the worktree: {e}"),
+                        );
+                    }
+                    _ => {}
+                }
+                match &markers {
+                    Some(Ok(m)) if !m.is_empty() => {
+                        let more = m.len().saturating_sub(20);
+                        let mut shown = m
+                            .iter()
+                            .take(20)
+                            .map(super::scaffold::Marker::describe)
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        if more > 0 {
+                            shown.push_str(&format!(" and {more} more"));
+                        }
+                        return err(
+                            Code::Conflict,
+                            format!(
+                                "task done refused: the scaffold's markers for task {key} remain: {shown}. Replace each `todo!(\"thrust-scaffold:{key}\")` with the code, write each placeholder test and remove its `#[ignore = \"thrust-scaffold:...\"]`, and drop the `// thrust-scaffold` allow markers",
+                                key = t.key
+                            ),
+                        );
+                    }
+                    Some(Err(e)) => {
+                        return err(
+                            Code::Conflict,
+                            format!(
+                                "task done refused: could not search the worktree for scaffold markers: {e}"
+                            ),
                         );
                     }
                     _ => {}
