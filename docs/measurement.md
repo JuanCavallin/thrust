@@ -21,6 +21,7 @@ not record yet, and describes the paired method for comparing two ways of doing 
 | `events` of type `plan.forecast` (`p50`, `p80` in minutes) | forecast against measured wall |
 | `runs` (`workers`, start and end) | idle capacity, the workers of the what-ifs |
 | `evidence` of kind `verify` with `gate: true`, red | red gate classes |
+| `evidence` of kind `test`, `verify` (not `gate`) and `merge` with `flaky`; `gate_steps` of step `base`; `observed` events `stop-check`, `stop-check-pass` | integration drift |
 | `test_results` of the board's merge items | the flaky quarantine list |
 | `gate_rules` not revoked | gate rules in force |
 
@@ -36,7 +37,7 @@ not record yet, and describes the paired method for comparing two ways of doing 
 - **estimate**: estimate error over done tasks that have an estimate (see
   [Estimate error](#estimate-error)).
 - **tasks**: one entry per task, in board order.
-- **forecast**, **idle**, **counterfactuals**, **cache**, **reds**, **quarantine**,
+- **forecast**, **idle**, **counterfactuals**, **cache**, **reds**, **drift**, **quarantine**,
   **gateRules**, **context**: see the sections below. **comparison** is set only with
   `--compare`.
 
@@ -227,6 +228,36 @@ the formatter; many `infra` reds point at shared target dirs or stale paths; man
 `outsideScope` reds ask for wider scopes. The classes read text and can be wrong: the list
 (**reds.list**, oldest first, with task id and time) lets a person check them.
 
+## Integration drift
+
+**drift** counts tasks that were fine alone and red once joined: their own checks were green
+before the merge gate, and the gate's verify on the joined tree (the branch rebased on the
+target) went red. It says how much a plan's tasks break each other, apart from tasks that were
+never green.
+
+For each task that is not a fix task and has a gate verify run (**gated**):
+
+- **own check**: the task's last own check before its first gate run: a `test` evidence (a test
+  command the worker ran), a `verify` evidence that is not the gate's (`task verify`), or the
+  headless Stop-hook check (`stop-check` blocked it, `stop-check-pass` passed it). It is green
+  when the last of these passed. A task with none, or whose last one failed, is not drift.
+  **ownGreen** counts the green ones.
+- **red gate**: a red gate verify run is a red gate unless the same tree (`sha`) went green on a
+  rerun (flaky), or the target's base check that followed it was red too (the target is broken;
+  **baseRed** counts the own-green tasks with only such reds). Everything else is **drifted**.
+
+**rate** is `drifted / gated`. Each drifted task gets the [red gate class](#red-gate-classes) of
+the run that decided its gate (its last red run on that tree), so the split shows what kind of
+drift it was: `semantic` and `ownTest` are code that does not fit together, `outsideScope` a
+test that pins behavior another task changed, while `infra`, `format` and `unknown` (a cached
+red) are not semantic drift and are listed apart. **byClass** has the counts, **list** each
+drifted task (`taskId`, `key`, `at` of its first red run, `class`, and the `ownCheck` kind that
+was green). Each task of the report carries **drifted**: `true`, `false`, or `null` before the
+gate (and for fix tasks). A format red that the formatter then fixed still counts, as `format`.
+
+The text report prints one line, with the task ids and classes below it; keys stay in the
+untrusted block. `--compare` adds the `integrationDrift` metric (below).
+
 ## Quarantine and gate rules
 
 - **quarantine**: tests that failed and passed in the same gate (same merge item and attempt),
@@ -252,6 +283,7 @@ out), so run the same plan twice. Per pair, the difference is B minus A of:
 | `landedFirstTry` | 1 when it landed with 1 gate attempt, else 0; pairs where both have an outcome | higher |
 | `costPerLanded` | its sessions' cost in USD; pairs where both landed and both costs are known | lower |
 | `queueWaitMin` | its lost `queue` minutes | lower |
+| `integrationDrift` | 1 when the task drifted (see [Integration drift](#integration-drift)), else 0; pairs where both reached the gate's verify | lower |
 
 Each metric reports the **medianDiff** of the pairs and a **bootstrap 95% confidence interval**:
 2000 resamples of the pairs with replacement, the median of each, and the 2.5th and 97.5th

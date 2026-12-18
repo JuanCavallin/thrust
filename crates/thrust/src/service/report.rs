@@ -3,8 +3,9 @@
 //! the estimate's error and the time lost by cause; for the board: their sums, the fix share and
 //! the outcome totals, the forecast against the measured wall, idle capacity by cause,
 //! counterfactuals from the simulator, cache reads by prompt prefix and by gap, red gate runs by
-//! class, flaky tests and gate rules in force, and with `--compare` a paired comparison with
-//! another board. `docs/measurement.md` defines every number and how to compare two runs.
+//! class, integration drift (own-green tasks whose gate went red), flaky tests and gate rules in
+//! force, and with `--compare` a paired comparison with another board. `docs/measurement.md`
+//! defines every number and how to compare two runs.
 //!
 //! Sources: `task.status` and `board.status` events (timelines, pauses, the board's wall time),
 //! `run_sessions` and `run_steps` (sessions, tokens, spin-up), `decisions` (person waits),
@@ -32,6 +33,10 @@ use super::activity::MAX_STEPS;
 use super::board::Counts;
 use super::{Result, Service, Task};
 use crate::clock::{self, Clock};
+
+mod drift;
+
+pub use drift::{ClassCounts, Drift, DriftTask};
 
 /// Optional per-session cache columns. The report reads them when `run_sessions` has them and
 /// reports cache reads as unknown (`null`) when it does not.
@@ -68,6 +73,8 @@ pub struct BoardReport {
     pub counterfactuals: Option<Counterfactuals>,
     pub cache: CacheView,
     pub reds: RedGates,
+    /// Tasks green on their own and red at the merge gate.
+    pub drift: Drift,
     /// Tests that failed and passed in the same gate: candidates for quarantine.
     pub quarantine: Vec<FlakyTest>,
     /// Gate rules in force for the board's repo.
@@ -172,6 +179,9 @@ pub struct TaskReport {
     pub estimate_error_pct: Option<f64>,
     pub tokens: Tokens,
     pub lost: Lost,
+    /// `Some(drifted)` for a task that reached the gate's verify (fix tasks excepted): whether
+    /// its own checks were green and its gate went red. See [`Drift`].
+    pub drifted: Option<bool>,
 }
 
 impl Service<'_> {
@@ -208,6 +218,7 @@ impl Service<'_> {
             let decisions = load_decisions(c, board_id, now_ms)?;
             let runs = load_runs(c, board_id)?;
             let reds = load_reds(c, board_id)?;
+            let gates = drift::load(c, board_id)?;
             let flaky = load_flaky(c, board_id)?;
             let rules = load_rules(c, board_id)?;
             Ok(build(
@@ -222,6 +233,7 @@ impl Service<'_> {
                     decisions,
                     runs,
                     reds,
+                    gates,
                     flaky,
                     rules,
                     fold: cfg!(any(windows, target_os = "macos")),
@@ -278,6 +290,7 @@ struct Inputs {
     decisions: Vec<Decision>,
     runs: Vec<RunSpan>,
     reds: Vec<RedRow>,
+    gates: drift::DriftInputs,
     flaky: Vec<FlakyTest>,
     rules: Vec<GateRule>,
     /// Match write scopes case-insensitively.
@@ -819,6 +832,7 @@ fn build(
             estimate_error_pct,
             tokens,
             lost: lost.finish(),
+            drifted: None,
         });
     }
 
@@ -838,6 +852,10 @@ fn build(
     let counterfactuals = counterfactuals(tasks, &reports, inp, &tokens);
     let cache = cache_view(&inp.sessions);
     let reds = red_gates(tasks, &inp.reds, inp.fold);
+    let (drift, drifted) = drift::drift(tasks, &inp.gates, inp.fold);
+    for (r, d) in reports.iter_mut().zip(drifted) {
+        r.drifted = d;
+    }
     let context = context_view(&inp.sessions, &inp.reds);
 
     BoardReport {
@@ -858,6 +876,7 @@ fn build(
         counterfactuals,
         cache,
         reds,
+        drift,
         quarantine: inp.flaky.clone(),
         gate_rules: inp.rules.clone(),
         comparison: None,
@@ -1039,7 +1058,7 @@ pub struct Comparison {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PairedMetric {
-    /// `landedFirstTry`, `costPerLanded` or `queueWaitMin`.
+    /// `landedFirstTry`, `costPerLanded`, `queueWaitMin` or `integrationDrift`.
     pub metric: String,
     /// `higher` or `lower`.
     pub better: String,
@@ -1870,6 +1889,7 @@ fn compare(this: &BoardReport, other: &BoardReport) -> Comparison {
     let mut first_try = Vec::new();
     let mut cost = Vec::new();
     let mut queue = Vec::new();
+    let mut drift = Vec::new();
     let mut pairs = 0;
     let landed_first = |t: &TaskReport| {
         f64::from(u8::from(
@@ -1882,6 +1902,9 @@ fn compare(this: &BoardReport, other: &BoardReport) -> Comparison {
         };
         pairs += 1;
         queue.push(a.lost.queue - b.lost.queue);
+        if let (Some(x), Some(y)) = (a.drifted, b.drifted) {
+            drift.push(f64::from(u8::from(x)) - f64::from(u8::from(y)));
+        }
         if a.outcome.is_some() && b.outcome.is_some() {
             first_try.push(landed_first(a) - landed_first(b));
         }
@@ -1902,6 +1925,7 @@ fn compare(this: &BoardReport, other: &BoardReport) -> Comparison {
             paired("landedFirstTry", true, first_try),
             paired("costPerLanded", false, cost),
             paired("queueWaitMin", false, queue),
+            paired("integrationDrift", false, drift),
         ],
     }
 }

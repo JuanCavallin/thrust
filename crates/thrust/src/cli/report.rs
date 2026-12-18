@@ -6,7 +6,7 @@
 use crate::cli::*;
 use crate::service::BoardReport;
 use crate::service::report::{
-    CacheGroup, Comparison, ContextView, Counterfactuals, Lost, Segment, Tokens,
+    CacheGroup, Comparison, ContextView, Counterfactuals, Drift, Lost, Segment, Tokens,
 };
 
 fn pct(share: f64) -> String {
@@ -138,6 +138,7 @@ fn report_text(r: &BoardReport) -> String {
             red.class.as_str()
         ));
     }
+    lines.extend(drift_lines(&r.drift));
     lines.push(format!(
         "quarantine: {} flaky tests (names below)",
         r.quarantine.len()
@@ -266,6 +267,37 @@ fn context_lines(v: &ContextView) -> Vec<String> {
             d.ctx_max,
             d.sessions,
             pct(d.red_rate)
+        ));
+    }
+    lines
+}
+
+fn drift_lines(d: &Drift) -> Vec<String> {
+    let Some(rate) = d.rate else {
+        return vec!["integration drift: no task reached the gate's verify".to_owned()];
+    };
+    let c = &d.by_class;
+    let mut lines = vec![format!(
+        "integration drift: {} of {} gated tasks ({}): semantic {}, infra {}, format {}, outside scope {}, own test {}, unknown {}; {} green on their own checks, {} red on the target too (not counted)",
+        d.drifted,
+        d.gated,
+        pct(rate),
+        c.semantic,
+        c.infra,
+        c.format,
+        c.outside_scope,
+        c.own_test,
+        c.unknown,
+        d.own_green,
+        d.base_red
+    )];
+    for t in &d.list {
+        lines.push(format!(
+            "  {} {} {} (own check: {})",
+            t.at,
+            t.task_id,
+            t.class.as_str(),
+            t.own_check
         ));
     }
     lines

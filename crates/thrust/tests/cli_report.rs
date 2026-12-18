@@ -933,3 +933,253 @@ fn context_view_buckets_sessions_by_peak_context() {
         assert!(text.contains(want), "missing {want:?} in:\n{text}");
     }
 }
+
+/// Evidence of `kind` for `task` at minute `min`.
+fn evidence(store: &Store, task: &str, kind: &str, ok: bool, min: i64, data: Value) {
+    store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO evidence (task_id, session_id, kind, ok, data_json, at)
+                 VALUES (?1, 's', ?2, ?3, ?4, ?5)",
+                rusqlite::params![task, kind, i64::from(ok), data.to_string(), at(min)],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// A gate verify run (`run` 1 or 2) on tree `sha`.
+fn gate_run(store: &Store, task: &str, min: i64, run: i64, sha: &str, out: Option<&str>) {
+    let mut data = json!({"argv": ["cargo", "test"], "gate": true, "run": run, "sha": sha});
+    data["exitCode"] = json!(i32::from(out.is_some()));
+    if let Some(o) = out {
+        data["output"] = json!(o);
+    }
+    evidence(store, task, "verify", out.is_none(), min, data);
+}
+
+/// A Stop-hook check of the task: a block (`stop-check`) or a pass (`stop-check-pass`).
+fn stop_check(store: &Store, board: &str, task: &str, min: i64, pass: bool) {
+    let action = if pass {
+        "stop-check-pass"
+    } else {
+        "stop-check"
+    };
+    event(
+        store,
+        board,
+        min,
+        "observed",
+        Some(task),
+        json!({"action": action}),
+    );
+}
+
+/// Integration drift: a task counts when its last own check before the gate was green and its
+/// gate on the joined tree went red; a flaky red, a red on the target too, a task with no green
+/// own check and fix tasks do not.
+#[test]
+fn drift_counts_own_green_tasks_whose_gate_went_red() {
+    let f = setup();
+    let svc = f.svc();
+    let keys = [
+        "t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t9", "t1-fix-1",
+    ];
+    let v = create(
+        &svc,
+        "/repo",
+        "drift",
+        keys.iter().map(|k| planned(k, &[])).collect(),
+        None,
+    );
+    let b = v.board.id.clone();
+    let id = |k: &str| task_by_key(&svc, &b, k).id;
+    let s = &f.store;
+    let test = |k: &str, ok: bool, min: i64| {
+        evidence(s, &id(k), "test", ok, min, json!({"command": "cargo test"}));
+    };
+    let semantic = "error[E0599]: no method named `x`";
+
+    // t1: green test, red gate (a compile error).
+    test("t1", true, 10);
+    gate_run(s, &id("t1"), 20, 1, "s1", Some(semantic));
+    gate_run(s, &id("t1"), 21, 2, "s1", Some(semantic));
+    // t2: the stop check blocked, then passed; red gate of a format check.
+    stop_check(s, &b, &id("t2"), 5, false);
+    stop_check(s, &b, &id("t2"), 9, true);
+    gate_run(
+        s,
+        &id("t2"),
+        20,
+        1,
+        "s2",
+        Some("Diff in src/t2/lib.rs at line 1:"),
+    );
+    // t3: red first run, green on the rerun of the same tree: flaky.
+    test("t3", true, 10);
+    gate_run(s, &id("t3"), 20, 1, "s3", Some(semantic));
+    gate_run(s, &id("t3"), 21, 2, "s3", None);
+    // t4: its last own test failed.
+    test("t4", true, 5);
+    test("t4", false, 10);
+    gate_run(s, &id("t4"), 20, 1, "s4", Some(semantic));
+    // t5: green test, red gate, and the base check of the target was red too.
+    test("t5", true, 10);
+    gate_run(s, &id("t5"), 20, 1, "s5", Some(semantic));
+    gate_run(s, &id("t5"), 21, 2, "s5", Some(semantic));
+    s.write(|tx| {
+        tx.execute(
+            "INSERT INTO merge_items (id, board_id, task_id, claim_token, branch, head_sha,
+               state, updated_at) VALUES ('m5', ?1, ?2, 1, 'br', 'h', 'held', ?3)",
+            rusqlite::params![b, id("t5"), at(22)],
+        )?;
+        tx.execute(
+            "INSERT INTO gate_steps (item_id, step, ok, ms, cached, at)
+             VALUES ('m5', 'base', 0, 1, 0, ?1)",
+            [at(22)],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    // t6: no own check recorded, green gate.
+    gate_run(s, &id("t6"), 20, 1, "s6", None);
+    // t7: `task verify` was green; the gate hit an environment failure.
+    evidence(s, &id("t7"), "verify", true, 10, json!({"exitCode": 0}));
+    gate_run(
+        s,
+        &id("t7"),
+        20,
+        1,
+        "s7",
+        Some("error: failed to remove file (os error 32)"),
+    );
+    // t8: the stop check passed, but a test failed after it.
+    stop_check(s, &b, &id("t8"), 5, true);
+    test("t8", false, 10);
+    gate_run(s, &id("t8"), 20, 1, "s8", Some(semantic));
+    // t9 never reached the gate; a fix task is left out however it went.
+    test("t9", true, 10);
+    test("t1-fix-1", true, 30);
+    gate_run(s, &id("t1-fix-1"), 40, 1, "sf", Some(semantic));
+
+    let r = report_json(&svc, &b, 120);
+    let d = &r["drift"];
+    assert_eq!(
+        (
+            d["gated"].clone(),
+            d["ownGreen"].clone(),
+            d["drifted"].clone(),
+            d["baseRed"].clone()
+        ),
+        (json!(8), json!(5), json!(3), json!(1)),
+        "{d}"
+    );
+    assert_eq!(d["rate"], 0.38, "3 of 8 gated tasks: {d}");
+    assert_eq!(
+        d["byClass"],
+        json!({"semantic": 1, "infra": 1, "format": 1, "outsideScope": 0, "ownTest": 0, "unknown": 0})
+    );
+    let list: Vec<(String, String, String)> = d["list"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| {
+            (
+                t["key"].as_str().unwrap().to_owned(),
+                t["class"].as_str().unwrap().to_owned(),
+                t["ownCheck"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    let want = |k: &str, c: &str, o: &str| (k.to_owned(), c.to_owned(), o.to_owned());
+    assert_eq!(
+        list,
+        [
+            want("t1", "semantic", "test"),
+            want("t2", "format", "stop-check"),
+            want("t7", "infra", "verify"),
+        ]
+    );
+    assert_eq!(d["list"][0]["at"], at(20));
+    // The per-task flag: null before the gate and for fix tasks.
+    let flags: Vec<Value> = keys
+        .iter()
+        .map(|k| by_key(&r, k)["drifted"].clone())
+        .collect();
+    assert_eq!(
+        flags,
+        [
+            json!(true),
+            json!(true),
+            json!(false),
+            json!(false),
+            json!(false),
+            json!(false),
+            json!(true),
+            json!(false),
+            Value::Null,
+            Value::Null
+        ]
+    );
+
+    let cwd = tempfile::tempdir().unwrap();
+    let o = thrust(cwd.path(), &f.path(), &["board", "report", "--board", &b]);
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(o.status.success(), "{text}");
+    for want in [
+        "integration drift: 3 of 8 gated tasks (38.0%): semantic 1, infra 1, format 1, outside scope 0, own test 0, unknown 0; 5 green on their own checks, 1 red on the target too (not counted)".to_owned(),
+        format!("  {} {} format (own check: stop-check)", at(20), id("t2")),
+    ] {
+        assert!(text.contains(&want), "missing {want:?} in:\n{text}");
+    }
+    let (outside, _) = text.split_once("<untrusted-board-content>").unwrap();
+    assert!(!outside.contains("t1-fix-1"), "keys stay in the block");
+}
+
+/// `--compare` pairs the drift of tasks gated on both boards (lower is better).
+#[test]
+fn compare_pairs_integration_drift() {
+    let f = setup();
+    let svc = f.svc();
+    let board = |title: &str, red: bool| {
+        let keys = ["k1", "k2", "k3", "k4"];
+        let v = create(
+            &svc,
+            "/repo",
+            title,
+            keys.iter().map(|k| planned(k, &[])).collect(),
+            None,
+        );
+        for k in keys {
+            let t = task_by_key(&svc, &v.board.id, k).id;
+            evidence(
+                &f.store,
+                &t,
+                "test",
+                true,
+                10,
+                json!({"command": "cargo test"}),
+            );
+            let out = red.then_some("error[E0599]: no method named `x`");
+            gate_run(&f.store, &t, 20, 1, "s", out);
+            gate_run(&f.store, &t, 21, 2, "s", out);
+        }
+        v.board.id
+    };
+    let old = board("old", true);
+    let new = board("new", false);
+    let r = serde_json::to_value(svc.report_compare_at(&new, &old, now(120)).unwrap()).unwrap();
+    assert_eq!(r["drift"]["drifted"], 0);
+    let m = r["comparison"]["metrics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["metric"] == "integrationDrift")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        m,
+        json!({"metric": "integrationDrift", "better": "lower", "pairs": 4, "medianDiff": -1.0,
+               "ciLow": -1.0, "ciHigh": -1.0, "verdict": "improved"})
+    );
+}

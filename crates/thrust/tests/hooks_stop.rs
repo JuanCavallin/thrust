@@ -83,6 +83,21 @@ impl Fx {
         stdout(&hook("Stop", &input, &self.db, &self.cwd, headless))
     }
 
+    /// `observed` events of the stop check with `action`.
+    fn observed(&self, action: &str) -> i64 {
+        let store = Store::open(&self.db, OpenMode::ReadOnly).unwrap();
+        store
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM events WHERE type = 'observed'
+                       AND json_extract(data_json, '$.action') = ?1",
+                    [action],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap()
+    }
+
     fn log(&self) -> String {
         std::fs::read_to_string(self.repo.dir.path().join("board-hook.log")).unwrap_or_default()
     }
@@ -116,13 +131,17 @@ fn stop_check_blocks_twice_then_lets_the_stop_through() {
     // The third stop goes through without running the check again.
     assert_eq!(fx.stop(true), "");
     assert_eq!(fx.stop(true), "");
+    assert_eq!(fx.observed("stop-check"), 2);
+    assert_eq!(fx.observed("stop-check-pass"), 0, "a block is not a pass");
 }
 
 #[test]
 fn stop_check_only_blocks_a_failing_check_on_a_worktree_board() {
-    // A passing check.
+    // A passing check, recorded for the report's integration drift.
     let fx = Fx::new(BoardMode::Worktree, Some(&["git", "status"]));
     assert_eq!(fx.stop(true), "");
+    assert_eq!(fx.observed("stop-check-pass"), 1);
+    assert_eq!(fx.observed("stop-check"), 0);
     // No check argv.
     let fx = Fx::new(BoardMode::Worktree, None);
     assert_eq!(fx.stop(true), "");
