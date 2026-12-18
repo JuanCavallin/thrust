@@ -610,3 +610,40 @@ fn apply_refuses_an_invalid_plan_and_a_key_of_started_work() {
     assert_eq!(code, 1);
     assert!(err.contains("started work is not replanned"), "{err}");
 }
+
+#[test]
+fn rules_teach_the_spec_needs_edges_session_cap_and_fast_check() {
+    let r = Repo::new();
+    let v = r.json(&["plan", "prompt", "--request", "add a parser", "--no-intake"]);
+    let rules: Vec<&str> = v["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap())
+        .collect();
+    // The contracts rule: spec entries with `at`, made by the scaffold; edges only for behavior.
+    let contracts = rules[1];
+    for want in [
+        "`interfaces.spec`",
+        "`at`",
+        "the scaffold creates them",
+        "only for `interfaces.needs` `behavior`",
+        "`compile` consume (the default) needs no edge",
+        "SCAFFOLD_TOO_BIG",
+    ] {
+        assert!(
+            contracts.contains(want),
+            "rules[1] lacks {want}: {contracts}"
+        );
+    }
+    let all = rules.join("\n");
+    for want in [
+        "per-session cap (preflight EstimateOverSession)",
+        "`low` used about 0.15M, `medium` 3.2M and `high` 8.8M",
+        "preflight NoFastCheck",
+    ] {
+        assert!(all.contains(want), "rules lack {want}");
+    }
+    let brief = v["brief"].as_str().unwrap();
+    assert!(brief.contains("`spec`, `needs`"), "{brief}");
+}

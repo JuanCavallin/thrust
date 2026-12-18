@@ -35,6 +35,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 use thrust_core::plan::PlannedTask;
+use thrust_core::planlint::scaffold_mode;
 use thrust_core::related::{RelatedHit, RelatedQuery, Strength};
 use thrust_core::scope::{Scope, overlaps};
 use thrust_core::sim::Route;
@@ -44,9 +45,12 @@ use thrust_core::treecaps::TreeLimits;
 use thrust_git::worktree;
 
 use super::prompt::quote;
+use super::scaffold::scaffold_text;
 use crate::cli::*;
 use crate::service::Role;
 use crate::service::calibrate::{RouteOpts, route_out};
+use crate::service::merge::main_worktree;
+use crate::service::scaffold::{self, LandCx, ScaffoldOut};
 
 /// The most tasks a plan file (and so a replan file) holds.
 const MAX_PLAN_TASKS: usize = 32;
@@ -121,12 +125,16 @@ struct ApplyOut {
     applied: bool,
     /// Each command's `--json` output, with `--yes`.
     results: Vec<Value>,
+    /// The scaffold landed (or not) on a new worktree board, with `--yes` and the scaffold on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scaffold: Option<ScaffoldOut>,
 }
 
 impl Cx {
     pub(in crate::cli) fn plan_apply(&self, e: &Emit) -> Out {
         let file = resolve(&self.cwd, self.a.need(2, "plan file")?);
         let plan = load_plan(&file)?;
+        let title = plan_title(&file);
         let repo = self.need_repo()?.clone();
         let fold = self.fold_case();
         let session = self.a.nonempty("session").map(str::to_owned);
@@ -185,21 +193,26 @@ impl Cx {
             argv: Vec::new(),
             applied: false,
             results: Vec::new(),
+            scaffold: None,
         };
+        // The plan a new board is made from, for the scaffold.
+        let mut created: Option<PlanFile> = None;
 
         match pick {
             Pick::New { why } => {
                 out.reason = why;
                 let p = if single {
                     out.one_task = true;
-                    let p = collapse(&plan, &[])?;
-                    out.file = write_json(&derived(&file, "single"), &p)?;
+                    let p = collapse(&plan, &[], title.as_deref())?;
+                    out.file =
+                        write_json(&derived(&file, "single"), &titled(&p, title.as_deref()))?;
                     out.written = true;
                     p
                 } else {
                     plan.clone()
                 };
                 out.tasks = p.tasks.iter().map(|t| t.key.clone()).collect();
+                created = Some(p);
                 let mut argv = vec!["board".into(), "create".into(), out.file.clone()];
                 for (f, v) in board_flags {
                     argv.extend([format!("--{f}"), v.to_owned()]);
@@ -224,8 +237,9 @@ impl Cx {
                          instead of a child board",
                         parent.id
                     ));
-                    let p = collapse(&plan, &[])?;
-                    out.file = write_json(&derived(&file, "single"), &p)?;
+                    let p = collapse(&plan, &[], title.as_deref())?;
+                    out.file =
+                        write_json(&derived(&file, "single"), &titled(&p, title.as_deref()))?;
                     out.written = true;
                     p
                 } else {
@@ -272,7 +286,7 @@ impl Cx {
                 let p = if single && !revises {
                     out.one_task = true;
                     let taken: Vec<String> = view.tasks.iter().map(|t| t.key.clone()).collect();
-                    collapse(&plan, &taken)?
+                    collapse(&plan, &taken, title.as_deref())?
                 } else {
                     if single {
                         out.warnings.push(
@@ -393,8 +407,55 @@ impl Cx {
                     .collect();
             }
             out.applied = true;
+            if out.target == Target::New
+                && let Some(p) = &created
+            {
+                out.scaffold = self.scaffold_new_board(&svc, &repo, &out.results, p)?;
+            }
         }
         e.ok(&out, || apply_text(&out))
+    }
+
+    /// Lands the scaffold of `plan` on the new board of `results` (its `board create` output)
+    /// before the board starts: only for a worktree-mode board with a target, a plan with
+    /// `interfaces.spec` entries, and the scaffold on in the settings. A failure is in the
+    /// outcome, never an error: the board then runs without a scaffold.
+    fn scaffold_new_board(
+        &self,
+        svc: &Service<'_>,
+        repo: &RepoId,
+        results: &[Value],
+        plan: &PlanFile,
+    ) -> Result<Option<ScaffoldOut>, CliError> {
+        if !scaffold_mode(plan) {
+            return Ok(None);
+        }
+        let Some(id) = results
+            .first()
+            .and_then(|v| v.get("board"))
+            .and_then(|b| b.get("id"))
+            .and_then(Value::as_str)
+        else {
+            return Ok(None);
+        };
+        let Some(board) = svc.get_board(id)? else {
+            return Ok(None);
+        };
+        let git = Git::new(&repo.toplevel);
+        let (BoardMode::Worktree, Some(target)) = (board.mode, board.target_ref.as_deref()) else {
+            return Ok(None);
+        };
+        if !scaffold::enabled(&main_worktree(&git)?) {
+            return Ok(None);
+        }
+        let cx = LandCx {
+            git: &git,
+            board_id: Some(id),
+            target,
+            check: svc.board_check(id)?,
+            timeout: scaffold::DEFAULT_TIMEOUT,
+        };
+        Ok(Some(svc.land_scaffold(&cx, plan)?))
     }
 
     /// `--parent`, then `--board`, then the session's own task, then the best related open
@@ -765,7 +826,7 @@ fn board_change(
 /// The plan as one task (a `single` route): the union of scopes, criteria, covers and
 /// interfaces, the summed estimate, every acceptance; decisions that block a plan task now block
 /// the one task. A key from the request (else the first task's), unique among `taken`.
-fn collapse(plan: &PlanFile, taken: &[String]) -> Result<PlanFile, CliError> {
+fn collapse(plan: &PlanFile, taken: &[String], title: Option<&str>) -> Result<PlanFile, CliError> {
     let tasks = &plan.tasks;
     if tasks.len() <= 1 {
         return Ok(plan.clone());
@@ -779,9 +840,9 @@ fn collapse(plan: &PlanFile, taken: &[String]) -> Result<PlanFile, CliError> {
             ),
         )
     };
-    let title_src = plan
-        .request
-        .clone()
+    let title_src = title
+        .map(str::to_owned)
+        .or_else(|| plan.request.clone())
         .filter(|r| !r.trim().is_empty())
         .unwrap_or_else(|| format!("{} (+{} more)", tasks[0].title, tasks.len() - 1));
     let title = output::slice_utf16(&output::collapse(&title_src), MAX_TITLE).to_owned();
@@ -904,6 +965,15 @@ fn collapse(plan: &PlanFile, taken: &[String]) -> Result<PlanFile, CliError> {
         decisions,
         ..plan.clone()
     })
+}
+
+/// `p` as JSON with the plan's `title` (not a [`PlanFile`] field) put back.
+fn titled(p: &PlanFile, title: Option<&str>) -> Value {
+    let mut v = serde_json::to_value(p).expect("plans serialize");
+    if let (Some(t), Some(o)) = (title, v.as_object_mut()) {
+        o.insert("title".to_owned(), Value::String(t.to_owned()));
+    }
+    v
 }
 
 /// `<dir>/<stem>.<what>.json` next to the plan.
@@ -1032,6 +1102,9 @@ fn apply_text(o: &ApplyOut) -> String {
     if !block.is_empty() {
         lines.push(block);
     }
+    if let Some(sc) = &o.scaffold {
+        lines.push(scaffold_text(sc));
+    }
     lines.join("\n")
 }
 
@@ -1109,7 +1182,7 @@ mod tests {
 
     #[test]
     fn collapse_merges_into_one_valid_task() {
-        let p = collapse(&plan(TWO), &["ship-the-parser".to_owned()]).unwrap();
+        let p = collapse(&plan(TWO), &["ship-the-parser".to_owned()], None).unwrap();
         assert_eq!(p.tasks.len(), 1);
         let t = &p.tasks[0];
         assert_ne!(t.key, "ship-the-parser");
