@@ -108,8 +108,10 @@ pub const USAGE: &str = "usage: thrust <command> [--json] [--session <id>] [--bo
   ui stop --board <id> --key <taskId> --rev <revision>   (end a task's fix chain; its merge stays held)
   ui set --board <id> [--approval auto|manual] [--fix-limit 0..3]
          [--workers N|auto|auto:N|run] [--session-mem <size>|learn]
+         [--autonomy manual|bounded]
          (planner only; both change a running run: its worker cap and the memory it charges
-          each session, below the real peak to overlap sessions)
+          each session, below the real peak to overlap sessions; bounded autonomy lets the
+          runner order tasks whose scopes overlap, see docs/autonomy.md)
   ui resolve --board <id> --key <questionId|proposalId|taskId> [--rev <revision>] [--body <why>]
              (takes a resolved problem out of the inbox; a task's comes back when it changes)
   ui activity --board <id> --task <taskId>   (a task's session: spend, last words, tool steps)

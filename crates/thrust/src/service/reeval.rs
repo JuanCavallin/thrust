@@ -17,6 +17,8 @@ use thrust_core::state::TaskStatus;
 use thrust_core::treecaps::Envelope;
 use thrust_store::{Conn, EventType, Tx, rusqlite};
 
+pub mod regulate;
+
 use super::merge::queue::fix_reason;
 use super::{
     Board, BoardError, Code, MAX_OPEN_PER_BOARD, NOTE_CAP, Result, Service, Task, TaskPatch,

@@ -285,3 +285,32 @@ fn set_session_mem_round_trips_and_learns_again() {
     assert_eq!(set("learn").0, 0);
     assert_eq!(snapshot(c, db)["ui"]["session_mem"], Value::Null);
 }
+
+#[test]
+fn set_autonomy_round_trips_and_defaults_to_manual() {
+    let (d, db, bid) = board();
+    let (c, db) = (d.path(), db.as_path());
+    let set = |v: &str| {
+        thrust(
+            c,
+            db,
+            &[
+                "ui",
+                "set",
+                "--board",
+                &bid,
+                "--session",
+                "p",
+                "--autonomy",
+                v,
+            ],
+        )
+    };
+    assert_eq!(snapshot(c, db)["ui"]["autonomy"], "manual");
+    assert_eq!(set("bounded").0, 0);
+    assert_eq!(snapshot(c, db)["ui"]["autonomy"], "bounded");
+    assert!(set("auto").2.contains("--autonomy"));
+    assert_eq!(snapshot(c, db)["ui"]["autonomy"], "bounded");
+    assert_eq!(set("manual").0, 0);
+    assert_eq!(snapshot(c, db)["ui"]["autonomy"], "manual");
+}

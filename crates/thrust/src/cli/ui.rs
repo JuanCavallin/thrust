@@ -5,6 +5,7 @@
 //! the pane's decision actions; each re-checks the board, the caller's role and, for merge and
 //! retry actions, the task revision the person saw, so a stale pane cannot act twice.
 use super::*;
+use crate::service::reeval::regulate;
 use crate::service::{self, BoardError, merge};
 use thrust_store::{Conn, Tx, rusqlite::OptionalExtension};
 
@@ -84,6 +85,7 @@ impl Cx {
             fix_limit: self.a.nonempty("fix-limit"),
             workers: self.a.nonempty("workers"),
             session_mem: self.a.nonempty("session-mem"),
+            autonomy: self.a.nonempty("autonomy"),
         };
         svc.tx(|tx| act.run(tx, cmd))?;
         Ok((r#"{"ok":true}"#.into(), 0))
@@ -103,6 +105,7 @@ struct Act<'a> {
     fix_limit: Option<&'a str>,
     workers: Option<&'a str>,
     session_mem: Option<&'a str>,
+    autonomy: Option<&'a str>,
 }
 
 fn stale() -> BoardError {
@@ -194,7 +197,8 @@ impl Act<'_> {
         Ok(())
     }
 
-    /// `set`: the board's merge approval (worktree boards) and its fix-chain limit.
+    /// `set`: the board's merge approval (worktree boards), fix-chain limit, live worker cap,
+    /// per-session memory charge and autonomy.
     fn set(&self, tx: &Tx, b: &service::Board) -> service::Result<()> {
         let limit = self
             .fix_limit
@@ -216,11 +220,19 @@ impl Act<'_> {
                     .map_err(|e| BoardError::new(Code::Invalid, format!("--session-mem: {e}")))
             })
             .transpose()?;
-        if self.approval.is_none() && limit.is_none() && workers.is_none() && session_mem.is_none()
+        let autonomy = self
+            .autonomy
+            .map(|v| regulate::parse_autonomy(v).map_err(|e| BoardError::new(Code::Invalid, e)))
+            .transpose()?;
+        if self.approval.is_none()
+            && limit.is_none()
+            && workers.is_none()
+            && session_mem.is_none()
+            && autonomy.is_none()
         {
             return Err(BoardError::new(
                 Code::Invalid,
-                "Give --approval, --fix-limit, --workers or --session-mem",
+                "Give --approval, --fix-limit, --workers, --session-mem or --autonomy",
             ));
         }
         if self.approval.is_some() && b.mode != service::BoardMode::Worktree {
@@ -243,6 +255,9 @@ impl Act<'_> {
         }
         if let Some(m) = session_mem {
             crate::runner::cap::set_session_mem(tx, self.board, m)?;
+        }
+        if let Some(a) = autonomy {
+            regulate::set_autonomy(tx, self.board, a)?;
         }
         Ok(())
     }
@@ -673,6 +688,8 @@ fn snapshot(
         "workers": workers,
         // The live per-session memory charge in bytes (`ui set --session-mem`); null: learned.
         "session_mem": session_mem,
+        // `ui set --autonomy`: manual (the default) or bounded automatic edits.
+        "autonomy": regulate::get_autonomy(c, &b.id)?,
         "resolved": resolved,
         "target": (b.mode == service::BoardMode::Worktree)
             .then_some(b.target_ref.as_deref())

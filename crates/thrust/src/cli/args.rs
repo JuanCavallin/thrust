@@ -57,6 +57,8 @@ const VALUE_FLAGS: &[&str] = &[
     // setup (an intake answer; `run` parses its own)
     "workers",
     "session-mem",
+    // ui set: the board's autonomy (docs/autonomy.md)
+    "autonomy",
     // checks and scope requests (schema v11)
     "filter",
     "failure",
