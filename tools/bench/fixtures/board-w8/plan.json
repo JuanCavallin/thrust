@@ -1,0 +1,249 @@
+{
+  "request": "Implement the parsekit package per tools/bench/fixtures/board-w8/request.md: eight independent modules, each with its own tests; done when python -m pytest -q passes.",
+  "verify": [
+    "python",
+    "-m",
+    "pytest",
+    "-q"
+  ],
+  "constraints": [
+    "Standard library only; Python 3.10+.",
+    "Every error is a ValueError."
+  ],
+  "tasks": [
+    {
+      "key": "color",
+      "title": "parse_hex and to_hex in src/parsekit/color.py",
+      "acceptance": "`parse_hex(s: str) -> tuple[int, int, int]`: `s` is exactly `#` plus 3 or 6 hex digits, either case, nothing else (no spaces); `#rgb` means `#rrggbb` (`\"#0A0\" -> (0, 170, 0)`), anything else is an error. `to_hex(r: int, g: int, b: int) -> str`: `#rrggbb` in lower case (`(30, 144, 255) -> \"#1e90ff\"`); a channel outside 0..255 is an error. Every error is a ValueError. Tests in tests/test_color.py.",
+      "writeScope": [
+        "src/parsekit/color.py",
+        "tests/test_color.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "color-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "python -m pytest -q tests/test_color.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "parsekit.color.parse_hex(s: str) -> tuple[int, int, int]",
+          "parsekit.color.to_hex(r: int, g: int, b: int) -> str"
+        ]
+      },
+      "estimate": {
+        "low": 5,
+        "mode": 8,
+        "high": 15
+      }
+    },
+    {
+      "key": "query",
+      "title": "parse_query in src/parsekit/query.py",
+      "acceptance": "`parse_query(s: str) -> dict[str, list[str]]`. Drop one leading `?`, split on `&`, skip empty pieces. Each piece splits at its first `=` into key and value (no `=` means the value is `\"\"`); both are decoded with `urllib.parse.unquote_plus`. Values collect in order under their key: `\"?a=1&b=2&a=3\" -> {\"a\": [\"1\", \"3\"], \"b\": [\"2\"]}`, `\"a=b=c\" -> {\"a\": [\"b=c\"]}`, `\"\" -> {}`. Never raises. Every error is a ValueError. Tests in tests/test_query.py.",
+      "writeScope": [
+        "src/parsekit/query.py",
+        "tests/test_query.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "query-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "python -m pytest -q tests/test_query.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "parsekit.query.parse_query(s: str) -> dict[str, list[str]]"
+        ]
+      },
+      "estimate": {
+        "low": 5,
+        "mode": 8,
+        "high": 15
+      }
+    },
+    {
+      "key": "versions",
+      "title": "compare_versions in src/parsekit/versions.py",
+      "acceptance": "`compare_versions(a: str, b: str) -> int`: each version is one or more parts joined by `.`, each part one or more ASCII digits compared as integers (`\"01\"` equals `\"1\"`). The shorter version is padded with zero parts (`\"1.0\"` equals `\"1\"`). Returns -1, 0 or 1 as `a` is lower, equal or higher (`\"1.10\"` vs `\"1.9\"` is 1). An empty part or any other character in either version is an error (`\"\"`, `\"1..2\"`, `\"1.a\"`, `\"1. 2\"`). Every error is a ValueError. Tests in tests/test_versions.py.",
+      "writeScope": [
+        "src/parsekit/versions.py",
+        "tests/test_versions.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "versions-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "python -m pytest -q tests/test_versions.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "parsekit.versions.compare_versions(a: str, b: str) -> int"
+        ]
+      },
+      "estimate": {
+        "low": 5,
+        "mode": 8,
+        "high": 15
+      }
+    },
+    {
+      "key": "intervals",
+      "title": "merge_intervals in src/parsekit/intervals.py",
+      "acceptance": "`merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]`: closed intervals `(start, end)`; any `start > end` is an error. Returns them sorted by start with every overlapping or touching pair (one's start at most the other's end) merged: `[(1, 3), (2, 6), (8, 10)] -> [(1, 6), (8, 10)]`, `[(5, 7), (1, 5)] -> [(1, 7)]`, `[(4, 4), (6, 6)]` stays as it is, `[] -> []`. Every error is a ValueError. Tests in tests/test_intervals.py.",
+      "writeScope": [
+        "src/parsekit/intervals.py",
+        "tests/test_intervals.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "intervals-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "python -m pytest -q tests/test_intervals.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "parsekit.intervals.merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]"
+        ]
+      },
+      "estimate": {
+        "low": 5,
+        "mode": 8,
+        "high": 15
+      }
+    },
+    {
+      "key": "sizeparse",
+      "title": "parse_size in src/parsekit/sizeparse.py",
+      "acceptance": "`parse_size(s: str) -> int` (bytes): one or more ASCII digits, then optionally one unit of `B`, `K`, `KB`, `M`, `MB`, `G`, `GB` (case-insensitive; K = 1024, M = 1024**2, G = 1024**3, B and no unit = 1), with no spaces or anything else (`\"2KB\" -> 2048`, `\"3mb\" -> 3145728`). Errors: `\"\"`, `\"KB\"`, `\"1 KB\"`, `\"1.5K\"`, `\"1TB\"`, `\"-1\"`, `\"1KiB\"`. Every error is a ValueError. Tests in tests/test_sizeparse.py.",
+      "writeScope": [
+        "src/parsekit/sizeparse.py",
+        "tests/test_sizeparse.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "sizeparse-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "python -m pytest -q tests/test_sizeparse.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "parsekit.sizeparse.parse_size(s: str) -> int"
+        ]
+      },
+      "estimate": {
+        "low": 5,
+        "mode": 8,
+        "high": 15
+      }
+    },
+    {
+      "key": "anagrams",
+      "title": "group_anagrams in src/parsekit/anagrams.py",
+      "acceptance": "`group_anagrams(words: list[str]) -> list[list[str]]`. A word's key is its characters that are letters (`str.isalpha`), lower-cased and sorted; other characters are ignored. Words with the same key form a group; groups are ordered by their first word's position and words keep their input order: `[\"listen\", \"Silent\", \"cat\", \"enlist\", \"tac!\"] -> [[\"listen\", \"Silent\", \"enlist\"], [\"cat\", \"tac!\"]]`. `\"\"` and `\"!!\"` share the empty key. Never raises. Every error is a ValueError. Tests in tests/test_anagrams.py.",
+      "writeScope": [
+        "src/parsekit/anagrams.py",
+        "tests/test_anagrams.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "anagrams-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "python -m pytest -q tests/test_anagrams.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "parsekit.anagrams.group_anagrams(words: list[str]) -> list[list[str]]"
+        ]
+      },
+      "estimate": {
+        "low": 5,
+        "mode": 8,
+        "high": 15
+      }
+    },
+    {
+      "key": "brackets",
+      "title": "first_unbalanced and is_balanced in src/parsekit/brackets.py",
+      "acceptance": "Brackets are `()`, `[]` and `{}`; every other character is ignored. `first_unbalanced(s: str) -> int`: scanning left to right, the index of the first closing bracket that does not match the innermost open one (or has none open); if there is none, the index of the earliest opening bracket still open at the end; `-1` when balanced (`\"(]\" -> 1`, `\"(()\" -> 0`, `\"())\" -> 2`, `\"x{[}]\" -> 3`). `is_balanced(s: str) -> bool` is `first_unbalanced(s) == -1`. Every error is a ValueError. Tests in tests/test_brackets.py.",
+      "writeScope": [
+        "src/parsekit/brackets.py",
+        "tests/test_brackets.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "brackets-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "python -m pytest -q tests/test_brackets.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "parsekit.brackets.first_unbalanced(s: str) -> int",
+          "parsekit.brackets.is_balanced(s: str) -> bool"
+        ]
+      },
+      "estimate": {
+        "low": 5,
+        "mode": 8,
+        "high": 15
+      }
+    },
+    {
+      "key": "vigenere",
+      "title": "vigenere in src/parsekit/vigenere.py",
+      "acceptance": "`vigenere(text: str, key: str, decrypt: bool = False) -> str`. The key is one or more ASCII letters (case-insensitive, `a` shifts by 0, `z` by 25), else an error. Each ASCII letter of `text` is shifted forward (back when `decrypt`) by the next key letter, keeping its case; the key advances only on letters; every other character is copied unchanged. `vigenere(\"attack at dawn\", \"LEMON\") == \"lxfopv ef rnhr\"`, and decrypting gives the text back. Every error is a ValueError. Tests in tests/test_vigenere.py.",
+      "writeScope": [
+        "src/parsekit/vigenere.py",
+        "tests/test_vigenere.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "vigenere-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "python -m pytest -q tests/test_vigenere.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "parsekit.vigenere.vigenere(text: str, key: str, decrypt: bool = False) -> str"
+        ]
+      },
+      "estimate": {
+        "low": 5,
+        "mode": 8,
+        "high": 15
+      }
+    }
+  ]
+}

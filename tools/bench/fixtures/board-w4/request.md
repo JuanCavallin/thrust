@@ -1,0 +1,11 @@
+Implement four ES modules in this Node repo (source in `src/`, tests in `tests/`, run with
+`node --test`). Node built-ins only. Add a `node:test` file per module (`tests/<module>.test.mjs`).
+Every "error" below is a thrown `Error`.
+
+1. `src/case.mjs`: `splitWords(s)`: split `s` on every run of characters other than `A-Za-z0-9`, drop empty pieces, then split each piece before an upper-case letter that directly follows a lower-case letter or a digit (`"parseHTTPResponse2Fast"` -> `["parse", "HTTPResponse2", "Fast"]`). `toCamel(s)`: the words joined, the first lower-cased, every other one with its first character upper-cased and the rest lower-cased (`"Hello_WORLD-again"` -> `"helloWorldAgain"`). `toSnake(s)`: the words lower-cased and joined with `_` (`"item2Count"` -> `"item2_count"`). No words gives `[]` and `""`. Tests in `tests/case.test.mjs`.
+
+2. `src/luhn.mjs`: `luhnValid(s)`: `s` may hold only digits and spaces; spaces are ignored; at least two digits are needed; returns whether the Luhn mod-10 sum is a multiple of 10 (`"79927398713"` true, `"059"` true, `"0"` false, anything with another character false). Never throws for a string. `luhnCheckDigit(digits)`: the single digit (as a one-character string) that appended to `digits` makes it valid (`"7992739871"` -> `"3"`); `digits` must be one or more of `0-9` only, else an error. Tests in `tests/luhn.test.mjs`.
+
+3. `src/rle.mjs`: `encode(s)`: every maximal run of one character becomes `<count><char>` with the decimal count, even for runs of one (`"aaab"` -> `"3a1b"`, `""` -> `""`); a digit anywhere in `s` is an error. `decode(s)`: the inverse; `s` is zero or more `<count><char>` pairs where the count is a decimal without leading zeros, at least 1, and the char is any non-digit; anything else is an error (`"a"`, `"3"`, `"0a"`, `"2a3"`). Tests in `tests/rle.test.mjs`.
+
+4. `src/ipv4.mjs`: `parseIPv4(s)`: exactly four decimal octets joined by `.`, each 0-255 with no leading zeros (`"0"` is fine, `"01"` is not), no signs or spaces anywhere; returns the address as an unsigned integer (`"192.168.1.1"` -> `3232235777`), anything else is an error. `formatIPv4(n)`: the inverse for integers 0 to 4294967295; a non-integer or out-of-range `n` is an error. Tests in `tests/ipv4.test.mjs`.

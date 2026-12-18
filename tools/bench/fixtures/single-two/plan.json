@@ -1,0 +1,77 @@
+{
+  "request": "Implement the inikit reader and writer per tools/bench/fixtures/single-two/request.md: parse_ini, then dump_ini that round-trips through it; done when python -m pytest -q passes.",
+  "verify": [
+    "python",
+    "-m",
+    "pytest",
+    "-q"
+  ],
+  "constraints": [
+    "Standard library only (no configparser); Python 3.10+.",
+    "Every error is a ValueError."
+  ],
+  "tasks": [
+    {
+      "key": "parse",
+      "title": "parse_ini in src/inikit/parse.py",
+      "acceptance": "`parse_ini(text: str) -> dict[str, dict[str, str]]`. Split `text` with `str.splitlines()` and strip each line. Skip blank lines and lines starting with `;` or `#`. A line starting with `[` and ending with `]` opens a section named by the stripped text between them; an empty or repeated name is an error. Any other line containing `=` is `key = value`, split at the first `=`, both stripped (`\"eq = a=b\"` gives `\"a=b\"`, `\"empty =\"` gives `\"\"`); a key before any section, an empty key or a key repeated in its section is an error. Every other line is an error. Sections and keys keep their order and case; `\"\"` gives `{}`. Every error is a ValueError. Tests in tests/test_parse.py.",
+      "writeScope": [
+        "src/inikit/parse.py",
+        "tests/test_parse.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "parse-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "python -m pytest -q tests/test_parse.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "inikit.parse.parse_ini(text: str) -> dict[str, dict[str, str]]"
+        ]
+      },
+      "estimate": {
+        "low": 5,
+        "mode": 8,
+        "high": 15
+      }
+    },
+    {
+      "key": "dump",
+      "title": "dump_ini in src/inikit/dump.py",
+      "acceptance": "`dump_ini(data: dict[str, dict[str, str]]) -> str`: each section as `[name]` then one `key = value` line per key, every line ending in `\\n`, sections separated by one blank line, in dict order (`{\"a\": {\"k\": \"v\"}, \"b\": {}}` -> `\"[a]\\nk = v\\n\\n[b]\\n\"`, `{}` -> `\"\"`). So that `parse_ini(dump_ini(d)) == d` always holds, these are errors: a section name that is empty, has surrounding whitespace or contains `[`, `]` or a line break; a key that is empty, has surrounding whitespace, contains `=` or a line break, or starts with `;`, `#` or `[`; a value with surrounding whitespace or a line break (an empty value is fine). Every error is a ValueError. Tests in tests/test_dump.py.",
+      "writeScope": [
+        "src/inikit/dump.py",
+        "tests/test_dump.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [
+        "parse"
+      ],
+      "criteria": [
+        {
+          "id": "dump-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "python -m pytest -q tests/test_dump.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [
+          "inikit.parse.parse_ini(text: str) -> dict[str, dict[str, str]]"
+        ],
+        "produces": [
+          "inikit.dump.dump_ini(data: dict[str, dict[str, str]]) -> str"
+        ]
+      },
+      "estimate": {
+        "low": 4,
+        "mode": 6,
+        "high": 12
+      }
+    }
+  ]
+}

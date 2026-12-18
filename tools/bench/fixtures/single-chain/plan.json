@@ -1,0 +1,154 @@
+{
+  "request": "Implement the semverlite crate per tools/bench/fixtures/single-chain/request.md: versions, then comparators, then requirements, then selection, each building on the last; done when cargo test passes.",
+  "verify": [
+    "cargo",
+    "test"
+  ],
+  "constraints": [
+    "Rust 2021, standard library only, no crates.",
+    "Every fallible function returns Result<_, String>; nothing panics on bad input."
+  ],
+  "tasks": [
+    {
+      "key": "version",
+      "title": "Version in src/version.rs",
+      "acceptance": "Create `src/lib.rs` (the library crate, next to the existing `src/main.rs`) with `pub mod version;`; later steps add their modules there. `pub struct Version { pub major: u64, pub minor: u64, pub patch: u64 }` deriving `Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash` (so it orders by major, then minor, then patch), with `Version::new(major, minor, patch) -> Version`, `Version::parse(s: &str) -> Result<Version, String>` and `Display` as `MAJOR.MINOR.PATCH`. `parse` accepts exactly three parts joined by `.`, each one or more ASCII digits without a leading zero (`0` itself is fine) that fit in a `u64`; nothing else, no spaces or signs (`\"1.2\"`, `\"01.2.3\"`, `\" 1.2.3\"` are errors). Tests in tests/version.rs.",
+      "writeScope": [
+        "src/version.rs",
+        "src/lib.rs",
+        "tests/version.rs"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "version-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "cargo test --test version"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "semverlite::version::Version { major, minor, patch }",
+          "Version::new(u64, u64, u64) -> Version",
+          "Version::parse(&str) -> Result<Version, String>"
+        ]
+      },
+      "estimate": {
+        "low": 5,
+        "mode": 8,
+        "high": 15
+      }
+    },
+    {
+      "key": "comparator",
+      "title": "Comparator in src/comparator.rs",
+      "acceptance": "`pub enum Op { Eq, Gt, Ge, Lt, Le, Caret, Tilde }` and `pub struct Comparator { pub op: Op, pub version: Version }` (both deriving `Clone, Copy, Debug, PartialEq, Eq`). `Comparator::parse(s: &str) -> Result<Comparator, String>`: an optional operator `=`, `>`, `>=`, `<`, `<=`, `^` or `~` (none means `=`) immediately followed by a `Version` (`\"> 1.2.3\"` and `\"=>1.2.3\"` are errors). `matches(&self, v: &Version) -> bool`: the plain operators compare `v` with the version; `~1.2.3` means `>=1.2.3` and `<1.3.0`; `^1.2.3` means `>=1.2.3` and `<2.0.0`, `^0.2.3` means `>=0.2.3` and `<0.3.0`, `^0.0.3` means `>=0.0.3` and `<0.0.4`. Tests in tests/comparator.rs.",
+      "writeScope": [
+        "src/comparator.rs",
+        "src/lib.rs",
+        "tests/comparator.rs"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [
+        "version"
+      ],
+      "criteria": [
+        {
+          "id": "comparator-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "cargo test --test comparator"
+        }
+      ],
+      "interfaces": {
+        "consumes": [
+          "semverlite::version::Version"
+        ],
+        "produces": [
+          "semverlite::comparator::{Op, Comparator}",
+          "Comparator::parse(&str) -> Result<Comparator, String>",
+          "Comparator::matches(&self, &Version) -> bool"
+        ]
+      },
+      "estimate": {
+        "low": 5,
+        "mode": 8,
+        "high": 15
+      }
+    },
+    {
+      "key": "req",
+      "title": "Req in src/req.rs",
+      "acceptance": "`pub struct Req { pub alternatives: Vec<Vec<Comparator>> }` (deriving `Clone, Debug, PartialEq, Eq`). `Req::parse(s: &str) -> Result<Req, String>`: split `s` on `||` into alternatives, each alternative into comparators on whitespace (any amount); an alternative with no comparators, or a comparator that does not parse, is an error (`\"\"`, `\"1.0.0 ||\"`, `\">= 1.0.0\"`). `matches(&self, v: &Version) -> bool`: some alternative whose comparators all match (`\"^1.0.0 || >=3.0.0 <3.1.0\"` matches `1.5.2` and `3.0.7`, not `2.0.0`). Tests in tests/req.rs.",
+      "writeScope": [
+        "src/req.rs",
+        "src/lib.rs",
+        "tests/req.rs"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [
+        "comparator"
+      ],
+      "criteria": [
+        {
+          "id": "req-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "cargo test --test req"
+        }
+      ],
+      "interfaces": {
+        "consumes": [
+          "semverlite::comparator::Comparator",
+          "semverlite::version::Version"
+        ],
+        "produces": [
+          "semverlite::req::Req { alternatives }",
+          "Req::parse(&str) -> Result<Req, String>",
+          "Req::matches(&self, &Version) -> bool"
+        ]
+      },
+      "estimate": {
+        "low": 4,
+        "mode": 7,
+        "high": 12
+      }
+    },
+    {
+      "key": "select",
+      "title": "max_satisfying and min_satisfying in src/select.rs",
+      "acceptance": "`pub fn max_satisfying(versions: &[&str], req: &str) -> Result<Option<Version>, String>` and `pub fn min_satisfying(...)` with the same signature: parse the requirement and every version (any failure is an error, even for versions that would not match), then return the highest (lowest) version the requirement matches, `None` when none does. Tests in tests/select.rs.",
+      "writeScope": [
+        "src/select.rs",
+        "src/lib.rs",
+        "tests/select.rs"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [
+        "req"
+      ],
+      "criteria": [
+        {
+          "id": "select-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "cargo test --test select"
+        }
+      ],
+      "interfaces": {
+        "consumes": [
+          "semverlite::req::Req",
+          "semverlite::version::Version"
+        ],
+        "produces": [
+          "semverlite::select::max_satisfying(&[&str], &str) -> Result<Option<Version>, String>",
+          "semverlite::select::min_satisfying(&[&str], &str) -> Result<Option<Version>, String>"
+        ]
+      },
+      "estimate": {
+        "low": 3,
+        "mode": 5,
+        "high": 10
+      }
+    }
+  ]
+}

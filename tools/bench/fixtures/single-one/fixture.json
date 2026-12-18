@@ -1,0 +1,20 @@
+{
+  "schema": 2,
+  "kind": "clear-single",
+  "expectedRoute": "single",
+  "strata": {
+    "waveWidth": 1,
+    "criticalPathShare": 1.0,
+    "estTotalMin": 10,
+    "coupling": 0,
+    "files": 1,
+    "loc": 18,
+    "f2p": 9,
+    "p2p": 0
+  },
+  "hiddenCount": 9,
+  "own": ["node", "--test", "--test-reporter=tap"],
+  "hidden": ["node", "--test", "--test-reporter=tap", "tests/hidden.test.mjs"],
+  "parse": "tap",
+  "caps": { "maxWallSec": 600, "maxCostUsd": 1.0 }
+}
