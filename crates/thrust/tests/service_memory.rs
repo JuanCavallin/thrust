@@ -1077,7 +1077,8 @@ fn candidates_admit_one_unproven_agent_item() {
 
     let got = svc.memory_candidates(&t, 10).unwrap();
     // `landed` (2/3) beat the prior; of the unproven, only the best fused rank gets a slot:
-    // `red` and `blocked` match the title (`red` better), `fresh` only the scope.
+    // `red` and `blocked` match the title (`red` better), `fresh` only the scope. Within the
+    // agent tier the fused rank orders them, so title-matching `red` comes first.
     let _ = (&fresh, &blocked);
-    assert_eq!(ids(&got), vec![landed.id.as_str(), red.id.as_str()]);
+    assert_eq!(ids(&got), vec![red.id.as_str(), landed.id.as_str()]);
 }
