@@ -263,22 +263,50 @@ fn contained_run_reverts_outside_scope_and_keeps_the_rest() {
     assert_eq!(fx.runs().len(), 2);
 }
 
-/// C2: changes that existed before the call stay as they are, even outside the scope and even
-/// when the call touches them again; a subagent's sub-scope is never grounds for a revert.
+/// C2: changes that existed before the call stay as they are, even outside the scope, until
+/// the call changes one of them again: content is compared for those paths, so it is reverted
+/// and flagged like a clean file (in scope it is kept). A subagent's sub-scope is never grounds
+/// for a revert.
 #[test]
 fn pre_existing_changes_and_sub_scope_are_left_alone() {
     let fx = Fx::new(BoardMode::Worktree, true);
     write(&fx.wt, "README.md", "mine\n");
     write(&fx.wt, "docs/pre.md", "mine\n");
+    write(&fx.wt, "src/a/pre.txt", "mine\n");
 
+    // A call that leaves them alone: clean.
     let (d, why) = fx.pre("./gen.sh", "tu1", None);
     assert_eq!(d, "allow", "{why}");
-    write(&fx.wt, "README.md", "mine, again\n");
     let note = fx.post("PostToolUse", "./gen.sh", "tu1", None);
     assert!(!note.contains("outside the writeScope"), "{note}");
-    assert_eq!(read(&fx.wt, "README.md"), "mine, again\n");
-    assert_eq!(read(&fx.wt, "docs/pre.md"), "mine\n");
+    assert_eq!(read(&fx.wt, "README.md"), "mine\n");
     assert_eq!(fx.runs()[0].1, "clean");
+
+    // A call that writes one of them again, and one in scope: the out-of-scope one is reverted
+    // (restored from HEAD) and flagged, the other kept, the third untouched.
+    let (d, why) = fx.pre("./gen.sh", "tu1b", None);
+    assert_eq!(d, "allow", "{why}");
+    write(&fx.wt, "README.md", "mine, again\n");
+    write(&fx.wt, "src/a/pre.txt", "mine, again\n");
+    let note = fx.post("PostToolUse", "./gen.sh", "tu1b", None);
+    assert!(
+        note.contains("README.md") && note.contains("reverted"),
+        "{note}"
+    );
+    assert_eq!(read(&fx.wt, "README.md"), "hello\n");
+    assert_eq!(read(&fx.wt, "docs/pre.md"), "mine\n");
+    assert_eq!(read(&fx.wt, "src/a/pre.txt"), "mine, again\n");
+    let runs = fx.runs();
+    assert_eq!(runs[1].1, "strike", "{runs:?}");
+    assert_eq!(runs[1].4["reverted"], json!(["README.md"]));
+
+    // Rewriting it with the same bytes is not a change.
+    write(&fx.wt, "docs/pre.md", "mine\n");
+    let (d, _) = fx.pre("./gen.sh", "tu1c", None);
+    assert_eq!(d, "allow");
+    write(&fx.wt, "docs/pre.md", "mine\n");
+    fx.post("PostToolUse", "./gen.sh", "tu1c", None);
+    assert_eq!(fx.runs()[2].1, "clean");
 
     // A subagent bound to part of the task (`src/a/x/**`) writes elsewhere in the task scope.
     let prompt = format!("Part. [thrust-task:{}] [thrust-scope:src/a/x/**]", fx.task);
@@ -300,7 +328,7 @@ fn pre_existing_changes_and_sub_scope_are_left_alone() {
         read(&fx.wt, "src/a/a.txt"),
         "outside the part, inside the task\n"
     );
-    assert_eq!(fx.runs()[1].1, "clean");
+    assert_eq!(fx.runs()[3].1, "clean");
 }
 
 /// The commands T2 must refuse (`fixtures/gate_deny_corpus.json`).
