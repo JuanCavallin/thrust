@@ -1194,6 +1194,8 @@ fn board(
         run.cache_write = tk["cacheCreation"].as_u64().unwrap_or(0);
         run.tokens_out = tk["output"].as_u64().unwrap_or(0);
         run.cost = tk["costUsd"].as_f64().unwrap_or(0.0);
+        // The shadow verifier's sessions are not worker sessions but they are the arm's cost.
+        run.cost += v["verifier"]["costUsd"].as_f64().unwrap_or(0.0);
     }
     if r.code != Some(0) && !r.timed_out {
         run.infra = infra_fault(&r.out).map(str::to_owned);
@@ -2447,6 +2449,15 @@ mod tests {
             assert_eq!((a.kind.as_str(), a.mode.as_deref()), ("thrust", Some(mode)));
             assert_eq!(arm_workers(a), None, "{name}: the preset sets the workers");
         }
+        // The verifier arm is thrust-2 plus one env variable: the one difference.
+        let two = arms.iter().find(|a| a.name == "thrust-2").unwrap();
+        let ver = arms.iter().find(|a| a.name == "thrust-verifier").unwrap();
+        assert_eq!(
+            ver.env.get("THRUST_VERIFIER").map(String::as_str),
+            Some("shadow")
+        );
+        assert_eq!((ver.kind.as_str(), arm_workers(ver)), ("thrust", Some(2)));
+        assert_eq!(arm_differences(ver, two), vec!["env".to_owned()]);
         let o = parse_opts(root, &sv(&["--dry-run", "--corpus", "history"])).unwrap();
         let tasks = load_tasks(root, &o).unwrap();
         let history = tasks

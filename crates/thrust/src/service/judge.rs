@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use thrust_store::{Conn, rusqlite};
 
 use super::memory::MemoryItem;
@@ -54,6 +54,12 @@ impl Judge {
         if std::env::var(JUDGE_ENV).ok().as_deref() != Some("shadow") {
             return None;
         }
+        Judge::cli(TIMEOUT)
+    }
+
+    /// The CLI as `THRUST_CLAUDE_BIN` or PATH gives it, run with `timeout`, whatever is switched
+    /// on or off (the caller decides that). `None` when the CLI is not found.
+    pub fn cli(timeout: Duration) -> Option<Judge> {
         let name = std::env::var("THRUST_CLAUDE_BIN")
             .ok()
             .filter(|v| !v.is_empty())
@@ -78,32 +84,46 @@ impl Judge {
             program,
             pre_args,
             env: Vec::new(),
-            timeout: TIMEOUT,
+            timeout,
         })
     }
 
     /// One labeling: `Ok((label, reason))`, or why there is none.
     pub fn label(&self, prompt: &str) -> std::result::Result<(String, String), String> {
+        let out = self.ask(
+            &[
+                "--model",
+                "haiku",
+                "--max-turns",
+                "1",
+                "--tools",
+                "",
+                "--json-schema",
+                SCHEMA,
+            ],
+            std::env::temp_dir(),
+            prompt,
+        )?;
+        parse_verdict(&out)
+    }
+
+    /// One `claude -p --output-format json` run in `cwd` with `flags` after those, `prompt` on
+    /// stdin, the environment without billing keys: the end of its output, or why there is none
+    /// (a timeout, a non-zero exit).
+    pub(crate) fn ask(
+        &self,
+        flags: &[&str],
+        cwd: PathBuf,
+        prompt: &str,
+    ) -> std::result::Result<String, String> {
         let mut argv = vec![self.program.clone().into_os_string()];
         argv.extend(self.pre_args.iter().cloned());
-        for a in [
-            "-p",
-            "--output-format",
-            "json",
-            "--model",
-            "haiku",
-            "--max-turns",
-            "1",
-            "--tools",
-            "",
-            "--json-schema",
-            SCHEMA,
-        ] {
-            argv.push(a.into());
+        for a in ["-p", "--output-format", "json"].iter().chain(flags) {
+            argv.push((*a).into());
         }
         let r = proc::run_bounded(RunSpec {
             argv,
-            cwd: std::env::temp_dir(),
+            cwd,
             env: EnvPolicy::StripBilling.with_overrides(
                 self.env.clone(),
                 vec!["THRUST_SESSION".into(), "THRUST_HEADLESS".into()],
@@ -118,19 +138,27 @@ impl Judge {
         if r.exit != 0 {
             return Err(format!("exit {}", r.exit));
         }
-        parse_verdict(&r.output_tail)
+        Ok(r.output_tail)
     }
 }
 
-/// The verdict in a `claude -p --output-format json` (or stream-json) output: the last result
-/// object's `structured_output`, else its `result` text read as JSON. It must match [`SCHEMA`].
-pub fn parse_verdict(out: &str) -> std::result::Result<(String, String), String> {
-    let result = out
-        .lines()
+/// The last `result` object of a `claude -p --output-format json` (or stream-json) output.
+fn last_result(out: &str) -> Option<Value> {
+    out.lines()
         .rev()
         .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
         .find(|v| v["type"] == "result")
-        .ok_or("no result in the output")?;
+}
+
+/// What the output's result object says the run cost, in USD.
+pub(crate) fn result_cost(out: &str) -> Option<f64> {
+    last_result(out)?["total_cost_usd"].as_f64()
+}
+
+/// The answer object in a `claude -p --output-format json` (or stream-json) output: the last
+/// result object's `structured_output`, else its `result` text read as JSON.
+pub(crate) fn answer_object(out: &str) -> std::result::Result<Map<String, Value>, String> {
+    let result = last_result(out).ok_or("no result in the output")?;
     if result["is_error"] == true {
         return Err("the CLI reported an error".into());
     }
@@ -141,7 +169,16 @@ pub fn parse_verdict(out: &str) -> std::result::Result<(String, String), String>
             serde_json::from_str::<Value>(text.trim()).map_err(|_| "the answer is not JSON")?
         }
     };
-    let obj = answer.as_object().ok_or("the answer is not an object")?;
+    match answer {
+        Value::Object(obj) => Ok(obj),
+        _ => Err("the answer is not an object".into()),
+    }
+}
+
+/// The verdict in a `claude -p --output-format json` (or stream-json) output. It must match
+/// [`SCHEMA`].
+pub fn parse_verdict(out: &str) -> std::result::Result<(String, String), String> {
+    let obj = answer_object(out)?;
     if obj.keys().any(|k| k != "label" && k != "reason") {
         return Err("the answer has fields outside the schema".into());
     }

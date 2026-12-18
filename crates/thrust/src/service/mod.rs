@@ -37,6 +37,7 @@ mod task;
 pub mod timings;
 pub mod tune;
 mod unblock;
+pub mod verifier;
 mod verify;
 pub mod wait;
 

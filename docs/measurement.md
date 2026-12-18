@@ -24,6 +24,7 @@ not record yet, and describes the paired method for comparing two ways of doing 
 | `evidence` of kind `verify` with `gate: true`, red | red gate classes |
 | `evidence` of kind `test`, `verify` (not `gate`) and `merge` with `flaky`; `gate_steps` of step `base`; `observed` events `stop-check`, `stop-check-pass` | integration drift |
 | `events` of type `board.edited` (`widened`); `task_proposals` of held tasks; `gate-refusals.jsonl` beside the DB (the one file) | scope spillover |
+| `judge_shadow` rows of subject `verifier.task` | the shadow verifier section (absent without rows) |
 | `test_results` of the board's merge items | the flaky quarantine list |
 | `gate_rules` not revoked | gate rules in force |
 
@@ -40,8 +41,8 @@ not record yet, and describes the paired method for comparing two ways of doing 
   [Estimate error](#estimate-error)).
 - **tasks**: one entry per task, in board order.
 - **forecast**, **idle**, **counterfactuals**, **cache**, **reds**, **drift**, **spillover**,
-  **quarantine**, **gateRules**, **context**: see the sections below. **comparison** is set only with
-  `--compare`.
+  **quarantine**, **gateRules**, **context**: see the sections below. **verifier** is present
+  only when the shadow verifier ran (see below). **comparison** is set only with `--compare`.
 
 ## Task numbers
 
@@ -294,6 +295,37 @@ Each task of the report carries **spillover**: its **refusals**, **proposals**, 
 **total** and its most cited **paths** (up to 5), or `null` for a task that never started and
 has no event. The text report prints one line, `spill <n>` on a task with events, and the paths
 inside the untrusted block. `--compare` adds the `scopeSpillover` metric (below).
+
+## Shadow verifier
+
+**verifier** is present only when the opt-in shadow verifier recorded a run
+([operations.md](operations.md#fresh-read-only-verifier-shadow)); without one the report is what it
+was, in text and in `--json`. It says what a fresh read-only session thought of each gated task's
+diff, beside what the gate decided. It changes nothing on the board.
+
+- **runs**: runs recorded, each a verdict or an error. **pass**, **fail** and **unsure** count the
+  verdicts; **errors** the runs with none (the CLI failed or timed out, or answered outside the
+  schema). **meanS** is the mean wall time of a run in seconds; **costUsd** the sum of the cost
+  the CLI reported, over the runs that reported one (`null` if none did).
+- **score**: over tasks (fix tasks left out) with a verdict, each task's **first** verdict against
+  its first gate. A task is *red* when its outcome is `failed` or it needed more than one gate
+  attempt, *green* when it landed on the first; `fail` is *flagged*, `pass` and `unsure` are
+  *clear*. **flaggedRed** and **clearGreen** are the two agreements; **flaggedGreen** is a task the
+  verifier flagged and the gate let through (a false alarm, or a defect the gate cannot see) and
+  **clearRed** one it cleared and the gate did not (a miss, though a red may be infra and not the
+  task's fault: read it with the red classes). **decided** counts the tasks scored, **pending**
+  those with a verdict and no outcome yet.
+- **list**: every run in the order it was recorded: the task, the time, the **verdict** (`pass`,
+  `fail`, `unsure` or `error`), the model's one-sentence **reason**, the **unmet** criteria ids it
+  named, the **error** of a run with no verdict, and the **model**, **ms** and whether the diff
+  was **cut** to fit the prompt. A task of the report carries **verifier**, its latest run's
+  verdict, when it has one.
+
+A task is asked about once per branch head: a requeue of the same head does not run a second
+session, a fix commit does. The text report prints one line, a second one for the score, and
+`verifier <verdict>` on a task; the reasons, being the model's words, go in the untrusted block.
+A handful of verdicts says little: judge it over many boards, with the `thrust-verifier` arm of
+[eval.md](eval.md) paired against `thrust-2`.
 
 ## Quarantine and gate rules
 

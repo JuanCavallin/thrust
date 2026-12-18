@@ -121,6 +121,7 @@ Every field is optional when read; a missing field takes its default. Unknown fi
 | `rails.maxChildren` | `1` | Unsettled child boards per task. |
 | `rails.maxDescendants` | `16` | Boards under one root board. |
 | `run.mode` | absent | `sprint` or `overnight`: `thrust run`'s execution mode when `--mode` is not given ([operations.md](operations.md#execution-modes)). Not written by `thrust setup`; `--write` keeps it. With it set, `thrust run` also reads `workers` (unless it is the default `auto`). |
+| `verifier.mode`, `verifier.model` | absent | `shadow` turns on the fresh read-only verifier that reviews each gated task's diff and changes nothing; `model` names the model, `sonnet` by default. `THRUST_VERIFIER` and `THRUST_VERIFIER_MODEL` win ([operations.md](operations.md#fresh-read-only-verifier-shadow)). Not written by `thrust setup`; `--write` keeps them. |
 
 ## The plugin catalog
 

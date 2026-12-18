@@ -1451,3 +1451,113 @@ fn compare_pairs_scope_spillover() {
                "ciLow": -2.0, "ciHigh": -2.0, "verdict": "improved"})
     );
 }
+
+/// The shadow verifier's section: runs by verdict, each task's first verdict against how its gate
+/// went, reasons in the untrusted block; a board without runs reports as it always did.
+#[test]
+fn verifier_section_counts_verdicts_against_the_gate() {
+    use thrust_board::service::verifier::{Done, Meta, Verdict};
+
+    let f = setup();
+    let svc = f.svc();
+    let quiet = create(&svc, "/repo", "quiet", vec![planned("a", &[])], None)
+        .board
+        .id;
+    let r = report_json(&svc, &quiet, 120);
+    assert!(r.get("verifier").is_none(), "{r}");
+    assert!(by_key(&r, "a").get("verifier").is_none(), "{r}");
+
+    let tasks = vec![planned("a", &[]), planned("b", &[]), planned("c", &[])];
+    let b = create(&svc, "/repo", "verified", tasks, None).board.id;
+    let id = |k: &str| task_by_key(&svc, &b, k).id;
+    landed(&f.store, &b, &id("a"), "a", 1, None);
+    landed(&f.store, &b, &id("b"), "b", 2, None);
+    let run = |key: &str, head: &str, result: Result<(&str, &str, &[&str]), &str>| {
+        let done = Done {
+            meta: Meta {
+                board_id: b.clone(),
+                task_id: id(key),
+                item_id: "m".into(),
+                head: head.into(),
+            },
+            model: "sonnet".into(),
+            result: result
+                .map(|(v, why, unmet)| Verdict {
+                    verdict: v.into(),
+                    reason: why.into(),
+                    unmet: unmet.iter().map(|u| (*u).to_owned()).collect(),
+                })
+                .map_err(str::to_owned),
+            ms: 2000,
+            diff_bytes: 10,
+            cut: false,
+            cost_usd: Some(0.25),
+        };
+        svc.verifier_record(&done).unwrap();
+    };
+    // Flagged, then landed on the first gate; clear, then needed two; no verdict; and a later
+    // verdict of `a` that does not replace its first in the score.
+    run("a", "h1", Ok(("fail", "closes <b> early", &["c1"])));
+    run("b", "h2", Ok(("pass", "meets all", &[])));
+    run("c", "h3", Err("timeout after 300s"));
+    run("a", "h4", Ok(("pass", "now fine", &[])));
+
+    let r = report_json(&svc, &b, 120);
+    let v = &r["verifier"];
+    assert_eq!(
+        (
+            v["runs"].clone(),
+            v["pass"].clone(),
+            v["fail"].clone(),
+            v["unsure"].clone(),
+            v["errors"].clone()
+        ),
+        (json!(4), json!(2), json!(1), json!(0), json!(1)),
+        "{v}"
+    );
+    assert_eq!(v["meanS"], json!(2.0));
+    assert_eq!(v["costUsd"], json!(1.0));
+    assert_eq!(
+        v["score"],
+        json!({"decided": 2, "flaggedRed": 0, "flaggedGreen": 1, "clearRed": 1,
+               "clearGreen": 0, "pending": 0})
+    );
+    assert_eq!(v["list"][0]["verdict"], "fail");
+    assert_eq!(v["list"][0]["unmet"], json!(["c1"]));
+    assert_eq!(v["list"][2]["verdict"], "error");
+    assert_eq!(v["list"][2]["error"], "timeout after 300s");
+    // A task shows its latest run.
+    assert_eq!(by_key(&r, "a")["verifier"], "pass");
+    assert_eq!(by_key(&r, "c")["verifier"], "error");
+
+    let cwd = tempfile::tempdir().unwrap();
+    let o = thrust(cwd.path(), &f.path(), &["board", "report", "--board", &b]);
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(
+        text.contains("verifier (shadow, changes nothing): 4 runs: 2 pass, 1 fail, 0 unsure, 1 without a verdict, mean 2.0 s, $1.00; reasons below"),
+        "{text}"
+    );
+    assert!(
+        text.contains("against the gate, first verdict per task: 2 decided: flagged and red 0, flagged and green 1, clear and red 1, clear and green 0; 0 not decided yet"),
+        "{text}"
+    );
+    // The model's words are inside the untrusted block, `<` escaped.
+    let block = &text[text
+        .find("<untrusted-board-content>")
+        .expect("an untrusted block")..];
+    assert!(
+        block.contains(&format!(
+            "verifier {} fail: closes &lt;b> early (unmet: c1)",
+            id("a")
+        )),
+        "{block}"
+    );
+    assert!(block.contains("timeout after 300s"), "{block}");
+    assert!(!text.contains("closes <b>"), "{text}");
+    let o = thrust(
+        cwd.path(),
+        &f.path(),
+        &["board", "report", "--board", &quiet],
+    );
+    assert!(!String::from_utf8_lossy(&o.stdout).contains("verifier"));
+}

@@ -836,4 +836,21 @@ mod tests {
             Mode::Worktree
         );
     }
+
+    #[test]
+    fn write_keeps_the_keys_setup_does_not_know() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join(".thrust")).unwrap();
+        std::fs::write(
+            d.path().join(SETTINGS_FILE),
+            r#"{"mode":"shared","verifier":{"mode":"shadow","model":"opus"},"run":{"mode":"overnight"}}"#,
+        )
+        .unwrap();
+        let s = settings(d.path(), &SetupReport::default(), &IntakeAnswers::default());
+        let text = settings_json(d.path(), &s);
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["verifier"]["mode"], "shadow");
+        assert_eq!(v["verifier"]["model"], "opus");
+        assert_eq!(v["run"]["mode"], "overnight");
+    }
 }

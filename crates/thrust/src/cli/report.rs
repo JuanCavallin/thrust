@@ -7,6 +7,7 @@ use crate::cli::*;
 use crate::service::BoardReport;
 use crate::service::report::{
     CacheGroup, Comparison, ContextView, Counterfactuals, Drift, Lost, Segment, Spillover, Tokens,
+    VerifierView,
 };
 
 fn pct(share: f64) -> String {
@@ -140,6 +141,9 @@ fn report_text(r: &BoardReport) -> String {
     }
     lines.extend(drift_lines(&r.drift));
     lines.push(spillover_line(&r.spillover));
+    if let Some(v) = &r.verifier {
+        lines.extend(verifier_lines(v));
+    }
     lines.push(format!(
         "quarantine: {} flaky tests (names below)",
         r.quarantine.len()
@@ -185,6 +189,9 @@ fn report_text(r: &BoardReport) -> String {
         if let Some(s) = task.spillover.as_ref().filter(|s| s.total > 0) {
             l.push_str(&format!("  spill {}", s.total));
         }
+        if let Some(v) = &task.verifier {
+            l.push_str(&format!("  verifier {v}"));
+        }
         lines.push(l);
         lines.push(format!("  {}", timeline(&task.timeline)));
     }
@@ -208,6 +215,24 @@ fn report_text(r: &BoardReport) -> String {
         let s = t.spillover.as_ref().filter(|s| !s.paths.is_empty())?;
         Some(format!("spillover {}: {}", t.task_id, s.paths.join(", ")))
     }));
+    if let Some(v) = &r.verifier {
+        items.extend(v.list.iter().filter_map(|run| {
+            let what = match (&run.reason, &run.error) {
+                (Some(why), _) => why.clone(),
+                (None, Some(e)) => e.clone(),
+                (None, None) => return None,
+            };
+            let unmet = if run.unmet.is_empty() {
+                String::new()
+            } else {
+                format!(" (unmet: {})", run.unmet.join(", "))
+            };
+            Some(format!(
+                "verifier {} {}: {what}{unmet}",
+                run.task_id, run.verdict
+            ))
+        }));
+    }
     items.extend(
         r.quarantine
             .iter()
@@ -330,6 +355,38 @@ fn spillover_line(s: &Spillover) -> String {
         "scope spillover: {} events over {} started tasks ({rate:.2} per task, {} affected): {} gate refusals, {} proposals outside scope, {} scope widenings{below}",
         s.total, s.tasks, s.affected, s.refusals, s.proposals, s.widenings
     )
+}
+
+/// The verifier's numbers: runs by verdict, then its first verdict of each task against how the
+/// gate went. Each run's reason is in the untrusted block.
+fn verifier_lines(v: &VerifierView) -> Vec<String> {
+    let mut mean = v
+        .mean_s
+        .map_or_else(String::new, |s| format!(", mean {s:.1} s"));
+    if let Some(c) = v.cost_usd {
+        mean.push_str(&format!(", ${c:.2}"));
+    }
+    let below = if v
+        .list
+        .iter()
+        .any(|r| r.reason.is_some() || r.error.is_some())
+    {
+        "; reasons below"
+    } else {
+        ""
+    };
+    let mut lines = vec![format!(
+        "verifier (shadow, changes nothing): {} runs: {} pass, {} fail, {} unsure, {} without a verdict{mean}{below}",
+        v.runs, v.pass, v.fail, v.unsure, v.errors
+    )];
+    let s = &v.score;
+    if s.decided + s.pending > 0 {
+        lines.push(format!(
+            "  against the gate, first verdict per task: {} decided: flagged and red {}, flagged and green {}, clear and red {}, clear and green {}; {} not decided yet",
+            s.decided, s.flagged_red, s.flagged_green, s.clear_red, s.clear_green, s.pending
+        ));
+    }
+    lines
 }
 
 fn comparison_lines(c: &Comparison) -> Vec<String> {

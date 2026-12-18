@@ -4,16 +4,16 @@
 //! the outcome totals, the forecast against the measured wall, idle capacity by cause,
 //! counterfactuals from the simulator, cache reads by prompt prefix and by gap, red gate runs by
 //! class, integration drift (own-green tasks whose gate went red), scope spillover (work outside
-//! the declared write scopes), flaky tests and gate rules in force, and with `--compare` a paired
-//! comparison with another board. `docs/measurement.md` defines every number and how to compare
-//! two runs.
+//! the declared write scopes), the shadow verifier's verdicts when it ran, flaky tests and gate
+//! rules in force, and with `--compare` a paired comparison with another board.
+//! `docs/measurement.md` defines every number and how to compare two runs.
 //!
 //! Sources: `task.status` and `board.status` events (timelines, pauses, the board's wall time),
 //! `run_sessions` and `run_steps` (sessions, tokens, spin-up), `decisions` (person waits),
 //! `task_outcomes` (landed or failed, gate attempts) and each task's planned `estimate`;
 //! `plan.forecast` events, `runs` (workers), gate `verify` evidence, `test_results`,
-//! `gate_rules`, `board.edited` events and `task_proposals` (spillover) and, the one file, the
-//! gate refusal record beside the DB (spillover).
+//! `gate_rules`, `board.edited` events and `task_proposals` (spillover), `judge_shadow` (the
+//! verifier) and, the one file, the gate refusal record beside the DB (spillover).
 //!
 //! Lost time is counted in task-minutes and each minute goes to one cause: a minute a person was
 //! being waited on (an open decision of the task or of the whole board) is a person wait and is
@@ -38,9 +38,11 @@ use crate::clock::{self, Clock};
 
 mod drift;
 mod spill;
+mod verifier;
 
 pub use drift::{ClassCounts, Drift, DriftTask};
 pub use spill::{SpillPath, Spillover, TaskSpill};
+pub use verifier::{VerifierRun, VerifierScore, VerifierView};
 
 /// Optional per-session cache columns. The report reads them when `run_sessions` has them and
 /// reports cache reads as unknown (`null`) when it does not.
@@ -81,6 +83,9 @@ pub struct BoardReport {
     pub drift: Drift,
     /// How often work went outside the declared write scopes.
     pub spillover: Spillover,
+    /// The shadow verifier's verdicts; absent when it recorded none (it is off by default).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verifier: Option<VerifierView>,
     /// Tests that failed and passed in the same gate: candidates for quarantine.
     pub quarantine: Vec<FlakyTest>,
     /// Gate rules in force for the board's repo.
@@ -190,6 +195,9 @@ pub struct TaskReport {
     pub drifted: Option<bool>,
     /// The task's scope spillover; `None` for a task that never started. See [`Spillover`].
     pub spillover: Option<TaskSpill>,
+    /// The latest shadow verifier run on the task: `pass`, `fail`, `unsure` or `error`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verifier: Option<String>,
 }
 
 impl Service<'_> {
@@ -228,6 +236,7 @@ impl Service<'_> {
             let reds = load_reds(c, board_id)?;
             let gates = drift::load(c, board_id)?;
             let spill = spill::load(c, board_id, &v.board.repo_root, self.store().path())?;
+            let verdicts = verifier::load(c, board_id)?;
             let flaky = load_flaky(c, board_id)?;
             let rules = load_rules(c, board_id)?;
             Ok(build(
@@ -244,6 +253,7 @@ impl Service<'_> {
                     reds,
                     gates,
                     spill,
+                    verdicts,
                     flaky,
                     rules,
                     fold: cfg!(any(windows, target_os = "macos")),
@@ -302,6 +312,7 @@ struct Inputs {
     reds: Vec<RedRow>,
     gates: drift::DriftInputs,
     spill: spill::SpillInputs,
+    verdicts: Vec<verifier::Row>,
     flaky: Vec<FlakyTest>,
     rules: Vec<GateRule>,
     /// Match write scopes case-insensitively.
@@ -845,6 +856,7 @@ fn build(
             lost: lost.finish(),
             drifted: None,
             spillover: None,
+            verifier: None,
         });
     }
 
@@ -876,6 +888,10 @@ fn build(
     for (r, s) in reports.iter_mut().zip(spilled) {
         r.spillover = s;
     }
+    let (verifier, verdicts) = verifier::view(tasks, &reports, &inp.verdicts);
+    for (r, v) in reports.iter_mut().zip(verdicts) {
+        r.verifier = v;
+    }
     let context = context_view(&inp.sessions, &inp.reds);
 
     BoardReport {
@@ -898,6 +914,7 @@ fn build(
         reds,
         drift,
         spillover,
+        verifier,
         quarantine: inp.flaky.clone(),
         gate_rules: inp.rules.clone(),
         comparison: None,

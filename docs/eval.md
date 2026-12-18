@@ -42,7 +42,12 @@ A `thrust` arm may name a `mode` (`sprint` or `overnight`): its board runs with 
 the arm names `workers` too. `thrust-sprint` is today's defaults under that name, so a pair with
 `thrust-2` should show no difference; `thrust-overnight` is one worker with continuation on. An arm's
 fingerprint is a hash of its config without the description; `--fingerprint` takes arm names (or
-fingerprint prefixes).
+fingerprint prefixes). `thrust-verifier` is `thrust-2` with `THRUST_VERIFIER=shadow` in its `env`:
+a fresh read-only session reviews each gated task's diff against its criteria
+([operations.md](operations.md#fresh-read-only-verifier-shadow)) and changes nothing, so the pair
+should land the same tasks. Each cell's `report.json` has the verdicts and how they line up with the
+gate (`verifier`, [measurement.md](measurement.md#shadow-verifier)), and the sessions' cost is added
+to the arm's cost.
 
 Compare arms that differ in one setting. When two arms differ in more than one, the report
 prints `UNLIKE` and the keys: a difference cannot be pinned on one of them. Arms marked
