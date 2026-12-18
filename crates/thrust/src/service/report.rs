@@ -3,15 +3,17 @@
 //! the estimate's error and the time lost by cause; for the board: their sums, the fix share and
 //! the outcome totals, the forecast against the measured wall, idle capacity by cause,
 //! counterfactuals from the simulator, cache reads by prompt prefix and by gap, red gate runs by
-//! class, integration drift (own-green tasks whose gate went red), flaky tests and gate rules in
-//! force, and with `--compare` a paired comparison with another board. `docs/measurement.md`
-//! defines every number and how to compare two runs.
+//! class, integration drift (own-green tasks whose gate went red), scope spillover (work outside
+//! the declared write scopes), flaky tests and gate rules in force, and with `--compare` a paired
+//! comparison with another board. `docs/measurement.md` defines every number and how to compare
+//! two runs.
 //!
 //! Sources: `task.status` and `board.status` events (timelines, pauses, the board's wall time),
 //! `run_sessions` and `run_steps` (sessions, tokens, spin-up), `decisions` (person waits),
 //! `task_outcomes` (landed or failed, gate attempts) and each task's planned `estimate`;
-//! `plan.forecast` events, `runs` (workers), gate `verify` evidence, `test_results` and
-//! `gate_rules`.
+//! `plan.forecast` events, `runs` (workers), gate `verify` evidence, `test_results`,
+//! `gate_rules`, `board.edited` events and `task_proposals` (spillover) and, the one file, the
+//! gate refusal record beside the DB (spillover).
 //!
 //! Lost time is counted in task-minutes and each minute goes to one cause: a minute a person was
 //! being waited on (an open decision of the task or of the whole board) is a person wait and is
@@ -35,8 +37,10 @@ use super::{Result, Service, Task};
 use crate::clock::{self, Clock};
 
 mod drift;
+mod spill;
 
 pub use drift::{ClassCounts, Drift, DriftTask};
+pub use spill::{SpillPath, Spillover, TaskSpill};
 
 /// Optional per-session cache columns. The report reads them when `run_sessions` has them and
 /// reports cache reads as unknown (`null`) when it does not.
@@ -75,6 +79,8 @@ pub struct BoardReport {
     pub reds: RedGates,
     /// Tasks green on their own and red at the merge gate.
     pub drift: Drift,
+    /// How often work went outside the declared write scopes.
+    pub spillover: Spillover,
     /// Tests that failed and passed in the same gate: candidates for quarantine.
     pub quarantine: Vec<FlakyTest>,
     /// Gate rules in force for the board's repo.
@@ -182,6 +188,8 @@ pub struct TaskReport {
     /// `Some(drifted)` for a task that reached the gate's verify (fix tasks excepted): whether
     /// its own checks were green and its gate went red. See [`Drift`].
     pub drifted: Option<bool>,
+    /// The task's scope spillover; `None` for a task that never started. See [`Spillover`].
+    pub spillover: Option<TaskSpill>,
 }
 
 impl Service<'_> {
@@ -219,6 +227,7 @@ impl Service<'_> {
             let runs = load_runs(c, board_id)?;
             let reds = load_reds(c, board_id)?;
             let gates = drift::load(c, board_id)?;
+            let spill = spill::load(c, board_id, &v.board.repo_root, self.store().path())?;
             let flaky = load_flaky(c, board_id)?;
             let rules = load_rules(c, board_id)?;
             Ok(build(
@@ -234,6 +243,7 @@ impl Service<'_> {
                     runs,
                     reds,
                     gates,
+                    spill,
                     flaky,
                     rules,
                     fold: cfg!(any(windows, target_os = "macos")),
@@ -291,6 +301,7 @@ struct Inputs {
     runs: Vec<RunSpan>,
     reds: Vec<RedRow>,
     gates: drift::DriftInputs,
+    spill: spill::SpillInputs,
     flaky: Vec<FlakyTest>,
     rules: Vec<GateRule>,
     /// Match write scopes case-insensitively.
@@ -833,6 +844,7 @@ fn build(
             tokens,
             lost: lost.finish(),
             drifted: None,
+            spillover: None,
         });
     }
 
@@ -856,6 +868,14 @@ fn build(
     for (r, d) in reports.iter_mut().zip(drifted) {
         r.drifted = d;
     }
+    let started: Vec<bool> = reports
+        .iter()
+        .map(|r| r.timeline.iter().any(|s| s.status == TaskStatus::Running))
+        .collect();
+    let (spillover, spilled) = spill::spillover(tasks, &started, &inp.spill, inp.fold);
+    for (r, s) in reports.iter_mut().zip(spilled) {
+        r.spillover = s;
+    }
     let context = context_view(&inp.sessions, &inp.reds);
 
     BoardReport {
@@ -877,6 +897,7 @@ fn build(
         cache,
         reds,
         drift,
+        spillover,
         quarantine: inp.flaky.clone(),
         gate_rules: inp.rules.clone(),
         comparison: None,
@@ -1058,7 +1079,7 @@ pub struct Comparison {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PairedMetric {
-    /// `landedFirstTry`, `costPerLanded`, `queueWaitMin` or `integrationDrift`.
+    /// `landedFirstTry`, `costPerLanded`, `queueWaitMin`, `integrationDrift` or `scopeSpillover`.
     pub metric: String,
     /// `higher` or `lower`.
     pub better: String,
@@ -1890,6 +1911,7 @@ fn compare(this: &BoardReport, other: &BoardReport) -> Comparison {
     let mut cost = Vec::new();
     let mut queue = Vec::new();
     let mut drift = Vec::new();
+    let mut spill = Vec::new();
     let mut pairs = 0;
     let landed_first = |t: &TaskReport| {
         f64::from(u8::from(
@@ -1904,6 +1926,9 @@ fn compare(this: &BoardReport, other: &BoardReport) -> Comparison {
         queue.push(a.lost.queue - b.lost.queue);
         if let (Some(x), Some(y)) = (a.drifted, b.drifted) {
             drift.push(f64::from(u8::from(x)) - f64::from(u8::from(y)));
+        }
+        if let (Some(x), Some(y)) = (&a.spillover, &b.spillover) {
+            spill.push(x.total as f64 - y.total as f64);
         }
         if a.outcome.is_some() && b.outcome.is_some() {
             first_try.push(landed_first(a) - landed_first(b));
@@ -1926,6 +1951,7 @@ fn compare(this: &BoardReport, other: &BoardReport) -> Comparison {
             paired("costPerLanded", false, cost),
             paired("queueWaitMin", false, queue),
             paired("integrationDrift", false, drift),
+            paired("scopeSpillover", false, spill),
         ],
     }
 }

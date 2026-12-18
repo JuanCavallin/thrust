@@ -74,7 +74,7 @@ fn parse_kind(kind: &str) -> Result<ChangeKind> {
 }
 
 /// The main checkout of a repo whose root is stored as `<dir>/.git`.
-fn main_checkout(repo_root: &str) -> Option<PathBuf> {
+pub(super) fn main_checkout(repo_root: &str) -> Option<PathBuf> {
     let mut root = repo_root.strip_suffix("/.git")?.to_owned();
     if root.is_empty() {
         return None;

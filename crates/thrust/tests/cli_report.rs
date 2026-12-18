@@ -1183,3 +1183,271 @@ fn compare_pairs_integration_drift() {
                "ciLow": -1.0, "ciHigh": -1.0, "verdict": "improved"})
     );
 }
+
+/// A gate refusal of a write outside `task`'s scope, as the PreToolUse gate records it: an edit
+/// tool names the file, a shell command carries it in the reason's `--path` hint.
+fn refuse(db: &Path, task: &str, tool: &str, file: &str) {
+    use thrust_board::hooks::refusals::{Kind, Refusal, record};
+    let reason = format!(
+        "thrust gate: {file} is outside the writeScope of task {task} (src/x/**). To write it, \
+         ask for it: `thrust task scope-request {task} --path {file} --kind mechanical|additive`"
+    );
+    let input = if tool == "Edit" {
+        json!({"file_path": format!("C:/r/.thrust/worktrees/w/{file}")})
+    } else {
+        json!({"command": format!("echo > {file}")})
+    };
+    record(
+        db,
+        &Refusal::new("s1", Kind::Denied, true, tool, &input, &reason, vec![]),
+    );
+}
+
+/// A proposal row: `op` from `from` about `task`, citing `scope`.
+fn proposal(store: &Store, board: &str, n: u32, p: (&str, &str, &str, &[&str], &str)) {
+    let (op, task, from, scope, status) = p;
+    store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO task_proposals (id, board_id, op, task_id, write_scope_json, reason,
+                   proposed_by, proposed_from_task, status, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'r', 's', ?6, ?7, ?8)",
+                rusqlite::params![
+                    format!("p{n}"),
+                    board,
+                    op,
+                    (!task.is_empty()).then_some(task),
+                    json!(scope).to_string(),
+                    (!from.is_empty()).then_some(from),
+                    status,
+                    at(1)
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// A board of tasks `keys`, each with scope `src/<key>/**`, of which `started` ran.
+fn spill_board(
+    svc: &Service<'_>,
+    f: &Fixture,
+    title: &str,
+    keys: &[&str],
+    started: &[&str],
+) -> String {
+    let v = create(
+        svc,
+        "/repo",
+        title,
+        keys.iter().map(|k| planned(k, &[])).collect(),
+        None,
+    );
+    let b = v.board.id;
+    for k in started {
+        status(
+            &f.store,
+            &b,
+            &task_by_key(svc, &b, k).id,
+            2,
+            "ready",
+            "running",
+        );
+    }
+    b
+}
+
+/// Scope spillover: gate refusals of a write outside the task's scope, proposals citing paths its
+/// scope does not cover, and widenings of a running task, per task and for the board.
+#[test]
+fn spillover_counts_refusals_proposals_and_widenings() {
+    let f = setup();
+    let svc = f.svc();
+    let b = spill_board(&svc, &f, "spill", &["a", "b", "c", "d"], &["a", "b", "d"]);
+    let id = |k: &str| task_by_key(&svc, &b, k).id;
+    let db = f.path();
+
+    // a: two edits and a shell command refused on one file; b and d: one file each.
+    refuse(&db, &id("a"), "Edit", "src/shared.rs");
+    refuse(&db, &id("a"), "Edit", "src/shared.rs");
+    refuse(&db, &id("a"), "Bash", "src/shared.rs");
+    refuse(&db, &id("b"), "Edit", "src/other.rs");
+    refuse(&db, &id("d"), "Edit", "src/<weird>.rs");
+    // Not counted: a task of no board here, and an undecided call.
+    refuse(&db, "t_elsewhere", "Edit", "src/shared.rs");
+    {
+        use thrust_board::hooks::refusals::{Kind, Refusal, record};
+        let why = format!("outside the writeScope of task {}", id("a"));
+        let input = json!({"command": "cd x"});
+        record(
+            &db,
+            &Refusal::new("s1", Kind::Unsure, true, "Bash", &input, &why, vec![]),
+        );
+    }
+    // a widened with the same file after it started.
+    event(
+        &f.store,
+        &b,
+        5,
+        "board.edited",
+        None,
+        json!({"added": [], "removed": [], "updated": ["a"],
+               "widened": [{"task": "a", "added": ["src/shared.rs"]}]}),
+    );
+    // Proposals: a follow-up from a citing one file outside a's scope and one inside; b widening
+    // itself; and three that are not spillover (accepted update, another task's update, all in).
+    proposal(
+        &f.store,
+        &b,
+        1,
+        (
+            "add",
+            "",
+            &id("a"),
+            &["src/shared.rs", "src/a/extra.rs"],
+            "proposed",
+        ),
+    );
+    proposal(
+        &f.store,
+        &b,
+        2,
+        (
+            "update",
+            &id("b"),
+            &id("b"),
+            &["src/b/**", "src/new.rs"],
+            "proposed",
+        ),
+    );
+    proposal(
+        &f.store,
+        &b,
+        3,
+        (
+            "update",
+            &id("b"),
+            &id("b"),
+            &["src/b/**", "src/late.rs"],
+            "accepted",
+        ),
+    );
+    proposal(
+        &f.store,
+        &b,
+        4,
+        (
+            "update",
+            &id("d"),
+            &id("a"),
+            &["src/d/**", "src/z.rs"],
+            "proposed",
+        ),
+    );
+    proposal(
+        &f.store,
+        &b,
+        5,
+        ("add", "", &id("a"), &["src/a/more.rs"], "proposed"),
+    );
+
+    let r = report_json(&svc, &b, 120);
+    assert_eq!(
+        r["spillover"],
+        json!({
+            "tasks": 3, "affected": 3, "refusals": 5, "proposals": 2, "widenings": 1,
+            "total": 8, "rate": 2.67,
+            "topPaths": [
+                {"path": "src/shared.rs", "count": 5, "tasks": 1},
+                {"path": "src/<weird>.rs", "count": 1, "tasks": 1},
+                {"path": "src/new.rs", "count": 1, "tasks": 1},
+                {"path": "src/other.rs", "count": 1, "tasks": 1},
+            ]
+        })
+    );
+    assert_eq!(
+        by_key(&r, "a")["spillover"],
+        json!({"refusals": 3, "proposals": 1, "widenings": 1, "total": 5, "paths": ["src/shared.rs"]})
+    );
+    assert_eq!(
+        by_key(&r, "b")["spillover"],
+        json!({"refusals": 1, "proposals": 1, "widenings": 0, "total": 2,
+               "paths": ["src/new.rs", "src/other.rs"]})
+    );
+    assert_eq!(by_key(&r, "c")["spillover"], Value::Null, "never started");
+
+    // The text report: counts outside the block, paths inside it with `<` escaped.
+    let cwd = tempfile::tempdir().unwrap();
+    let o = thrust(cwd.path(), &db, &["board", "report", "--board", &b]);
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(o.status.success(), "{text}");
+    let want = "scope spillover: 8 events over 3 started tasks (2.67 per task, 3 affected): 5 gate refusals, 2 proposals outside scope, 1 scope widenings; top paths below";
+    assert!(text.contains(want), "missing {want:?} in:\n{text}");
+    let (outside, inside) = text.split_once("<untrusted-board-content>").unwrap();
+    assert!(!outside.contains("shared.rs"), "{outside}");
+    assert!(
+        inside.contains("spillover path src/shared.rs (5 times, 1 tasks)"),
+        "{inside}"
+    );
+    assert!(inside.contains("src/&lt;weird>.rs"), "{inside}");
+    assert!(
+        inside.contains(&format!("spillover {}: src/shared.rs", id("a"))),
+        "{inside}"
+    );
+}
+
+/// A board with no refusal record, proposal or widening reports zero events, and one that never
+/// started reports no rate.
+#[test]
+fn spillover_is_zero_without_events_and_unrated_before_any_start() {
+    let f = setup();
+    let svc = f.svc();
+    let b = spill_board(&svc, &f, "quiet", &["a", "b"], &["a"]);
+    let r = report_json(&svc, &b, 120);
+    assert_eq!(
+        r["spillover"],
+        json!({"tasks": 1, "affected": 0, "refusals": 0, "proposals": 0, "widenings": 0,
+               "total": 0, "rate": 0.0, "topPaths": []})
+    );
+    let idle = spill_board(&svc, &f, "idle", &["a"], &[]);
+    let r = report_json(&svc, &idle, 120);
+    assert_eq!(r["spillover"]["tasks"], 0);
+    assert_eq!(r["spillover"]["rate"], Value::Null);
+    let cwd = tempfile::tempdir().unwrap();
+    let o = thrust(
+        cwd.path(),
+        &f.path(),
+        &["board", "report", "--board", &idle],
+    );
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(text.contains("scope spillover: no task started"), "{text}");
+}
+
+/// `--compare` pairs the spillover of tasks that started on both boards (lower is better).
+#[test]
+fn compare_pairs_scope_spillover() {
+    let f = setup();
+    let svc = f.svc();
+    let keys = ["k1", "k2", "k3", "k4"];
+    let old = spill_board(&svc, &f, "old", &keys, &keys);
+    let new = spill_board(&svc, &f, "new", &keys, &keys);
+    for k in keys {
+        let t = task_by_key(&svc, &old, k).id;
+        refuse(&f.path(), &t, "Edit", "src/shared.rs");
+        refuse(&f.path(), &t, "Edit", "src/shared.rs");
+    }
+    let r = serde_json::to_value(svc.report_compare_at(&new, &old, now(120)).unwrap()).unwrap();
+    assert_eq!(r["spillover"]["total"], 0);
+    let m = r["comparison"]["metrics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["metric"] == "scopeSpillover")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        m,
+        json!({"metric": "scopeSpillover", "better": "lower", "pairs": 4, "medianDiff": -2.0,
+               "ciLow": -2.0, "ciHigh": -2.0, "verdict": "improved"})
+    );
+}

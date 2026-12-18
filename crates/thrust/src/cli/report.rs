@@ -6,7 +6,7 @@
 use crate::cli::*;
 use crate::service::BoardReport;
 use crate::service::report::{
-    CacheGroup, Comparison, ContextView, Counterfactuals, Drift, Lost, Segment, Tokens,
+    CacheGroup, Comparison, ContextView, Counterfactuals, Drift, Lost, Segment, Spillover, Tokens,
 };
 
 fn pct(share: f64) -> String {
@@ -139,6 +139,7 @@ fn report_text(r: &BoardReport) -> String {
         ));
     }
     lines.extend(drift_lines(&r.drift));
+    lines.push(spillover_line(&r.spillover));
     lines.push(format!(
         "quarantine: {} flaky tests (names below)",
         r.quarantine.len()
@@ -181,6 +182,9 @@ fn report_text(r: &BoardReport) -> String {
             let (lt, pw) = (task.lost.total, task.lost.person_wait);
             l.push_str(&format!("  lost {lt:.1}  person {pw:.1}"));
         }
+        if let Some(s) = task.spillover.as_ref().filter(|s| s.total > 0) {
+            l.push_str(&format!("  spill {}", s.total));
+        }
         lines.push(l);
         lines.push(format!("  {}", timeline(&task.timeline)));
     }
@@ -193,6 +197,16 @@ fn report_text(r: &BoardReport) -> String {
         o.reason
             .as_ref()
             .map(|why| format!("{} ({}): {why}", o.task_id, o.key))
+    }));
+    items.extend(r.spillover.top_paths.iter().map(|p| {
+        format!(
+            "spillover path {} ({} times, {} tasks)",
+            p.path, p.count, p.tasks
+        )
+    }));
+    items.extend(r.tasks.iter().filter_map(|t| {
+        let s = t.spillover.as_ref().filter(|s| !s.paths.is_empty())?;
+        Some(format!("spillover {}: {}", t.task_id, s.paths.join(", ")))
     }));
     items.extend(
         r.quarantine
@@ -301,6 +315,21 @@ fn drift_lines(d: &Drift) -> Vec<String> {
         ));
     }
     lines
+}
+
+fn spillover_line(s: &Spillover) -> String {
+    let Some(rate) = s.rate else {
+        return "scope spillover: no task started".to_owned();
+    };
+    let below = if s.top_paths.is_empty() {
+        ""
+    } else {
+        "; top paths below"
+    };
+    format!(
+        "scope spillover: {} events over {} started tasks ({rate:.2} per task, {} affected): {} gate refusals, {} proposals outside scope, {} scope widenings{below}",
+        s.total, s.tasks, s.affected, s.refusals, s.proposals, s.widenings
+    )
 }
 
 fn comparison_lines(c: &Comparison) -> Vec<String> {

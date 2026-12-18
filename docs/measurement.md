@@ -2,8 +2,9 @@
 
 `thrust board report [--board <id>] [--compare <board>] [--json]` is the automated retrospective
 of one board. It
-reads the board's store and nothing else: no git, no transcripts, no network. Any session may run
-it, and it works on a running board, where open intervals end at the time of the report (`at`).
+reads the board's store and, for scope spillover, the gate refusal record beside it: no git, no
+transcripts, no network. Any session may run it, and it works on a running board, where open
+intervals end at the time of the report (`at`).
 
 This page defines each number in the report, says where it comes from, lists what the store does
 not record yet, and describes the paired method for comparing two ways of doing the same work.
@@ -22,6 +23,7 @@ not record yet, and describes the paired method for comparing two ways of doing 
 | `runs` (`workers`, start and end) | idle capacity, the workers of the what-ifs |
 | `evidence` of kind `verify` with `gate: true`, red | red gate classes |
 | `evidence` of kind `test`, `verify` (not `gate`) and `merge` with `flaky`; `gate_steps` of step `base`; `observed` events `stop-check`, `stop-check-pass` | integration drift |
+| `events` of type `board.edited` (`widened`); `task_proposals` of held tasks; `gate-refusals.jsonl` beside the DB (the one file) | scope spillover |
 | `test_results` of the board's merge items | the flaky quarantine list |
 | `gate_rules` not revoked | gate rules in force |
 
@@ -37,8 +39,8 @@ not record yet, and describes the paired method for comparing two ways of doing 
 - **estimate**: estimate error over done tasks that have an estimate (see
   [Estimate error](#estimate-error)).
 - **tasks**: one entry per task, in board order.
-- **forecast**, **idle**, **counterfactuals**, **cache**, **reds**, **drift**, **quarantine**,
-  **gateRules**, **context**: see the sections below. **comparison** is set only with
+- **forecast**, **idle**, **counterfactuals**, **cache**, **reds**, **drift**, **spillover**,
+  **quarantine**, **gateRules**, **context**: see the sections below. **comparison** is set only with
   `--compare`.
 
 ## Task numbers
@@ -258,6 +260,41 @@ gate (and for fix tasks). A format red that the formatter then fixed still count
 The text report prints one line, with the task ids and classes below it; keys stay in the
 untrusted block. `--compare` adds the `integrationDrift` metric (below).
 
+## Scope spillover
+
+**spillover** says how often work went outside the write scope a task was given, so a planner
+can tell scopes that were drawn too narrow. It counts three signals, one event each:
+
+- **refusals**: the PreToolUse gate denied a write "outside the writeScope of task `<id>`". They
+  come from the gate refusal record (`gate-refusals.jsonl` beside the DB, what `thrust gate
+  refusals` groups), the one source that is not in the store. Only denials that name a task of
+  the board count; an undecided call, a protected path or a shared manifest does not. A worker
+  that retries a refused write is refused each time, and each time counts.
+- **proposals**: a task proposal (`task propose`) from a task the worker holds whose scope cites
+  entries the task's own scope does not cover: a follow-up task (`add`), or an update of the
+  task's own scope. An entry is outside when the task's scope does not list it and, for a plain
+  path, does not match it; a glob that is not listed counts as outside. A proposal counts once,
+  however many entries it cites. An accepted update is not counted (it is a widening, below), nor
+  is a proposal about another task.
+- **widenings**: a running task's scope grew (`widened` in `board.edited` events: `task update
+  --scope`, `board edit`, a granted scope request). `task amend` adds a note and is not one. A
+  scope request that was granted is a widening, and one that was not follows the refusal of the
+  write it asked for, so requests have no signal of their own.
+
+**tasks** is the denominator: the tasks that started (were `running` at some point), plus any
+task with an event. Fix tasks count like the others. **total** is the three summed, **affected**
+the tasks with at least one, and **rate** is `total / tasks`, events per started task. **topPaths**
+are the most cited paths (up to 10) with how many times and by how many tasks (**count**,
+**tasks**): a refusal cites its file made relative to the task's worktree or the repo's checkout
+(for a shell command, the `--path` hint in the denial's reason; with neither it counts but cites
+nothing), a widening or proposal the glob or path it named. A path many tasks cite is a file no
+scope covers. Paths are repo-relative with `/` and not hashed.
+
+Each task of the report carries **spillover**: its **refusals**, **proposals**, **widenings**,
+**total** and its most cited **paths** (up to 5), or `null` for a task that never started and
+has no event. The text report prints one line, `spill <n>` on a task with events, and the paths
+inside the untrusted block. `--compare` adds the `scopeSpillover` metric (below).
+
 ## Quarantine and gate rules
 
 - **quarantine**: tests that failed and passed in the same gate (same merge item and attempt),
@@ -284,6 +321,7 @@ out), so run the same plan twice. Per pair, the difference is B minus A of:
 | `costPerLanded` | its sessions' cost in USD; pairs where both landed and both costs are known | lower |
 | `queueWaitMin` | its lost `queue` minutes | lower |
 | `integrationDrift` | 1 when the task drifted (see [Integration drift](#integration-drift)), else 0; pairs where both reached the gate's verify | lower |
+| `scopeSpillover` | its spillover events (see [Scope spillover](#scope-spillover)); pairs where both started | lower |
 
 Each metric reports the **medianDiff** of the pairs and a **bootstrap 95% confidence interval**:
 2000 resamples of the pairs with replacement, the median of each, and the 2.5th and 97.5th
