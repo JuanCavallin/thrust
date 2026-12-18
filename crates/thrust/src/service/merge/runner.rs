@@ -38,8 +38,8 @@ use super::queue::{self, fix_reason};
 use super::recover::{Recovered, recover_running};
 use super::{
     APPROVED, ItemState, MergeItem, WORKTREES_DIR, branch_sha, commit_of, conflict, current_branch,
-    ensure_excluded, git_err, is_thrust_branch, main_worktree, paused_at, run_ident, set_paused,
-    unmerged_paths,
+    ensure_excluded, git_err, is_thrust_branch, main_worktree, paused_at, recorded_base, run_ident,
+    set_paused, unmerged_paths,
 };
 use crate::proc::{EXIT_CANCELLED, EnvPolicy, RunResult, RunSpec, run_bounded_until};
 use crate::service::{
@@ -677,6 +677,8 @@ impl Run<'_, '_, '_> {
         // 3. Commit leftovers, build output excluded first.
         self.leftovers(&wg, &wt, &task.key)?;
 
+        // The target commit the task forked from, when `task start` recorded it.
+        let recorded = self.svc.read(|c| recorded_base(c, &task.id))?;
         // The branch head the next rebase works on: what was validated, or what was gated.
         let mut expect = commit_of(&wg, "HEAD")?;
         let mut retries = 0;
@@ -701,6 +703,14 @@ impl Run<'_, '_, '_> {
             }
             // 4. Rebase onto T0.
             let old_head = commit_of(&wg, "HEAD")?;
+            // Where "changed on the target since" starts: the recorded fork point, else where the
+            // branch forks from T0 now (before the rebase moves it).
+            let base = recorded.clone().or_else(|| {
+                wg.run(&["merge-base", &t0, &old_head])
+                    .ok()
+                    .map(|o| o.text().trim().to_owned())
+                    .filter(|b| !b.is_empty())
+            });
             if let Err(e) = run_ident(&wg, &["rebase", "-q", &t0]) {
                 let mut paths = unmerged_paths(&wg);
                 if wg.run(&["rebase", "--abort"]).is_err() {
@@ -755,7 +765,14 @@ impl Run<'_, '_, '_> {
 
             // Holds: weakened tests, an oversized diff, a new lock source. A person approved
             // past a hold, or the item already passed it (approved after its green).
-            let found = holds::check(&wg, &t0, task, approved || hold_ok)?;
+            let found = holds::check(
+                &wg,
+                &t0,
+                task,
+                base.as_deref(),
+                self.svc.fold_case,
+                approved || hold_ok,
+            )?;
             if let Some(why) = found.hold {
                 return Ok(End::Held(format!(
                     "{why}; review the branch, then thrust merge approve {}",
@@ -1663,9 +1680,26 @@ fn cachedir_dirs(root: &Path) -> Vec<String> {
 }
 
 /// The status rows `thrust merge status` prints: every item of `board` (or all), oldest first.
-/// A running item whose runner died or stalled says so in its reason (the row is not changed).
+/// A running item whose runner died or stalled says so in its reason (the row is not changed),
+/// and a waiting item whose branch is not finished work (its task is not done, or its tip is a
+/// WIP commit) starts its reason with `incomplete:`.
 pub fn status(svc: &Service<'_>, board: Option<&str>) -> Result<Vec<MergeItem>> {
     let mut items = queue::list(svc, board)?;
+    for it in items.iter_mut().filter(|i| {
+        matches!(
+            i.state,
+            ItemState::Queued | ItemState::AwaitingApproval | ItemState::Held
+        )
+    }) {
+        let task = svc.read(|c| must_task(c, &it.task_id))?;
+        let wt = task.review_worktree.as_deref().map(Path::new);
+        if let Some(why) = super::incomplete_reason(task.status, wt) {
+            it.reason = Some(match it.reason.take() {
+                Some(r) => format!("incomplete: {why}; {r}"),
+                None => format!("incomplete: {why}"),
+            });
+        }
+    }
     if items.iter().any(|i| i.state == ItemState::Running) {
         let state = lock::inspect(svc.store().path(), jiff::Timestamp::now());
         for it in items.iter_mut().filter(|i| i.state == ItemState::Running) {

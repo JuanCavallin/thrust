@@ -256,6 +256,44 @@ pub fn held_by_pause(c: &thrust_store::Conn, board: &super::Board) -> Result<boo
     Ok(!plan_limit)
 }
 
+/// Whether a commit subject marks unfinished work: `wip`, `wip: ...`, `WIP(scope): ...`,
+/// `[wip] ...` (also the checkpoint commits' `WIP: <key> attempt N`), but not `wipe the cache`.
+pub fn is_wip_subject(subject: &str) -> bool {
+    let s = subject.trim_start().to_ascii_lowercase();
+    if s.starts_with("[wip]") || s.starts_with("(wip)") {
+        return true;
+    }
+    s.strip_prefix("wip").is_some_and(|rest| {
+        rest.is_empty() || rest.starts_with(['(', ':', ' ', '-', '!', '.', '/', '['])
+    })
+}
+
+/// `rev`'s short sha when its commit subject marks unfinished work ([`is_wip_subject`]): the tip
+/// of a branch that is not ready to land. Only the sha is returned, never the subject, which is
+/// text a session wrote. `None` when `rev` is not WIP or git cannot say.
+pub fn wip_tip(git: &Git, rev: &str) -> Option<String> {
+    let out = git
+        .run(&["log", "-1", "--format=%h%x00%s", rev, "--"])
+        .ok()?;
+    let text = out.text();
+    let (sha, subject) = text.split_once('\0')?;
+    is_wip_subject(subject).then(|| sha.trim().to_owned())
+}
+
+/// Why the branch of a merge item is not complete work, for `merge status`: its task is not in
+/// review (the work may still change) or its tip is a WIP commit.
+pub(crate) fn incomplete_reason(
+    status: thrust_core::state::TaskStatus,
+    worktree: Option<&Path>,
+) -> Option<String> {
+    use thrust_core::state::TaskStatus;
+    if status != TaskStatus::Review && status != TaskStatus::Done {
+        return Some(format!("task is {status}, not done"));
+    }
+    let wt = worktree.filter(|w| w.is_dir())?;
+    wip_tip(&Git::new(wt), "HEAD").map(|sha| format!("the branch tip {sha} is a WIP commit"))
+}
+
 /// The `meta` key holding the target commit task `task_id`'s branch was made from: what the
 /// merge queue measures "changed on the target since" against ([`holds`]).
 pub(crate) fn base_key(task_id: &str) -> String {
@@ -524,5 +562,36 @@ impl Service<'_> {
             )?;
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_wip_subject;
+
+    #[test]
+    fn wip_subjects() {
+        for s in [
+            "wip",
+            "WIP",
+            "wip: half the parser",
+            "WIP: a attempt 1 (low memory)",
+            "wip(gate): scope routing",
+            "  Wip - halfway",
+            "[WIP] parser",
+            "wip!",
+        ] {
+            assert!(is_wip_subject(s), "{s}");
+        }
+        for s in [
+            "wipe the cache",
+            "feat(gate): wip is a word here",
+            "fix: wiping",
+            "wiper",
+            "",
+            "thrust: leftover edits for a",
+        ] {
+            assert!(!is_wip_subject(s), "{s}");
+        }
     }
 }

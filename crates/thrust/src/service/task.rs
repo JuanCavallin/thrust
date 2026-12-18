@@ -561,6 +561,14 @@ impl<'s> Service<'s> {
                 .map(|head| has_changes(Path::new(&w.worktree), target, head)),
             _ => None,
         };
+        // A branch whose tip is a WIP commit is not finished work: it is not offered to the queue.
+        let wip = match (target.as_deref(), wt) {
+            (Some(_), Some(w)) if !w.main => w
+                .head
+                .as_deref()
+                .and_then(|head| merge::wip_tip(&Git::new(Path::new(&w.worktree)), head)),
+            _ => None,
+        };
         let resubmit = self.unchanged_fix_resubmit(task_id, target.as_deref(), wt)?;
         let done = self.tx(|tx| {
             let t = must_task(tx, task_id)?;
@@ -647,6 +655,14 @@ impl<'s> Service<'s> {
                     }
                     // enqueue refuses every case where there is nothing to compare.
                     None => return err(Code::Conflict, "task done needs the worktree's HEAD"),
+                }
+                if let Some(sha) = &wip {
+                    return err(
+                        Code::Conflict,
+                        format!(
+                            "task done refused: the branch tip {sha} is a WIP commit, so the work looks unfinished; finish it and commit it with a real message (`git commit --amend -m <message>`), then run task done again"
+                        ),
+                    );
                 }
                 if resubmit {
                     return err(
