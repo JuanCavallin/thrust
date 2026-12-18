@@ -55,7 +55,95 @@ const BOARD: Param = Param {
     description: "Board id; defaults to the open board of the server's repository.",
 };
 
+const EXECUTOR: Param = Param {
+    name: "executor",
+    kind: Kind::Str,
+    required: false,
+    arg: Arg::Flag("executor"),
+    description: "claude or codex. Defaults to the creating CLI on add.",
+};
 const TOOLS: &[Tool] = &[
+    Tool {
+        name: "task_add",
+        description: "Add a task to the shared board.",
+        cmd: &["task", "add"],
+        params: &[
+            Param {
+                name: "title",
+                kind: Kind::Str,
+                required: true,
+                arg: Arg::Flag("title"),
+                description: "Task title.",
+            },
+            Param {
+                name: "acceptance",
+                kind: Kind::Str,
+                required: true,
+                arg: Arg::Flag("acceptance"),
+                description: "Acceptance criteria.",
+            },
+            Param {
+                name: "scope",
+                kind: Kind::List,
+                required: true,
+                arg: Arg::Flag("scope"),
+                description: "Write scope globs.",
+            },
+            Param {
+                name: "key",
+                kind: Kind::Str,
+                required: false,
+                arg: Arg::Flag("key"),
+                description: "Stable task key.",
+            },
+            Param {
+                name: "after",
+                kind: Kind::List,
+                required: false,
+                arg: Arg::Flag("after"),
+                description: "Dependency keys.",
+            },
+            EXECUTOR,
+            BOARD,
+        ],
+    },
+    Tool {
+        name: "task_update",
+        description: "Edit a task or change its assigned executor.",
+        cmd: &["task", "update"],
+        params: &[
+            Param {
+                name: "taskId",
+                kind: Kind::Str,
+                required: true,
+                arg: Arg::Pos,
+                description: "Task id.",
+            },
+            Param {
+                name: "title",
+                kind: Kind::Str,
+                required: false,
+                arg: Arg::Flag("title"),
+                description: "New title.",
+            },
+            Param {
+                name: "acceptance",
+                kind: Kind::Str,
+                required: false,
+                arg: Arg::Flag("acceptance"),
+                description: "Acceptance criteria.",
+            },
+            Param {
+                name: "scope",
+                kind: Kind::List,
+                required: false,
+                arg: Arg::Flag("scope"),
+                description: "Write scope globs.",
+            },
+            EXECUTOR,
+            BOARD,
+        ],
+    },
     Tool {
         name: "board_show",
         description: "The board with its tasks, counts and waves.",

@@ -252,6 +252,14 @@ impl Board {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Task {
+    #[serde(skip_serializing_if = "is_claude")]
+    pub created_by: Executor,
+    #[serde(skip_serializing_if = "is_claude")]
+    pub executor: Executor,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub running_with: Option<Executor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_status: Option<&'static str>,
     pub id: String,
     pub board_id: String,
     pub key: String,
@@ -319,7 +327,7 @@ const BOARD_COLS: &str = "id, repo_root, title, status, verify_json, remote_json
      created_by_session, created_at, updated_at, mode, target_ref, merge_approval";
 const TASK_COLS: &str = "id, board_id, key, title, acceptance, write_scope_json, depends_on_json, \
      status, reason, claimed_by, agent_label, lease_expires_at, note, plan_json, review_worktree, \
-     review_branch, review_head, created_at, updated_at, claim_token";
+     review_branch, review_head, created_at, updated_at, claim_token, created_by, executor";
 
 fn bad_row(what: &str, v: &str) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(
@@ -357,6 +365,16 @@ fn board_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<Board> {
     })
 }
 
+use thrust_core::executor::Executor;
+pub mod routing;
+fn is_claude(p: &Executor) -> bool {
+    *p == Executor::Claude
+}
+fn executor_col(r: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Executor> {
+    let name: String = r.get(index)?;
+    Executor::parse(&name).ok_or_else(|| bad_row("executor", &name))
+}
+
 fn task_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
     let status: String = r.get(7)?;
     let plan: Option<String> = r.get(13)?;
@@ -383,6 +401,10 @@ fn task_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
         created_at: r.get(17)?,
         updated_at: r.get(18)?,
         claim_token: r.get(19)?,
+        running_with: None,
+        display_status: None,
+        created_by: executor_col(r, 20)?,
+        executor: executor_col(r, 21)?,
     })
 }
 
@@ -534,6 +556,8 @@ pub(crate) struct StatusOpts<'a> {
 /// The board service over one store. `fold_case` is the repo's `core.ignorecase`: scopes are
 /// compared casefolded on a case-insensitive filesystem (spec §9.1).
 pub struct Service<'s> {
+    provider: Executor,
+    executor: Option<Executor>,
     store: &'s Store,
     fold_case: bool,
     lease: SignedDuration,
@@ -545,6 +569,11 @@ impl<'s> Service<'s> {
             store,
             fold_case,
             lease: DEFAULT_LEASE,
+            provider: std::env::var("THRUST_PROVIDER")
+                .ok()
+                .and_then(|v| Executor::parse(&v))
+                .unwrap_or_default(),
+            executor: None,
         }
     }
 

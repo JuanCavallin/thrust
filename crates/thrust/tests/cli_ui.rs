@@ -726,6 +726,7 @@ fn session_needs_a_headless_run_with_its_worktree_and_never_creates_the_db() {
         .current_dir(c)
         .env("THRUST_BOARD_DB", db)
         .env("THRUST_CLAUDE_BIN", "thrust-no-such-claude-xyz")
+        .env("THRUST_CODEX_BIN", "thrust-no-such-codex")
         .output()
         .unwrap();
     assert_ne!(out.status.code(), Some(0));

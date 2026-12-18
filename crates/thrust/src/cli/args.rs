@@ -28,6 +28,8 @@ const VALUE_FLAGS: &[&str] = &[
     "related",
     "reason",
     // thrust
+    "executor",
+    "provider",
     "target",
     "width",
     "approval",

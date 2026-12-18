@@ -118,6 +118,10 @@ export type ChangesJson = {
   note: string | null
 }
 export type Row = {
+  createdBy?: 'claude' | 'codex'
+  executor?: 'claude' | 'codex'
+  runningWith?: 'claude' | 'codex' | null
+  usagePaused?: boolean
   id: string
   rev: string
   owner: string | null

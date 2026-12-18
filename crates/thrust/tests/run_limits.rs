@@ -128,6 +128,8 @@ impl Env {
         };
         let mut o = RunOptions::new(self.board.clone(), cfg, self.repo.root.clone());
         o.workers = Workers::Fixed(1);
+        // Never probe the developer's own CLI logins.
+        o.connected = |_, _| false;
         o.machine = Machine {
             memory: Arc::new(|| {
                 Some(MemInfo {

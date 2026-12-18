@@ -129,6 +129,7 @@ impl Env {
             env: vec![("FAKE_CLAUDE_SCRIPT".into(), path.into())],
         };
         let mut o = RunOptions::new(self.board.clone(), session, self.repo.root.clone());
+        o.connected = |_, _| false;
         o.workers = Workers::Fixed(1);
         let free = Arc::new(AtomicU64::new(12 * GIB));
         o.machine = Machine {

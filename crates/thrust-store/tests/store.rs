@@ -61,11 +61,11 @@ const V3_TABLES: &[&str] = &[
 ];
 
 #[test]
-fn fresh_db_reaches_v14() {
+fn fresh_db_reaches_v16() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("nested/dir/board.sqlite");
     let store = Store::open(&path, OpenMode::ReadWrite).unwrap();
-    assert_eq!(SCHEMA_VERSION, 14);
+    assert_eq!(SCHEMA_VERSION, 16);
     assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
     assert_eq!(meta(&store, "claim_seq").as_deref(), Some("0"));
     let (jm, fk, bt, sync): (String, i64, i64, i64) = store
@@ -563,7 +563,9 @@ fn v4_db_migrates_to_v5() {
                     "cache_creation_tokens",
                     "peak_ctx_tokens",
                     "turns",
-                    "ctx_series_json"
+                    "ctx_series_json",
+                    "executor",
+                    "handoff_json"
                 ]
             );
             let mode: String =
@@ -1163,7 +1165,8 @@ fn v12_db_migrates_to_session_context_columns() {
         .write(|tx| {
             let cols = columns(tx, "run_sessions");
             assert_eq!(
-                &cols[cols.len() - 5..],
+                // The v12 columns, in order; later migrations append after them.
+                &cols[cols.iter().position(|c| c == "cache_read_tokens").unwrap()..][..5],
                 [
                     "cache_read_tokens",
                     "cache_creation_tokens",
@@ -1250,4 +1253,46 @@ fn backup_skips_fresh_files_and_keeps_an_existing_copy() {
     std::fs::write(&bak, b"earlier backup").unwrap();
     drop(Store::open(&path, OpenMode::ReadWrite).unwrap());
     assert_eq!(std::fs::read(&bak).unwrap(), b"earlier backup");
+}
+
+#[test]
+fn v14_db_migrates_existing_tasks_to_claude() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("board.sqlite");
+    {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        for sql in &thrust_store::MIGRATIONS[..14] {
+            c.execute_batch(sql).unwrap();
+        }
+        c.execute_batch(
+            "INSERT INTO meta (key, value) VALUES ('version', '14');
+             INSERT INTO boards (id, repo_root, title, status, created_at, updated_at)
+               VALUES ('b1', '/r/.git', 't', 'running', 'x', 'x');
+             INSERT INTO tasks (id, board_id, key, title, acceptance, write_scope_json,
+               depends_on_json, status, created_at, updated_at)
+               VALUES ('t1', 'b1', 'a', 'A', 'ok', '[]', '[]', 'ready', 'x', 'x');",
+        )
+        .unwrap();
+    }
+    let store = Store::open(&path, OpenMode::ReadWrite).unwrap();
+    assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+    store
+        .write(|tx| {
+            let (by, ex): (String, String) = tx.query_row(
+                "SELECT created_by, executor FROM tasks WHERE id = 't1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!((by.as_str(), ex.as_str()), ("claude", "claude"));
+            assert!(
+                tx.execute("UPDATE tasks SET executor = 'gemini' WHERE id = 't1'", [])
+                    .is_err()
+            );
+            let pause = "INSERT INTO usage_pauses (board_id, provider, until_at, reason, decision)
+                         VALUES ('b1', 'codex', 'z', ?1, 'pending')";
+            tx.execute(pause, ["usage_limit"])?;
+            assert!(tx.execute(pause, ["quota"]).is_err());
+            Ok(())
+        })
+        .unwrap();
 }

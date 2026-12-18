@@ -630,10 +630,19 @@ impl<'s> Service<'s> {
             .iter()
             .map(|k| ids.get(k).map_or(k.as_str(), String::as_str))
             .collect();
+        let executor = match p.extra.get("executor") {
+            Some(v) => v
+                .as_str()
+                .and_then(thrust_core::executor::Executor::parse)
+                .ok_or_else(|| {
+                    BoardError::new(Code::Invalid, "executor must be claude or codex")
+                })?,
+            None => self.executor.unwrap_or(self.provider),
+        };
         tx.execute(
             "INSERT INTO tasks (id, board_id, key, title, acceptance, write_scope_json,
-               depends_on_json, status, plan_json, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9, ?9)",
+               depends_on_json, status, plan_json, created_at, updated_at, created_by, executor)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9, ?9, ?10, ?11)",
             rusqlite::params![
                 ids[&p.key],
                 board_id,
@@ -643,7 +652,9 @@ impl<'s> Service<'s> {
                 serde_json::to_string(&scope).expect("strings serialize"),
                 serde_json::to_string(&deps).expect("strings serialize"),
                 serde_json::to_string(p).expect("a plan serializes"),
-                at
+                at,
+                self.provider.name(),
+                executor.name()
             ],
         )?;
         Ok(())

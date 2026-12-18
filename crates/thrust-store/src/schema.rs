@@ -230,6 +230,21 @@ pub const MIGRATIONS: &[&str] = &[
      CHECK (source IN ('agent','failure','cochange','outcome'));
    ALTER TABLE memory_items ADD COLUMN superseded_by TEXT NULL;
    ALTER TABLE memory_items ADD COLUMN downvotes INTEGER NOT NULL DEFAULT 0;"#,
+    // v15: creator is immutable. A temporary usage handoff changes neither task column.
+    r#"ALTER TABLE tasks ADD COLUMN created_by TEXT NOT NULL DEFAULT 'claude' CHECK(created_by IN ('claude','codex'));
+    ALTER TABLE tasks ADD COLUMN executor TEXT NOT NULL DEFAULT 'claude' CHECK(executor IN ('claude','codex'));
+    ALTER TABLE run_sessions ADD COLUMN executor TEXT NOT NULL DEFAULT 'claude' CHECK(executor IN ('claude','codex'));
+    ALTER TABLE run_sessions ADD COLUMN handoff_json TEXT;
+    ALTER TABLE task_proposals ADD COLUMN created_by TEXT NOT NULL DEFAULT 'claude' CHECK(created_by IN ('claude','codex'));
+    CREATE TABLE usage_pauses (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, board_id TEXT NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+      provider TEXT NOT NULL CHECK(provider IN ('claude','codex')), until_at TEXT NOT NULL,
+      reason TEXT NOT NULL CHECK(reason IN ('low_usage','usage_limit','auth')),
+      decision TEXT NOT NULL CHECK(decision IN ('pending','accepted','declined','unavailable')));
+    CREATE INDEX usage_pauses_board ON usage_pauses(board_id, until_at);"#,
+    // v16: who settled a handoff: the person (terminal or `handoff answer`) or their standing
+    // `usage.onLimit` policy. NULL while pending and when no switch was possible.
+    r#"ALTER TABLE usage_pauses ADD COLUMN decided_by TEXT CHECK(decided_by IN ('user','policy'));"#,
 ];
 
 /// The schema version this binary writes.

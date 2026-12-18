@@ -71,6 +71,12 @@ fn wait_text(w: &WaitState) -> String {
     if !block.is_empty() {
         lines.push(block);
     }
+    for id in &w.handoffs {
+        lines.push(format!(
+            "usage handoff {id} waits for the user: thrust handoff answer {id} accept|decline --board {}",
+            w.board_id
+        ));
+    }
     lines.push(format!("cursor: {}", w.cursor));
     lines.join("\n")
 }

@@ -519,6 +519,7 @@ fn a_run_records_the_manifest_with_the_switch() {
         .current_dir(&repo.root)
         .env("THRUST_BOARD_DB", &db)
         .env("THRUST_CLAUDE_BIN", fake_claude::fake_claude())
+        .env("THRUST_CODEX_BIN", "thrust-no-such-codex")
         .env("FAKE_CLAUDE_SCRIPT", &script)
         .env(
             "THRUST_TEST_MEM",

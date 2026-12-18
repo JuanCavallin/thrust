@@ -476,8 +476,8 @@ fn previous_settings(root: &Path) -> Value {
 }
 
 /// The settings `--write` would write: each answer given, else the one already in
-/// `.thrust/settings.json`, else its default; verify from the report. An existing `worktrees`
-/// setting is kept.
+/// `.thrust/settings.json`, else its default; verify from the report. Existing `worktrees` and
+/// `usage` settings are kept.
 pub fn settings(root: &Path, report: &SetupReport, answers: &IntakeAnswers) -> Settings {
     let prev = previous_settings(root);
     let field = |k: &str| prev.get(k).cloned();
@@ -497,6 +497,9 @@ pub fn settings(root: &Path, report: &SetupReport, answers: &IntakeAnswers) -> S
     let mut out = core::render_settings(report, &answers);
     if let Some(w) = field("worktrees").and_then(|v| serde_json::from_value(v).ok()) {
         out.worktrees = w;
+    }
+    if let Some(u) = field("usage").and_then(|v| serde_json::from_value(v).ok()) {
+        out.usage = u;
     }
     out
 }
@@ -693,6 +696,27 @@ fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rewrite_keeps_the_usage_policy_and_omits_the_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let report = SetupReport::default();
+        let fresh = settings_json(
+            dir.path(),
+            &settings(dir.path(), &report, &Default::default()),
+        );
+        assert!(!fresh.contains("usage"), "{fresh}");
+        std::fs::create_dir_all(dir.path().join(".thrust")).unwrap();
+        std::fs::write(
+            dir.path().join(SETTINGS_FILE),
+            r#"{"version":1,"usage":{"onLimit":"switch"}}"#,
+        )
+        .unwrap();
+        let s = settings(dir.path(), &report, &Default::default());
+        assert_eq!(s.usage.on_limit, thrust_core::executor::OnLimit::Switch);
+        let text = settings_json(dir.path(), &s);
+        assert!(text.contains(r#""onLimit": "switch""#), "{text}");
+    }
 
     #[test]
     fn shipped_catalog_parses() {

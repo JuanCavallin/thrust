@@ -612,13 +612,15 @@ fn snapshot(
     db: &str,
 ) -> service::Result<Value> {
     let boards = service::list_boards(c, Some(repo), true)?;
-    let v = match selected {
+    let mut v = match selected {
         Some(id) if boards.iter().any(|b| b.id == id) => svc.show(id)?,
         _ => match svc.board_for_repo(repo)? {
             Some(v) => v,
             None => return Ok(json!({"v":1,"board":null})),
         },
     };
+    let pauses = svc.pauses(&v.board.id)?;
+    svc.annotate_routing(&mut v, &pauses)?;
     let b = &v.board;
     let tasks: Vec<_> = v
         .tasks
@@ -636,6 +638,7 @@ fn snapshot(
         })
         .collect();
     let mut out = render_json(&layout(&tasks, &[]), &tasks, &b.id);
+    out["usagePauses"] = json!(pauses);
     let props = svc.proposals(&b.id, Some(ProposalStatus::Proposed))?;
     out["proposals"] = json!({"open": props.len()});
     let conditions = svc.unblock_conditions(&b.id)?;
@@ -647,6 +650,10 @@ fn snapshot(
         .map(|t| {
             let mut data = row(c, t, conditions.get(&t.id), attempt_of(&v.tasks, &t.key))?;
             let estimate = service::calibrate::task_estimate(&t.plan_or_fallback(), &priors);
+            data["createdBy"] = json!(t.created_by);
+            data["executor"] = json!(t.executor);
+            data["usagePaused"] = json!(t.display_status == Some("paused_usage"));
+            data["runningWith"] = json!(t.running_with);
             data["estimate"] = json!(estimate);
             data["estimate"]["tokens"] =
                 json!(cost.spinup_tokens as f64 + estimate.est.mode * cost.tokens_per_min as f64);

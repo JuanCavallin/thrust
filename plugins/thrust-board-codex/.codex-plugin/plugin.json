@@ -1,0 +1,11 @@
+{
+  "name": "thrust-board-codex",
+  "version": "0.1.0",
+  "description": "Plan and run tasks on a shared local Thrust board with Codex and Claude Code.",
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Thrust Board",
+    "shortDescription": "Shared local tasks for Codex and Claude Code"
+  }
+}

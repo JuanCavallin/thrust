@@ -148,6 +148,15 @@ pub fn summary_until(
     open_proposals: usize,
     until: &HashMap<String, String>,
 ) -> String {
+    summary_routing(v, open_proposals, until, &[])
+}
+
+pub fn summary_routing(
+    v: &BoardView,
+    open_proposals: usize,
+    until: &HashMap<String, String>,
+    pauses: &[thrust_core::executor::UsagePause],
+) -> String {
     let mut lines = vec![
         format!("{}  {}", v.board.id, v.board.status.as_str()),
         format!("  verify: {}", verify_line(&v.board.verify)),
@@ -156,8 +165,41 @@ pub fn summary_until(
     if open_proposals > 0 {
         lines.push(format!("  proposals: {open_proposals} open"));
     }
+    let routing = !pauses.is_empty()
+        || v.tasks.iter().any(|t| {
+            t.created_by != Default::default()
+                || t.executor != Default::default()
+                || t.running_with.is_some()
+        });
     for t in &v.tasks {
-        lines.push(format!("  {}  {:<9} {}", t.id, t.status.as_str(), t.key));
+        if !routing {
+            lines.push(format!("  {}  {:<9} {}", t.id, t.status.as_str(), t.key));
+            continue;
+        }
+        let route = thrust_core::executor::route(t.executor, pauses);
+        let status = if route.is_none() && t.status.as_str() == "ready" {
+            "paused_usage"
+        } else {
+            t.status.as_str()
+        };
+        let handoff = t
+            .running_with
+            .map(|p| format!("  Running with {}", p.name()))
+            .or_else(|| {
+                route
+                    .filter(|p| *p != t.executor && status == "ready")
+                    .map(|p| format!("  Handoff to {}", p.name()))
+            })
+            .unwrap_or_default();
+        lines.push(format!(
+            "  {}  {:<9} {}  Created by {}  Executor {}{}",
+            t.id,
+            status,
+            t.key,
+            t.created_by.name(),
+            t.executor.name(),
+            handoff
+        ));
     }
     let mut items = vec![format!("board {}: {}", v.board.id, v.board.title)];
     for t in &v.tasks {

@@ -1,5 +1,5 @@
 //! `thrust doctor`: is this machine ready. It reports the binary version, git, the `claude` CLI
-//! and its version (never its login), billing variables by name only, the board DB, which
+//! and Codex CLI, including subscription status only, billing variables by name only, the board DB, which
 //! board plugins Claude Code has enabled, mod support and Windows long paths.
 //!
 //! On Windows it also says whether `.thrust/worktrees`, the cargo target dir and `CARGO_HOME`
@@ -38,6 +38,9 @@ pub struct Report {
     pub version: &'static str,
     pub git: Tool,
     pub claude: Tool,
+    pub codex: Tool,
+    pub claude_connected: bool,
+    pub codex_connected: bool,
     pub mods: Mods,
     /// Names only, never values.
     pub billing_env: Vec<&'static str>,
@@ -162,7 +165,7 @@ pub fn diagnose(cwd: &Path, db: &Path) -> Report {
     let claude = probe_claude(cwd);
     if !claude.found {
         warnings.push(
-            "claude CLI not found (set THRUST_CLAUDE_BIN or put it on PATH); hooks need Claude Code"
+            "claude CLI not found (set THRUST_CLAUDE_BIN or put it on PATH); Claude workers are unavailable"
                 .to_owned(),
         );
     }
@@ -223,6 +226,15 @@ pub fn diagnose(cwd: &Path, db: &Path) -> Report {
         version: env!("CARGO_PKG_VERSION"),
         git,
         claude,
+        codex: probe_cli(cwd, crate::runner::providers::codex_bin()),
+        claude_connected: crate::runner::providers::connected(
+            thrust_core::executor::Executor::Claude,
+            cwd,
+        ),
+        codex_connected: crate::runner::providers::connected(
+            thrust_core::executor::Executor::Codex,
+            cwd,
+        ),
         mods,
         billing_env,
         db,
@@ -247,6 +259,11 @@ impl Report {
             format!("thrust {}", self.version),
             format!("git: {} (needs >= {})", tool(&self.git), show(GIT_MIN)),
             format!("claude: {}", tool(&self.claude)),
+            format!("codex: {}", tool(&self.codex)),
+            format!(
+                "Subscription login detected: claude={} codex={}",
+                self.claude_connected, self.codex_connected
+            ),
             format!(
                 "mods: {} (needs Claude Code >= {})",
                 if self.mods.supported {
@@ -388,7 +405,11 @@ fn show_full(v: (u64, u64, u64)) -> String {
 /// `THRUST_CLAUDE_BIN` when set, else `claude` on PATH. Only `--version` is run: nothing here
 /// reads, prints or checks the CLI's login.
 fn probe_claude(cwd: &Path) -> Tool {
-    let Some(path) = claude_bin() else {
+    probe_cli(cwd, claude_bin())
+}
+
+fn probe_cli(cwd: &Path, path: Option<PathBuf>) -> Tool {
+    let Some(path) = path else {
         return Tool {
             found: false,
             path: None,

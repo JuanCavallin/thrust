@@ -15,6 +15,7 @@ fn doctor(home: &Path, extra: &[(&str, &str)], args: &[&str]) -> (i32, String, S
         .current_dir(home)
         .env("THRUST_CLAUDE_HOME", home.join(".claude"))
         .env("THRUST_CLAUDE_BIN", home.join("no-claude-here"))
+        .env("THRUST_CODEX_BIN", home.join("no-codex-here"))
         .env("THRUST_BOARD_DB", home.join("board.sqlite"));
     for (k, v) in extra {
         cmd.env(k, v);
@@ -165,4 +166,18 @@ fn doctor_reports_dev_drive_as_recommendations_only() {
         assert_eq!(d["paths"], serde_json::json!([]), "{d}");
         assert_eq!(d["enabled"], Value::Null);
     }
+}
+
+#[test]
+fn doctor_reports_each_cli_on_its_own() {
+    let home = tempfile::tempdir().unwrap();
+    let (code, out, err) = doctor(home.path(), &[], &["--json"]);
+    let v = json(&out);
+    assert_eq!(v["claudeConnected"], false, "{v} {err}");
+    assert_eq!(v["codexConnected"], false, "{v}");
+    assert_eq!(v["codex"]["found"], false, "{v}");
+    let (code2, text, _) = doctor(home.path(), &[], &[]);
+    assert_eq!(code, code2);
+    assert!(text.contains("codex:"), "{text}");
+    assert!(text.contains("claude=false codex=false"), "{text}");
 }

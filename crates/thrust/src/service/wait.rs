@@ -91,6 +91,10 @@ pub struct WaitState {
     pub changes: Vec<WaitChange>,
     /// Changes after the cursor left out of `changes`.
     pub omitted: usize,
+    /// Pending usage handoffs (`thrust handoff answer <id>`); they make the outcome
+    /// [`WaitOutcome::NeedsPerson`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub handoffs: Vec<i64>,
 }
 
 /// What an event means for the wait, given its type, the status it moved to, whether the task
@@ -241,6 +245,20 @@ impl Service<'_> {
             if outcome.is_none() && settled {
                 outcome = Some(settled_outcome(v.board.status, &v.counts));
             }
+            // A usage handoff only the person can answer holds its CLI's tasks until they do.
+            let handoffs: Vec<i64> = c
+                .prepare(
+                    "SELECT id FROM usage_pauses WHERE board_id = ?1 AND decision = 'pending'
+                     AND until_at > ?2 ORDER BY id",
+                )?
+                .query_map(
+                    rusqlite::params![board_id, crate::clock::iso(crate::clock::Clock::now())],
+                    |r| r.get(0),
+                )?
+                .collect::<std::result::Result<_, _>>()?;
+            if !handoffs.is_empty() {
+                outcome = outcome.max(Some(WaitOutcome::NeedsPerson));
+            }
             let omitted = changes.len().saturating_sub(MAX_CHANGES);
             changes.drain(..omitted);
             Ok(WaitState {
@@ -253,6 +271,7 @@ impl Service<'_> {
                 outcome,
                 changes,
                 omitted,
+                handoffs,
             })
         })
     }

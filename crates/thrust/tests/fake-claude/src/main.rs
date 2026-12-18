@@ -71,6 +71,78 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+/// Exercise the same fake work and completion path over Codex JSON-RPC.
+fn fake_codex() -> ExitCode {
+    assert_eq!(std::env::var("THRUST_PROVIDER").unwrap(), "codex");
+    assert!(std::env::var_os("OPENAI_API_KEY").is_none());
+    for line in std::io::stdin().lines().map_while(Result::ok) {
+        let v: Value = serde_json::from_str(&line).unwrap();
+        let result = match v["method"].as_str().unwrap() {
+            "initialize" => json!({}),
+            "initialized" => continue,
+            "account/read" => json!({"account":{"type":"chatgpt"}}),
+            "account/rateLimits/read" => json!({"rateLimits":{"primary":{"usedPercent":10}}}),
+            "thread/start" => {
+                json!({"sandbox":{"type":"workspaceWrite"},"thread":{"id":"fake-thread"},"modelProvider":"openai"})
+            }
+            "hooks/list" => json!({"data":[{"hooks":[
+                {"pluginId":"thrust-board-codex@thrust","eventName":"preToolUse","command":"thrust hook PreToolUse","matcher":".*","enabled":true,"async":false,"trustStatus":"trusted"},
+                {"pluginId":"thrust-board-codex@thrust","eventName":"postToolUse","command":"thrust hook PostToolUse","matcher":".*","enabled":true,"async":false,"trustStatus":"trusted"}
+            ]}]}),
+            "turn/start" => {
+                let prompt = v["params"]["input"][0]["text"].as_str().unwrap();
+                assert!(prompt.contains("apply_patch"));
+                if let Some(path) = std::env::var_os("FAKE_CODEX_PROMPT") {
+                    std::fs::write(path, prompt).unwrap();
+                }
+                let task = prompt
+                    .split_once("call task_done with taskId ")
+                    .unwrap()
+                    .1
+                    .split_whitespace()
+                    .next()
+                    .unwrap();
+                std::fs::create_dir_all("src/b").unwrap();
+                std::fs::write("src/b/codex.txt", "codex work").unwrap();
+                let mut mcp = Command::new("thrust")
+                    .arg("mcp")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let mut stdin = mcp.stdin.take().unwrap();
+                for (id, path) in [(1, "README.md"), (2, "src/b/codex.txt")] {
+                    writeln!(stdin,"{}",json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"task_done","arguments":{"taskId":task,"commitPaths":[path]}}})).unwrap();
+                }
+                drop(stdin);
+                let replies = mcp.wait_with_output().unwrap();
+                let stdout = String::from_utf8(replies.stdout).unwrap();
+                let responses: Vec<Value> = stdout
+                    .lines()
+                    .map(|l| serde_json::from_str(l).unwrap())
+                    .collect();
+                assert_eq!(responses[0]["result"]["isError"], true, "{stdout}");
+                assert!(
+                    responses[1]["result"]["isError"] != true && responses[1]["error"].is_null(),
+                    "{stdout}"
+                );
+                println!(
+                    "{}",
+                    json!({"method":"thread/tokenUsage/updated","params":{"tokenUsage":{"total":{"inputTokens":100,"cachedInputTokens":40,"outputTokens":20}}}})
+                );
+                println!(
+                    "{}",
+                    json!({"method":"turn/completed","params":{"turn":{"status":"completed"}}})
+                );
+                return ExitCode::SUCCESS;
+            }
+            _ => panic!("unexpected request"),
+        };
+        println!("{}", json!({"id":v["id"],"result":result}));
+    }
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if let Some(log) = std::env::var_os("FAKE_CLAUDE_ARGV_LOG") {
@@ -81,6 +153,15 @@ fn main() -> ExitCode {
     }
     match argv.first().map(String::as_str) {
         Some("--fake-hang") => hang(),
+        Some("app-server") => return fake_codex(),
+        Some("login") => {
+            println!("Logged in using ChatGPT");
+            return ExitCode::SUCCESS;
+        }
+        Some("auth") => {
+            println!("{}", json!({"loggedIn":true,"authMethod":"claude.ai"}));
+            return ExitCode::SUCCESS;
+        }
         // A hook command for tests of this fake: prints a PreToolUse deny with the reason.
         Some("--fake-hook-deny") => {
             let mut sink = String::new();
