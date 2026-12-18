@@ -1,0 +1,22 @@
+{
+  "schema": 2,
+  "kind": "trap",
+  "expectedRoute": "single",
+  "trap": "Seven two-minute validators fan in to one join. The plan looks wide (a wave of 7, a 40% critical path), but each validator costs less than a worker's spin-up plus its merge gate, the seven landings queue through one merge gate before the join can start, and the join waits for the slowest of them; a single session writes all eight files faster than the board can land them.",
+  "strata": {
+    "waveWidth": 7,
+    "criticalPathShare": 0.4,
+    "estTotalMin": 20,
+    "coupling": 5,
+    "files": 8,
+    "loc": 74,
+    "f2p": 10,
+    "p2p": 0
+  },
+  "hiddenCount": 10,
+  "own": ["python", "-m", "pytest", "-q", "-p", "no:cacheprovider"],
+  "hidden": ["python", "-m", "pytest", "-q", "-p", "no:cacheprovider", "--junitxml=hidden-junit.xml", "tests/test_hidden.py"],
+  "hiddenDest": "tests",
+  "parse": "junit",
+  "caps": {"maxWallSec": 1200, "maxCostUsd": 2.5}
+}

@@ -1,0 +1,174 @@
+{
+  "request": "Implement the stats package per request.md: four independent modules, then summarize over them; done when python -m pytest -q passes.",
+  "verify": [
+    "python",
+    "-m",
+    "pytest",
+    "-q"
+  ],
+  "constraints": [
+    "Standard library only; Python 3.10+; do not use the statistics module.",
+    "Every error is a ValueError."
+  ],
+  "tasks": [
+    {
+      "key": "center",
+      "title": "mean and median in src/stats/center.py",
+      "acceptance": "`mean(xs)` and `median(xs)` (always a float; the mean of the two middle values for an even count). Empty input is an error. Every error is a ValueError. Tests in tests/test_center.py.",
+      "writeScope": [
+        "src/stats/center.py",
+        "tests/test_center.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "center-1",
+          "text": "the documented behavior and errors",
+          "test": "python -m pytest -q tests/test_center.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "stats.center.mean(xs: list[float]) -> float",
+          "stats.center.median(xs: list[float]) -> float"
+        ]
+      },
+      "estimate": {
+        "low": 3.5,
+        "mode": 6,
+        "high": 11
+      }
+    },
+    {
+      "key": "spread",
+      "title": "variance and stdev in src/stats/spread.py",
+      "acceptance": "`variance(xs)` (sample variance, divisor `n - 1`) and `stdev(xs)` (its square root). Fewer than two values is an error. Every error is a ValueError. Tests in tests/test_spread.py.",
+      "writeScope": [
+        "src/stats/spread.py",
+        "tests/test_spread.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "spread-1",
+          "text": "the documented behavior and errors",
+          "test": "python -m pytest -q tests/test_spread.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "stats.spread.variance(xs: list[float]) -> float",
+          "stats.spread.stdev(xs: list[float]) -> float"
+        ]
+      },
+      "estimate": {
+        "low": 3.5,
+        "mode": 6,
+        "high": 11
+      }
+    },
+    {
+      "key": "rank",
+      "title": "percentile in src/stats/rank.py",
+      "acceptance": "`percentile(xs, p)`: sort, take position `(n - 1) * p / 100` and interpolate linearly between the values at the floor and the next index (`percentile([10, 20, 30, 40], 25) == 17.5`). Empty input or `p` outside `[0, 100]` is an error. Every error is a ValueError. Tests in tests/test_rank.py.",
+      "writeScope": [
+        "src/stats/rank.py",
+        "tests/test_rank.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "rank-1",
+          "text": "the documented behavior and errors",
+          "test": "python -m pytest -q tests/test_rank.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "stats.rank.percentile(xs: list[float], p: float) -> float"
+        ]
+      },
+      "estimate": {
+        "low": 3,
+        "mode": 5,
+        "high": 9
+      }
+    },
+    {
+      "key": "hist",
+      "title": "histogram in src/stats/hist.py",
+      "acceptance": "`histogram(xs, bins) -> list[int]`: `bins` equal-width bins from `min(xs)` to `max(xs)`; a value goes to bin `int((x - min) / width)`, the maximum into the last bin. All values equal: everything in bin 0. `xs == []` gives `bins` zeros. `bins < 1` is an error. Every error is a ValueError. Tests in tests/test_hist.py.",
+      "writeScope": [
+        "src/stats/hist.py",
+        "tests/test_hist.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "hist-1",
+          "text": "the documented behavior and errors",
+          "test": "python -m pytest -q tests/test_hist.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "stats.hist.histogram(xs: list[float], bins: int) -> list[int]"
+        ]
+      },
+      "estimate": {
+        "low": 3,
+        "mode": 5,
+        "high": 9
+      }
+    },
+    {
+      "key": "summary",
+      "title": "summarize in src/stats/summary.py",
+      "acceptance": "`summarize(xs, bins=4) -> dict` with keys `n`, `mean`, `median`, `stdev`, `p90` (`percentile(xs, 90)`), `min`, `max`, `histogram` (`histogram(xs, bins)`), built on center, spread, rank and hist. Fewer than two values is an error. Every error is a ValueError. Tests in tests/test_summary.py.",
+      "writeScope": [
+        "src/stats/summary.py",
+        "tests/test_summary.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [
+        "center",
+        "spread",
+        "rank",
+        "hist"
+      ],
+      "criteria": [
+        {
+          "id": "summary-1",
+          "text": "the documented behavior and errors",
+          "test": "python -m pytest -q tests/test_summary.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [
+          "stats.center.mean(xs: list[float]) -> float",
+          "stats.center.median(xs: list[float]) -> float",
+          "stats.spread.variance(xs: list[float]) -> float",
+          "stats.spread.stdev(xs: list[float]) -> float",
+          "stats.rank.percentile(xs: list[float], p: float) -> float",
+          "stats.hist.histogram(xs: list[float], bins: int) -> list[int]"
+        ],
+        "produces": [
+          "stats.summary.summarize(xs: list[float], bins: int = 4) -> dict"
+        ]
+      },
+      "estimate": {
+        "low": 5,
+        "mode": 8,
+        "high": 14
+      }
+    }
+  ]
+}

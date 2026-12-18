@@ -1,0 +1,126 @@
+{
+  "request": "Implement the caesar, luhn, isbn and rle modules of the chk crate per request.md; done when cargo test passes.",
+  "verify": [
+    "cargo",
+    "test"
+  ],
+  "constraints": [
+    "No crates.io dependencies.",
+    "Do not change build.rs, Cargo.toml or src/lib.rs."
+  ],
+  "tasks": [
+    {
+      "key": "caesar",
+      "title": "caesar::shift in src/caesar.rs",
+      "acceptance": "`pub fn shift(text: &str, k: i32) -> String`: rotate ASCII letters by `k` (negative or larger than 26 allowed), keeping case; every other character is unchanged. Unit tests in src/caesar.rs.",
+      "writeScope": [
+        "src/caesar.rs"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "caesar-1",
+          "text": "the documented behavior and edge cases",
+          "test": "cargo test caesar::"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "chk::caesar::shift(text: &str, k: i32) -> String"
+        ]
+      },
+      "estimate": {
+        "low": 4,
+        "mode": 6,
+        "high": 10
+      }
+    },
+    {
+      "key": "luhn",
+      "title": "luhn::is_valid in src/luhn.rs",
+      "acceptance": "`pub fn is_valid(number: &str) -> bool`: spaces are ignored; any other non-digit makes it invalid, as do fewer than two digits; otherwise the Luhn check (double every second digit from the right, subtract 9 when over 9, the sum divisible by 10). Unit tests in src/luhn.rs.",
+      "writeScope": [
+        "src/luhn.rs"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "luhn-1",
+          "text": "the documented behavior and edge cases",
+          "test": "cargo test luhn::"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "chk::luhn::is_valid(number: &str) -> bool"
+        ]
+      },
+      "estimate": {
+        "low": 4,
+        "mode": 6,
+        "high": 10
+      }
+    },
+    {
+      "key": "isbn",
+      "title": "isbn::is_valid_isbn10 in src/isbn.rs",
+      "acceptance": "`pub fn is_valid_isbn10(s: &str) -> bool`: hyphens are ignored; the rest must be exactly 10 characters, digits, except that the last may be `X` (10); valid when `sum(value_i * (10 - i)) % 11 == 0` for `i` from 0. Unit tests in src/isbn.rs.",
+      "writeScope": [
+        "src/isbn.rs"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "isbn-1",
+          "text": "the documented behavior and edge cases",
+          "test": "cargo test isbn::"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "chk::isbn::is_valid_isbn10(s: &str) -> bool"
+        ]
+      },
+      "estimate": {
+        "low": 4,
+        "mode": 6,
+        "high": 10
+      }
+    },
+    {
+      "key": "rle",
+      "title": "rle::encode and rle::decode in src/rle.rs",
+      "acceptance": "`pub fn encode(s: &str) -> String`: each run of a character as its length then the character, the length left out for a run of one (`\"aaabcc\"` gives `\"3ab2c\"`); input has no ASCII digits. `pub fn decode(s: &str) -> Option<String>`: the inverse; `None` for a count with no character after it or a count of 0. Unit tests in src/rle.rs.",
+      "writeScope": [
+        "src/rle.rs"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "rle-1",
+          "text": "the documented behavior and edge cases",
+          "test": "cargo test rle::"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "chk::rle::encode(s: &str) -> String",
+          "chk::rle::decode(s: &str) -> Option<String>"
+        ]
+      },
+      "estimate": {
+        "low": 4,
+        "mode": 6,
+        "high": 10
+      }
+    }
+  ]
+}

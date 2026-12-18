@@ -1,0 +1,135 @@
+{
+  "request": "Add the length, mass, time and temperature categories to the units package per request.md; done when python -m pytest -q passes.",
+  "verify": [
+    "python",
+    "-m",
+    "pytest",
+    "-q"
+  ],
+  "constraints": [
+    "Standard library only; Python 3.10+.",
+    "Every error is a ValueError."
+  ],
+  "tasks": [
+    {
+      "key": "length",
+      "title": "length units in src/units/length.py",
+      "acceptance": "src/units/length.py defines `UNITS` (the unit names it knows: `mm`, `cm`, `m`, `km`, `in` (0.0254 m), `ft` (0.3048 m), `mi` (1609.344 m)) and `convert(value: float, src: str, dst: str) -> float`, a ValueError when either unit is not one of its own. The length units are reachable through the package-level `units.convert(value, src, dst)`. Tests in tests/test_length.py.",
+      "writeScope": [
+        "src/units/length.py",
+        "tests/test_length.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "length-1",
+          "text": "every length unit converts directly and through units.convert; foreign units are errors",
+          "test": "python -m pytest -q tests/test_length.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "units.length.UNITS",
+          "units.length.convert(value: float, src: str, dst: str) -> float"
+        ]
+      },
+      "estimate": {
+        "low": 4,
+        "mode": 7,
+        "high": 12
+      }
+    },
+    {
+      "key": "mass",
+      "title": "mass units in src/units/mass.py",
+      "acceptance": "src/units/mass.py defines `UNITS` (the unit names it knows: `mg`, `g`, `kg`, `oz` (28.349523125 g), `lb` (453.59237 g)) and `convert(value: float, src: str, dst: str) -> float`, a ValueError when either unit is not one of its own. The mass units are reachable through the package-level `units.convert(value, src, dst)`. Tests in tests/test_mass.py.",
+      "writeScope": [
+        "src/units/mass.py",
+        "tests/test_mass.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "mass-1",
+          "text": "every mass unit converts directly and through units.convert; foreign units are errors",
+          "test": "python -m pytest -q tests/test_mass.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "units.mass.UNITS",
+          "units.mass.convert(value: float, src: str, dst: str) -> float"
+        ]
+      },
+      "estimate": {
+        "low": 4,
+        "mode": 7,
+        "high": 12
+      }
+    },
+    {
+      "key": "time",
+      "title": "time units in src/units/time.py",
+      "acceptance": "src/units/time.py defines `UNITS` (the unit names it knows: `ms`, `s`, `min`, `h`, `d`) and `convert(value: float, src: str, dst: str) -> float`, a ValueError when either unit is not one of its own. The time units are reachable through the package-level `units.convert(value, src, dst)`. Tests in tests/test_time.py.",
+      "writeScope": [
+        "src/units/time.py",
+        "tests/test_time.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "time-1",
+          "text": "every time unit converts directly and through units.convert; foreign units are errors",
+          "test": "python -m pytest -q tests/test_time.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "units.time.UNITS",
+          "units.time.convert(value: float, src: str, dst: str) -> float"
+        ]
+      },
+      "estimate": {
+        "low": 4,
+        "mode": 7,
+        "high": 12
+      }
+    },
+    {
+      "key": "temperature",
+      "title": "temperature units in src/units/temperature.py",
+      "acceptance": "src/units/temperature.py defines `UNITS` (the unit names it knows: `C`, `F`, `K`; a value below absolute zero (0 K) is also a ValueError) and `convert(value: float, src: str, dst: str) -> float`, a ValueError when either unit is not one of its own. The temperature units are reachable through the package-level `units.convert(value, src, dst)`. Tests in tests/test_temperature.py.",
+      "writeScope": [
+        "src/units/temperature.py",
+        "tests/test_temperature.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "temperature-1",
+          "text": "every temperature unit converts directly and through units.convert; foreign units are errors",
+          "test": "python -m pytest -q tests/test_temperature.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "units.temperature.UNITS",
+          "units.temperature.convert(value: float, src: str, dst: str) -> float"
+        ]
+      },
+      "estimate": {
+        "low": 4,
+        "mode": 7,
+        "high": 12
+      }
+    }
+  ]
+}

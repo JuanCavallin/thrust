@@ -1,0 +1,62 @@
+{
+  "request": "Implement the cfg package per request.md: a line splitter, a parser on it, interpolation on the parser, plus coercion and dumping; done when python -m pytest -q passes.",
+  "verify": ["python", "-m", "pytest", "-q"],
+  "constraints": ["Standard library only; Python 3.10+.", "Every error is a ValueError."],
+  "tasks": [
+    {
+      "key": "lines",
+      "title": "split_lines in src/cfg/lines.py",
+      "acceptance": "`split_lines(text: str) -> list[tuple[int, str]]`. Split with `text.splitlines()`, number lines from 1, strip each line, and drop blank lines and lines starting with `#` or `;`. Returns `(line_number, stripped_line)` pairs. Tests in tests/test_lines.py.",
+      "writeScope": ["src/cfg/lines.py", "tests/test_lines.py"],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [{"id": "lines-1", "text": "numbering, stripping, blank and comment lines dropped", "test": "python -m pytest -q tests/test_lines.py"}],
+      "interfaces": {"consumes": [], "produces": ["cfg.lines.split_lines(text: str) -> list[tuple[int, str]]"]},
+      "estimate": {"low": 5, "mode": 8, "high": 14}
+    },
+    {
+      "key": "parse",
+      "title": "parse in src/cfg/parse.py",
+      "acceptance": "`parse(text: str) -> dict[str, dict[str, str]]`, built on `split_lines`. A line `[name]` opens a section (`name` stripped). Any other line is `key = value`, split at the first `=`, both sides stripped. Sections and keys keep their input order. Errors (ValueError), each with a message starting `line N:` (N the line number): an empty section name, a repeated section, a line that is neither form, an empty key, a key before any section, a key repeated in its section. Tests in tests/test_parse.py.",
+      "writeScope": ["src/cfg/parse.py", "tests/test_parse.py"],
+      "workflowId": "default",
+      "dependsOnKeys": ["lines"],
+      "criteria": [{"id": "parse-1", "text": "sections, keys, order and every error with its line number", "test": "python -m pytest -q tests/test_parse.py"}],
+      "interfaces": {"consumes": ["cfg.lines.split_lines(text: str) -> list[tuple[int, str]]"], "produces": ["cfg.parse.parse(text: str) -> dict[str, dict[str, str]]"]},
+      "estimate": {"low": 5, "mode": 8, "high": 14}
+    },
+    {
+      "key": "interp",
+      "title": "resolve and load in src/cfg/interp.py",
+      "acceptance": "`resolve(data) -> dict[str, dict[str, str]]` returns a new dict (the input is not changed) in which every `${key}` (same section) and `${section.key}` reference in a value is replaced by the referenced value, itself resolved. An unknown reference or a reference cycle is a ValueError. `load(text)` is `resolve(parse(text))`. Tests in tests/test_interp.py.",
+      "writeScope": ["src/cfg/interp.py", "tests/test_interp.py"],
+      "workflowId": "default",
+      "dependsOnKeys": ["parse"],
+      "criteria": [{"id": "interp-1", "text": "local and cross-section references, no mutation, unknown and cyclic references rejected", "test": "python -m pytest -q tests/test_interp.py"}],
+      "interfaces": {"consumes": ["cfg.parse.parse(text: str) -> dict[str, dict[str, str]]"], "produces": ["cfg.interp.resolve(data: dict) -> dict", "cfg.interp.load(text: str) -> dict"]},
+      "estimate": {"low": 5, "mode": 8, "high": 14}
+    },
+    {
+      "key": "coerce",
+      "title": "to_bool and to_list in src/cfg/coerce.py",
+      "acceptance": "`to_bool(s: str) -> bool`: after stripping and lower-casing, `true`, `yes`, `on`, `1` are True; `false`, `no`, `off`, `0` are False; anything else is a ValueError. `to_list(s: str) -> list[str]`: split on `,`, strip each part, drop empty parts. Tests in tests/test_coerce.py.",
+      "writeScope": ["src/cfg/coerce.py", "tests/test_coerce.py"],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [{"id": "coerce-1", "text": "every boolean word, errors, list splitting", "test": "python -m pytest -q tests/test_coerce.py"}],
+      "interfaces": {"consumes": [], "produces": ["cfg.coerce.to_bool(s: str) -> bool", "cfg.coerce.to_list(s: str) -> list[str]"]},
+      "estimate": {"low": 3, "mode": 5, "high": 9}
+    },
+    {
+      "key": "dump",
+      "title": "dumps in src/cfg/dump.py",
+      "acceptance": "`dumps(data: dict[str, dict[str, str]]) -> str`: each section as `[name]` then one `key = value` line per key, each line ending in a newline, sections separated by one blank line; `{}` gives `\"\"`. `dumps({\"a\": {\"x\": \"1\"}, \"b\": {}}) == \"[a]\\nx = 1\\n\\n[b]\\n\"`. Tests in tests/test_dump.py.",
+      "writeScope": ["src/cfg/dump.py", "tests/test_dump.py"],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [{"id": "dump-1", "text": "the documented format and empty input", "test": "python -m pytest -q tests/test_dump.py"}],
+      "interfaces": {"consumes": [], "produces": ["cfg.dump.dumps(data: dict) -> str"]},
+      "estimate": {"low": 3, "mode": 5, "high": 9}
+    }
+  ]
+}
