@@ -20,6 +20,7 @@ mod session_window;
 mod setup;
 mod skill;
 mod stats;
+mod tune;
 mod ui;
 #[cfg(windows)]
 mod viewer;
@@ -132,6 +133,10 @@ pub const USAGE: &str = "usage: thrust <command> [--json] [--session <id>] [--bo
   board replay [<boardId>] [--policy workers=N,drop=compile|all,gate=batch|tiered] [--json]
                (the board's recorded run replayed in sim, recorded policy beside the variant)
   stats export [--out <file>]       (anonymized outcomes as JSON: no titles, paths hashed; no network)
+  tune ls | show <param> | revert <param> [--board <id>]   (the tuning registry, .thrust/tuning.json)
+  tune promote <param> --evidence <file>   (refused without 6+ pairs, an interval above zero,
+                                            no landed loss and a matching manifest)
+  tune manifest [--board <a,b>]     (the frozen manifest an evidence file must carry)
   doctor [--json]
   setup [--json] [--write] [--force] [--skills] [--no-intake]   (never opens the DB; no network)
         [--mode shared|worktree] [--approval auto|manual] [--workers auto|auto:N|N]  (intake)
@@ -687,6 +692,9 @@ impl Cx {
         }
         if action_name == "stats.export" {
             return self.stats_export(&e);
+        }
+        if group == "tune" {
+            return self.tune(&e, &cmd);
         }
         // Before the role gate: neither opens the board DB, even with --session.
         if group == "setup" {

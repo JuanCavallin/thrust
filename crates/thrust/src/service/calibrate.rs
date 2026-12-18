@@ -20,6 +20,8 @@
 //! has `MIN_BLEND_SAMPLES` history samples a planner's own estimate is blended toward the
 //! calibrated prior, and lint compares the two.
 
+pub mod tuning;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;

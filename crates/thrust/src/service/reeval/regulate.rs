@@ -502,7 +502,18 @@ impl Service<'_> {
         if !continuation {
             return Ok(Vec::new());
         }
-        let Some(knee) = self.read(|c| Ok(knee_tokens(c)?))? else {
+        // The meta value first, else the tuning registry's (active only once measured).
+        let knee = match self.read(|c| Ok(knee_tokens(c)?))? {
+            Some(k) => Some(k),
+            None => self.get_board(board_id)?.and_then(|b| {
+                crate::service::calibrate::tuning::effective(
+                    std::path::Path::new(&b.repo_root),
+                    "restart.knee_tokens",
+                )?
+                .as_u64()
+            }),
+        };
+        let Some(knee) = knee else {
             return Ok(Vec::new());
         };
         let candidates: Vec<Candidate> = self.read(|c| {

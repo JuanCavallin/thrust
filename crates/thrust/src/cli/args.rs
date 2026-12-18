@@ -74,6 +74,8 @@ const VALUE_FLAGS: &[&str] = &[
     "out",
     // plan apply and board start: blocking preflight codes to accept
     "override",
+    // tune promote
+    "evidence",
 ];
 
 const BOOL_FLAGS: &[&str] = &[
