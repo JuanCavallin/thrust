@@ -7,6 +7,7 @@
 
 pub mod activity;
 pub mod archmap;
+pub mod backtest;
 mod board;
 pub mod calibrate;
 pub mod check;
@@ -52,7 +53,6 @@ macro_rules! stub_modules {
 
 stub_modules! {
     scaffold => "plan scaffold",
-    backtest => "plan backtest",
     judge => "the judge",
     learned => "learned rules",
     stats => "stats export",

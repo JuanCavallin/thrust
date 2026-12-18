@@ -102,6 +102,7 @@ actions! {
     TaskCheckOutput => "task.check_output",
     TaskScopeRequest => "task.scope_request",
     TaskSiblingDiff => "task.sibling_diff",
+    PlanBacktest => "plan.backtest",
 }
 
 impl std::fmt::Display for BoardAction {

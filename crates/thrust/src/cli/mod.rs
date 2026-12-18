@@ -59,6 +59,7 @@ pub const USAGE: &str = "usage: thrust <command> [--json] [--session <id>] [--bo
   plan reeval [--board <id>] [--trigger landed:<task>|red:<task>|...] [--apply]
               (--apply needs --session: the board's planner)
   plan subplan <taskId> <file>
+  plan backtest [--threshold 0.8] [--write-policy]   (score every lint on stored boards)
   map arch [--write] [--budget N] [--refresh]
   decision raise --task <id> --question <q> --option <a> [--option <b>...] [--default <a>]
                  [--touch <path>...] [--reversible yes|no]
@@ -121,7 +122,7 @@ pub const USAGE: &str = "usage: thrust <command> [--json] [--session <id>] [--bo
   gate refusals [--since 7d] [--json]   (what the scope gate refused, grouped)
   gate review [--since <dur>] [--json]  (calls the tiered gate judged, to confirm or overrule)
   gate rules [rm <id>] [--json]         (the gate rules this repo learned)
-  plan scaffold <file> | backtest <file>   (not implemented yet)
+  plan scaffold <file>              (not implemented yet)
   board replay [<boardId>] [--policy workers=N,drop=compile|all,gate=batch|tiered] [--json]
                (the board's recorded run replayed in sim, recorded policy beside the variant)
   stats export                      (not implemented yet)
@@ -676,7 +677,6 @@ impl Cx {
         // Contracts 2: parsed and dispatched, their work lands with their tasks.
         let stub = match action_name.as_str() {
             "plan.scaffold" => Some(crate::service::scaffold::run()),
-            "plan.backtest" => Some(crate::service::backtest::run()),
             "stats.export" => Some(crate::service::stats::run()),
             _ => None,
         };
@@ -853,6 +853,7 @@ impl Cx {
             A::PlanApply => self.plan_apply(&e),
             A::PlanReeval => self.plan_reeval(&e),
             A::PlanSubplan => self.plan_subplan(&e),
+            A::PlanBacktest => self.plan_backtest(&e),
             A::DecisionRaise => self.decision_raise(&e),
             A::DecisionAnswer => self.decision_answer(&e),
             A::DecisionLs => self.decision_ls(&e),

@@ -3,6 +3,7 @@
 //! one planner task, so parallel work never shares a file.
 
 mod apply;
+mod backtest;
 mod lint;
 mod prompt;
 mod reeval;
