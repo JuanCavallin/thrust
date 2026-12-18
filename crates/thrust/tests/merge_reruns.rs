@@ -258,12 +258,46 @@ fn flaky_test_lands_from_targeted_reruns_alone() {
     assert_ne!(outcomes.first(), outcomes.last(), "{outcomes:?}");
 }
 
+/// thrust adds `--no-fail-fast` to a `cargo test` verify, so a green targeted rerun needs no
+/// whole run after it (as `flaky_test_lands_from_targeted_reruns_alone`).
+#[test]
+fn a_cargo_test_verify_runs_every_binary_and_needs_no_whole_confirmation() {
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let b = vboard(
+        &svc,
+        &repo,
+        &[("a", "src/a/**")],
+        &["cargo", "test", "--workspace"],
+    );
+    let a = done(&svc, &repo, &b, "a", |wt| {
+        write(wt, "src/a/new.txt", "new\n");
+        commit_all(wt, "a");
+    });
+    let calls: Calls = Default::default();
+    run(&svc, &f, flaky_verify(&calls));
+    assert_eq!(item(&svc, &a).state, ItemState::Landed);
+    let calls = calls.borrow();
+    assert_eq!(
+        calls[0].0,
+        ["cargo", "test", "--workspace", "--no-fail-fast"],
+        "{calls:?}"
+    );
+    assert!(
+        calls[1..].iter().all(|(argv, _)| is_targeted(argv)),
+        "no whole verify after the targeted reruns: {calls:?}"
+    );
+}
+
+/// A verify that is not a `cargo test` is left as it is: it may stop at the first failing target,
+/// so a green targeted rerun is confirmed by one whole run.
 #[test]
 fn fail_fast_verify_confirms_a_green_rerun_with_one_whole_run() {
     let repo = Repo::new();
     let f = setup();
     let svc = f.svc();
-    let b = vboard(&svc, &repo, &[("a", "src/a/**")], &["cargo", "test"]);
+    let b = vboard(&svc, &repo, &[("a", "src/a/**")], &["cargo", "xtask", "ci"]);
     let a = done(&svc, &repo, &b, "a", |wt| {
         write(wt, "src/a/new.txt", "new\n");
         commit_all(wt, "a");
@@ -273,7 +307,11 @@ fn fail_fast_verify_confirms_a_green_rerun_with_one_whole_run() {
     assert_eq!(item(&svc, &a).state, ItemState::Landed);
     let calls = calls.borrow();
     // The targets after the failing one never ran: the last call is the whole verify.
-    assert_eq!(calls.last().unwrap().0, ["cargo", "test"], "{calls:?}");
+    assert_eq!(
+        calls.last().unwrap().0,
+        ["cargo", "xtask", "ci"],
+        "{calls:?}"
+    );
     assert_eq!(
         calls.len(),
         if nextest_on_path() { 3 } else { 4 },
@@ -326,7 +364,7 @@ fn owned_red_checks_only_the_failing_tests_at_the_base_cached_per_tip() {
     let base_argv = rerun_argv(&target(), nextest, true);
     {
         let calls = calls.borrow();
-        assert_eq!(calls[0].0, ["cargo", "test"]);
+        assert_eq!(calls[0].0, ["cargo", "test", "--no-fail-fast"]);
         let base: Vec<_> = calls
             .iter()
             .filter(|(_, cwd)| cwd.to_string_lossy().contains(".base-"))
@@ -408,7 +446,7 @@ fn output_without_test_ids_reruns_the_whole_verify() {
     assert_eq!(item(&svc, &a).state, ItemState::Landed);
     let calls = calls.borrow();
     assert_eq!(calls.len(), 2);
-    assert_eq!(calls[1].0, ["cargo", "test"]);
+    assert_eq!(calls[1].0, ["cargo", "test", "--no-fail-fast"]);
 }
 
 #[test]
@@ -438,5 +476,5 @@ fn a_targeted_run_that_shows_no_tests_falls_back_to_the_whole_verify() {
     assert_eq!(item(&svc, &a).state, ItemState::Landed);
     let calls = calls.borrow();
     assert_eq!(calls.len(), 3, "{calls:?}");
-    assert_eq!(calls[2].0, ["cargo", "test"]);
+    assert_eq!(calls[2].0, ["cargo", "test", "--no-fail-fast"]);
 }

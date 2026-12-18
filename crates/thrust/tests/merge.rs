@@ -50,6 +50,8 @@ fn opts(verify: VerifyFn<'_>) -> DrainOptions<'_> {
         // No waiting between infra retries, and the host's free disk is nobody's business here.
         infra_backoff: Duration::ZERO,
         disk: thrust_board::proc::DiskGuard::off(),
+        // Each item takes the gate alone here; batching has its own tests (merge_batch.rs).
+        batch: Some(1),
         ..DrainOptions::new(true)
     }
 }

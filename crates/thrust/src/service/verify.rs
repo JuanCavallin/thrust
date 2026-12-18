@@ -33,6 +33,43 @@ pub struct VerifyOutcome {
     pub exit: i32,
 }
 
+/// `argv` with `--no-fail-fast` added when it is a `cargo test` (or `cargo nextest run`) that
+/// names no fail-fast flag of its own: cargo stops at the first red test binary, and a failure
+/// behind it then shows only after the first is fixed. The flag goes before a `--` that starts
+/// the test harness's arguments. Any other command is returned as it is.
+pub(crate) fn with_no_fail_fast(mut argv: Vec<String>) -> Vec<String> {
+    let is_cargo = argv.first().is_some_and(|a| {
+        Path::new(a)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("cargo"))
+    });
+    if !is_cargo {
+        return argv;
+    }
+    // `cargo +nightly test`: the toolchain word is not the subcommand.
+    let Some(sub) = (1..argv.len()).find(|&i| !argv[i].starts_with('+')) else {
+        return argv;
+    };
+    let after = match argv[sub].as_str() {
+        "test" | "t" => sub + 1,
+        "nextest" if matches!(argv.get(sub + 1).map(String::as_str), Some("run" | "r")) => sub + 2,
+        _ => return argv,
+    };
+    let split = argv[after..]
+        .iter()
+        .position(|a| a == "--")
+        .map_or(argv.len(), |p| after + p);
+    if argv[after..split]
+        .iter()
+        .any(|a| a == "--no-fail-fast" || a == "--fail-fast")
+    {
+        return argv;
+    }
+    argv.insert(split, "--no-fail-fast".to_owned());
+    argv
+}
+
 fn tail_chars(s: &str, n: usize) -> &str {
     match s.char_indices().rev().nth(n.saturating_sub(1)) {
         Some((i, _)) if n > 0 => &s[i..],
@@ -104,7 +141,7 @@ impl Service<'_> {
                             "a worktree-mode task is verified by the merge gate (thrust merge run)",
                         );
                     }
-                    b.verify_argv()
+                    b.verify_run_argv()
                 }
                 None => None,
             };
@@ -229,7 +266,65 @@ impl Service<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::tail_chars;
+    use super::{tail_chars, with_no_fail_fast};
+
+    fn argv(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn cargo_test_gets_no_fail_fast() {
+        assert_eq!(
+            with_no_fail_fast(argv(&["cargo", "test", "--workspace"])),
+            argv(&["cargo", "test", "--workspace", "--no-fail-fast"])
+        );
+        assert_eq!(
+            with_no_fail_fast(argv(&["cargo.exe", "+nightly", "test"])),
+            argv(&["cargo.exe", "+nightly", "test", "--no-fail-fast"])
+        );
+        assert_eq!(
+            with_no_fail_fast(argv(&["cargo", "nextest", "run", "-p", "x"])),
+            argv(&["cargo", "nextest", "run", "-p", "x", "--no-fail-fast"])
+        );
+    }
+
+    #[test]
+    fn the_flag_goes_before_the_harness_arguments() {
+        assert_eq!(
+            with_no_fail_fast(argv(&["cargo", "test", "-p", "x", "--", "--nocapture"])),
+            argv(&[
+                "cargo",
+                "test",
+                "-p",
+                "x",
+                "--no-fail-fast",
+                "--",
+                "--nocapture"
+            ])
+        );
+        // A `--no-fail-fast` after the `--` is the harness's, not cargo's.
+        assert_eq!(
+            with_no_fail_fast(argv(&["cargo", "test", "--", "--no-fail-fast"])),
+            argv(&["cargo", "test", "--no-fail-fast", "--", "--no-fail-fast"])
+        );
+    }
+
+    #[test]
+    fn other_commands_and_explicit_choices_stay_as_they_are() {
+        for same in [
+            argv(&["cargo", "test", "--no-fail-fast"]),
+            argv(&["cargo", "nextest", "run", "--fail-fast"]),
+            argv(&["cargo", "xtask", "ci"]),
+            argv(&["cargo", "build"]),
+            argv(&["cargo", "nextest", "list"]),
+            argv(&["cargo"]),
+            argv(&["pytest", "test"]),
+            argv(&["make", "test"]),
+            argv(&[]),
+        ] {
+            assert_eq!(with_no_fail_fast(same.clone()), same);
+        }
+    }
 
     #[test]
     fn tail_chars_counts_chars_not_bytes() {

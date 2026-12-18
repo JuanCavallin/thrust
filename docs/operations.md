@@ -68,6 +68,43 @@ build-dir lock, which blocks every later build. Per-worker target dirs run to se
 - `cargo bench -p thrust-board --bench hook` warns, and marks its results unreliable, when the
   CPU is over 50% busy or under 2 GiB of memory is available as it starts.
 
+## Batched merge verification
+
+The full verify is the cost of a merge (about 6 minutes for `cargo xtask ci` on a loaded box), and
+most queued items are green. With `merge.batch` of 2 or more in `.thrust/settings.json` (default
+`4`; `1` is the old one-item-at-a-time gate), the merge queue verifies queued items together:
+
+- Up to `merge.batch` queued items of a board (oldest first) are each rebased onto the target and
+  checked against the holds alone: a held, stale or conflicting item leaves the batch there and
+  is handled as it always was.
+- The rest are merged in queue order, each with its own merge commit (`thrust: merge <key>`), onto
+  a temporary integration branch in a detached worktree. The verify runs once, on its tip.
+- Green: the target moves to the tip and every item lands, each with its own merge commit as its
+  gated commit, its own `landed` state, task `done` and events.
+- Red (and green at the target): the queue bisects. It verifies a prefix of the merges, halving
+  until it finds the first red one. The items before it land (the target moves to the last green
+  prefix); the item that turned it red goes through the gate alone on the new target, with the
+  same reruns, formatter, fix task and holds as ever; the items behind it return to the queue and
+  are batched again without it. Two culprits take two rounds. An item that is green alone lands.
+- A red that reads as infrastructure is retried in a clean target dir (twice, with backoff), never
+  bisected; if it stays infra, the batch's first item is held as `infra:` and the rest wait. A red
+  target pauses the board as for one item. A failed landing (the target moved, a person's checkout
+  is dirty) puts the items back; after a move the drain gates each item alone.
+- Boards with `approval: manual` are never batched: each item is parked after its own verify.
+
+The verify cache answers any tree already verified green, so an item gated alone after a batch
+(for example once the target moved) often costs nothing. A batch is only cheaper when most items
+are green: one culprit among four costs about one extra verify over gating them one by one, while
+all green costs a quarter. Turn on `worktrees.pool` so the integration branch lives in the
+persistent `.thrust/worktrees/pool-batch` slot and builds incrementally; without it each batch
+builds in a fresh scratch worktree.
+
+`cargo test` is run with `--no-fail-fast`: thrust adds the flag to a board verify that is a plain
+`cargo test` (or `cargo nextest run`) and does not name `--fail-fast` itself, and `cargo xtask ci`
+runs its tests that way, so one red test binary does not hide the red ones after it. The
+test-reruns path still confirms a green rerun with one whole verify when the verify is some other
+command that may stop at its first failure.
+
 ## Dev Drive setup (Windows)
 
 A Dev Drive is a ReFS volume that Defender scans asynchronously (performance mode), which makes

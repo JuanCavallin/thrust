@@ -9,6 +9,10 @@
 //! fails with the same signature as the failure it was made for ends its chain.
 //! A fix for an owned red gets the failing test files in its scope. The runner beats the lock's
 //! heartbeat around every verify, so a trigger can tell a stalled runner (see [`super::lock`]).
+//! With `merge.batch` of 2 or more and automatic approval, queued items are verified together
+//! ([`batch`]): rebased and checked against the holds one by one, merged in order onto an
+//! integration branch, verified once, and landed together on green; a red is bisected to its
+//! culprit, which goes through the gate alone.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -52,6 +56,8 @@ use crate::service::{
     VERIFY_OUTPUT_CAP, list_tasks, must_board, must_task, outcome,
 };
 
+mod batch;
+
 /// CAS (and branch-moved) retries after the first try.
 pub const CAS_RETRIES: u32 = 2;
 /// Fix tasks a chain may get before a person has to look.
@@ -64,6 +70,8 @@ pub const FIX_NOTE_CAP: usize = 2000;
 pub const INFRA_RETRIES: u32 = 2;
 /// The wait before the first infra retry; each later retry waits twice as long.
 pub const INFRA_BACKOFF: Duration = Duration::from_secs(15);
+/// The landed note of an item that was green only on an infra retry.
+const INFRA_GREEN_NOTE: &str = "infra: green on the retry in a clean target dir after a build-infrastructure or environment failure";
 /// The subject of thrust's conflict-staging commit; recovery recognizes it.
 pub const STAGE_SUBJECT: &str = "thrust: stage merge conflict";
 
@@ -102,6 +110,9 @@ pub struct DrainOptions<'a> {
     /// Free disk on the build volume: under its threshold no item starts and the drain ends,
     /// leaving the queue as it is (`THRUST_MIN_FREE_DISK_GB`).
     pub disk: DiskGuard,
+    /// The most items one verify covers; `None` reads `merge.batch` of the repo's
+    /// `.thrust/settings.json`. `Some(1)` gates every item alone.
+    pub batch: Option<usize>,
 }
 
 impl DrainOptions<'_> {
@@ -120,6 +131,7 @@ impl DrainOptions<'_> {
             prefetch: false,
             infra_backoff: INFRA_BACKOFF,
             disk: DiskGuard::live(),
+            batch: None,
         }
     }
 }
@@ -263,7 +275,10 @@ pub fn drain_with(
     let mut base_cache: HashMap<String, bool> = HashMap::new();
     let mut skip: Vec<String> = Vec::new();
     let mut pending: Option<prefetch::Pending> = None;
-    loop {
+    // Batching ends for the rest of the drain when a batch could not land (the target moved, git
+    // refused): every item then takes the gate alone, with its own retries.
+    let mut batching = true;
+    'drain: loop {
         lock.beat();
         if o.stop.as_ref().is_some_and(|s| s.load(Ordering::SeqCst)) {
             rep.stopped = Some("stopped".into());
@@ -324,7 +339,13 @@ pub fn drain_with(
                 prefetch::abandon(p);
             }
         }
-        if o.prefetch {
+        let group = if batching {
+            batch::group(svc, &board, &repo, &it, o.batch)?
+        } else {
+            vec![it.clone()]
+        };
+        // A batch is verified as one: nothing to prefetch behind it.
+        if o.prefetch && group.len() == 1 {
             pending = start_prefetch(svc, &board, &repo, &it)?;
         }
         let mut run = Run {
@@ -335,22 +356,36 @@ pub fn drain_with(
             repo,
             base_cache: &mut base_cache,
             fresh: Vec::new(),
+            prepare_only: false,
         };
-        let (report, step) = run.item(&it)?;
-        rep.items.push(report);
-        match step {
-            Step::Next => {}
-            Step::Stop(why) => {
-                rep.stopped = Some(why);
-                break;
+        let done = if group.len() == 1 {
+            batch::Batched::one(run.item(&it)?)
+        } else {
+            run.batch(&group)?
+        };
+        if done.off {
+            batching = false;
+        }
+        for (report, step) in done.items {
+            rep.items.push(report);
+            match step {
+                Step::Next => {}
+                Step::Stop(why) => {
+                    rep.stopped = Some(why);
+                    break 'drain;
+                }
+                Step::Paused(t0) => {
+                    rep.paused.push(Paused {
+                        board_id: board.id.clone(),
+                        target_sha: t0,
+                    });
+                    skip.push(board.id.clone());
+                }
             }
-            Step::Paused(t0) => {
-                rep.paused.push(Paused {
-                    board_id: board.id.clone(),
-                    target_sha: t0,
-                });
-                skip.push(board.id.clone());
-            }
+        }
+        if let Some(why) = done.stop {
+            rep.stopped = Some(why);
+            break;
         }
     }
     // Its scratch worktree goes with it: never leave one behind.
@@ -367,7 +402,7 @@ fn start_prefetch(
     repo: &Git,
     it: &MergeItem,
 ) -> Result<Option<prefetch::Pending>> {
-    let (Some(argv), Some(target)) = (board.verify_argv(), board.target_ref.as_deref()) else {
+    let (Some(argv), Some(target)) = (board.verify_run_argv(), board.target_ref.as_deref()) else {
         return Ok(None);
     };
     let Some(next) = svc
@@ -438,6 +473,20 @@ enum End {
     /// The drain was stopped during the infra retry: nothing is recorded, the item stays
     /// running and the next drain recovers it.
     Abandoned,
+    /// Only when preparing an item for a batch: it is rebased onto the target and past its holds,
+    /// and has not been verified.
+    Ready(Rebased),
+}
+
+/// An item rebased onto the target's tip `t0` that passed its holds, ready to be verified.
+struct Rebased {
+    /// The branch head after the rebase.
+    head: String,
+    t0: String,
+    /// The task's worktree.
+    wt: PathBuf,
+    /// Warnings for the landed note.
+    notes: Vec<String>,
 }
 
 /// What step 5 decided.
@@ -459,6 +508,8 @@ struct Run<'r, 'a, 's> {
     base_cache: &'r mut HashMap<String, bool>,
     /// Fresh target dirs the infra retry made for this item; removed when it ends.
     fresh: Vec<PathBuf>,
+    /// Steps 2-4 only: [`Run::steps`] ends with [`End::Ready`] once the item has passed its holds.
+    prepare_only: bool,
 }
 
 impl Run<'_, '_, '_> {
@@ -470,15 +521,25 @@ impl Run<'_, '_, '_> {
             let now = self.svc.read(|c| queue::must(c, &it.id))?;
             return Ok((report(&now, &task, None), Step::Next));
         }
-        let end = match self.steps(it, &task) {
+        self.gate_marked(it, &task)
+    }
+
+    /// Steps 2-8 for an item already marked running.
+    fn gate_marked(&mut self, it: &MergeItem, task: &Task) -> Result<(ItemReport, Step)> {
+        let end = match self.steps(it, task) {
             Ok(e) => e,
             // Never leave an item running on an unexpected error: a person looks.
             Err(e) => End::Held(format!("merge failed: {e}")),
         };
+        self.drop_fresh();
+        self.finish(it, task, end)
+    }
+
+    /// Removes the clean target dirs the infra retry made.
+    fn drop_fresh(&mut self) {
         for d in self.fresh.drain(..) {
             let _ = std::fs::remove_dir_all(&d);
         }
-        self.finish(it, &task, end)
     }
 
     fn stopped(&self) -> bool {
@@ -683,23 +744,10 @@ impl Run<'_, '_, '_> {
 
     /// Steps 2-7. The CAS loop re-runs from step 4.
     fn steps(&mut self, it: &MergeItem, task: &Task) -> Result<End> {
-        let approved = it.reason.as_deref() == Some(APPROVED)
-            || it
-                .reason
-                .as_deref()
-                .is_some_and(|r| r.starts_with(&format!("{APPROVED};")));
+        let approved = is_approved(it);
         // A person approved this item past its hold: the hold is not raised again.
         let hold_ok = it.reason.as_deref().is_some_and(|r| r.starts_with(HOLD_OK));
-        let waiting = |why: String| {
-            let why = format!("waiting: {why}; thrust never touches a person's checkout");
-            End::Requeued(if approved {
-                format!("{APPROVED}; {why}")
-            } else if hold_ok {
-                format!("{HOLD_OK}; {why}")
-            } else {
-                why
-            })
-        };
+        let waiting = |why: String| requeue_waiting(it, why);
         // 2. Validate.
         if let Some(why) = self.claim_check(it)? {
             return Ok(End::Stale(why));
@@ -727,7 +775,7 @@ impl Run<'_, '_, '_> {
         let Some(target) = self.board.target_ref.clone() else {
             return Ok(End::Held("the board has no target branch".into()));
         };
-        let Some(argv) = self.board.verify_argv() else {
+        let Some(argv) = self.board.verify_run_argv() else {
             return Ok(End::Held("the board has no verify command".into()));
         };
         if let Some(why) = self.target_blocked(&target)? {
@@ -845,16 +893,21 @@ impl Run<'_, '_, '_> {
                 }
             }
 
+            // A batch takes the item from here: it is verified with the others.
+            if self.prepare_only {
+                return Ok(End::Ready(Rebased {
+                    head,
+                    t0,
+                    wt,
+                    notes,
+                }));
+            }
+
             // 5. Verify.
             let outcome = match self.verify(it, &argv, &wt, &t0, &mut infra_retries)? {
                 Gate::Ran(o) => o,
                 Gate::Infra(infra, used) => {
-                    return Ok(End::Held(format!(
-                        "infra: verify failed on build infrastructure ({}), not on the task's code, again after {used} {} in a clean target dir; no fix task. Fix the environment, then thrust merge approve {}",
-                        infra.kind.describe(),
-                        if used == 1 { "retry" } else { "retries" },
-                        task.id
-                    )));
+                    return Ok(End::Held(infra_hold(&infra, used, &task.id)));
                 }
                 Gate::Stopped => return Ok(End::Abandoned),
             };
@@ -891,10 +944,7 @@ impl Run<'_, '_, '_> {
                 }
                 GateOutcome::BaseRed => return Ok(End::Paused(t0)),
                 GateOutcome::Env { exit } => {
-                    return Ok(End::Held(format!(
-                        "environment failure: verify exited {exit} (timeout, missing program or signal), again after a retry in a clean target dir; no fix task. Fix the environment, then thrust merge approve {}",
-                        task.id
-                    )));
+                    return Ok(End::Held(env_hold(exit, &task.id)));
                 }
             };
             self.svc
@@ -929,10 +979,7 @@ impl Run<'_, '_, '_> {
                     }
                     note.append(&mut notes);
                     if infra_retries > 0 {
-                        note.push(
-                            "infra: green on the retry in a clean target dir after a build-infrastructure or environment failure"
-                                .into(),
-                        );
+                        note.push(INFRA_GREEN_NOTE.into());
                     }
                     return Ok(End::Landed(note, t0));
                 }
@@ -1075,6 +1122,17 @@ impl Run<'_, '_, '_> {
                 let now = self.svc.read(|c| queue::must(c, &it.id))?;
                 return Ok((report(&now, task, None), Step::Stop("stopped".into())));
             }
+            // Only a batch asks for this end, and it never finishes the item through here.
+            End::Ready(_) => (
+                Step::Next,
+                self.hold(
+                    it,
+                    key,
+                    "merge failed: the item was prepared but never gated",
+                    None,
+                    None,
+                )?,
+            ),
             End::Landed(mut note, t0) => {
                 // The worktree goes first, so its outcome is part of the landed record.
                 note.extend(self.cleanup(it, task));
@@ -1370,7 +1428,12 @@ impl Run<'_, '_, '_> {
         let main = main_worktree(&self.repo).ok()?;
         let ours = canon(&wt).starts_with(canon(&main.join(WORKTREES_DIR)));
         let tip = branch_sha(&self.repo, &it.branch).ok().flatten();
-        if !ours || tip.as_deref() != Some(gate.as_str()) {
+        // Everything on the branch landed: its tip is the gated commit, or lies inside it (a
+        // batch's gated commit is the item's merge commit).
+        let landed = tip.as_deref().is_some_and(|t| {
+            t == gate || worktree::is_ancestor(&self.repo, t, &gate).unwrap_or(false)
+        });
+        if !ours || !landed {
             return None;
         }
         if worktree::is_dirty(&wt).unwrap_or(true) {
@@ -1525,6 +1588,44 @@ fn retry_env(
         d
     };
     vec![(TARGET_DIR_ENV.into(), dir.into_os_string())]
+}
+
+/// Whether a person approved this item (`merge approve`), alone or with another reason.
+fn is_approved(it: &MergeItem) -> bool {
+    it.reason.as_deref() == Some(APPROVED)
+        || it
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with(&format!("{APPROVED};")))
+}
+
+/// The end of an item whose target checkout is in a person's hands: back to the queue, keeping
+/// its approval.
+fn requeue_waiting(it: &MergeItem, why: String) -> End {
+    let why = format!("waiting: {why}; thrust never touches a person's checkout");
+    End::Requeued(if is_approved(it) {
+        format!("{APPROVED}; {why}")
+    } else if it.reason.as_deref().is_some_and(|r| r.starts_with(HOLD_OK)) {
+        format!("{HOLD_OK}; {why}")
+    } else {
+        why
+    })
+}
+
+/// Why an item is held when its verify failed on build infrastructure on every try.
+fn infra_hold(infra: &Infra, used: u32, task_id: &str) -> String {
+    format!(
+        "infra: verify failed on build infrastructure ({}), not on the task's code, again after {used} {} in a clean target dir; no fix task. Fix the environment, then thrust merge approve {task_id}",
+        infra.kind.describe(),
+        if used == 1 { "retry" } else { "retries" },
+    )
+}
+
+/// Why an item is held when its verify could not run, after a retry in a clean target dir.
+fn env_hold(exit: i32, task_id: &str) -> String {
+    format!(
+        "environment failure: verify exited {exit} (timeout, missing program or signal), again after a retry in a clean target dir; no fix task. Fix the environment, then thrust merge approve {task_id}"
+    )
 }
 
 fn short(sha: &str) -> &str {

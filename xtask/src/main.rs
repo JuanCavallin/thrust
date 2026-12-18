@@ -35,8 +35,9 @@ fn main() -> anyhow::Result<()> {
 }
 
 /// The checks every commit must pass (CLAUDE.md), as one command a board can verify with:
-/// `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace`;
-/// first, without a build, that no copy of the session card is stale (`cards --check`).
+/// `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and
+/// `cargo test --workspace --no-fail-fast`; first, without a build, that no copy of the
+/// session card is stale (`cards --check`).
 fn ci(root: &Path) -> anyhow::Result<()> {
     eprintln!("xtask ci: cards --check");
     let started = std::time::Instant::now();
@@ -57,7 +58,8 @@ fn ci(root: &Path) -> anyhow::Result<()> {
             "-D",
             "warnings",
         ],
-        &["test", "--workspace"],
+        // Every test binary runs, so one red binary does not hide the next.
+        &["test", "--workspace", "--no-fail-fast"],
     ];
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
     for args in steps {
