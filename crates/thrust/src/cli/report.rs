@@ -5,7 +5,9 @@
 
 use crate::cli::*;
 use crate::service::BoardReport;
-use crate::service::report::{CacheGroup, Comparison, Counterfactuals, Lost, Segment, Tokens};
+use crate::service::report::{
+    CacheGroup, Comparison, ContextView, Counterfactuals, Lost, Segment, Tokens,
+};
 
 fn pct(share: f64) -> String {
     format!("{:.1}%", share * 100.0)
@@ -122,6 +124,7 @@ fn report_text(r: &BoardReport) -> String {
     }
     lines.extend(cache_lines("cache by prefix", &r.cache.by_prefix));
     lines.extend(cache_lines("cache by gap", &r.cache.by_gap));
+    lines.extend(context_lines(&r.context));
     let g = &r.reds;
     lines.push(format!(
         "red gates: {} (semantic {}, infra {}, format {}, outside scope {}, own test {}, unknown {})",
@@ -242,6 +245,28 @@ fn cache_lines(title: &str, groups: &[CacheGroup]) -> Vec<String> {
     }
     if lines.len() == 1 {
         lines[0].push_str(" no sessions");
+    }
+    lines
+}
+
+fn context_lines(v: &ContextView) -> Vec<String> {
+    let mut lines = vec![format!(
+        "context by size decile: {} sessions with a peak context, {} unknown",
+        v.known, v.unknown
+    )];
+    for d in &v.deciles {
+        let wasted = match (d.wasted_turns, d.turns, d.wasted_rate) {
+            (Some(w), Some(t), Some(rate)) => format!("wasted {w} of {t} turns ({})", pct(rate)),
+            _ => "wasted unknown".to_owned(),
+        };
+        lines.push(format!(
+            "  d{} {}-{} tokens: {} sessions, {wasted}, red {}",
+            d.decile,
+            d.ctx_min,
+            d.ctx_max,
+            d.sessions,
+            pct(d.red_rate)
+        ));
     }
     lines
 }
