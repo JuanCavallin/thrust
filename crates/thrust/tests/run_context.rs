@@ -292,6 +292,7 @@ fn sections_drop_in_a_fixed_order_over_budget() {
     assert_eq!(
         DROP_ORDER,
         [
+            Section::Ppr,
             Section::ArchmapSlice,
             Section::Interfaces,
             Section::Memory,

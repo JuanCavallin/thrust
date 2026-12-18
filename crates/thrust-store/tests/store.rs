@@ -61,11 +61,11 @@ const V3_TABLES: &[&str] = &[
 ];
 
 #[test]
-fn fresh_db_reaches_v13() {
+fn fresh_db_reaches_v14() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("nested/dir/board.sqlite");
     let store = Store::open(&path, OpenMode::ReadWrite).unwrap();
-    assert_eq!(SCHEMA_VERSION, 13);
+    assert_eq!(SCHEMA_VERSION, 14);
     assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
     assert_eq!(meta(&store, "claim_seq").as_deref(), Some("0"));
     let (jm, fk, bt, sync): (String, i64, i64, i64) = store
@@ -968,7 +968,6 @@ fn v10_db_migrates_to_gate_rules_tests_and_checkpoints() {
         .unwrap();
     }
     let store = Store::open(&path, OpenMode::ReadWrite).unwrap();
-    assert_eq!(SCHEMA_VERSION, 13);
     assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
     store
         .write(|tx| {
@@ -1159,7 +1158,6 @@ fn v12_db_migrates_to_session_context_columns() {
         .unwrap();
     }
     let store = Store::open(&path, OpenMode::ReadWrite).unwrap();
-    assert_eq!(SCHEMA_VERSION, 13);
     assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
     store
         .write(|tx| {

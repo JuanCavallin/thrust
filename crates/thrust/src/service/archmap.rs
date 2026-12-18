@@ -436,6 +436,117 @@ fn add_exports(files: &mut [FileFacts], ctags_json: &str) {
     }
 }
 
+/// Files of the PPR slice listed with their exports.
+pub const PPR_TOP: usize = 5;
+/// Files listed after those with their path and why they are near.
+pub const PPR_NEXT: usize = 10;
+/// Ranked files considered at all; the rest of these past the listed ones are folded to a count.
+pub const PPR_CONSIDER: usize = 60;
+/// Exports named per top file.
+const PPR_EXPORTS: usize = 8;
+
+/// Files outside the write `scope` near it in the import and co-change graph (personalized rank
+/// seeded from the scope's files, `thrust_core::archmap::rank::ppr_from`), as lines within
+/// `budget` characters: the top [`PPR_TOP`] with their export names, the next [`PPR_NEXT`] with
+/// their path and why they are near (imports, imported by, co-change n), the rest folded to a
+/// count. Scope files are seeds and never listed, so their definitions are not repeated. Empty
+/// when the scope matches no mapped file or nothing is near it. The lines are repo text: the
+/// caller wraps them as untrusted content.
+pub fn ppr_slice(map: &ArchMap, scope: &[String], fold_case: bool, budget: usize) -> Vec<String> {
+    let Ok(scope) = thrust_core::scope::Scope::parse(scope, fold_case) else {
+        return Vec::new();
+    };
+    let seeds: Vec<&str> = map
+        .files
+        .iter()
+        .filter(|f| thrust_core::scope::to_repo_path(&f.path).is_ok_and(|rp| scope.matches(&rp)))
+        .map(|f| f.path.as_str())
+        .collect();
+    if seeds.is_empty() {
+        return Vec::new();
+    }
+    let ranked = archmap::rank::ppr_from(map, &seeds);
+    let exports = |path: &str| -> Vec<String> {
+        map.files
+            .iter()
+            .find(|f| f.path == path)
+            .map(|f| f.exports.clone())
+            .unwrap_or_default()
+    };
+    let mut lines = Vec::new();
+    let mut used = 0;
+    let mut listed = 0;
+    for (i, r) in ranked.iter().take(PPR_CONSIDER).enumerate() {
+        let line = if i < PPR_TOP {
+            let ex = exports(&r.path);
+            if ex.is_empty() {
+                format!("- {} ({})", r.path, reason(&r.near))
+            } else {
+                let more = ex.len().saturating_sub(PPR_EXPORTS);
+                let mut l = format!(
+                    "- {} ({}); exports: {}",
+                    r.path,
+                    reason(&r.near),
+                    ex.iter()
+                        .take(PPR_EXPORTS)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                if more > 0 {
+                    l.push_str(&format!(" (and {more} more)"));
+                }
+                l
+            }
+        } else if i < PPR_TOP + PPR_NEXT {
+            format!("- {} ({})", r.path, reason(&r.near))
+        } else {
+            break;
+        };
+        let n = line.chars().count() + 1;
+        if used + n > budget {
+            break;
+        }
+        used += n;
+        lines.push(line);
+        listed += 1;
+    }
+    let rest = ranked.len().min(PPR_CONSIDER) - listed;
+    if rest > 0 && !lines.is_empty() {
+        let l = format!("- and {rest} more related files");
+        if used + l.chars().count() < budget {
+            lines.push(l);
+        }
+    }
+    lines
+}
+
+/// Why a ranked file is near the scope, in a few words.
+fn reason(n: &archmap::rank::Near) -> String {
+    let few = |v: &[String]| {
+        let mut s = v.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+        if v.len() > 3 {
+            s.push_str(&format!(" +{}", v.len() - 3));
+        }
+        s
+    };
+    let mut parts = Vec::new();
+    if !n.imports.is_empty() {
+        parts.push(format!("imports {}", few(&n.imports)));
+    }
+    if !n.imported_by.is_empty() {
+        parts.push(format!("imported by {}", few(&n.imported_by)));
+    }
+    if n.cochange > 0 {
+        parts.push(format!("co-change {}", n.cochange));
+    }
+    if parts.is_empty() {
+        "indirect".to_owned()
+    } else {
+        parts.join("; ")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

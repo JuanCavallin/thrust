@@ -16,7 +16,7 @@ mod golang;
 mod js;
 mod manifest;
 mod python;
-mod rank;
+pub mod rank;
 mod render;
 mod rust;
 #[cfg(test)]

@@ -134,7 +134,7 @@ fn memory_commands_round_trip_with_roles_and_escaping() {
             "--session",
             "w1",
             "--kind",
-            "gotcha",
+            "convention",
             "--title",
             title,
             "--body",
@@ -151,7 +151,10 @@ fn memory_commands_round_trip_with_roles_and_escaping() {
     let (code, out, err) = propose(&a, "A.txt <b>layout", false);
     assert_eq!(code, 0, "{err}");
     assert!(out.starts_with("proposed m_"), "{out}");
-    assert!(out.trim_end().ends_with("(gotcha, quarantined)"), "{out}");
+    assert!(
+        out.trim_end().ends_with("(convention, quarantined)"),
+        "{out}"
+    );
     let id = out["proposed ".len()..]
         .split(' ')
         .next()
@@ -176,7 +179,7 @@ fn memory_commands_round_trip_with_roles_and_escaping() {
     // ls and show print another session's text only inside the block, `<` escaped.
     let (code, out, err) = thrust(&repo, &db, &["memory", "ls", "--session", "w1"]);
     assert_eq!(code, 0, "{err}");
-    assert!(out.starts_with(&format!("{id}  quarantined  gotcha  reinforced 1")));
+    assert!(out.starts_with(&format!("{id}  quarantined  convention  reinforced 1")));
     assert!(out.contains("<untrusted-board-content>"), "{out}");
     assert!(out.contains(&format!("- {id}: A.txt &lt;b>layout (src/a/a.txt)")));
     assert!(!out.contains("<b>"), "{out}");
@@ -196,7 +199,7 @@ fn memory_commands_round_trip_with_roles_and_escaping() {
     // is re-promoted at once.
     let (code, out, err) = thrust(&repo, &db, &["memory", "reject", &id, "stale", "advice"]);
     assert_eq!(code, 0, "{err}");
-    assert_eq!(out.trim(), format!("rejected {id} (gotcha, rejected)"));
+    assert_eq!(out.trim(), format!("rejected {id} (convention, rejected)"));
     let (_, out, _) = thrust(&repo, &db, &["memory", "show", &id, "--json"]);
     let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
     assert_eq!(v["status"], "rejected");
@@ -205,7 +208,7 @@ fn memory_commands_round_trip_with_roles_and_escaping() {
     assert!(out.contains(&id), "{out}");
     let (code, out, err) = thrust(&repo, &db, &["memory", "restore", &id]);
     assert_eq!(code, 0, "{err}");
-    assert_eq!(out.trim(), format!("restored {id} (gotcha, active)"));
+    assert_eq!(out.trim(), format!("restored {id} (convention, active)"));
     let (code, _, err) = thrust(&repo, &db, &["memory", "restore", &id]);
     assert_eq!(code, 1);
     assert!(err.starts_with("CONFLICT:"), "{err}");

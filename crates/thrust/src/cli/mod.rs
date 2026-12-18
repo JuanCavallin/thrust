@@ -7,6 +7,7 @@ mod check;
 pub mod dbcheck;
 mod decision;
 pub mod doctor;
+mod failures;
 mod gate;
 mod help;
 mod map;
@@ -137,6 +138,8 @@ pub const USAGE: &str = "usage: thrust <command> [--json] [--session <id>] [--bo
   tune promote <param> --evidence <file>   (refused without 6+ pairs, an interval above zero,
                                             no landed loss and a matching manifest)
   tune manifest [--board <a,b>]     (the frozen manifest an evidence file must carry)
+  failures ls [--json]              (known failures: repeated signatures and what resolved them)
+  plan recall <text> [--kind <k>] [--json]   (similar past tasks as record-only cards)
   doctor [--json]
   setup [--json] [--write] [--force] [--skills] [--no-intake]   (never opens the DB; no network)
         [--mode shared|worktree] [--approval auto|manual] [--workers auto|auto:N|N]  (intake)
@@ -695,6 +698,13 @@ impl Cx {
         }
         if group == "tune" {
             return self.tune(&e, &cmd);
+        }
+        // Reads of the learning tables; neither creates the DB.
+        if action_name == "failures.ls" {
+            return self.failures_ls(&e);
+        }
+        if action_name == "plan.recall" {
+            return self.plan_recall(&e);
         }
         // Before the role gate: neither opens the board DB, even with --session.
         if group == "setup" {
