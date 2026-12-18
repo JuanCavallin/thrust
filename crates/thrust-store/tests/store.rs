@@ -61,11 +61,10 @@ const V3_TABLES: &[&str] = &[
 ];
 
 #[test]
-fn fresh_db_reaches_v14() {
+fn fresh_db_reaches_the_current_schema() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("nested/dir/board.sqlite");
     let store = Store::open(&path, OpenMode::ReadWrite).unwrap();
-    assert_eq!(SCHEMA_VERSION, 14);
     assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
     assert_eq!(meta(&store, "claim_seq").as_deref(), Some("0"));
     let (jm, fk, bt, sync): (String, i64, i64, i64) = store
@@ -1193,6 +1192,53 @@ fn v12_db_migrates_to_session_context_columns() {
     drop(store);
     assert_eq!(version_of(&path), SCHEMA_VERSION.to_string());
     assert_eq!(version_of(&thrust_store::backup_path(&path, 12)), "12");
+}
+
+/// v15 on a v14 file: the `(repo_key, shape)` index on `gate_runs`, rows kept, and the gate's
+/// per-shape totals read through it.
+#[test]
+fn v14_db_gains_the_gate_runs_shape_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("board.sqlite");
+    {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        for sql in &thrust_store::MIGRATIONS[..14] {
+            c.execute_batch(sql).unwrap();
+        }
+        c.execute_batch(
+            "INSERT INTO meta (key, value) VALUES ('version', '14');
+             INSERT INTO gate_runs (repo_key, shape, tier, outcome, task_id, session_id,
+                                    detail_json, at)
+               VALUES ('/r/.git', 'cargo test', 'T2', 'clean', 't1', 's1', '{}', 'x');",
+        )
+        .unwrap();
+    }
+    let store = Store::open(&path, OpenMode::ReadWrite).unwrap();
+    assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+    store
+        .read(|c| {
+            let rows: i64 = c.query_row("SELECT count(*) FROM gate_runs", [], |r| r.get(0))?;
+            assert_eq!(rows, 1, "v14 rows preserved");
+            let cols: String = c.query_row(
+                "SELECT group_concat(name) FROM pragma_index_info('gate_runs_shape')",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(cols, "repo_key,shape");
+            // The query `observe()` runs after every contained call.
+            let plan: String = c.query_row(
+                "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM gate_runs
+                  WHERE repo_key = '/r/.git' AND shape = 'cargo test' AND tier = 'T2'",
+                [],
+                |r| r.get(3),
+            )?;
+            assert!(plan.contains("gate_runs_shape"), "{plan}");
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    assert_eq!(version_of(&path), SCHEMA_VERSION.to_string());
+    assert_eq!(version_of(&thrust_store::backup_path(&path, 14)), "14");
 }
 
 fn version_of(path: &Path) -> String {

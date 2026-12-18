@@ -54,8 +54,7 @@ pub struct PreToolUse<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
     NoOpinion,
-    /// An explicit allow, with the reason shown: headless, or (interactive too) a learned
-    /// `allow` rule.
+    /// An explicit allow, with the reason shown (headless: only a decided allow allows).
     Allow(String),
     Deny(String),
     /// The gate cannot tell: headless denies, interactive logs and has no opinion.
@@ -282,9 +281,11 @@ fn unread(input: &PreToolUse<'_>, ctx: &GateCtx, why: String) -> Decision {
 }
 
 /// T1's learned rules ([`rules`], [`tiers::learned`]) for a shell call T0 could not read, bound
-/// to one task of this repository: a pinned shape is denied; a promoted one is allowed when it
-/// could run contained ([`containable`]) and then runs without the audit. Applies with the
-/// tiers or T2 on, headless and interactive alike (like T2's allow).
+/// to one task of this repository: a pinned shape is denied; a promoted one skips the prompt
+/// when it could run contained ([`containable`]) but is still [`Decision::Contained`], so the
+/// audit and its `gate_runs` row stay. Applies with the tiers or T2 on. A learned allow
+/// applies to headless sessions only, an interactive one honours it when a person pinned it
+/// (a person is there to be asked; T2 still audits the call when `gate.contained` is on).
 fn learned(input: &PreToolUse<'_>, ctx: &GateCtx) -> Option<Decision> {
     if ctx.rules.is_empty() || !matches!(input.tool_name, "Bash" | "PowerShell") {
         return None;
@@ -309,9 +310,14 @@ fn learned(input: &PreToolUse<'_>, ctx: &GateCtx) -> Option<Decision> {
             id = rule.id,
             t3 = tiers::reroute(cmd, d, &ctx.declared, &task.task.id)
         ))),
-        "allow" => containable(input, ctx).ok().map(|_| {
-            Decision::Allow(format!(
-                "thrust gate: learned rule {id} allows commands shaped `{shape}` (T1: promoted after clean contained runs across tasks)",
+        "allow" if ctx.headless || rule.pinned => containable(input, ctx).ok().map(|_| {
+            let how = if rule.pinned {
+                "pinned"
+            } else {
+                "promoted after clean contained runs across tasks"
+            };
+            Decision::Contained(format!(
+                "thrust gate: learned rule {id} allows commands shaped `{shape}` (T1: {how}); the run is still audited",
                 id = rule.id
             ))
         }),

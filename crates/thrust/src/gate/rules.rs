@@ -10,7 +10,9 @@
 //! the shape's history into a rule, with no person in the loop: [`MIN_CLEAN`] clean runs over
 //! [`MIN_TASKS`] tasks and no strike promote it to `allow`, [`PIN_STRIKES`] strikes pin it to
 //! `deny`. A rule a person revoked (`thrust gate rules rm`) is left alone. T1
-//! ([`super::tiers::learned`]) reads the active rules of the repo.
+//! ([`super::tiers::learned`]) reads the active rules of the repo: a learned `allow` skips the
+//! prompt, not the audit, and only headless; interactive sessions honour it only when a person
+//! pinned it ([`is_pinned`]).
 
 use std::path::Path;
 
@@ -252,18 +254,29 @@ pub struct Rule {
     pub shape: String,
     /// `allow` or `deny`.
     pub verdict: String,
+    /// A person set it ([`is_pinned`]); else it was learned from contained runs.
+    pub pinned: bool,
+}
+
+/// Whether a rule's `source` says a person pinned it: only [`observe`] writes rules today
+/// (`auto`), so a pinned rule is one made by hand with a source naming it. The board report
+/// reads the same word.
+pub fn is_pinned(source: &str) -> bool {
+    source.to_ascii_lowercase().contains("pin")
 }
 
 /// The active (not revoked) rules of `repo`: one read on the `(repo_key, shape)` index.
 pub fn active(c: &Connection, repo: &str) -> rusqlite::Result<Vec<Rule>> {
     let mut st = c.prepare_cached(
-        "SELECT id, shape, verdict FROM gate_rules WHERE repo_key = ?1 AND revoked_at IS NULL",
+        "SELECT id, shape, verdict, source FROM gate_rules
+          WHERE repo_key = ?1 AND revoked_at IS NULL",
     )?;
     st.query_map([repo], |r| {
         Ok(Rule {
             id: r.get(0)?,
             shape: r.get(1)?,
             verdict: r.get(2)?,
+            pinned: is_pinned(&r.get::<_, String>(3)?),
         })
     })?
     .collect()

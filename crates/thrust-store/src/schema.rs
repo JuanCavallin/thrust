@@ -230,6 +230,9 @@ pub const MIGRATIONS: &[&str] = &[
      CHECK (source IN ('agent','failure','cochange','outcome'));
    ALTER TABLE memory_items ADD COLUMN superseded_by TEXT NULL;
    ALTER TABLE memory_items ADD COLUMN downvotes INTEGER NOT NULL DEFAULT 0;"#,
+    // v15: `(repo_key, shape)` on `gate_runs`. The gate's `observe()` totals a shape's runs
+    // after every contained call; without the index that scan reads the whole table.
+    "CREATE INDEX gate_runs_shape ON gate_runs(repo_key, shape);",
 ];
 
 /// The schema version this binary writes.
