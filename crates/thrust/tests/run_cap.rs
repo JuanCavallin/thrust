@@ -101,6 +101,11 @@ impl Env {
     }
 
     fn run(&self, script: &str, args: &[&str]) -> Output {
+        self.run_env(script, args, &[])
+    }
+
+    /// [`Env::run`] with `vars` set on the runner.
+    fn run_env(&self, script: &str, args: &[&str], vars: &[(&str, &str)]) -> Output {
         let script_path = self.path("script.txt");
         std::fs::write(&script_path, script).unwrap();
         Command::new(env!("CARGO_BIN_EXE_thrust"))
@@ -116,7 +121,9 @@ impl Env {
             .env_remove("THRUST_RUN_RESERVE")
             // The runner keeps a value the run already has; the tests check the ones it picks.
             .env_remove("CARGO_BUILD_JOBS")
+            .env_remove("CARGO_INCREMENTAL")
             .env_remove("CARGO_TARGET_DIR")
+            .envs(vars.iter().copied())
             .stdin(Stdio::null())
             .output()
             .unwrap()
@@ -184,6 +191,8 @@ fn sessions_get_a_build_jobs_share_a_warm_slot_target_and_a_fixed_session_mem() 
         serde_json::from_str(&std::fs::read_to_string(env.path("env.json")).unwrap()).unwrap();
     // One session at a time on 8 CPUs: the whole machine's jobs.
     assert_eq!(seen["CARGO_BUILD_JOBS"], "8", "{}", cargo_vars(&seen));
+    // No incremental artifacts: they double a build's disk use.
+    assert_eq!(seen["CARGO_INCREMENTAL"], "0", "{}", cargo_vars(&seen));
     let target = PathBuf::from(seen["CARGO_TARGET_DIR"].as_str().unwrap());
     assert!(target.ends_with("thrust-target/w0"), "{}", target.display());
     // In the repo's git dir (never in a worktree, never seen by `git status`), and marked with
@@ -194,6 +203,21 @@ fn sessions_get_a_build_jobs_share_a_warm_slot_target_and_a_fixed_session_mem() 
     );
     let mark = std::fs::read_to_string(target.join(".thrust-worktree")).unwrap();
     assert!(mark.replace('\\', "/").ends_with("/b"), "{mark}");
+}
+
+#[test]
+fn a_run_that_sets_cargo_incremental_keeps_its_value() {
+    let env = Env::cargo(&[("a", "src/a/**")], true);
+    let dump = env.p("env.json");
+    let out = env.run_env(
+        &format!("init\nenv {dump}\n{WORK}done\nresult\n"),
+        &["--workers", "1", "--session-mem", "512M"],
+        &[("CARGO_INCREMENTAL", "1")],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let seen: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(env.path("env.json")).unwrap()).unwrap();
+    assert_eq!(seen["CARGO_INCREMENTAL"], "1", "{}", cargo_vars(&seen));
 }
 
 #[test]
@@ -235,7 +259,11 @@ fn cargo_vars(seen: &serde_json::Value) -> String {
     seen.as_object()
         .map(|m| {
             m.iter()
-                .filter(|(k, _)| k.starts_with("CARGO_BUILD") || *k == "CARGO_TARGET_DIR")
+                .filter(|(k, _)| {
+                    k.starts_with("CARGO_BUILD")
+                        || *k == "CARGO_TARGET_DIR"
+                        || *k == "CARGO_INCREMENTAL"
+                })
                 .map(|(k, v)| format!("{k}={v}"))
                 .collect::<Vec<_>>()
                 .join(" ")

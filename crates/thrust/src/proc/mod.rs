@@ -21,6 +21,12 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod disk;
+pub use disk::{
+    DEFAULT_MIN_FREE_GB, DiskGuard, DiskLow, DiskProbe, MIN_FREE_DISK_ENV, TEST_DISK_ENV,
+    build_volume, free_bytes, human as disk_human, min_free_bytes,
+};
+pub mod load;
 mod mem;
 pub use mem::{MemInfo, TEST_MEM_ENV, fresh_path, system_memory};
 

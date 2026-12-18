@@ -8,6 +8,9 @@ use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
 
+#[path = "common/machine.rs"]
+mod machine;
+
 const OPEN: &str = "<untrusted-board-content>";
 const CLOSE: &str = "</untrusted-board-content>";
 
@@ -111,6 +114,8 @@ fn serve(cwd: &Path, db: &Path, session: Option<&str>, lines: &[String]) -> Vec<
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // `plan_route` and `plan_apply` route, and routing reads the host's free memory.
+    machine::pin_machine(&mut cmd);
     if let Some(s) = session {
         cmd.env("THRUST_SESSION", s);
     }

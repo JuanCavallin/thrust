@@ -126,6 +126,8 @@ fn a_scaffolded_board_lands_parallel_consumers_without_a_wiring_conflict() {
     };
     let mut o = RunOptions::new(board.clone(), session, repo.root.clone());
     o.workers = Workers::Fixed(2);
+    // The host's free disk is nobody's business here.
+    o.disk = thrust_board::proc::DiskGuard::off();
     let free = Arc::new(AtomicU64::new(48 * GIB));
     o.machine = Machine {
         memory: Arc::new(move || {

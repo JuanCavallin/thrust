@@ -150,6 +150,8 @@ impl Env {
             self.repo.root.clone(),
         );
         o.workers = Workers::Fixed(1);
+        // The host's free disk is nobody's business here.
+        o.disk = thrust_board::proc::DiskGuard::off();
         o.machine = machine(Arc::new(AtomicU64::new(12 * GIB)));
         o
     }
@@ -1334,6 +1336,116 @@ fn step_down_requeues_the_newest_without_an_attempt() {
     assert_eq!(git(&env.repo.root, &["stash", "list"]), "", "no stash");
     #[cfg(any(windows, target_os = "linux"))]
     assert!(env.session_mem_meta().is_some(), "measured");
+}
+
+/// Free disk under the threshold holds every session; once space is back the run goes on, and
+/// each change is logged once.
+#[test]
+fn low_disk_holds_sessions_until_space_is_back() {
+    let env = Env::new(&[("a", "src/a/**")]);
+    let script = env.path("script.txt");
+    std::fs::write(&script, format!("init\n{WORK}done\nresult\n")).unwrap();
+    let free = Arc::new(AtomicU64::new(GIB));
+    let probe = free.clone();
+    let mut opts = env.run_options(&script);
+    opts.disk = thrust_board::proc::DiskGuard::with_probe(
+        10 * GIB,
+        Arc::new(move |_| Some(probe.load(Ordering::SeqCst))),
+    );
+    let stop = StopOnDrop(opts.stop.clone());
+    let db = env.db.clone();
+    let fold = env.repo.id().fold_case;
+    let a_id = env.task("a").id;
+    let helper = std::thread::spawn(move || {
+        let _stop = stop;
+        let store = Store::open(&db, OpenMode::ReadWrite).unwrap();
+        // Long enough for many admission ticks (200 ms apart) at the low reading.
+        std::thread::sleep(Duration::from_millis(1500));
+        let during = session_count(&store);
+        free.store(64 * GIB, Ordering::SeqCst);
+        // Hold the stop guard until the task is done: dropping it ends the run.
+        let svc = Service::new(&store, fold);
+        wait_until(Instant::now() + Duration::from_secs(60), "a done", || {
+            svc.get_task(&a_id)
+                .unwrap()
+                .is_some_and(|t| t.status == TaskStatus::Done)
+        });
+        during
+    });
+    let mut lines = Vec::new();
+    let mut log = |l: &str| lines.push(l.to_owned());
+    let rep = run(&env.store, env.repo.id().fold_case, opts, &mut log).unwrap();
+    let during = helper.join().unwrap();
+    let log = lines.join("\n");
+    assert_eq!(during, 0, "no session starts on a full disk\n{log}");
+    assert_eq!(env.task("a").status, TaskStatus::Done, "{rep:?}\n{log}");
+    assert_eq!(
+        log.matches("no session starts: low disk").count(),
+        1,
+        "logged once, not every tick\n{log}"
+    );
+    assert!(
+        log.contains("disk space is back above the threshold"),
+        "{log}"
+    );
+}
+
+/// A session that finished while the disk filled up: its merge gate waits for space, then lands
+/// the work.
+#[test]
+fn low_disk_holds_the_merge_gate_until_space_is_back() {
+    let env = Env::new(&[("a", "src/a/**")]);
+    let script = env.path("script.txt");
+    std::fs::write(&script, format!("init\n{WORK}done\nresult\n")).unwrap();
+    let free = Arc::new(AtomicU64::new(64 * GIB));
+    let probe = free.clone();
+    let mut opts = env.run_options(&script);
+    opts.disk = thrust_board::proc::DiskGuard::with_probe(
+        10 * GIB,
+        Arc::new(move |_| Some(probe.load(Ordering::SeqCst))),
+    );
+    let stop = StopOnDrop(opts.stop.clone());
+    let db = env.db.clone();
+    let fold = env.repo.id().fold_case;
+    let a_id = env.task("a").id;
+    let helper = std::thread::spawn(move || {
+        let _stop = stop;
+        let store = Store::open(&db, OpenMode::ReadWrite).unwrap();
+        let svc = Service::new(&store, fold);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        // The session started with room to spare; the disk fills before its work is merged.
+        wait_until(deadline, "a session", || session_count(&store) > 0);
+        free.store(GIB, Ordering::SeqCst);
+        wait_until(deadline, "a in review", || {
+            svc.get_task(&a_id)
+                .unwrap()
+                .is_some_and(|t| t.status == TaskStatus::Review)
+        });
+        std::thread::sleep(Duration::from_millis(1500));
+        let held = svc
+            .get_task(&a_id)
+            .unwrap()
+            .is_some_and(|t| t.status == TaskStatus::Review);
+        free.store(64 * GIB, Ordering::SeqCst);
+        wait_until(deadline, "a done", || {
+            svc.get_task(&a_id)
+                .unwrap()
+                .is_some_and(|t| t.status == TaskStatus::Done)
+        });
+        held
+    });
+    let mut lines = Vec::new();
+    let mut log = |l: &str| lines.push(l.to_owned());
+    let rep = run(&env.store, env.repo.id().fold_case, opts, &mut log).unwrap();
+    let held = helper.join().unwrap();
+    let log = lines.join("\n");
+    assert!(held, "no merge gate ran while the disk was low\n{log}");
+    assert_eq!(env.task("a").status, TaskStatus::Done, "{rep:?}\n{log}");
+    assert_eq!(
+        log.matches("no merge gate starts: low disk").count(),
+        1,
+        "logged once, not every retry\n{log}"
+    );
 }
 
 /// A board a person pauses mid-run: the session already running finishes (and `task done` queues

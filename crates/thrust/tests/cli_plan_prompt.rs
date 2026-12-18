@@ -8,6 +8,9 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 
+#[path = "common/machine.rs"]
+mod machine;
+
 fn git(cwd: &Path, args: &[&str]) {
     let ok = Command::new("git")
         .args(args)
@@ -67,6 +70,8 @@ impl Repo {
             .env_remove("THRUST_ASCII")
             .env_remove("THRUST_SESSION")
             .env_remove("THRUST_HEADLESS");
+        // `plan apply` routes, and routing reads the host's free memory.
+        machine::pin_machine(&mut c);
         for (k, v) in env {
             c.env(k, v);
         }

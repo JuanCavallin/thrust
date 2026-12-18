@@ -2,6 +2,10 @@
 //! and its version (never its login), billing variables by name only, the board DB, which
 //! board plugins Claude Code has enabled, mod support and Windows long paths.
 //!
+//! It reports the free disk on the build volume and warns under `THRUST_MIN_FREE_DISK_GB`
+//! (default 10 GiB): the runner starts no session or merge gate there, and a full disk fails
+//! links and leaves hung compilers behind.
+//!
 //! On Windows it also says whether `.thrust/worktrees`, the cargo target dir and `CARGO_HOME`
 //! sit on a Dev Drive and whether Defender's performance mode is on. Those are recommendations
 //! only (`recommendations`): they never fail the doctor. A volume `fsutil devdrv query` will not
@@ -45,6 +49,7 @@ pub struct Report {
     pub plugins: Plugins,
     pub long_paths: LongPaths,
     pub dev_drive: DevDrive,
+    pub disk: Disk,
     /// Performance advice; never an error or a warning.
     pub recommendations: Vec<String>,
     pub errors: Vec<String>,
@@ -114,6 +119,19 @@ pub struct Plugins {
 pub struct LongPaths {
     /// `LongPathsEnabled` on Windows; `null` elsewhere or when it cannot be read.
     pub enabled: Option<bool>,
+}
+
+/// Free disk on the volume builds write to (`CARGO_TARGET_DIR`, else the checkout).
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Disk {
+    pub path: String,
+    /// `null` when the volume cannot be read.
+    pub free_bytes: Option<u64>,
+    /// The threshold: `THRUST_MIN_FREE_DISK_GB`, default 10 GiB; `0` turns it off.
+    pub min_bytes: u64,
+    /// Free space is known and under the threshold.
+    pub low: bool,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -218,6 +236,17 @@ pub fn diagnose(cwd: &Path, db: &Path) -> Report {
     let dev_drive = probe_dev_drive(cwd);
     let recommendations = dev_drive_advice(&dev_drive);
 
+    let disk = probe_disk(cwd);
+    if disk.low {
+        warnings.push(format!(
+            "low disk: {} free on the volume of {}, under the {} threshold ({}); the runner starts no session or merge gate until space is back, and a full disk fails links (LNK1180, LNK1318)",
+            disk.free_bytes.map_or_else(String::new, crate::proc::disk_human),
+            disk.path,
+            crate::proc::disk_human(disk.min_bytes),
+            crate::proc::MIN_FREE_DISK_ENV
+        ));
+    }
+
     Report {
         ok: errors.is_empty(),
         version: env!("CARGO_PKG_VERSION"),
@@ -229,6 +258,7 @@ pub fn diagnose(cwd: &Path, db: &Path) -> Report {
         plugins,
         long_paths,
         dev_drive,
+        disk,
         recommendations,
         errors,
         warnings,
@@ -331,6 +361,18 @@ impl Report {
                 ));
             }
         }
+        lines.push(match self.disk.free_bytes {
+            Some(free) => format!(
+                "disk: {} free on the volume of {} (holds the runner under {})",
+                crate::proc::disk_human(free),
+                super::output::clean(&self.disk.path, 200),
+                crate::proc::disk_human(self.disk.min_bytes)
+            ),
+            None => format!(
+                "disk: free space unknown for {}",
+                super::output::clean(&self.disk.path, 200)
+            ),
+        });
         for r in &self.recommendations {
             lines.push(format!("recommend: {r}"));
         }
@@ -655,6 +697,23 @@ fn dev_drive_advice(d: &DevDrive) -> Vec<String> {
 /// The nearest existing ancestor of `p` (itself when it exists).
 fn existing(p: &Path) -> Option<PathBuf> {
     p.ancestors().find(|a| a.exists()).map(Path::to_path_buf)
+}
+
+/// Free disk on the build volume of the repo around `cwd`.
+fn probe_disk(cwd: &Path) -> Disk {
+    let root = thrust_git::repo_key(cwd)
+        .ok()
+        .flatten()
+        .map_or_else(|| cwd.to_path_buf(), |r| r.toplevel);
+    let path = crate::proc::build_volume(&root);
+    let free_bytes = crate::proc::free_bytes(&path);
+    let min_bytes = crate::proc::min_free_bytes();
+    Disk {
+        low: min_bytes > 0 && free_bytes.is_some_and(|f| f < min_bytes),
+        path: path.display().to_string(),
+        free_bytes,
+        min_bytes,
+    }
 }
 
 /// The paths doctor checks: the repo's `.thrust/worktrees`, the cargo target dir

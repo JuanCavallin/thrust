@@ -1757,12 +1757,23 @@ fn panic_files(output: &str) -> Vec<String> {
 /// One red gate run's class, from its output: infra failures and format checks first, then a
 /// failing test inside or outside the task's write scope, else a semantic failure (a compile
 /// error, a lint, an assertion without a location).
+///
+/// Infra is what the merge runner retries instead of making a fix task
+/// ([`crate::service::merge::classify`], which knows the linker, disk, memory, `/tmp` and
+/// timeout signatures) or any of the loose keywords of [`INFRA_MARKS`], since a stored run no
+/// longer has the checkout the runner judged it in.
 fn classify(output: Option<&str>, scope: Option<&Scope>) -> RedClass {
+    use crate::service::merge::classify::{Verdict, classify as runner_verdict};
     let Some(out) = output else {
         return RedClass::Unknown;
     };
     let lower = out.to_ascii_lowercase();
-    if INFRA_MARKS.iter().any(|m| lower.contains(m)) {
+    if INFRA_MARKS.iter().any(|m| lower.contains(m))
+        || matches!(
+            runner_verdict(out, std::path::Path::new("")),
+            Verdict::Infra(_)
+        )
+    {
         return RedClass::Infra;
     }
     if FORMAT_MARKS.iter().any(|m| lower.contains(m)) {
@@ -2074,6 +2085,29 @@ mod tests {
             classify(Some("error: failed to remove file x (os error 32)"), s),
             RedClass::Infra
         );
+        // The runner's own signatures count too: a linker out of resources, the stale /tmp.
+        for out in [
+            "LINK : fatal error LNK1318: Unexpected PDB error; LIMIT (12) 'x.pdb'",
+            "build_script_build.exe : fatal error LNK1108: cannot write file at 0x30000",
+            "bash.exe: warning: could not find /tmp, please create!",
+            "error: linking with `link.exe` failed: exit code: 1108",
+            "error: linking with `link.exe` failed: exit code: 1140",
+            "Blocking waiting for file lock on build directory\ntimed out after 1200000ms",
+        ] {
+            assert_eq!(classify(Some(out), s), RedClass::Infra, "{out}");
+        }
+        // A real linker error is the code's own, whatever the exit code.
+        assert_eq!(
+            classify(
+                Some("error: linking with `link.exe` failed: exit code: 1120"),
+                s
+            ),
+            RedClass::Semantic
+        );
+        // A test panicked, but the stale /tmp warning in its output is what failed it, not the
+        // task: infra beats the panic location (outside the scope here).
+        let stale = "thread 'shim' panicked at crates\\thrust\\tests\\plugin_shim.rs:277:5:\nstderr: bash.exe: warning: could not find /tmp, please create\n";
+        assert_eq!(classify(Some(stale), s), RedClass::Infra);
         assert_eq!(
             classify(Some("Diff in crates/a/src/x.rs at line 3"), s),
             RedClass::Format

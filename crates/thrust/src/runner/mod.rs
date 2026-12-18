@@ -89,7 +89,7 @@ use thrust_store::rusqlite::{OptionalExtension, params};
 use thrust_store::{OpenMode, Store};
 
 use crate::clock::{self, Clock, iso};
-use crate::proc::MemInfo;
+use crate::proc::{DiskGuard, MemInfo, build_volume};
 use crate::service::{BoardMode, Service, Task};
 use admit::{Decision, Inputs, SessionMem, Workers, human_size};
 use limits::{GENERIC_RATE_LIMIT_BACKOFF, PlanLimit, PlanWindow, SessionCaps};
@@ -218,6 +218,9 @@ pub struct RunOptions {
     pub caps: SessionCaps,
     /// The continuation decisions (`THRUST_CONTINUATION=1`, [`recover::continuation_enabled`]).
     pub continuation: bool,
+    /// Free disk on the build volume: under its threshold no session and no merge gate starts
+    /// (`THRUST_MIN_FREE_DISK_GB`, default 10 GiB).
+    pub disk: DiskGuard,
 }
 
 impl RunOptions {
@@ -236,6 +239,7 @@ impl RunOptions {
             unblock_every: UNBLOCK_EVERY,
             caps: SessionCaps::default(),
             continuation: recover::continuation_enabled(),
+            disk: DiskGuard::live(),
         }
     }
 }
@@ -567,6 +571,7 @@ fn spawn_merge(
     board_id: String,
     fold_case: bool,
     stop: Arc<AtomicBool>,
+    disk: DiskGuard,
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
         use crate::service::merge::lock::{Acquire, MergeLock};
@@ -581,6 +586,7 @@ fn spawn_merge(
         let mut o = crate::service::merge::runner::DrainOptions::new(true);
         o.board = Some(board_id);
         o.prefetch = true;
+        o.disk = disk;
         o.stop = Some(stop.clone());
         let plain_stop = stop.clone();
         o.verify = Box::new(move |argv, cwd| {
@@ -646,6 +652,9 @@ struct Runner<'s> {
     mem_at: Option<Instant>,
     /// The `Wait` reason last logged, so a reason is logged once per change.
     last_wait: Option<String>,
+    /// Whether the last tick that wanted to start a session or a merge gate found the disk
+    /// low, so the change is logged once ([`Runner::disk_low`]).
+    disk_held: bool,
     /// The worker cap the last admission used: `--workers`, or the board's live cap
     /// ([`cap`]), logged once per change.
     workers: Workers,
@@ -802,6 +811,7 @@ pub fn run(
         mem: None,
         mem_at: None,
         last_wait: None,
+        disk_held: false,
         workers: start_workers,
         charge: start_charge,
         last_load_error: None,
@@ -908,7 +918,11 @@ impl Runner<'_> {
 
             let merge_idle = self.merge.as_ref().is_none_or(JoinHandle::is_finished);
             let in_flight = merges_in_flight(self.store, &self.board_id)?;
-            if in_flight && merge_idle && last_merge.is_none_or(|t| t.elapsed() >= MERGE_RETRY) {
+            if in_flight
+                && merge_idle
+                && last_merge.is_none_or(|t| t.elapsed() >= MERGE_RETRY)
+                && !self.disk_low("merge gate", log)
+            {
                 if let Some(h) = self.merge.take() {
                     let _ = h.join();
                 }
@@ -917,6 +931,7 @@ impl Runner<'_> {
                     self.board_id.clone(),
                     self.fold_case,
                     self.opts.stop.clone(),
+                    self.opts.disk.clone(),
                 ));
                 last_merge = Some(Instant::now());
             }
@@ -1175,6 +1190,7 @@ impl Runner<'_> {
                     self.last_wait = Some(reason);
                 }
             }
+            Decision::Claim(k) if claiming && k > 0 && self.disk_low("session", log) => {}
             Decision::Claim(k) if claiming && k > 0 => {
                 for task_id in ready.iter().take(k) {
                     if self.active.is_empty() && inputs.below_floor() {
@@ -1193,6 +1209,22 @@ impl Runner<'_> {
             Decision::Wait(_) | Decision::Claim(_) => {}
         }
         Ok(())
+    }
+
+    /// Whether free disk holds back starting a `what` (a session or the merge gate): `true`
+    /// under the threshold. The change is logged once, not each tick. An unknown reading
+    /// never holds.
+    fn disk_low(&mut self, what: &str, log: &mut dyn FnMut(&str)) -> bool {
+        let low = self.opts.disk.low(&build_volume(&self.opts.cwd));
+        let held = low.is_some();
+        if held != self.disk_held {
+            self.disk_held = held;
+            match low {
+                Some(l) => log(&format!("no {what} starts: {l}")),
+                None => log("disk space is back above the threshold"),
+            }
+        }
+        held
     }
 
     /// The memory one session is charged this tick: the board's live `--session-mem` when a
@@ -1397,6 +1429,11 @@ impl Runner<'_> {
             let jobs = cargo_env::build_jobs(self.opts.machine.cpus, sharers);
             cfg.env
                 .push(("CARGO_BUILD_JOBS".into(), jobs.to_string().into()));
+        }
+        // Incremental artifacts double a build's disk use (a full disk failed whole runs); a
+        // session's warm dependencies are what stay warm. A value the run sets stays.
+        if !cargo_env::is_set(&cfg.env, "CARGO_INCREMENTAL") {
+            cfg.env.push(("CARGO_INCREMENTAL".into(), "0".into()));
         }
         let session = match spawn::claude_session(&cfg, &task, &wt.path, &sid, &context) {
             Ok(s) => s,

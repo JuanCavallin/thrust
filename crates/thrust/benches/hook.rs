@@ -6,6 +6,10 @@
 //!
 //! Prints p50/p95/max per case. The budget is p95 <= 30 ms (plan Global Constraints); with
 //! `THRUST_BENCH_ENFORCE=1` a case over budget exits 1, which is how CI checks it.
+//!
+//! The numbers mean nothing next to parallel builds (17 ms idle, 93 ms loaded). When the CPU is
+//! over 50% busy or under 2 GiB of memory is available at the start, the bench prints a warning
+//! and marks every result line unreliable ([`thrust_board::proc::load`]).
 //! No criterion: a std-only harness keeps the dependency list as the spec has it.
 
 use std::io::Write;
@@ -82,6 +86,11 @@ fn ms(d: Duration) -> String {
 }
 
 fn main() {
+    let load = thrust_board::proc::load::sample(thrust_board::proc::load::WINDOW);
+    let unreliable = thrust_board::proc::load::warning(&load);
+    if let Some(why) = &unreliable {
+        eprintln!("warning: {why}");
+    }
     // `cargo bench` passes `--bench`; `cargo test --benches` passes nothing useful. Either way
     // the whole run is short enough to do every time.
     let tmp = tempfile::tempdir().unwrap();
@@ -194,16 +203,28 @@ fn main() {
         times.sort();
         let p95 = pct(&times, 0.95);
         println!(
-            "{name}: n={RUNS} p50 {} p95 {} max {} (budget p95 {})",
+            "{name}: n={RUNS} p50 {} p95 {} max {} (budget p95 {}){}",
             ms(pct(&times, 0.5)),
             ms(p95),
             ms(*times.last().unwrap()),
-            ms(BUDGET)
+            ms(BUDGET),
+            if unreliable.is_some() {
+                " [UNRELIABLE: loaded machine]"
+            } else {
+                ""
+            }
         );
         over |= p95 > BUDGET;
     }
     if enforce && over {
-        eprintln!("hook bench: p95 over budget");
+        eprintln!(
+            "hook bench: p95 over budget{}",
+            if unreliable.is_some() {
+                " (the machine was loaded: rerun on an idle one before trusting this)"
+            } else {
+                ""
+            }
+        );
         std::process::exit(1);
     }
 }

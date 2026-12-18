@@ -130,6 +130,8 @@ impl Env {
         };
         let mut o = RunOptions::new(self.board.clone(), session, self.repo.root.clone());
         o.workers = Workers::Fixed(1);
+        // The host's free disk is nobody's business here.
+        o.disk = thrust_board::proc::DiskGuard::off();
         let free = Arc::new(AtomicU64::new(12 * GIB));
         o.machine = Machine {
             memory: Arc::new(move || {

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use common::*;
 use gitrepo::*;
@@ -46,6 +47,9 @@ fn red_file_verify(calls: &Calls) -> VerifyFn<'static> {
 fn opts(verify: VerifyFn<'_>) -> DrainOptions<'_> {
     DrainOptions {
         verify,
+        // No waiting between infra retries, and the host's free disk is nobody's business here.
+        infra_backoff: Duration::ZERO,
+        disk: thrust_board::proc::DiskGuard::off(),
         ..DrainOptions::new(true)
     }
 }

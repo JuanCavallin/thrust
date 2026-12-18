@@ -3,6 +3,8 @@
 //! code (recorded as `board.override`), and the `plan.forecast` event `board report` reads.
 
 mod gitrepo;
+#[path = "common/machine.rs"]
+mod machine;
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -19,15 +21,15 @@ fn db_of(repo: &Repo) -> PathBuf {
 }
 
 fn run(repo: &Repo, args: &[&str]) -> (i32, String, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_thrust"))
-        .args(args)
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_thrust"));
+    cmd.args(args)
         .current_dir(&repo.root)
         .env("THRUST_BOARD_DB", db_of(repo))
         .env_remove("THRUST_SESSION")
         .env_remove("THRUST_HEADLESS")
-        .env_remove("THRUST_PREFLIGHT_CONTEXT_CAP")
-        .output()
-        .unwrap();
+        .env_remove("THRUST_PREFLIGHT_CONTEXT_CAP");
+    // `plan apply` routes, and routing reads the host's free memory.
+    let out = machine::pin_machine(&mut cmd).output().unwrap();
     (
         out.status.code().unwrap_or(-1),
         String::from_utf8(out.stdout).unwrap(),

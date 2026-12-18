@@ -55,6 +55,9 @@ fn run(svc: &Service<'_>, f: &Fixture, o: DrainOptions<'_>) -> DrainReport {
 fn opts(verify: VerifyFn<'_>) -> DrainOptions<'_> {
     DrainOptions {
         verify,
+        // No waiting between infra retries, and the host's free disk is nobody's business here.
+        infra_backoff: Duration::ZERO,
+        disk: thrust_board::proc::DiskGuard::off(),
         ..DrainOptions::new(true)
     }
 }

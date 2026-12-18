@@ -1,7 +1,8 @@
 //! Tells a red gate verify caused by build infrastructure from a red caused by the task's code.
 //! Pure: it reads the verify's output and the checkout the verify ran in, nothing else.
 //!
-//! Conservative on purpose: only signatures seen on real runs count, and a path error counts only
+//! Conservative on purpose: only signatures seen on real runs count (plus the linker, disk and
+//! timeout signatures a loaded Windows box produced), and a path error counts only
 //! when the path in the message lies outside the checkout (a compile-time path baked in by a
 //! target dir shared with another checkout). Anything else is red, so a real failure still gets
 //! its fix task; a false "infra" costs one clean retry and, at worst, a held item.
@@ -28,6 +29,15 @@ pub enum InfraKind {
     OutOfMemory,
     /// The disk is full.
     DiskFull,
+    /// The linker ran out of a resource that is not memory or disk proper: `LNK1108` (cannot
+    /// write), `LNK1140` (too many modules for the PDB) and `LNK1318` (PDB error: limit).
+    LinkerResources,
+    /// The stale MSYS `/tmp` mount: Git Bash is pinned to a temp dir that was removed.
+    StaleTmp,
+    /// The check ran past its timeout and its process tree was killed.
+    Timeout,
+    /// The check timed out while cargo waited for a build-dir lock a hung build holds.
+    BuildLock,
 }
 
 impl InfraKind {
@@ -39,6 +49,10 @@ impl InfraKind {
             InfraKind::StaleSnapshot => "stale_snapshot",
             InfraKind::OutOfMemory => "out_of_memory",
             InfraKind::DiskFull => "disk_full",
+            InfraKind::LinkerResources => "linker_resources",
+            InfraKind::StaleTmp => "stale_tmp",
+            InfraKind::Timeout => "timeout",
+            InfraKind::BuildLock => "build_lock",
         }
     }
 
@@ -51,6 +65,10 @@ impl InfraKind {
             InfraKind::StaleSnapshot => "snapshots read from another checkout",
             InfraKind::OutOfMemory => "the machine ran out of memory",
             InfraKind::DiskFull => "the disk is full",
+            InfraKind::LinkerResources => "the linker ran out of resources",
+            InfraKind::StaleTmp => "a stale /tmp mount in Git Bash",
+            InfraKind::Timeout => "the check timed out",
+            InfraKind::BuildLock => "a hung build held cargo's build-dir lock",
         }
     }
 }
@@ -76,6 +94,9 @@ const LINE_CAP: usize = 400;
 pub fn classify(output: &str, checkout: &Path) -> Verdict {
     let root = Norm::of(&checkout.to_string_lossy());
     let snapshots = output.contains("snapshot assertion for");
+    if let Some(infra) = timed_out(output) {
+        return Verdict::Infra(infra);
+    }
     // The line of cargo's last "failed to remove file", whose cause follows a few lines on.
     let mut removing: Option<usize> = None;
     for (i, line) in output.lines().enumerate() {
@@ -93,6 +114,27 @@ pub fn classify(output: &str, checkout: &Path) -> Verdict {
     Verdict::Red
 }
 
+/// The infra verdict for a check the runner killed at its timeout: the verify wrapper ends the
+/// output with `timed out after <N>ms`, and only that last line counts (a test may print the
+/// words itself). A build whose output shows cargo waiting for a file lock was held by another
+/// build, usually a hung one.
+pub fn timed_out(output: &str) -> Option<Infra> {
+    let last = output.lines().rev().find(|l| !l.trim().is_empty())?.trim();
+    let ms = last.strip_prefix("timed out after ")?.strip_suffix("ms")?;
+    if ms.is_empty() || !ms.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let kind = if output.contains("Blocking waiting for file lock") {
+        InfraKind::BuildLock
+    } else {
+        InfraKind::Timeout
+    };
+    Some(Infra {
+        kind,
+        line: last.to_owned(),
+    })
+}
+
 /// How far after "failed to remove file" cargo prints its cause (a blank line and "Caused by:").
 const REMOVE_CAUSE_LINES: usize = 4;
 
@@ -107,13 +149,37 @@ fn line_kind(
     if after_remove && (line.contains("(os error 5)") || line.contains("(os error 32)")) {
         return Some(InfraKind::LockedFile);
     }
+    // rustc's own summary prints link.exe's exit code, which is the LNK number, without the
+    // `LNK` text: "error: linking with `link.exe` failed: exit code: 1108".
+    if let Some(kind) = link_exit_kind(line) {
+        return Some(kind);
+    }
     if line.contains("fatal error LNK1104") {
         return Some(InfraKind::LinkerLocked);
     }
+    // link.exe out of resources, seen on gate runs of a loaded 16 GB box: "fatal error
+    // LNK1108: cannot write file at 0x30000", "fatal error LNK1318: Unexpected PDB error;
+    // LIMIT (12) '...pdb'", "fatal error LNK1140: too many modules for program database".
+    if line.contains("fatal error LNK1108")
+        || line.contains("fatal error LNK1140")
+        || line.contains("fatal error LNK1318")
+    {
+        return Some(InfraKind::LinkerResources);
+    }
+    if line.contains("fatal error LNK1180") {
+        return Some(InfraKind::DiskFull);
+    }
+    // Git Bash after the runner removed the temp dir its /tmp mount was pinned to.
+    if line.contains("could not find /tmp, please create") {
+        return Some(InfraKind::StaleTmp);
+    }
     // Windows: "The paging file is too small for this operation to complete. (os error 1455)";
     // Rust's allocator: "memory allocation of 123 bytes failed"; link.exe: LNK1102; cargo, when
-    // the OOM killer took rustc: "(signal: 9, SIGKILL: kill)".
+    // the OOM killer took rustc: "(signal: 9, SIGKILL: kill)"; cargo on Windows, when rustc
+    // died of STATUS_COMMITMENT_LIMIT or STATUS_NO_MEMORY: "(exit code: 0xc000012d)".
     if line.contains("(os error 1455)")
+        || line.contains("(exit code: 0xc000012d)")
+        || line.contains("(exit code: 0xc0000017)")
         || (line.contains("memory allocation of ") && line.contains(" failed"))
         || line.contains("fatal error LNK1102")
         || line.contains("(signal: 9, SIGKILL: kill)")
@@ -145,6 +211,23 @@ fn line_kind(
         return Some(InfraKind::StaleSnapshot);
     }
     None
+}
+
+/// The infra kind of rustc's `linking with `link.exe` failed: exit code: N` line. Only the codes
+/// of memory, disk and locked-file failures count (1102, 1104, 1108, 1140, 1180, 1318); any
+/// other exit (1120 and 2019 are unresolved symbols) is the code's own error.
+fn link_exit_kind(line: &str) -> Option<InfraKind> {
+    let rest = line
+        .split_once("linking with `link.exe` failed: exit code: ")?
+        .1;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    match digits.parse::<u32>().ok()? {
+        1102 => Some(InfraKind::OutOfMemory),
+        1104 => Some(InfraKind::LinkerLocked),
+        1108 | 1140 | 1318 => Some(InfraKind::LinkerResources),
+        1180 => Some(InfraKind::DiskFull),
+        _ => None,
+    }
 }
 
 /// Whether `path` lies outside `root`; with no usable root nothing is outside.
