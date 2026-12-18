@@ -197,6 +197,64 @@ fn overlay_keeps_code_defaults_and_rechecks_active() {
 }
 
 #[test]
+fn per_model_knees_register_when_stored_and_take_only_a_positive_count() {
+    // Not in v1; a model id makes a parameter that can be shown and promoted before it exists.
+    assert!(!registry_v1().params.contains_key("restart.knee_tokens.m-a"));
+    let r = Registry::default();
+    let p = r.param("restart.knee_tokens.claude-x[1m]").unwrap();
+    assert_eq!(
+        (p.min_samples, p.read_only, p.effective()),
+        (30, false, &Value::Null)
+    );
+    assert_eq!(r.param("restart.knee_tokens.has space"), None);
+    assert_eq!(r.param("restart.knee_tokens."), None);
+    assert_eq!(r.param("restart.nope"), None);
+    assert!(registry_v1().param("route.min_gain").is_some());
+
+    let m = manifest();
+    let with = |value: Value| {
+        let mut ev = evidence(better(30));
+        ev.value = value;
+        check_promotion(&p, &ev, &m).map(|_| ())
+    };
+    assert_eq!(with(json!(60_000)), Ok(()));
+    for bad in [json!(0), json!(-5), json!(1.5), json!("big"), json!(null)] {
+        assert_eq!(with(bad.clone()), Err(Refusal::BadValue), "{bad}");
+    }
+
+    // Stored, it shows up in the overlay and is in force only while active; the global knee and
+    // an invalid name are untouched or dropped.
+    let ev = evidence(better(30));
+    let on = promoted(&p, &ev, &paired_stats(&ev.pairs));
+    assert!(on.active);
+    let few = evidence(better(8));
+    let off = promoted(
+        &r.param("restart.knee_tokens.m-b").unwrap(),
+        &few,
+        &paired_stats(&few.pairs),
+    );
+    assert!(!off.active);
+    let mut stored = Registry::default();
+    for q in [on.clone(), off] {
+        stored.params.insert(q.name.clone(), q);
+    }
+    let mut bad = on.clone();
+    bad.name = "restart.knee_tokens.no good".into();
+    stored.params.insert(bad.name.clone(), bad);
+    let r = Registry::overlay(&stored);
+    assert!(r.params.contains_key("restart.knee_tokens.m-b"));
+    assert!(!r.params.contains_key("restart.knee_tokens.no good"));
+    assert_eq!(
+        r.knees_by_model(),
+        std::collections::BTreeMap::from([("claude-x[1m]".to_owned(), 80_000)]),
+        "m-b is inactive: no knee of its own"
+    );
+    assert_eq!(r.params["restart.knee_tokens"].effective(), &Value::Null);
+    assert_eq!(Registry::overlay(&Registry::default()), registry_v1());
+    assert_ne!(r.fingerprint(), registry_v1().fingerprint());
+}
+
+#[test]
 fn the_permutation_p_value_is_floored() {
     let s = paired_stats(&better(6));
     // Only no flip and every flip are as extreme: 2 of 64.

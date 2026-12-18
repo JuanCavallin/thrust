@@ -216,7 +216,8 @@ pub fn on_start_with(
 /// point; unknown when NULL), compactions, same red twice (its task's two latest ended sessions
 /// failed with the same code), stuck (a session of the task since its last retry ended
 /// `NO_PROGRESS`), a failed relaunch, and whether `worktree` is gone (it gets recreated). The
-/// model is not recorded per session, so `model_changed` stays false.
+/// model the next session will run on is not known at the stop, so `model_changed` stays false;
+/// `knee_tokens` is the stopped session's own model's knee, else the global one.
 pub fn stop_facts(
     store: &thrust_store::Store,
     task_id: &str,

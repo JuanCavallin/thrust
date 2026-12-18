@@ -11,6 +11,7 @@ manifest. `thrust tune ls` lists them, `tune show <param>` shows one with its ev
 | Parameter | Default | Threshold | Consumer |
 | --- | --- | --- | --- |
 | `restart.knee_tokens` | none | 30 pairs | the restart policy (docs/continuation.md); a `meta` knee wins |
+| `restart.knee_tokens.<model>` | none | 30 pairs | the restart policy for sessions on that model (see below) |
 | `preflight.session_cap_min` | 133.3 (400 turns at 3 a minute) | 10 | preflight's estimate finding |
 | `preflight.context_cap_tokens` | none | 10 | preflight's context findings (`THRUST_PREFLIGHT_CONTEXT_CAP` until wired) |
 | `route.cp_share_single` | 0.7 | 10 | `plan route`: one session when the critical path carries more than this share of the work (0 to 1) |
@@ -30,6 +31,15 @@ is never silently ignored. When a route used any, `plan route --json` lists them
 An unreadable `.thrust/tuning.json` changes nothing for the route; `tune ls` reports it.
 `lint.block` is read-only: it shows the lint policy file; edit it through
 `plan backtest --write-policy`.
+
+`restart.knee_tokens.<model>` is the one open family: `<model>` is a model id (1 to 128 chars of
+`A-Za-z0-9._:/@[]-`, spelled as a session's `system/init` line reports it; each session's model is
+the `activity.model:<session>` row in `meta`, and a `session.restart` event carries it). It is not
+listed until it is promoted (`tune show restart.knee_tokens.<model>` shows its default first),
+takes a positive token count only, and is promoted, reverted and fingerprinted like any other;
+reverting removes it from the file. A session on that model restarts at its knee instead of
+`restart.knee_tokens`; a model without one uses the global knee. Like every parameter it is read
+only while active.
 
 Each parameter has a `default`, a `value`, a `source` (`research` or `measured`), the
 `evidence` its value was promoted on (`kind`, `n`, `interval`, `manifestHash`) and `active`.

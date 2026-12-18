@@ -28,6 +28,11 @@
 //! peak context, turns and a series downsampled to [`SERIES_POINTS`] points ([`downsample`]
 //! keeps the first, the last and the maximum) to `run_sessions` (schema v13). A session whose
 //! stream has no usage leaves those columns NULL: unknown, not zero.
+//!
+//! The model the CLI reports in its `system/init` line is kept as well, and [`record_activity`]
+//! stores it in `meta` under [`MODEL_KEY`]`<run session id>` beside the session's context bins,
+//! so the knee can be measured per model (docs/continuation.md). A stream with no init, or a
+//! model that is not a model id, leaves no row: unknown.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -54,6 +59,9 @@ pub const USAGE_KEY: &str = "activity.usage:";
 /// The `meta` key prefix of a run session's turns and wasted turns per context bin (JSON
 /// `[CtxBin]`), what the context knee is measured from.
 pub const CTX_BINS_KEY: &str = "activity.ctxbins:";
+/// The `meta` key prefix of the model a run session ran on (the id its `system/init` line
+/// reported), as plain text. Absent when the stream named none.
+pub const MODEL_KEY: &str = "activity.model:";
 /// Points of the context series stored per session.
 pub const SERIES_POINTS: usize = 64;
 /// Points of the context series kept in memory; past it the series is halved.
@@ -149,6 +157,8 @@ pub struct Delta {
     pub usage: SessionUsage,
     /// `None` until a message with usage arrived.
     pub context: Option<ContextSeries>,
+    /// The model the session's `system/init` line named; `None` before it or without one.
+    pub model: Option<String>,
 }
 
 /// A session's context over its turns, as `run_sessions` stores it.
@@ -266,6 +276,8 @@ pub struct Activity {
     ctx_turns: u32,
     ctx_peak: u64,
     ctx_bins: Vec<CtxBin>,
+    /// The model of the session's `system/init` line, when it is a model id.
+    model: Option<String>,
 }
 
 /// Tokens of `chars` chars of output, at four chars a token.
@@ -379,7 +391,17 @@ impl Activity {
                 }
                 self.changed = true;
             }
-            StreamEvent::Init { .. } | StreamEvent::PlanLimit(_) => {}
+            // Not a change of its own: the model is stored with the next drain.
+            StreamEvent::Init { model, .. } => {
+                let model = model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|m| thrust_core::tuning::model_id_ok(m));
+                if let Some(m) = model {
+                    self.model = Some(m.to_owned());
+                }
+            }
+            StreamEvent::PlanLimit(_) => {}
         }
     }
 
@@ -408,6 +430,7 @@ impl Activity {
             cost_usd: self.cost,
             usage: self.session_usage(),
             context: self.context(),
+            model: self.model.clone(),
         })
     }
 
@@ -743,6 +766,13 @@ pub fn record_activity(svc: &Service<'_>, run_session_id: &str, d: &Delta) -> Re
                 ],
             )?;
         }
+        if let Some(model) = &d.model {
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![format!("{MODEL_KEY}{run_session_id}"), model],
+            )?;
+        }
         tx.execute(
             "INSERT INTO meta (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -1054,6 +1084,7 @@ mod tests {
         let svc = Service::new(&db, false);
         let mut a = Activity::new(None);
         let now = t("2026-01-01T00:00:00Z");
+        a.observe(&init(json!("claude-x")), now);
         a.observe(
             &assistant("m", tool("1", "Bash", json!({"command": "ls"})), 3, 4),
             now,
@@ -1097,6 +1128,7 @@ mod tests {
                 cost_usd: None,
                 usage: SessionUsage::default(),
                 context: None,
+                model: None,
             },
         )
         .unwrap();
@@ -1141,6 +1173,18 @@ mod tests {
             .unwrap();
         assert_eq!(gone, 1);
         assert!(svc.task_sessions("other").unwrap().is_empty());
+        // The session's model went to `meta`; the vanished session left none.
+        let models: Vec<(String, String)> = db
+            .read(|c| {
+                let mut st =
+                    c.prepare("SELECT key, value FROM meta WHERE key LIKE 'activity.model:%'")?;
+                let rows = st
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<_, _>>()?;
+                Ok(rows)
+            })
+            .unwrap();
+        assert_eq!(models, [(format!("{MODEL_KEY}s"), "claude-x".to_owned())]);
     }
 
     fn thinking(id: &str, output: u64) -> StreamEvent {
@@ -1271,6 +1315,31 @@ mod tests {
             assert_eq!((d[0], *d.last().unwrap()), (0, 999), "{max}");
             assert!(d.contains(&5000), "{max}");
         }
+    }
+
+    fn init(model: Value) -> StreamEvent {
+        ev(json!({"type": "system", "subtype": "init", "session_id": "s", "model": model}))
+    }
+
+    #[test]
+    fn the_init_model_rides_the_next_drain_and_must_be_a_model_id() {
+        let now = t("2026-01-01T00:00:00Z");
+        let mut a = Activity::new(None);
+        a.observe(&init(json!("claude-x[1m]")), now);
+        assert!(a.drain().is_none(), "an init alone is not a change");
+        a.observe(&said("m1", "hi", 1), now);
+        assert_eq!(a.drain().unwrap().model.as_deref(), Some("claude-x[1m]"));
+
+        // A model that is not an id (spaces, flags, empty, not text) is unknown, not stored.
+        for bad in [json!("two words"), json!("--evil"), json!(""), json!(7)] {
+            let mut a = Activity::new(None);
+            a.observe(&init(bad.clone()), now);
+            a.observe(&said("m1", "hi", 1), now);
+            assert_eq!(a.drain().unwrap().model, None, "{bad}");
+        }
+        let mut a = Activity::new(None);
+        a.observe(&said("m1", "hi", 1), now);
+        assert_eq!(a.drain().unwrap().model, None, "no init line");
     }
 
     #[test]

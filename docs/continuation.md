@@ -9,9 +9,11 @@ a handoff, or recommend an escalation to the planner. All of it is off by defaul
 - `THRUST_CONTINUATION=1` turns the decisions on. Unset (or any other value), `thrust run`
   behaves as before. `thrust run --mode overnight` turns them on when the variable is not set
   (the variable, set, always wins; [operations.md](operations.md#execution-modes)).
-- The context knee is the `meta` value `restart.knee_tokens` (`regulate::set_knee_tokens`, and
-  the tuning registry's `restart.knee_tokens` once that lands). With no knee set, the regulation
-  tick decides nothing, so nothing restarts early.
+- The context knee is the `meta` value `restart.knee_tokens` (`regulate::set_knee_tokens`), else
+  the tuning registry's `restart.knee_tokens`, and for a session on a recorded model that
+  model's own `restart.knee_tokens.<model>` first ([per-model profiles](#per-model-profiles)).
+  With no knee for a session, the regulation tick decides nothing for it, so it does not restart
+  early.
 
 ## The rules
 
@@ -61,6 +63,34 @@ Each session records its turns and wasted turns per 10k-token bin of context
 above the same sessions' early-turn (first bin) rate for two consecutive bins, and nothing
 under 30 sessions. `regulate::measured_knee` runs it over the recorded sessions. The knee is
 measured here, never borrowed from a paper.
+
+## Per-model profiles
+
+Where a context goes stale depends on the model, so the knee can be kept per model.
+
+- **Recording.** A session stores the model its `system/init` line names in `meta` as
+  `activity.model:<session>`, next to `activity.ctxbins:<session>` (a stream with no init, or a
+  name that is not a model id, stores nothing: the model is unknown, never guessed). It is the id
+  the CLI reports, which can differ from the alias in `.thrust/settings.json` `tiers`.
+- **Measuring.** `regulate::measured_knee_by_model` runs `reeval::knee::knee` over each model's
+  own sessions: a model needs 30 sessions of its own, or it has no knee and uses the global one.
+  A session with no recorded model counts only in `measured_knee`, so a repo that recorded no
+  model has no per-model knee and everything is as before.
+- **Using.** The registry holds `restart.knee_tokens.<model>` (docs/tuning.md), promoted like
+  `restart.knee_tokens` (30 pairs). The regulation tick gives each session the knee of its own
+  model, else the global one; the `meta` knee is an explicit pin and wins over both. A session
+  with no recorded model, or on a model with no knee, uses the global knee; with neither it is
+  left alone. The `session.restart` event carries the `model` (when known) beside `kneeTokens`.
+  The registry is read from the repo's main checkout on each tick.
+- **The router.** The tier router (`thrust_core::router`) judges a tier by how often its tasks
+  landed first try, but a tier is a name that `settings.json` can point at another model. Each
+  past task now carries the model of its last session that recorded one. Where one tier and
+  effort has run on more than one recorded model, each model is judged on its own tasks (the
+  best qualifying rate wins), tasks with no recorded model count for none of them, and the
+  suggestion names the model (`tier cheap high on <model>`, `suggestion.model` in `--json`).
+  With one model, or none recorded, the tasks pool as they always did.
+
+Per-model context rot is not modeled: `plan route` keeps the one curve over every session.
 
 ## Context rot in `plan route`
 

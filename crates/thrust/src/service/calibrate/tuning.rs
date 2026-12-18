@@ -12,7 +12,7 @@ use thrust_core::sim::rot::RotCurve;
 use thrust_core::sim::{CostModel, RouteThresholds};
 use thrust_core::tuning::{
     EvidenceFile, FrozenRef, Manifest, PairedStats, Param, Registry, accepts, check_promotion,
-    promoted, reverted,
+    knee_model, promoted, reverted,
 };
 use thrust_store::{Conn, EventType, rusqlite};
 
@@ -66,7 +66,13 @@ pub fn save(root: &Path, r: &Registry) -> Result<()> {
 /// an unknown name or an unreadable registry (consumers then keep their own default).
 pub fn effective(root: &Path, name: &str) -> Option<Value> {
     let r = load(root).ok()?;
-    Some(r.params.get(name)?.effective().clone())
+    Some(r.param(name)?.effective().clone())
+}
+
+/// The per-model knees in force in `root`'s registry (`restart.knee_tokens.<model>`, active ones
+/// only); empty for an unreadable registry, so every model keeps the global knee.
+pub fn knees_by_model(root: &Path) -> BTreeMap<String, u64> {
+    load(root).map(|r| r.knees_by_model()).unwrap_or_default()
 }
 
 /// What `plan route` takes from the tuning registry and the repo's recorded sessions besides the
@@ -197,7 +203,7 @@ fn outcome_source_hash(c: &Conn, boards: &[FrozenRef]) -> Result<String> {
 /// before, fingerprint after)`. A read-only parameter is refused.
 pub fn revert_param(root: &Path, name: &str) -> Result<(Param, Param, String, String)> {
     let mut registry = load(root)?;
-    let Some(param) = registry.params.get(name).cloned() else {
+    let Some(param) = registry.param(name) else {
         return Err(BoardError::new(
             Code::NotFound,
             format!("no tuning parameter {name}"),
@@ -215,7 +221,12 @@ pub fn revert_param(root: &Path, name: &str) -> Result<(Param, Param, String, St
     }
     let before = registry.fingerprint();
     let next = reverted(&param);
-    registry.params.insert(name.to_owned(), next.clone());
+    if knee_model(name).is_some() {
+        // A per-model knee at its default is not stored at all.
+        registry.params.remove(name);
+    } else {
+        registry.params.insert(name.to_owned(), next.clone());
+    }
     let after = registry.fingerprint();
     save(root, &registry)?;
     Ok((param, next, before, after))
@@ -269,7 +280,7 @@ impl Service<'_> {
     /// records a `tune.changed` event on the manifest's first board.
     pub fn tune_promote(&self, root: &Path, name: &str, ev: &EvidenceFile) -> Result<Promotion> {
         let mut registry = load(root)?;
-        let Some(param) = registry.params.get(name).cloned() else {
+        let Some(param) = registry.param(name) else {
             return Err(BoardError::new(
                 Code::NotFound,
                 format!("no tuning parameter {name}"),

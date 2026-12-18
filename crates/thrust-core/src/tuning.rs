@@ -5,7 +5,9 @@
 //! A parameter has a default (its research value), a value, a source (`research` or
 //! `measured`), the evidence its value was promoted on, and `active`. Consumers read
 //! [`Param::effective`]: the value only while the parameter is active, which it is only when its
-//! evidence has at least the parameter's sample threshold; otherwise the default.
+//! evidence has at least the parameter's sample threshold; otherwise the default. The one open
+//! family is the per-model knee ([`KNEE_MODEL_PREFIX`]): a parameter per model id, registered
+//! when stored.
 //!
 //! [`check_promotion`] refuses evidence with fewer than [`MIN_PAIRS`] pairs, a 95 percent
 //! interval of the mean paired difference that does not exclude zero on the improving side, a
@@ -120,12 +122,47 @@ pub struct Registry {
     pub params: BTreeMap<String, Param>,
 }
 
+/// The name prefix of the per-model knee parameters, `restart.knee_tokens.<model>`. They are
+/// not in [`registry_v1`]: one exists once it is promoted (or stored), and a session on that
+/// model restarts at its value instead of at `restart.knee_tokens` (docs/continuation.md).
+pub const KNEE_MODEL_PREFIX: &str = "restart.knee_tokens.";
+/// The most chars of a model id.
+pub const MODEL_ID_MAX: usize = 128;
+
+/// Whether `s` is a model id: 1..=[`MODEL_ID_MAX`] chars of `[A-Za-z0-9._:/@\[\]-]`, starting
+/// with a letter or digit. What a session records and what a per-model parameter name may hold.
+pub fn model_id_ok(s: &str) -> bool {
+    s.len() <= MODEL_ID_MAX
+        && s.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && s.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-' | '/' | '@' | '[' | ']')
+        })
+}
+
+/// The model a per-model knee parameter `name` is for.
+pub fn knee_model(name: &str) -> Option<&str> {
+    name.strip_prefix(KNEE_MODEL_PREFIX)
+        .filter(|m| model_id_ok(m))
+}
+
+fn knee_model_param(model: &str) -> Param {
+    Param::new(
+        &format!("{KNEE_MODEL_PREFIX}{model}"),
+        Value::Null,
+        30,
+        false,
+        "context size at which a session on this model restarts in place; restart.knee_tokens \
+         when unset (docs/continuation.md)",
+    )
+}
+
 /// Whether `value` is one the parameter `name`'s consumer takes. Parameters without a rule here
 /// accept anything (their consumer ignores what it cannot read). Used to refuse a promotion
 /// that would be silently ignored, and by the consumers of the numeric parameters.
 pub fn accepts(name: &str, value: &Value) -> bool {
     let num = value.as_f64().filter(|x| x.is_finite());
     match name {
+        n if knee_model(n).is_some() => value.as_u64().is_some_and(|x| x > 0),
         "route.cp_share_single" => num.is_some_and(|x| x > 0.0 && x <= 1.0),
         "route.min_gain" => num.is_some_and(|x| (0.0..=1.0).contains(&x)),
         "route.coupling_single" => value
@@ -211,11 +248,25 @@ pub fn registry_v1() -> Registry {
 }
 
 impl Registry {
-    /// The v1 registry with `stored`'s values, sources, evidence and active flags laid over it.
-    /// Unknown names in `stored` are dropped; defaults, thresholds and read-only flags always
-    /// come from the code.
+    /// The parameter `name`: a registered one, or the unset per-model knee of a valid model id
+    /// (so it can be shown, promoted and reverted before it is stored).
+    pub fn param(&self, name: &str) -> Option<Param> {
+        self.params
+            .get(name)
+            .cloned()
+            .or_else(|| knee_model(name).map(knee_model_param))
+    }
+
+    /// The v1 registry with `stored`'s values, sources, evidence and active flags laid over it,
+    /// and the per-model knees `stored` has. Other unknown names in `stored` are dropped;
+    /// defaults, thresholds and read-only flags always come from the code.
     pub fn overlay(stored: &Registry) -> Registry {
         let mut r = registry_v1();
+        for name in stored.params.keys() {
+            if let Some(model) = knee_model(name) {
+                r.params.insert(name.clone(), knee_model_param(model));
+            }
+        }
         for (name, p) in &mut r.params {
             if let Some(s) = stored.params.get(name) {
                 p.value = s.value.clone();
@@ -225,6 +276,19 @@ impl Registry {
             }
         }
         r
+    }
+
+    /// The per-model knees in force: each active `restart.knee_tokens.<model>` whose value is a
+    /// positive token count. An inactive one (promoted on too few pairs) is not in force.
+    pub fn knees_by_model(&self) -> BTreeMap<String, u64> {
+        self.params
+            .values()
+            .filter_map(|p| {
+                let model = knee_model(&p.name)?;
+                let tokens = p.effective().as_u64().filter(|t| *t > 0)?;
+                Some((model.to_owned(), tokens))
+            })
+            .collect()
     }
 
     /// A stable hash of the active parameters' values: part of the config fingerprint.

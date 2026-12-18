@@ -52,11 +52,11 @@ impl Cx {
             "show" => {
                 let name = self.a.need(2, "parameter")?;
                 let r = load(&root)?;
-                let p = r.params.get(name).ok_or_else(|| {
+                let p = r.param(name).ok_or_else(|| {
                     board_err(Code::NotFound, format!("no tuning parameter {name}"))
                 })?;
-                e.ok(p, || {
-                    let mut s = format!("{}\n  {}", param_line(p), p.about);
+                e.ok(&p, || {
+                    let mut s = format!("{}\n  {}", param_line(&p), p.about);
                     if let Some(ev) = &p.evidence {
                         s.push_str(&format!(
                             "\n  evidence: {} n={} interval [{:.4}, {:.4}] manifest {}",

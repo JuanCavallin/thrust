@@ -84,7 +84,7 @@ impl Probe for SystemProbe {
 /// The main worktree of a board's repo: its key is the git common dir, `<main>/.git` for an
 /// ordinary repository. `None` for a repo laid out otherwise (a bare or separate git dir), where
 /// `file:` conditions then never hold.
-fn main_worktree(repo_root: &str) -> Option<PathBuf> {
+pub(crate) fn main_worktree(repo_root: &str) -> Option<PathBuf> {
     let mut root = repo_root.strip_suffix("/.git")?.to_owned();
     if root.is_empty() {
         return None;

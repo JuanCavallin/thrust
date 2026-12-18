@@ -13,7 +13,8 @@
 //! task, get `decide_path`. A restart at the knee is the runner's wind-down message with reason
 //! `context_knee`; an escalation messages the planner with the unmet criteria (a
 //! recommendation only). Each decision is one `session.restart` event. Without the flag or the
-//! knee nothing changes.
+//! knee nothing changes. A session's knee is its model's own (the registry's
+//! `restart.knee_tokens.<model>`) when the model was recorded and has one, else the global knee.
 
 use std::collections::BTreeMap;
 
@@ -23,7 +24,7 @@ use serde_json::{Value, json};
 use thrust_core::continuation::StopCause;
 use thrust_core::edit::{EditOp, Update};
 use thrust_core::reeval::autonomy::{AutoEdit, AutoLimits, AutoTask, Autonomy, plan_auto};
-use thrust_core::reeval::knee::{CtxBin, knee};
+use thrust_core::reeval::knee::{CtxBin, knee, knee_by_model};
 use thrust_core::reeval::path::{Decision, Path, PathFacts, decide_path};
 use thrust_core::reeval::stall::{STALL_REPLAN_AT, StallState, stall_step};
 use thrust_core::reeval::{STALL_MINUTES, Trigger};
@@ -152,6 +153,38 @@ pub fn measured_knee(c: &Conn) -> Result<Option<u64>> {
     Ok(knee(&sessions))
 }
 
+/// The knee of each model measured from the context bins of the sessions that recorded it
+/// ([`MODEL_KEY`](crate::service::activity::MODEL_KEY)): a model needs 30 sessions of its own and
+/// a knee among them (`reeval::knee::knee_by_model`). A session with no recorded model counts
+/// only in [`measured_knee`], so an empty map means every model uses the global knee.
+pub fn measured_knee_by_model(c: &Conn) -> Result<BTreeMap<String, u64>> {
+    use crate::service::activity::{CTX_BINS_KEY, MODEL_KEY};
+    let mut st = c.prepare(
+        "SELECT b.value, m.value FROM meta b
+           JOIN meta m ON m.key = ?2 || substr(b.key, length(?1) + 1)
+          WHERE b.key LIKE ?1 || '%'",
+    )?;
+    let sessions: Vec<(Option<String>, Vec<CtxBin>)> = st
+        .query_map([CTX_BINS_KEY, MODEL_KEY], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .filter_map(|row| {
+            let (bins, model) = row.ok()?;
+            Some((Some(model), serde_json::from_str(&bins).ok()?))
+        })
+        .collect();
+    Ok(knee_by_model(&sessions))
+}
+
+/// The knee for a session on `model`: the model's own, else the global one.
+fn knee_for(
+    model: Option<&str>,
+    by_model: &BTreeMap<String, u64>,
+    global: Option<u64>,
+) -> Option<u64> {
+    model.and_then(|m| by_model.get(m).copied()).or(global)
+}
+
 /// One continuation decision of a tick.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -217,8 +250,8 @@ fn context_now(series: Option<&str>, peak: Option<i64>) -> Option<u64> {
         .or_else(|| peak.and_then(|p| u64::try_from(p).ok()))
 }
 
-/// A session the restart tick looks at: id, task, worktree, context now, ended.
-type Candidate = (String, String, String, Option<u64>, bool);
+/// A session the restart tick looks at: id, task, worktree, context now, ended, its model.
+type Candidate = (String, String, String, Option<u64>, bool, Option<String>);
 
 /// The newest event seq per task on the board, leaving out the loop's own events.
 fn progress_marks(c: &Conn, board: &str) -> Result<BTreeMap<String, i64>> {
@@ -498,28 +531,37 @@ impl Service<'_> {
     /// `session.restart` event marks it decided). A restart of a live session sends it the
     /// runner's wind-down message; an escalation messages the board's planner with the unmet
     /// criteria. A stopped session's decision is recorded only.
+    ///
+    /// The knee is the `meta` value for every session; without one, the registry's
+    /// `restart.knee_tokens.<model>` of the session's recorded model, else its global
+    /// `restart.knee_tokens` (docs/continuation.md). A session with no knee is left alone.
     pub fn restart_tick(&self, board_id: &str, continuation: bool) -> Result<Vec<Restart>> {
         if !continuation {
             return Ok(Vec::new());
         }
-        // The meta value first, else the tuning registry's (active only once measured).
-        let knee = match self.read(|c| Ok(knee_tokens(c)?))? {
-            Some(k) => Some(k),
-            None => self.get_board(board_id)?.and_then(|b| {
-                crate::service::calibrate::tuning::effective(
-                    std::path::Path::new(&b.repo_root),
-                    "restart.knee_tokens",
-                )?
-                .as_u64()
-            }),
+        let (global, by_model) = match self.read(|c| Ok(knee_tokens(c)?))? {
+            Some(k) => (Some(k), BTreeMap::new()),
+            // The registry lives in the repo's main checkout, not under the board's key (the
+            // git dir); it counts only once measured.
+            None => match self
+                .get_board(board_id)?
+                .and_then(|b| crate::service::unblock::main_worktree(&b.repo_root))
+            {
+                Some(root) => (
+                    crate::service::calibrate::tuning::effective(&root, "restart.knee_tokens")
+                        .and_then(|v| v.as_u64()),
+                    crate::service::calibrate::tuning::knees_by_model(&root),
+                ),
+                None => (None, BTreeMap::new()),
+            },
         };
-        let Some(knee) = knee else {
+        if global.is_none() && by_model.is_empty() {
             return Ok(Vec::new());
-        };
+        }
         let candidates: Vec<Candidate> = self.read(|c| {
             let mut st = c.prepare(
                 "SELECT s.id, s.task_id, s.worktree, s.ctx_series_json, s.peak_ctx_tokens,
-                        s.ended_at IS NOT NULL
+                        s.ended_at IS NOT NULL, (SELECT value FROM meta WHERE key = ?3 || s.id)
                    FROM run_sessions s JOIN runs r ON r.id = s.run_id
                    JOIN tasks t ON t.id = s.task_id
                   WHERE r.board_id = ?1
@@ -535,7 +577,11 @@ impl Service<'_> {
             )?;
             let rows = st
                 .query_map(
-                    rusqlite::params![board_id, EventType::SessionRestart.as_str()],
+                    rusqlite::params![
+                        board_id,
+                        EventType::SessionRestart.as_str(),
+                        crate::service::activity::MODEL_KEY
+                    ],
                     |r| {
                         let series: Option<String> = r.get(3)?;
                         Ok((
@@ -544,6 +590,7 @@ impl Service<'_> {
                             r.get(2)?,
                             context_now(series.as_deref(), r.get(4)?),
                             r.get(5)?,
+                            r.get(6)?,
                         ))
                     },
                 )?
@@ -551,7 +598,10 @@ impl Service<'_> {
             Ok(rows)
         })?;
         let mut out = Vec::new();
-        for (sid, task_id, worktree, ctx, ended) in candidates {
+        for (sid, task_id, worktree, ctx, ended, model) in candidates {
+            let Some(knee) = knee_for(model.as_deref(), &by_model, global) else {
+                continue;
+            };
             if !ended && ctx.is_none_or(|c| c < knee) {
                 continue;
             }
@@ -584,19 +634,23 @@ impl Service<'_> {
             });
             let source = if ended { SOURCE_STOP } else { SOURCE_KNEE };
             let wound_down = !ended && decision.path == Path::Restart;
+            let mut data = json!({
+                "source": source,
+                "path": &decision.path,
+                "reason": decision.reason,
+                "contextTokens": ctx,
+                "kneeTokens": knee,
+                "restarts": restarts,
+            });
+            if let (Some(m), Some(o)) = (&model, data.as_object_mut()) {
+                o.insert("model".into(), json!(m));
+            }
             self.tx(|tx| {
                 Self::event(
                     tx,
                     board_id,
                     EventType::SessionRestart,
-                    json!({
-                        "source": source,
-                        "path": &decision.path,
-                        "reason": decision.reason,
-                        "contextTokens": ctx,
-                        "kneeTokens": knee,
-                        "restarts": restarts,
-                    }),
+                    data,
                     Some(&task_id),
                     Some(&sid),
                 )

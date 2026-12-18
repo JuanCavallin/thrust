@@ -275,6 +275,84 @@ fn promote_takes_good_evidence_and_refuses_the_rest() {
 }
 
 #[test]
+fn a_per_model_knee_is_a_parameter_by_name_once_promoted() {
+    let env = Env::new();
+    let name = "restart.knee_tokens.claude-x[1m]";
+    let count = || {
+        json_of(&env.run(&["tune", "ls", "--json"]))["params"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    // Not listed, but it can be shown at its default (the global knee's: none).
+    assert_eq!(count(), 9);
+    let p = env.param(name);
+    assert_eq!(
+        (
+            p["default"].clone(),
+            p["active"].clone(),
+            p["minSamples"].clone()
+        ),
+        (Value::Null, json!(false), json!(30))
+    );
+
+    // Names that are no model id, and values that are no token count, are refused.
+    let e = err_of(&env.run(&[
+        "tune",
+        "promote",
+        "restart.knee_tokens.has space",
+        "--evidence",
+        &env.evidence(json!(60_000), 30, (3, 3)),
+    ]));
+    assert!(e.contains("no tuning parameter"), "{e}");
+    let e = err_of(&env.run(&[
+        "tune",
+        "promote",
+        name,
+        "--evidence",
+        &env.evidence(json!(0), 30, (3, 3)),
+    ]));
+    assert!(e.contains("not one this parameter takes"), "{e}");
+    assert_eq!(count(), 9);
+
+    let global = env.param("restart.knee_tokens");
+    let p = json_of(&env.run(&[
+        "tune",
+        "promote",
+        name,
+        "--evidence",
+        &env.evidence(json!(60_000), 30, (3, 3)),
+        "--json",
+    ]));
+    assert_eq!(p["param"]["active"], true);
+    assert_ne!(p["fingerprintBefore"], p["fingerprintAfter"]);
+    assert_eq!(count(), 10);
+    let shown = env.param(name);
+    assert_eq!(
+        (shown["value"].clone(), shown["source"].clone()),
+        (json!(60_000), json!("measured"))
+    );
+    assert_eq!(
+        env.param("restart.knee_tokens"),
+        global,
+        "the global knee is untouched"
+    );
+    let ev = env.tune_events();
+    assert_eq!((ev.len(), ev[0]["param"].as_str()), (1, Some(name)));
+
+    // Reverting removes it from the registry file altogether.
+    let r = json_of(&env.run(&["tune", "revert", name, "--board", &env.board, "--json"]));
+    assert_eq!(r["active"], false);
+    assert_eq!(count(), 9);
+    let file: Value = serde_json::from_str(
+        &std::fs::read_to_string(env.repo.root.join(".thrust/tuning.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(file["params"].get(name).is_none(), "{file}");
+    assert_eq!(env.tune_events().len(), 2);
+}
+
+#[test]
 fn lint_block_reads_the_lint_policy() {
     let env = Env::new();
     write(

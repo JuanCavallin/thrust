@@ -336,28 +336,35 @@ fn calibrate_tokens(rows: Vec<SpendRow>) -> TokenCalibration {
 
 impl Service<'_> {
     /// The repo's finished non-fix tasks with an outcome, as the tier router reads them: shape,
-    /// planned tier and effort, and whether they landed on the first gate attempt with no fix
-    /// task.
+    /// planned tier and effort, the model of the task's last session that recorded one, and
+    /// whether they landed on the first gate attempt with no fix task.
     pub fn tier_history(&self, repo_key: &str) -> Result<Vec<PastTask>> {
         self.read(|c| {
             let mut st = c.prepare_cached(
                 "SELECT t.plan_json, t.write_scope_json,
                         o.outcome = 'landed' AND o.attempts <= 1 AND NOT EXISTS (
-                          SELECT 1 FROM merge_items m WHERE m.fix_of = t.id AND m.task_id <> t.id)
+                          SELECT 1 FROM merge_items m WHERE m.fix_of = t.id AND m.task_id <> t.id),
+                        (SELECT v.value FROM run_sessions rs JOIN meta v ON v.key = ?2 || rs.id
+                          WHERE rs.task_id = t.id
+                          ORDER BY rs.started_at DESC, rs.rowid DESC LIMIT 1)
                  FROM task_outcomes o JOIN tasks t ON t.id = o.task_id
                  JOIN boards b ON b.id = o.board_id
                  WHERE b.repo_root = ?1 AND o.fix_of IS NULL ORDER BY o.at, o.rowid",
             )?;
-            let rows = st.query_map(rusqlite::params![repo_key], |r| {
-                Ok((
-                    r.get::<_, Option<String>>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, bool>(2)?,
-                ))
-            })?;
+            let rows = st.query_map(
+                rusqlite::params![repo_key, super::activity::MODEL_KEY],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, bool>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                    ))
+                },
+            )?;
             let mut out = Vec::new();
             for row in rows {
-                let (plan_json, scope_json, first_try) = row?;
+                let (plan_json, scope_json, first_try, model) = row?;
                 let plan: Option<Value> = plan_json.and_then(|p| serde_json::from_str(&p).ok());
                 let s = |k: &str| {
                     plan.as_ref()
@@ -369,6 +376,7 @@ impl Service<'_> {
                     shape: stored_shape(plan.as_ref(), &scope_json),
                     tier: s("tier"),
                     effort: s("effort"),
+                    model,
                     first_try,
                 });
             }

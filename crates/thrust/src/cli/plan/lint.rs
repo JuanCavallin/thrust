@@ -142,8 +142,13 @@ pub(in crate::cli) fn tier_text(advice: &[TierAdvice]) -> String {
                 .as_deref()
                 .map(|e| format!(" {e}"))
                 .unwrap_or_default();
+            let model = s
+                .model
+                .as_deref()
+                .map(|m| format!(" on {m}"))
+                .unwrap_or_default();
             format!(
-                "{}: tier {}{effort} (plan {}), first try {}/{} similar past tasks",
+                "{}: tier {}{effort}{model} (plan {}), first try {}/{} similar past tasks",
                 a.key,
                 s.tier,
                 a.plan_tier.as_deref().unwrap_or("unset"),

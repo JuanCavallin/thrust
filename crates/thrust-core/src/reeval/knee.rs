@@ -8,6 +8,8 @@
 //! and returns the lowest bin whose rate and the next bin's both stay at least [`KNEE_LIFT`]
 //! times their early rate. Under [`KNEE_MIN_SESSIONS`] sessions there is no knee.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 /// The width of a context bin, in tokens.
@@ -116,6 +118,22 @@ pub fn knee(sessions: &[Vec<CtxBin>]) -> Option<u64> {
     None
 }
 
+/// The knee of each model: `sessions` pair a session's model (when it is known) with its bins.
+/// A model needs [`KNEE_MIN_SESSIONS`] sessions of its own and a knee among them; a session of an
+/// unknown model counts only in [`knee`] over all sessions, so with no model recorded this is
+/// empty.
+pub fn knee_by_model(sessions: &[(Option<String>, Vec<CtxBin>)]) -> BTreeMap<String, u64> {
+    let mut by: BTreeMap<&str, Vec<Vec<CtxBin>>> = BTreeMap::new();
+    for (model, bins) in sessions {
+        if let Some(m) = model {
+            by.entry(m.as_str()).or_default().push(bins.clone());
+        }
+    }
+    by.into_iter()
+        .filter_map(|(m, s)| Some((m.to_owned(), knee(&s)?)))
+        .collect()
+}
+
 /// For each bin from `from` up that is not thin, `(lo, excess)`: how far its pooled wasted-turn
 /// rate is above the early-turn rate of the same sessions, floored at 0. The sessions are
 /// counted as [`knee`] counts them, with no minimum.
@@ -214,6 +232,33 @@ mod tests {
         let mut s = s;
         s.push(session(9, 5, |_| 5));
         assert!(excess_by_bin(&s, 0).iter().all(|e| e.0 < 70_000));
+    }
+
+    #[test]
+    fn each_model_has_its_own_knee_from_its_own_sessions() {
+        // Waste doubles from bin 2 up on model a, from bin 4 up on model b.
+        let from = |b0: u64| move |b: u64| if b >= b0 { 4 } else { 1 };
+        let mut s: Vec<(Option<String>, Vec<CtxBin>)> = Vec::new();
+        s.extend((0..30).map(|_| (Some("a".to_owned()), session(7, 10, from(2)))));
+        s.extend((0..30).map(|_| (Some("b".to_owned()), session(7, 10, from(4)))));
+        // Too few of their own, and no model at all: left out of the per-model knees.
+        s.extend((0..29).map(|_| (Some("c".to_owned()), session(7, 10, from(2)))));
+        s.extend((0..40).map(|_| (None, session(7, 10, from(2)))));
+        let k = knee_by_model(&s);
+        assert_eq!(
+            k,
+            BTreeMap::from([
+                ("a".to_owned(), 2 * KNEE_BIN_TOKENS),
+                ("b".to_owned(), 4 * KNEE_BIN_TOKENS)
+            ])
+        );
+        // Pooled over every session there is still the one global knee.
+        let all: Vec<Vec<CtxBin>> = s.iter().map(|(_, b)| b.clone()).collect();
+        assert_eq!(knee(&all), Some(2 * KNEE_BIN_TOKENS));
+        // No model recorded: nothing per model.
+        let none: Vec<(Option<String>, Vec<CtxBin>)> =
+            (0..40).map(|_| (None, session(7, 10, from(2)))).collect();
+        assert!(knee_by_model(&none).is_empty());
     }
 
     #[test]

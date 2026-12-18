@@ -862,7 +862,7 @@ pub const DISALLOWED_TOOLS: &[&str] = &["WebFetch", "WebSearch"];
 pub const TIER_ORDER: [&str; 4] = ["local", "cheap", "standard", "frontier"];
 
 /// Chars allowed in a model id from the settings.
-pub const MODEL_MAX: usize = 128;
+pub const MODEL_MAX: usize = thrust_core::tuning::MODEL_ID_MAX;
 
 /// The read-only searcher subagent a worker may dispatch, as the plugin ships it.
 pub const SEARCHER_MD: &str = include_str!("../../../../plugins/thrust-board/agents/searcher.md");
@@ -900,11 +900,7 @@ impl Launch {
 /// A model id safe to pass as one argv element: 1..=[`MODEL_MAX`] chars of
 /// `[A-Za-z0-9._:/@\[\]-]`, starting with a letter or digit.
 pub fn safe_model(s: &str) -> bool {
-    s.len() <= MODEL_MAX
-        && s.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
-        && s.chars().all(|c| {
-            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-' | '/' | '@' | '[' | ']')
-        })
+    thrust_core::tuning::model_id_ok(s)
 }
 
 /// The tier's model and its fallback, one tier up (the first higher tier whose model differs),
