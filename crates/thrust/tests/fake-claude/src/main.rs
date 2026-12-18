@@ -21,6 +21,8 @@
 //!   an API-level limit), then exit 1.
 //! - `result [subtype] [text]`: the final result (`success` by default, usage 100 in, 20 out,
 //!   cost $0.0125); exits 0 on success, 1 otherwise.
+//! - `ctx <tokens>`: an assistant turn (a new message id) whose usage puts the session's context
+//!   at `tokens` (all of it `input_tokens`, 1 out), as a turn of a long session reports it.
 //! - `sleep <ms>` / `hang`: wait (forever for `hang`).
 //! - `child <pidfile>`: start a grandchild that hangs and write its pid (process-tree kills).
 //! - `env <path>` / `args <path>` / `stdin <path>`: dump the environment, argv or the prompt
@@ -362,6 +364,16 @@ impl Fake {
                     "content": [{"type": "text", "text": rest}]},
             })),
             "tool" => self.tool(rest, Some(0)),
+            "ctx" => {
+                self.tool_seq += 1;
+                self.out(json!({
+                    "type": "assistant", "session_id": self.session,
+                    "message": {"id": format!("msg_ctx_{}", self.tool_seq), "role": "assistant",
+                        "content": [{"type": "text", "text": "working"}],
+                        "usage": {"input_tokens": rest.parse::<u64>().unwrap_or(0),
+                            "output_tokens": 1}},
+                }));
+            }
             "slowtool" => {
                 let (wait, rest) = rest.split_once(' ').unwrap_or((rest, ""));
                 let wait = if wait == "hang" {

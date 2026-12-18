@@ -6,14 +6,25 @@
 //! Progress is a task event (a note, evidence, a status change, a claim, ...) written by anyone
 //! but the re-evaluation loop itself; the counter steps once per [`STALL_STEP_MINUTES`] per
 //! running task. Its state lives in `meta`, so a restarted runner keeps counting.
+//!
+//! With the continuation flag on (`THRUST_CONTINUATION=1`) and a context knee set
+//! ([`KNEE_KEY`]), each tick also runs [`Service::restart_tick`] (docs/continuation.md): a live
+//! session whose context reached the knee, and a session that stopped without landing its
+//! task, get `decide_path`. A restart at the knee is the runner's wind-down message with reason
+//! `context_knee`; an escalation messages the planner with the unmet criteria (a
+//! recommendation only). Each decision is one `session.restart` event. Without the flag or the
+//! knee nothing changes.
 
 use std::collections::BTreeMap;
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use thrust_core::continuation::StopCause;
 use thrust_core::edit::{EditOp, Update};
 use thrust_core::reeval::autonomy::{AutoEdit, AutoLimits, AutoTask, Autonomy, plan_auto};
+use thrust_core::reeval::knee::{CtxBin, knee};
+use thrust_core::reeval::path::{Decision, Path, PathFacts, decide_path};
 use thrust_core::reeval::stall::{STALL_REPLAN_AT, StallState, stall_step};
 use thrust_core::reeval::{STALL_MINUTES, Trigger};
 use thrust_core::scope::{Scope, overlaps};
@@ -99,7 +110,115 @@ pub struct RegulateReport {
     pub autonomy: Autonomy,
     pub stalled: Vec<Trigger>,
     pub edits: Vec<AutoEdit>,
+    /// Continuation decisions this tick made ([`Service::restart_tick`]).
+    pub restarts: Vec<Restart>,
 }
+
+/// The `meta` key of the context knee, in tokens (unset: no knee, no knee restarts).
+pub const KNEE_KEY: &str = "restart.knee_tokens";
+
+/// The context knee in force, if one is set.
+pub fn knee_tokens(c: &Conn) -> rusqlite::Result<Option<u64>> {
+    let raw: Option<String> = c
+        .query_row("SELECT value FROM meta WHERE key = ?1", [KNEE_KEY], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    Ok(raw.and_then(|v| v.trim().parse().ok()))
+}
+
+/// Sets the context knee; `None` clears it.
+pub fn set_knee_tokens(tx: &Tx, tokens: Option<u64>) -> rusqlite::Result<()> {
+    match tokens {
+        None => tx.execute("DELETE FROM meta WHERE key = ?1", [KNEE_KEY])?,
+        Some(t) => tx.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
+            rusqlite::params![KNEE_KEY, t.to_string()],
+        )?,
+    };
+    Ok(())
+}
+
+/// The knee measured from every recorded session's context bins (`reeval::knee`); `None`
+/// under 30 sessions.
+pub fn measured_knee(c: &Conn) -> Result<Option<u64>> {
+    let mut st = c.prepare("SELECT value FROM meta WHERE key LIKE ?1 || '%'")?;
+    let sessions: Vec<Vec<CtxBin>> = st
+        .query_map([crate::service::activity::CTX_BINS_KEY], |r| {
+            r.get::<_, String>(0)
+        })?
+        .filter_map(|v| serde_json::from_str(&v.ok()?).ok())
+        .collect();
+    Ok(knee(&sessions))
+}
+
+/// One continuation decision of a tick.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Restart {
+    pub task: String,
+    pub session: String,
+    /// `knee`: a live session reached the knee; `stop`: a session ended without landing.
+    pub source: &'static str,
+    pub decision: Decision,
+    pub context_tokens: Option<u64>,
+    /// A live session was asked to wind down for a restart in place.
+    pub wound_down: bool,
+}
+
+/// The `session.restart` events' source of a knee crossing.
+pub const SOURCE_KNEE: &str = "knee";
+/// The `session.restart` events' source of a stop.
+pub const SOURCE_STOP: &str = "stop";
+
+/// `(criteria, unmet criterion ids)` of a task: a criterion is met once a passing `test`
+/// evidence ran exactly its test; one without a test is unmet (nothing shows it).
+fn unmet_criteria(c: &Conn, task: &crate::service::Task) -> Result<(u32, Vec<String>)> {
+    let Some(criteria) = task.plan.as_ref().and_then(|p| p.criteria.as_ref()) else {
+        return Ok((0, Vec::new()));
+    };
+    let mut st = c.prepare_cached(
+        "SELECT DISTINCT json_extract(data_json, '$.cmd') FROM evidence
+          WHERE task_id = ?1 AND kind = 'test' AND ok <> 0",
+    )?;
+    let passed: Vec<String> = st
+        .query_map([&task.id], |r| r.get::<_, Option<String>>(0))?
+        .filter_map(|r| r.ok().flatten())
+        .map(|s| s.trim().to_owned())
+        .collect();
+    let unmet = criteria
+        .iter()
+        .filter(|cr| {
+            cr.test
+                .as_deref()
+                .is_none_or(|t| !passed.iter().any(|p| p == t.trim()))
+        })
+        .map(|cr| cr.id.clone())
+        .collect();
+    Ok((u32::try_from(criteria.len()).unwrap_or(u32::MAX), unmet))
+}
+
+/// Restarts in place `task_id` already had (its `session.restart` events with a restart path).
+fn restarts_of(c: &Conn, board: &str, task_id: &str) -> Result<u32> {
+    let n: i64 = c.query_row(
+        "SELECT count(*) FROM events WHERE board_id = ?1 AND task_id = ?2 AND type = ?3
+           AND json_extract(data_json, '$.path.kind') = 'restart'",
+        rusqlite::params![board, task_id, EventType::SessionRestart.as_str()],
+        |r| r.get(0),
+    )?;
+    Ok(u32::try_from(n.max(0)).unwrap_or(u32::MAX))
+}
+
+/// A session's context now: its series' last point, else its peak.
+fn context_now(series: Option<&str>, peak: Option<i64>) -> Option<u64> {
+    series
+        .and_then(|j| serde_json::from_str::<Vec<u64>>(j).ok())
+        .and_then(|v| v.last().copied())
+        .or_else(|| peak.and_then(|p| u64::try_from(p).ok()))
+}
+
+/// A session the restart tick looks at: id, task, worktree, context now, ended.
+type Candidate = (String, String, String, Option<u64>, bool);
 
 /// The newest event seq per task on the board, leaving out the loop's own events.
 fn progress_marks(c: &Conn, board: &str) -> Result<BTreeMap<String, i64>> {
@@ -264,11 +383,27 @@ impl Service<'_> {
     /// Bounded mode it then applies `plan_auto`'s edits through [`Service::edit`], recording a
     /// `board.autoedit` event for each. A settled or server-managed board gets nothing.
     pub fn regulate_tick(&self, board_id: &str) -> Result<RegulateReport> {
-        self.regulate_tick_at(board_id, Clock::now())
+        self.regulate_tick_with(
+            board_id,
+            Clock::now(),
+            crate::runner::recover::continuation_enabled(),
+        )
     }
 
-    /// [`Service::regulate_tick`] at a given time (tests move it forward).
+    /// [`Service::regulate_tick`] at a given time (tests move it forward), without the
+    /// continuation decisions.
     pub fn regulate_tick_at(&self, board_id: &str, now: Timestamp) -> Result<RegulateReport> {
+        self.regulate_tick_with(board_id, now, false)
+    }
+
+    /// [`Service::regulate_tick`] at a given time, with [`Service::restart_tick`] when
+    /// `continuation` is on.
+    pub fn regulate_tick_with(
+        &self,
+        board_id: &str,
+        now: Timestamp,
+        continuation: bool,
+    ) -> Result<RegulateReport> {
         let (autonomy, stalled) = self.tx(|tx| {
             let board = must_board(tx, board_id)?;
             let autonomy = get_autonomy(tx, board_id)?;
@@ -299,6 +434,7 @@ impl Service<'_> {
             self.reeval_after(board_id, t);
         }
         report.stalled = stalled;
+        report.restarts = self.restart_tick(board_id, continuation)?;
         if autonomy != Autonomy::Bounded {
             return Ok(report);
         }
@@ -354,6 +490,142 @@ impl Service<'_> {
             report.edits.push(e);
         }
         Ok(report)
+    }
+
+    /// The continuation decisions of one tick; nothing unless `continuation` is on and a knee is
+    /// set. A live session of the board whose context reached the knee, and the latest session
+    /// of a ready task that ended without landing it, each get `decide_path` once (a
+    /// `session.restart` event marks it decided). A restart of a live session sends it the
+    /// runner's wind-down message; an escalation messages the board's planner with the unmet
+    /// criteria. A stopped session's decision is recorded only.
+    pub fn restart_tick(&self, board_id: &str, continuation: bool) -> Result<Vec<Restart>> {
+        if !continuation {
+            return Ok(Vec::new());
+        }
+        let Some(knee) = self.read(|c| Ok(knee_tokens(c)?))? else {
+            return Ok(Vec::new());
+        };
+        let candidates: Vec<Candidate> = self.read(|c| {
+            let mut st = c.prepare(
+                "SELECT s.id, s.task_id, s.worktree, s.ctx_series_json, s.peak_ctx_tokens,
+                        s.ended_at IS NOT NULL
+                   FROM run_sessions s JOIN runs r ON r.id = s.run_id
+                   JOIN tasks t ON t.id = s.task_id
+                  WHERE r.board_id = ?1
+                    AND NOT EXISTS (SELECT 1 FROM events e WHERE e.board_id = ?1
+                          AND e.type = ?2 AND e.session_id = s.id)
+                    AND ((s.ended_at IS NULL AND t.status = 'running')
+                      OR (s.ended_at IS NOT NULL AND COALESCE(s.outcome, '') <> 'done'
+                          AND t.status = 'ready'
+                          AND s.rowid = (SELECT s2.rowid FROM run_sessions s2
+                                WHERE s2.task_id = s.task_id
+                                ORDER BY s2.started_at DESC, s2.rowid DESC LIMIT 1)))
+                  ORDER BY s.started_at, s.rowid",
+            )?;
+            let rows = st
+                .query_map(
+                    rusqlite::params![board_id, EventType::SessionRestart.as_str()],
+                    |r| {
+                        let series: Option<String> = r.get(3)?;
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            context_now(series.as_deref(), r.get(4)?),
+                            r.get(5)?,
+                        ))
+                    },
+                )?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        })?;
+        let mut out = Vec::new();
+        for (sid, task_id, worktree, ctx, ended) in candidates {
+            if !ended && ctx.is_none_or(|c| c < knee) {
+                continue;
+            }
+            let cause = if ended {
+                StopCause::Ended
+            } else {
+                StopCause::WoundDown
+            };
+            let stop = crate::runner::recover::stop_facts(
+                self.store(),
+                &task_id,
+                &sid,
+                cause,
+                std::path::Path::new(&worktree),
+                Some(knee),
+            )
+            .map_err(|e| crate::service::BoardError::new(crate::service::Code::Invalid, e))?;
+            let Some(task) = self.get_task(&task_id)? else {
+                continue;
+            };
+            let (criteria, unmet, restarts) = self.read(|c| {
+                let (n, unmet) = unmet_criteria(c, &task)?;
+                Ok((n, unmet, restarts_of(c, board_id, &task_id)?))
+            })?;
+            let decision = decide_path(&PathFacts {
+                stop,
+                restarts,
+                criteria,
+                unmet,
+            });
+            let source = if ended { SOURCE_STOP } else { SOURCE_KNEE };
+            let wound_down = !ended && decision.path == Path::Restart;
+            self.tx(|tx| {
+                Self::event(
+                    tx,
+                    board_id,
+                    EventType::SessionRestart,
+                    json!({
+                        "source": source,
+                        "path": &decision.path,
+                        "reason": decision.reason,
+                        "contextTokens": ctx,
+                        "kneeTokens": knee,
+                        "restarts": restarts,
+                    }),
+                    Some(&task_id),
+                    Some(&sid),
+                )
+            })?;
+            if wound_down {
+                let why = format!(
+                    "this session's context ({} tokens) reached the learned knee ({knee}); \
+                     reason {}: the task restarts in place with your handoff",
+                    ctx.unwrap_or(0),
+                    decision.reason
+                );
+                self.send(
+                    board_id,
+                    crate::runner::RUN_SENDER,
+                    Some(&sid),
+                    &crate::runner::limits::wind_down_message(&why),
+                )?;
+            }
+            if let Path::Escalate { unmet } = &decision.path {
+                let planner = self.get_board(board_id)?.and_then(|b| b.created_by_session);
+                let body = format!(
+                    "task {} ({}) restarted {restarts} times with {} of {criteria} criteria \
+                     unmet ({}): consider resplitting or amending it (recommendation only)",
+                    task.key,
+                    task.id,
+                    unmet.len(),
+                    unmet.join(", ")
+                );
+                self.send(board_id, REEVAL_SESSION, planner.as_deref(), &body)?;
+            }
+            out.push(Restart {
+                task: task_id,
+                session: sid,
+                source,
+                decision,
+                context_tokens: ctx,
+                wound_down,
+            });
+        }
+        Ok(out)
     }
 }
 

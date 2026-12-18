@@ -319,6 +319,23 @@ pub fn record_continuation(
     Ok((choice, reason))
 }
 
+/// Whether the regulation tick asked session `sid` to wind down for a restart in place (a
+/// `session.restart` event of source `knee` with a restart path): its end is that restart, not
+/// a session that forgot `task done`.
+pub fn knee_restarted(store: &thrust_store::Store, sid: &str) -> Result<bool, String> {
+    store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM events WHERE session_id = ?1 AND type = ?2
+                   AND json_extract(data_json, '$.source') = 'knee'
+                   AND json_extract(data_json, '$.path.kind') = 'restart')",
+                params![sid, EventType::SessionRestart.as_str()],
+                |r| r.get::<_, bool>(0),
+            )?)
+        })
+        .map_err(|e| e.to_string())
+}
+
 fn close_session(
     store: &thrust_store::Store,
     sid: &str,
