@@ -1,9 +1,12 @@
 //! Release and fixture helpers. `golden` is the normalizer the golden-fixture harness uses;
-//! `sync-skills` copies the plan-format block into the skills; `ci` runs fmt, clippy and tests;
+//! `sync-skills` copies the plan-format block into the skills; `cards` regenerates every copy of
+//! the session card (the skill's worker block and the golden files) from `docs/card.md`; `ci`
+//! checks the card copies and runs fmt, clippy and tests;
 //! `size` builds the release binary and checks it against the 6 MiB budget; `bench orch` runs the
 //! orchestration benchmark on the fake `claude` (`--check`: against the stored thresholds); `eval`
 //! runs paired arms on the eval set and the bench fixtures (docs/eval.md).
 mod bench_orch;
+mod cards;
 mod eval;
 mod golden;
 mod size;
@@ -17,12 +20,14 @@ fn main() -> anyhow::Result<()> {
     let root = root.as_path();
     match args.first().map(String::as_str) {
         Some("sync-skills") => sync_skills::run(root, &args[1..]).map_err(anyhow::Error::msg),
+        Some("cards") => cards::run(root, &args[1..]),
         Some("ci") => ci(root),
         Some("size") => size::run(root, &args[1..]),
         Some("bench") => bench_orch::run(root, &args[1..]),
         Some("eval") => eval::run(root, &args[1..]),
         _ => anyhow::bail!(
-            "usage: cargo xtask sync-skills [--check] | cargo xtask ci | cargo xtask size \
+            "usage: cargo xtask sync-skills [--check] | cargo xtask cards [--check] \
+             | cargo xtask ci | cargo xtask size \
              | cargo xtask bench orch [--check] [--thresholds <file>] \
              | cargo xtask eval --fingerprint A,B --runs N --budget <usd> [--dry-run]"
         ),
@@ -30,8 +35,18 @@ fn main() -> anyhow::Result<()> {
 }
 
 /// The checks every commit must pass (CLAUDE.md), as one command a board can verify with:
-/// `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace`.
+/// `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace`;
+/// first, without a build, that no copy of the session card is stale (`cards --check`).
 fn ci(root: &Path) -> anyhow::Result<()> {
+    eprintln!("xtask ci: cards --check");
+    let started = std::time::Instant::now();
+    let cards = cards::run(root, &["--check".to_owned()]);
+    eprintln!(
+        "xtask ci: step cards {} {}ms",
+        if cards.is_ok() { "ok" } else { "failed" },
+        started.elapsed().as_millis()
+    );
+    cards?;
     let steps: [&[&str]; 3] = [
         &["fmt", "--all", "--check"],
         &[

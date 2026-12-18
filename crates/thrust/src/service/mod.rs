@@ -40,27 +40,6 @@ mod unblock;
 mod verify;
 pub mod wait;
 
-/// Stubs of the contracts-2 commands. Each returns the same unavailable error until its task
-/// lands; the task moves its module into a file of its own.
-macro_rules! stub_modules {
-    ($($m:ident => $what:literal),* $(,)?) => {$(
-        pub mod $m {
-            //! A stub until its task fills it in.
-            use super::{BoardError, Code, Result};
-
-            /// Runs the command.
-            pub fn run() -> Result<()> {
-                Err(BoardError::new(
-                    Code::Unavailable,
-                    concat!($what, " is not implemented yet"),
-                ))
-            }
-        }
-    )*};
-}
-
-stub_modules! {}
-
 use std::fmt;
 
 use jiff::{SignedDuration, Timestamp};
@@ -90,8 +69,8 @@ pub use proposals::{
 };
 pub use report::BoardReport;
 pub use roles::{
-    BoardAction, ModeBoard, ModeState, Role, RouteMode, SessionRole, allowed_modes, authorize,
-    mode_state,
+    BoardAction, ModeBoard, ModeState, Role, RouteMode, SessionRole, WorkerAccess, allowed_modes,
+    authorize, mode_state,
 };
 pub use task::{Evidence, NOTE_CAP, NewTask, WorktreeInfo, guard_message, unique_key};
 pub use unblock::SystemProbe;

@@ -13,6 +13,7 @@ mod help;
 mod map;
 pub mod output;
 mod plan;
+mod registry;
 mod remote;
 mod replay;
 mod report;
@@ -54,103 +55,6 @@ use crate::service::{
 };
 use args::{Args, UsageError, list};
 use output::{Cap, JsNum, clean, json_line, summary, summary_until, task_line, untrusted};
-
-pub const USAGE: &str = "usage: thrust <command> [--json] [--session <id>] [--board <id>]
-  plan check <file>
-  plan lint <file> [--write] | repair <file> [--write] | route <file> [--workers-max N] [--runs N] [--seed N]
-  plan prompt [<draft>] [--request <t>] [--board <id>] [--budget N] [--no-intake]
-  plan apply <file> [--yes] [--parent <taskId> | --board <id>]
-             [--mode shared|worktree] [--target <branch>] [--approval auto|manual]  (a new board)
-             [--override <CODE,...>]  (accept the blocking preflight findings it names)
-  plan reeval [--board <id>] [--trigger landed:<task>|red:<task>|...] [--apply]
-              (--apply needs --session: the board's planner)
-  plan subplan <taskId> <file>
-  plan backtest [--threshold 0.8] [--write-policy]   (score every lint on stored boards)
-  map arch [--write] [--budget N] [--refresh]
-  decision raise --task <id> --question <q> --option <a> [--option <b>...] [--default <a>]
-                 [--touch <path>...] [--reversible yes|no]
-  decision answer <id> <choice> [--why <t>] | ls [--status open|answered|all]
-  board create <file> [--title <t>] [--mode shared|worktree] [--target <branch>]
-               [--approval auto|manual]
-  board create <file> --parent <taskId> [--title <t>]  (child board; inherits mode and target)
-  board start | pause | resume | cancel | show | list [--all] | edit <ops.json>
-  board start [--override <CODE,...>]  (preflight first: a blocking finding refuses the start)
-  board map [--json] [--width <n>] [--ascii]
-  board replan <planFile> [--dry-run]
-  board push [--api <url>] [--plan-only]
-  board context [--json]
-  board intent --mode <m> (--explicit | --inferred)
-  board report [--compare <board>] [--json]  (what landed and failed, what-ifs, reds; --compare: paired CI)
-  board wait [--timeout 30m]        (until no task can move on its own; exit 0 done, 1 failure, 3 needs a person, 4 timeout)
-  task add --title <t> --acceptance <a> --scope <a,b> [--after <k1,k2>] [--key <k>]
-           [--related <id> --reason <why>]  (needed to add past a strong match)
-  task amend <id> <text>
-  task update <id> [--title <t>] [--acceptance <a>] [--scope <a,b>] | rm <id>
-  task related [--text <t>] [--paths a,b] [--symbols a,b]
-  task propose --title <t> --acceptance <a> --scope <a,b> [--after <k1,k2>] --reason <why>
-  task propose --update <taskId> [--title <t>] [--acceptance <a>] [--scope <a,b>] --reason <why>
-  task proposals [--status proposed|accepted|dismissed|duplicate|all]
-  task accept <proposalId> [--related <taskId> --reason <why>]
-  task dismiss <proposalId> [<reason> | --reason <why>]
-  task claim [<taskId>] [--agent <label>] | release <id> | note <id> <text> | done <id>
-  task start <id> [--agent <label>]  (worktree mode: claims it and prints its worktree)
-  task verify <id> [--cwd <dir>] [--timeout <ms>] | retry <id> | cancel <id>
-  task block <id> <reason> [--until needs:<prog>,mem:<size>,file:<path>,after:<time|30m>]
-  task scope-request <id> --path <path> --kind mechanical|additive|modifying|breaking --why <t>
-                     (ask to write a path outside the task's scope)
-  task sibling-diff <id> [--path <path>]   (what the task owning a path has changed so far)
-  check test|build|lint [--task <id>] [--filter <text>]   (the repo's command in the worktree)
-  check output <handle> [--failure <n>] [--page <n>]   (more of a check's output)
-  memory propose <taskId> --kind fact|convention|interface|gotcha --title <t> --body <b>
-                 --paths <a,b>
-  memory ls [--status <s>] [--board <id>] [--judge] | show <id> | reject <id> [<reason>] | restore <id>
-  msg send [--to <sessionId>] <text> | inbox
-  merge run [--board <id>] [--once] | status [--json] | approve <taskId> | reject <taskId> <reason>
-  run --board <id> [--workers N|auto|auto:N] [--reserve <size>] [--session-mem <size>]
-      [--turn-cap N] [--timeout 30m]
-      [--json]   (headless claude sessions)
-  ui snapshot [--board <id>]        (the Claude Code pane's read model; never creates the DB)
-  ui ask --board <id> --body <question>   (a question for the person; any session)
-  ui answer --board <id> --key <questionId> --body <reply> | accept|dismiss --key <proposalId>
-  ui approve|reject|retry --board <id> --key <taskId> --rev <revision> [--body <reason>]
-  ui stop --board <id> --key <taskId> --rev <revision>   (end a task's fix chain; its merge stays held)
-  ui set --board <id> [--approval auto|manual] [--fix-limit 0..3]
-         [--workers N|auto|auto:N|run] [--session-mem <size>|learn]
-         [--autonomy manual|bounded]
-         (planner only; both change a running run: its worker cap and the memory it charges
-          each session, below the real peak to overlap sessions; bounded autonomy lets the
-          runner order tasks whose scopes overlap, see docs/autonomy.md)
-  ui resolve --board <id> --key <questionId|proposalId|taskId> [--rev <revision>] [--body <why>]
-             (takes a resolved problem out of the inbox; a task's comes back when it changes)
-  ui activity --board <id> --task <taskId>   (a task's session: spend, last words, tool steps)
-  ui changes --board <id> --task <taskId>    (files changed in the task's worktree; read-only)
-  ui session --board <id> --task <taskId>    (a window on a fork of the task's headless session)
-  db check [--json]                 (exit 1 on errors)
-  gate refusals [--since 7d] [--json]   (what the scope gate refused, grouped)
-  gate review [--since <dur>] [--json]  (calls the tiered gate judged, to confirm or overrule)
-  gate rules [rm <id>] [--json]         (the gate rules this repo learned)
-  plan scaffold <file> [--write] [--board <id> | --target <branch>]
-              (the interfaces.spec stubs; --write checks and lands them on the target)
-  board replay [<boardId>] [--policy workers=N,drop=compile|all,gate=batch|tiered] [--json]
-               (the board's recorded run replayed in sim, recorded policy beside the variant)
-  stats export [--out <file>]       (anonymized outcomes as JSON: no titles, paths hashed; no network)
-  tune ls | show <param> | revert <param> [--board <id>]   (the tuning registry, .thrust/tuning.json)
-  tune promote <param> --evidence <file>   (refused without 6+ pairs, an interval above zero,
-                                            no landed loss and a matching manifest)
-  tune manifest [--board <a,b>]     (the frozen manifest an evidence file must carry)
-  tune propose <knob> <from> <to> --evidence <results> [--board <id>]
-               (staged replay and a held-out split; a winner is filed as a proposal, never applied)
-  tune regressions [--json]         (accepted changes after which tasks land less often)
-  failures ls [--json]              (known failures: repeated signatures and what resolved them)
-  plan recall <text> [--kind <k>] [--json]   (similar past tasks as record-only cards)
-  doctor [--json]
-  setup [--json] [--write] [--force] [--skills] [--no-intake]   (never opens the DB; no network)
-        [--mode shared|worktree] [--approval auto|manual] [--workers auto|auto:N|N]  (intake)
-  skill lint <path>...              (exit 1 on any problem)
-  mcp                              (MCP over stdio; session from THRUST_SESSION)
-  help [<command>]                  (also <command> --help or -h; never opens the DB)
-Given --session, a session that holds a task on a board another session created is a worker and
-may only act on its own task; editing and replanning are the planner's.";
 
 const MESSAGE_CAP: Cap = Cap::MESSAGES;
 
@@ -244,7 +148,7 @@ pub fn run(argv: &[String]) -> i32 {
             code
         }
         Err(CliError::Usage(m)) => {
-            print_err(&format!("{m}\n{USAGE}\n"));
+            print_err(&format!("{m}\n{}\n", registry::usage()));
             2
         }
         Err(CliError::Board(e)) => {

@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 
 /// One generated block: the `begin ... end` span of `source`, markers included, copied into each
 /// target.
+#[derive(Clone, Copy)]
 pub struct Block {
     pub source: &'static str,
     pub begin: &'static str,
@@ -23,20 +24,22 @@ pub struct Block {
     pub targets: &'static [&'static str],
 }
 
-pub const BLOCKS: &[Block] = &[
-    Block {
-        source: "docs/plan-format.md",
-        begin: "<!-- plan-format:begin -->",
-        end: "<!-- plan-format:end -->",
-        targets: &["plugins/thrust-board/skills/plan/SKILL.md"],
-    },
-    Block {
-        source: "docs/card.md",
-        begin: "<!-- worker:begin -->",
-        end: "<!-- worker:end -->",
-        targets: &["plugins/thrust-board/skills/board-worker/SKILL.md"],
-    },
-];
+const PLAN_FORMAT: Block = Block {
+    source: "docs/plan-format.md",
+    begin: "<!-- plan-format:begin -->",
+    end: "<!-- plan-format:end -->",
+    targets: &["plugins/thrust-board/skills/plan/SKILL.md"],
+};
+
+/// The card's worker part. `cargo xtask cards` also keeps the other copies of the card in step.
+const CARD: Block = Block {
+    source: "docs/card.md",
+    begin: "<!-- worker:begin -->",
+    end: "<!-- worker:end -->",
+    targets: &["plugins/thrust-board/skills/board-worker/SKILL.md"],
+};
+
+pub const BLOCKS: &[Block] = &[PLAN_FORMAT, CARD];
 
 /// The `begin ... end` span of `text`, markers included, as byte offsets.
 fn span(text: &str, b: &Block, what: &Path) -> Result<(usize, usize), String> {
@@ -87,6 +90,11 @@ fn sync_blocks(root: &Path, blocks: &[Block], check: bool) -> Result<Vec<PathBuf
 /// [`sync_blocks`] over [`BLOCKS`].
 pub fn sync(root: &Path, check: bool) -> Result<Vec<PathBuf>, String> {
     sync_blocks(root, BLOCKS, check)
+}
+
+/// [`sync_blocks`] over the card's block alone: the skill part of `cargo xtask cards`.
+pub fn sync_card(root: &Path, check: bool) -> Result<Vec<PathBuf>, String> {
+    sync_blocks(root, &[CARD], check)
 }
 
 /// The CLI entry: `--check` fails on drift; otherwise rewrites and lists what changed.

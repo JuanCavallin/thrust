@@ -9,8 +9,29 @@ use thrust_core::state::{BoardStatus, TaskStatus};
 
 use super::{BoardError, BoardView, Code, Result, Service, get_board, held_by};
 
+/// What a worker session may do with an action. Planners may run every action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerAccess {
+    /// Any task, or none: reads, and commands whose service checks that the caller holds the
+    /// task it names (`decision raise`, `plan subplan`; spec 2026-12-15 sections 5 and 6); a
+    /// check's output is read by its handle, which its service ties to the task that ran it.
+    Any,
+    /// Only on one of the worker's own tasks.
+    Own,
+    /// Planners only.
+    Never,
+}
+
+/// The action table, one line per `group.cmd` of the CLI: the variant, its name, and what a
+/// worker may do with it (`[any]`, `[own]`, or nothing for planners only). Adding a CLI command
+/// that goes through the role gate is a line here, beside its entry in the CLI registry
+/// (`cli/registry.rs`); a test there fails when the two drift. `task claim` and `task start`
+/// carry no tag: [`authorize`] treats them on their own.
 macro_rules! actions {
-    ($($variant:ident => $name:literal,)*) => {
+    (@access) => { WorkerAccess::Never };
+    (@access any) => { WorkerAccess::Any };
+    (@access own) => { WorkerAccess::Own };
+    ($($variant:ident => $name:literal $([$access:ident])?,)*) => {
         /// Every `group.cmd` of the CLI; the CLI's command table is keyed on this.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
         pub enum BoardAction {
@@ -23,6 +44,13 @@ macro_rules! actions {
             pub fn as_str(self) -> &'static str {
                 match self {
                     $(BoardAction::$variant => $name,)*
+                }
+            }
+
+            /// What a worker session may do with the action.
+            pub fn worker_access(self) -> WorkerAccess {
+                match self {
+                    $(BoardAction::$variant => actions!(@access $($access)?),)*
                 }
             }
         }
@@ -40,68 +68,68 @@ macro_rules! actions {
 }
 
 actions! {
-    PlanCheck => "plan.check",
+    PlanCheck => "plan.check" [any],
     BoardCreate => "board.create",
     BoardStart => "board.start",
     BoardPause => "board.pause",
     BoardResume => "board.resume",
     BoardCancel => "board.cancel",
-    BoardShow => "board.show",
-    BoardList => "board.list",
+    BoardShow => "board.show" [any],
+    BoardList => "board.list" [any],
     BoardEdit => "board.edit",
     BoardReplan => "board.replan",
     BoardPush => "board.push",
-    BoardContext => "board.context",
-    BoardIntent => "board.intent",
-    BoardReport => "board.report",
-    BoardWait => "board.wait",
+    BoardContext => "board.context" [any],
+    BoardIntent => "board.intent" [any],
+    BoardReport => "board.report" [any],
+    BoardWait => "board.wait" [any],
     TaskAdd => "task.add",
     TaskUpdate => "task.update",
     TaskRm => "task.rm",
     TaskClaim => "task.claim",
     TaskStart => "task.start",
-    TaskRelease => "task.release",
-    TaskNote => "task.note",
-    TaskDone => "task.done",
-    TaskVerify => "task.verify",
+    TaskRelease => "task.release" [own],
+    TaskNote => "task.note" [own],
+    TaskDone => "task.done" [own],
+    TaskVerify => "task.verify" [own],
     TaskRetry => "task.retry",
     TaskCancel => "task.cancel",
-    TaskBlock => "task.block",
-    TaskRelated => "task.related",
-    TaskAmend => "task.amend",
-    TaskPropose => "task.propose",
-    TaskProposals => "task.proposals",
+    TaskBlock => "task.block" [own],
+    TaskRelated => "task.related" [any],
+    TaskAmend => "task.amend" [own],
+    TaskPropose => "task.propose" [any],
+    TaskProposals => "task.proposals" [any],
     TaskAccept => "task.accept",
     TaskDismiss => "task.dismiss",
-    MemoryPropose => "memory.propose",
-    MemoryLs => "memory.ls",
-    MemoryShow => "memory.show",
+    MemoryPropose => "memory.propose" [own],
+    MemoryLs => "memory.ls" [any],
+    MemoryShow => "memory.show" [any],
     MemoryReject => "memory.reject",
     MemoryRestore => "memory.restore",
-    MsgSend => "msg.send",
-    MsgInbox => "msg.inbox",
+    MsgSend => "msg.send" [any],
+    MsgInbox => "msg.inbox" [any],
     MergeRun => "merge.run",
-    MergeStatus => "merge.status",
+    MergeStatus => "merge.status" [any],
     MergeApprove => "merge.approve",
     MergeReject => "merge.reject",
     // The planner (spec 2026-12-15).
-    MapArch => "map.arch",
-    PlanLint => "plan.lint",
+    MapArch => "map.arch" [any],
+    PlanLint => "plan.lint" [any],
     PlanRepair => "plan.repair",
-    PlanRoute => "plan.route",
-    PlanPrompt => "plan.prompt",
-    PlanApply => "plan.apply",
+    PlanRoute => "plan.route" [any],
+    PlanPrompt => "plan.prompt" [any],
+    PlanApply => "plan.apply" [any],
     PlanReeval => "plan.reeval",
-    PlanSubplan => "plan.subplan",
-    DecisionRaise => "decision.raise",
+    PlanSubplan => "plan.subplan" [any],
+    DecisionRaise => "decision.raise" [any],
     DecisionAnswer => "decision.answer",
     DecisionLs => "decision.ls",
     // A worker's checks and scope requests (schema v11). The CLI spells them `check <kind>`,
     // `check output`, `task scope-request` and `task sibling-diff`.
-    TaskCheck => "task.check",
-    TaskCheckOutput => "task.check_output",
-    TaskScopeRequest => "task.scope_request",
-    TaskSiblingDiff => "task.sibling_diff",
+    TaskCheck => "task.check" [own],
+    TaskCheckOutput => "task.check_output" [any],
+    TaskScopeRequest => "task.scope_request" [own],
+    TaskSiblingDiff => "task.sibling_diff" [own],
     // The plan scaffold (ADR 0002): lands a commit on the target, so planners only.
     PlanScaffold => "plan.scaffold",
     PlanBacktest => "plan.backtest",
@@ -129,49 +157,6 @@ pub struct SessionRole {
     pub own_tasks: Vec<String>,
 }
 
-/// Worker commands that need no task. `decision raise` and `plan subplan` name a task, but
-/// their services check that the caller holds it (spec 2026-12-15 sections 5 and 6); a check's
-/// output is read by its handle, which its service ties to the task that ran it.
-const WORKER_FREE: [BoardAction; 23] = [
-    BoardAction::BoardShow,
-    BoardAction::BoardList,
-    BoardAction::BoardContext,
-    BoardAction::BoardIntent,
-    // Reads: what landed and failed, and waiting for the board to settle.
-    BoardAction::BoardReport,
-    BoardAction::BoardWait,
-    BoardAction::PlanCheck,
-    BoardAction::TaskRelated,
-    BoardAction::TaskPropose,
-    BoardAction::TaskProposals,
-    BoardAction::MsgSend,
-    BoardAction::MsgInbox,
-    BoardAction::MergeStatus,
-    BoardAction::MemoryLs,
-    BoardAction::MemoryShow,
-    BoardAction::MapArch,
-    BoardAction::PlanLint,
-    BoardAction::PlanRoute,
-    BoardAction::PlanPrompt,
-    BoardAction::PlanSubplan,
-    BoardAction::PlanApply,
-    BoardAction::DecisionRaise,
-    BoardAction::TaskCheckOutput,
-];
-/// Worker commands that act on one of the worker's own tasks.
-const WORKER_OWN: [BoardAction; 10] = [
-    BoardAction::TaskNote,
-    BoardAction::TaskAmend,
-    BoardAction::TaskDone,
-    BoardAction::TaskVerify,
-    BoardAction::TaskBlock,
-    BoardAction::TaskRelease,
-    BoardAction::MemoryPropose,
-    BoardAction::TaskCheck,
-    BoardAction::TaskScopeRequest,
-    BoardAction::TaskSiblingDiff,
-];
-
 impl Service<'_> {
     /// The session's role over the repo's open boards (all repos when `repo` is `None`). A
     /// board with no recorded creator (made before roles existed) never makes anyone a worker.
@@ -197,7 +182,7 @@ impl Service<'_> {
 
 /// FORBIDDEN when the role may not run `action` (on `task_id`). Planners may run everything.
 pub fn authorize(r: &SessionRole, action: BoardAction, task_id: Option<&str>) -> Result<()> {
-    if r.role == Role::Planner || WORKER_FREE.contains(&action) {
+    if r.role == Role::Planner || action.worker_access() == WorkerAccess::Any {
         return Ok(());
     }
     let own = r.own_tasks.join(", ");
@@ -221,7 +206,7 @@ pub fn authorize(r: &SessionRole, action: BoardAction, task_id: Option<&str>) ->
             only_own()
         };
     }
-    if WORKER_OWN.contains(&action) {
+    if action.worker_access() == WorkerAccess::Own {
         return match task_id {
             Some(id) if r.own_tasks.iter().any(|t| t == id) => Ok(()),
             _ => only_own(),

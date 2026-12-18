@@ -7,101 +7,7 @@
 
 use std::collections::HashMap;
 
-/// Flags that take a value. The first block is board-lite's; the rest are `thrust` additions.
-const VALUE_FLAGS: &[&str] = &[
-    "to",
-    "session",
-    "board",
-    "title",
-    "agent",
-    "cwd",
-    "timeout",
-    "api",
-    "acceptance",
-    "scope",
-    "after",
-    "key",
-    "mode",
-    "text",
-    "paths",
-    "symbols",
-    "related",
-    "reason",
-    // thrust
-    "target",
-    "width",
-    "approval",
-    "update",
-    "kind",
-    "body",
-    "status",
-    "since",
-    "until",
-    "rev",
-    "task",
-    "fix-limit",
-    // the planner (spec 2026-12-15)
-    "budget",
-    "workers-max",
-    "runs",
-    "seed",
-    "request",
-    "trigger",
-    "parent",
-    "question",
-    "option",
-    "default",
-    "touch",
-    "reversible",
-    "why",
-    // setup (an intake answer; `run` parses its own)
-    "workers",
-    "session-mem",
-    // ui set: the board's autonomy (docs/autonomy.md)
-    "autonomy",
-    // checks and scope requests (schema v11)
-    "filter",
-    "failure",
-    "page",
-    "path",
-    // board replay
-    "policy",
-    // board report
-    "compare",
-    // plan backtest
-    "threshold",
-    // stats export
-    "out",
-    // plan apply and board start: blocking preflight codes to accept
-    "override",
-    // tune promote
-    "evidence",
-];
-
-const BOOL_FLAGS: &[&str] = &[
-    "json",
-    "all",
-    "plan-only",
-    "dry-run",
-    "explicit",
-    "inferred",
-    // thrust
-    "ascii",
-    "once",
-    // the planner
-    "write",
-    "refresh",
-    "no-intake",
-    "yes",
-    "apply",
-    // setup
-    "force",
-    "skills",
-    // plan backtest
-    "write-policy",
-    // memory ls: the shadow judge's scores
-    "judge",
-];
+use super::registry::{is_bool_flag, is_value_flag};
 
 /// A usage error: printed with the usage text, exit 2.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,11 +37,11 @@ impl Args {
                 a.pos.push(w.clone());
                 continue;
             };
-            if BOOL_FLAGS.contains(&name) {
+            if is_bool_flag(name) {
                 if !a.bools.iter().any(|b| b == name) {
                     a.bools.push(name.to_owned());
                 }
-            } else if VALUE_FLAGS.contains(&name) {
+            } else if is_value_flag(name) {
                 let v = it
                     .next()
                     .ok_or_else(|| UsageError::new(format!("--{name} needs a value")))?;
@@ -201,7 +107,7 @@ pub fn help_topic(argv: &[String]) -> Option<String> {
         if w == "--help" || (w == "-h" && pos.len() < 3) {
             help = true;
         } else if let Some(name) = w.strip_prefix("--") {
-            if VALUE_FLAGS.contains(&name) {
+            if is_value_flag(name) {
                 it.next();
             }
         } else {
@@ -341,16 +247,6 @@ mod tests {
         assert_eq!(h(&["task", "note", "t1", "-h"]), None);
         assert_eq!(h(&["task", "add", "--title", "--help"]), None);
         assert_eq!(h(&["board", "show"]), None);
-    }
-
-    #[test]
-    fn usage_names_every_flag() {
-        for f in VALUE_FLAGS.iter().chain(BOOL_FLAGS) {
-            assert!(
-                crate::cli::USAGE.contains(&format!("--{f}")),
-                "USAGE does not mention --{f}"
-            );
-        }
     }
 
     #[test]
