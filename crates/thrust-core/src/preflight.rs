@@ -16,7 +16,10 @@ use std::collections::BTreeSet;
 use serde::Serialize;
 
 use crate::plan::PlanFile;
+
+mod context;
 use crate::planlint::{Lint, Severity};
+pub use context::{ContextInputs, context_findings};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -32,6 +35,26 @@ pub enum FindingCode {
     Lint(String),
     EstimateOverSession,
     NoFastCheck,
+    /// Context findings ([`context_findings`]).
+    LongSession,
+    FusableChain,
+    WaveZeroTooBig,
+    HighFanoutHub,
+}
+
+impl FindingCode {
+    /// The code as a lint policy names it (`OVER_BUDGET`, `LONG_SESSION`).
+    pub fn name(&self) -> String {
+        match self {
+            FindingCode::Lint(n) => n.clone(),
+            FindingCode::EstimateOverSession => "ESTIMATE_OVER_SESSION".to_owned(),
+            FindingCode::NoFastCheck => "NO_FAST_CHECK".to_owned(),
+            FindingCode::LongSession => "LONG_SESSION".to_owned(),
+            FindingCode::FusableChain => "FUSABLE_CHAIN".to_owned(),
+            FindingCode::WaveZeroTooBig => "WAVE_ZERO_TOO_BIG".to_owned(),
+            FindingCode::HighFanoutHub => "HIGH_FANOUT_HUB".to_owned(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

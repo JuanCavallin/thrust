@@ -104,6 +104,7 @@ actions! {
     TaskSiblingDiff => "task.sibling_diff",
     // The plan scaffold (ADR 0002): lands a commit on the target, so planners only.
     PlanScaffold => "plan.scaffold",
+    PlanBacktest => "plan.backtest",
 }
 
 impl std::fmt::Display for BoardAction {

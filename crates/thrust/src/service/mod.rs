@@ -7,6 +7,7 @@
 
 pub mod activity;
 pub mod archmap;
+pub mod backtest;
 mod board;
 pub mod calibrate;
 pub mod check;
@@ -17,6 +18,7 @@ mod messages;
 pub mod nest;
 pub mod observations;
 pub mod outcome;
+pub mod preflight;
 mod proposals;
 pub mod publish;
 pub mod reeval;
@@ -26,6 +28,7 @@ mod roles;
 pub mod scaffold;
 pub mod scope;
 pub mod setup;
+pub mod stats;
 mod task;
 pub mod timings;
 mod unblock;
@@ -52,10 +55,8 @@ macro_rules! stub_modules {
 }
 
 stub_modules! {
-    backtest => "plan backtest",
     judge => "the judge",
     learned => "learned rules",
-    stats => "stats export",
 }
 
 use std::fmt;

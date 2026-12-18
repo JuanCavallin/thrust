@@ -19,6 +19,7 @@ mod scope;
 mod session_window;
 mod setup;
 mod skill;
+mod stats;
 mod ui;
 #[cfg(windows)]
 mod viewer;
@@ -58,9 +59,11 @@ pub const USAGE: &str = "usage: thrust <command> [--json] [--session <id>] [--bo
   plan prompt [<draft>] [--request <t>] [--board <id>] [--budget N] [--no-intake]
   plan apply <file> [--yes] [--parent <taskId> | --board <id>]
              [--mode shared|worktree] [--target <branch>] [--approval auto|manual]  (a new board)
+             [--override <CODE,...>]  (accept the blocking preflight findings it names)
   plan reeval [--board <id>] [--trigger landed:<task>|red:<task>|...] [--apply]
               (--apply needs --session: the board's planner)
   plan subplan <taskId> <file>
+  plan backtest [--threshold 0.8] [--write-policy]   (score every lint on stored boards)
   map arch [--write] [--budget N] [--refresh]
   decision raise --task <id> --question <q> --option <a> [--option <b>...] [--default <a>]
                  [--touch <path>...] [--reversible yes|no]
@@ -69,6 +72,7 @@ pub const USAGE: &str = "usage: thrust <command> [--json] [--session <id>] [--bo
                [--approval auto|manual]
   board create <file> --parent <taskId> [--title <t>]  (child board; inherits mode and target)
   board start | pause | resume | cancel | show | list [--all] | edit <ops.json>
+  board start [--override <CODE,...>]  (preflight first: a blocking finding refuses the start)
   board map [--json] [--width <n>] [--ascii]
   board replan <planFile> [--dry-run]
   board push [--api <url>] [--plan-only]
@@ -125,10 +129,9 @@ pub const USAGE: &str = "usage: thrust <command> [--json] [--session <id>] [--bo
   gate rules [rm <id>] [--json]         (the gate rules this repo learned)
   plan scaffold <file> [--write] [--board <id> | --target <branch>]
               (the interfaces.spec stubs; --write checks and lands them on the target)
-  plan backtest <file>              (not implemented yet)
   board replay [<boardId>] [--policy workers=N,drop=compile|all,gate=batch|tiered] [--json]
                (the board's recorded run replayed in sim, recorded policy beside the variant)
-  stats export                      (not implemented yet)
+  stats export [--out <file>]       (anonymized outcomes as JSON: no titles, paths hashed; no network)
   doctor [--json]
   setup [--json] [--write] [--force] [--skills] [--no-intake]   (never opens the DB; no network)
         [--mode shared|worktree] [--approval auto|manual] [--workers auto|auto:N|N]  (intake)
@@ -682,15 +685,8 @@ impl Cx {
         if group == "gate" {
             return self.gate(&e, &cmd);
         }
-        // Contracts 2: parsed and dispatched, their work lands with their tasks.
-        let stub = match action_name.as_str() {
-            "plan.backtest" => Some(crate::service::backtest::run()),
-            "stats.export" => Some(crate::service::stats::run()),
-            _ => None,
-        };
-        if let Some(r) = stub {
-            r?;
-            return Err(usage("unreachable"));
+        if action_name == "stats.export" {
+            return self.stats_export(&e);
         }
         // Before the role gate: neither opens the board DB, even with --session.
         if group == "setup" {
@@ -738,7 +734,7 @@ impl Cx {
             A::PlanCheck => self.plan_check(&e),
             A::BoardCreate => self.board_create(&e),
             A::BoardList => self.board_list(&e),
-            A::BoardStart => self.lifecycle(&e, |s, id| s.start(id)),
+            A::BoardStart => self.board_start(&e),
             A::BoardPause => self.lifecycle(&e, |s, id| s.pause(id)),
             A::BoardResume => self.lifecycle(&e, |s, id| s.resume(id)),
             A::BoardCancel => self.lifecycle(&e, |s, id| s.cancel(id)),
@@ -862,6 +858,7 @@ impl Cx {
             A::PlanScaffold => self.plan_scaffold(&e),
             A::PlanReeval => self.plan_reeval(&e),
             A::PlanSubplan => self.plan_subplan(&e),
+            A::PlanBacktest => self.plan_backtest(&e),
             A::DecisionRaise => self.decision_raise(&e),
             A::DecisionAnswer => self.decision_answer(&e),
             A::DecisionLs => self.decision_ls(&e),

@@ -68,6 +68,12 @@ const VALUE_FLAGS: &[&str] = &[
     "policy",
     // board report
     "compare",
+    // plan backtest
+    "threshold",
+    // stats export
+    "out",
+    // plan apply and board start: blocking preflight codes to accept
+    "override",
 ];
 
 const BOOL_FLAGS: &[&str] = &[
@@ -89,6 +95,8 @@ const BOOL_FLAGS: &[&str] = &[
     // setup
     "force",
     "skills",
+    // plan backtest
+    "write-policy",
 ];
 
 /// A usage error: printed with the usage text, exit 2.
