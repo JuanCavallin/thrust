@@ -1,0 +1,8 @@
+# Default owner for everything in the repo
+* @JuanCavallin
+
+# Specific folder owned by a team
+# /frontend/ @your-org/frontend-team
+
+# Specific file type
+# *.sql @db-admin
