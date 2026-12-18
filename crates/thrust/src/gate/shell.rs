@@ -16,8 +16,12 @@
 //! `python -c`, `node -e`, `find -exec`, `xargs`, encoded PowerShell, heredocs with an unquoted
 //! delimiter, brace and tilde expansion, and every command not on its lists. A `$(cmd)` whose
 //! command is itself read-only, and a heredoc with a quoted delimiter (`<<'EOF'`, PowerShell's
-//! `@'...'@`), only supply words and stdin text and are read. Unknown is not a pass by itself:
-//! the tiers of ADR 0001 (`docs/adr/0001-tiered-command-gate.md`) decide what happens next. T1
+//! `@'...'@`), only supply words and stdin text and are read; fed to `bash`/`sh` it is read as
+//! the script it is, and fed to `python -` it is read when every file it writes is a literal
+//! (see [`python_writes`]). `git add` names what it stages ([`Target::Staged`]).
+//!
+//! Unknown is not a pass by itself: the tiers of ADR 0001
+//! (`docs/adr/0001-tiered-command-gate.md`) decide what happens next. T1
 //! allows declared commands; T2 runs the command contained (check-and-revert inside the task's
 //! disposable worktree, see `gate::tiers` and `hooks::audit`); otherwise an interactive session
 //! falls back to the normal permission flow and a headless worker is denied.
@@ -45,6 +49,9 @@ pub enum Target {
     /// A directory `mkdir` makes: it must stay inside the worktree and out of protected
     /// directories, but is not judged against the scope (an empty directory never lands).
     MkDir(String),
+    /// A path `git add` stages: a file is judged like a write; a directory by the changed
+    /// files under it (what `git add` would stage), not every file it holds.
+    Staged(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +109,8 @@ enum Tok {
     RedirIn,
     /// `2>&1`, `>&-`: fd duplication or closing, with no file operand.
     Dup,
+    /// A quoted heredoc (`<<'EOF'`): the command's stdin, with this literal body.
+    Here(String),
 }
 
 struct Unresolvable;
@@ -113,8 +122,9 @@ fn posix_tokens(s: &str) -> Toks {
     let mut out = Vec::new();
     let mut i = 0;
     let mut cur: Option<Word> = None;
-    // Heredoc delimiters read on this line: their bodies start after its newline.
-    let mut heredocs: Vec<(String, bool)> = Vec::new();
+    // Heredoc delimiters read on this line, with their token's index: their bodies start
+    // after its newline.
+    let mut heredocs: Vec<(String, bool, usize)> = Vec::new();
     let flush = |cur: &mut Option<Word>, out: &mut Vec<Tok>| {
         if let Some(w) = cur.take() {
             out.push(Tok::Word(w));
@@ -132,8 +142,10 @@ fn posix_tokens(s: &str) -> Toks {
                 out.push(Tok::Op(Join::Seq));
                 i += 1;
                 if ch == '\n' {
-                    for (delim, strip) in heredocs.drain(..) {
-                        i = heredoc_end(&c, i, &delim, strip)?;
+                    for (delim, strip, at) in heredocs.drain(..) {
+                        let (end, body) = heredoc_end(&c, i, &delim, strip)?;
+                        out[at] = Tok::Here(body);
+                        i = end;
                     }
                 }
             }
@@ -175,8 +187,8 @@ fn posix_tokens(s: &str) -> Toks {
                     // rest (`<<<`, `<(...)`) is out of reach.
                     if c.get(i + 1) == Some(&'<') && c.get(i + 2) != Some(&'<') {
                         let (delim, strip, end) = heredoc_open(&c, i + 2)?;
-                        heredocs.push((delim, strip));
-                        out.push(Tok::Dup);
+                        heredocs.push((delim, strip, out.len()));
+                        out.push(Tok::Here(String::new()));
                         i = end;
                         continue;
                     }
@@ -344,8 +356,15 @@ fn heredoc_open(c: &[char], mut i: usize) -> Result<(String, bool, usize), Unres
     Ok((c[start..j].iter().collect(), strip, j + 1))
 }
 
-/// The index after a heredoc body that starts at `i` and ends at a line holding only `delim`.
-fn heredoc_end(c: &[char], mut i: usize, delim: &str, strip: bool) -> Result<usize, Unresolvable> {
+/// The index after a heredoc body that starts at `i` and ends at a line holding only `delim`,
+/// and the body.
+fn heredoc_end(
+    c: &[char],
+    mut i: usize,
+    delim: &str,
+    strip: bool,
+) -> Result<(usize, String), Unresolvable> {
+    let mut body = String::new();
     while i < c.len() {
         let eol = c[i..]
             .iter()
@@ -360,8 +379,10 @@ fn heredoc_end(c: &[char], mut i: usize, delim: &str, strip: bool) -> Result<usi
         let line = line.strip_suffix('\r').unwrap_or(line);
         i = (eol + 1).min(c.len());
         if line == delim {
-            return Ok(i);
+            return Ok((i, body));
         }
+        body.push_str(line);
+        body.push('\n');
     }
     Err(Unresolvable)
 }
@@ -816,6 +837,8 @@ struct Cmd {
     joined: Join,
     /// PowerShell's `& <program> ...`.
     call: bool,
+    /// The body of a quoted heredoc it reads as stdin.
+    here: Option<String>,
 }
 
 fn split(toks: Vec<Tok>) -> Result<Vec<Cmd>, Unresolvable> {
@@ -854,6 +877,9 @@ fn split(toks: Vec<Tok>) -> Result<Vec<Cmd>, Unresolvable> {
                 }
             }
             Tok::Dup => {}
+            // Two heredocs on one command: which one is stdin is the shell's business.
+            Tok::Here(_) if cur.here.is_some() => return Err(Unresolvable),
+            Tok::Here(body) => cur.here = Some(body),
         }
     }
     if cur.call && cur.words.is_empty() {
@@ -2323,14 +2349,24 @@ fn git(words: &[&str]) -> One {
     match sub {
         // Stages the named paths (never `-A`/`-u`/`.`-style sweeps of what the gate cannot
         // list): judged like a write to each, so an out-of-scope file cannot be committed.
-        "add" => path_cmd(
+        "add" => match path_cmd(
             Opts {
                 short: "Nvn",
                 long: &["intent-to-add", "verbose", "dry-run"],
                 ..Opts::default()
             },
             &operands(rest),
-        ),
+        ) {
+            One::Writes(t) => One::Writes(
+                t.into_iter()
+                    .map(|t| match t {
+                        Target::Path(p) => Target::Staged(p),
+                        other => other,
+                    })
+                    .collect(),
+            ),
+            other => other,
+        },
         // Not `-a`/`--all` (every tracked change, in scope or not) or `--amend` (rewrites
         // history); `<paths>` after the message commit only those paths.
         "commit" => {
@@ -3248,6 +3284,618 @@ fn rebase(dir: Option<&str>, p: &str) -> String {
     }
 }
 
+/// `t` judged from `dir` (`None`: the cwd).
+fn rebased(t: &Target, d: Option<&str>) -> Target {
+    match t {
+        Target::Path(p) => Target::Path(rebase(d, p)),
+        Target::Within(p) => Target::Within(rebase(d, p)),
+        Target::MkDir(p) => Target::MkDir(rebase(d, p)),
+        Target::Staged(p) => Target::Staged(rebase(d, p)),
+        Target::Into { dest, names } => Target::Into {
+            dest: rebase(d, dest),
+            names: names.clone(),
+        },
+    }
+}
+
+/// What a quoted heredoc fed to an interpreter as its program writes: `bash`/`sh` (`-s`, `-e`,
+/// `-u`, `-x`) read the body as a script; `python`/`python3`/`py` (`-`, `-I`, `-B`, `-u`, `-E`,
+/// `-s`, `-S`, `-3`) only when [`python_writes`] can name every file it writes. `None`: not
+/// such a command, or a Python script the gate cannot read (the caller judges the command as
+/// usual).
+fn heredoc_script(
+    texts: &[&str],
+    body: &str,
+    windows: bool,
+    own: Option<&Own<'_>>,
+    tier: Option<&Tier<'_>>,
+) -> Option<ShellVerdict> {
+    let (prog, args) = texts.split_first()?;
+    match *prog {
+        "bash" | "sh" => args
+            .iter()
+            .all(|a| matches!(*a, "-s" | "-e" | "-u" | "-x" | "-eu" | "-ex" | "-eux"))
+            .then(|| classify(body, Dialect::Bash, windows, own, tier)),
+        "python" | "python3" | "py" => {
+            let ok = args.iter().enumerate().all(|(i, a)| {
+                matches!(*a, "-I" | "-B" | "-u" | "-E" | "-s" | "-S" | "-3")
+                    || (*a == "-" && i + 1 == args.len())
+            });
+            if !ok {
+                return None;
+            }
+            let w = python_writes(body)?;
+            Some(if w.is_empty() {
+                ShellVerdict::ReadOnly
+            } else {
+                ShellVerdict::Writes(w.into_iter().map(Target::Path).collect())
+            })
+        }
+        _ => None,
+    }
+}
+
+/// A Python token, as far as [`python_writes`] needs one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Py {
+    Name(String),
+    /// A string literal's value (no f-string with a replacement field).
+    Str(String),
+    /// One punctuation character.
+    P(char),
+    /// The end of a logical line (a newline outside brackets, or `;`).
+    End,
+    /// A number or anything else that is data.
+    Other,
+}
+
+/// Python source as tokens: strings decoded (escapes in non-raw strings), comments dropped.
+/// `None` for what the gate will not read: an f-string with a replacement field, bytes the
+/// lexer does not know, an unterminated string.
+fn py_tokens(src: &str) -> Option<Vec<Py>> {
+    let c: Vec<char> = src.chars().collect();
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < c.len() {
+        let ch = c[i];
+        if ch == '#' {
+            while i < c.len() && c[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '\\' && c.get(i + 1) == Some(&'\n') {
+            i += 2;
+            continue;
+        }
+        if ch == '\n' || ch == ';' {
+            if depth == 0 && out.last() != Some(&Py::End) {
+                out.push(Py::End);
+            }
+            i += 1;
+            continue;
+        }
+        if ch.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        // A string, with its prefix (r, b, u, f and pairs, any case).
+        let mut j = i;
+        while j < c.len() && j - i < 2 && matches!(c[j].to_ascii_lowercase(), 'r' | 'b' | 'u' | 'f')
+        {
+            j += 1;
+        }
+        if matches!(c.get(j), Some('\'' | '"')) {
+            let prefix: String = c[i..j].iter().collect::<String>().to_ascii_lowercase();
+            let raw = prefix.contains('r');
+            let fstr = prefix.contains('f');
+            let q = c[j];
+            let triple = c.get(j + 1) == Some(&q) && c.get(j + 2) == Some(&q);
+            let mut k = if triple { j + 3 } else { j + 1 };
+            let mut val = String::new();
+            loop {
+                let x = *c.get(k)?;
+                if triple {
+                    if x == q && c.get(k + 1) == Some(&q) && c.get(k + 2) == Some(&q) {
+                        k += 3;
+                        break;
+                    }
+                } else if x == q {
+                    k += 1;
+                    break;
+                } else if x == '\n' {
+                    return None;
+                }
+                if x == '\\' {
+                    let y = *c.get(k + 1)?;
+                    if raw {
+                        val.push(x);
+                        val.push(y);
+                    } else {
+                        match y {
+                            'n' => val.push('\n'),
+                            't' => val.push('\t'),
+                            '\\' | '\'' | '"' => val.push(y),
+                            '\n' => {}
+                            // Other escapes (`\x41`, `\u..`) are not decoded: such a literal is
+                            // never taken for a path.
+                            _ => {
+                                val.push('\0');
+                            }
+                        }
+                    }
+                    k += 2;
+                    continue;
+                }
+                val.push(x);
+                k += 1;
+            }
+            if fstr {
+                // `{{`/`}}` are literal braces; a single `{` runs code.
+                let lone = val.replace("{{", "").replace("}}", "");
+                if lone.contains(['{', '}']) {
+                    return None;
+                }
+            }
+            out.push(Py::Str(val));
+            i = k;
+            continue;
+        }
+        if ch.is_alphabetic() || ch == '_' {
+            let mut k = i;
+            while k < c.len() && (c[k].is_alphanumeric() || c[k] == '_') {
+                k += 1;
+            }
+            out.push(Py::Name(c[i..k].iter().collect()));
+            i = k;
+            continue;
+        }
+        if ch.is_ascii_digit() {
+            while i < c.len() && (c[i].is_alphanumeric() || c[i] == '.' || c[i] == '_') {
+                i += 1;
+            }
+            out.push(Py::Other);
+            continue;
+        }
+        if !ch.is_ascii_punctuation() {
+            return None;
+        }
+        match ch {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.checked_sub(1)?,
+            _ => {}
+        }
+        out.push(Py::P(ch));
+        i += 1;
+    }
+    if out.last() != Some(&Py::End) {
+        out.push(Py::End);
+    }
+    Some(out)
+}
+
+/// Modules a script read by [`python_writes`] may import: none writes a file or runs a program
+/// by itself (`os` and `sys` only through the attributes [`OS_READ`] and [`SYS_READ`]).
+const PY_MODULES: &[&str] = &[
+    "re",
+    "json",
+    "sys",
+    "os",
+    "pathlib",
+    "textwrap",
+    "collections",
+    "itertools",
+    "functools",
+    "string",
+    "math",
+    "difflib",
+    "datetime",
+    "typing",
+    "dataclasses",
+    "hashlib",
+    "base64",
+    "unicodedata",
+    "fnmatch",
+    "glob",
+    "tomllib",
+    "enum",
+    "copy",
+    "pprint",
+    "statistics",
+    "csv",
+    "random",
+    "time",
+    "operator",
+    "bisect",
+    "heapq",
+    "decimal",
+    "fractions",
+    "uuid",
+];
+/// `os.<attr>` a script may use: paths, the environment and listings.
+const OS_READ: &[&str] = &[
+    "path",
+    "environ",
+    "getenv",
+    "getcwd",
+    "listdir",
+    "walk",
+    "scandir",
+    "stat",
+    "sep",
+    "linesep",
+    "name",
+    "cpu_count",
+];
+/// `sys.<attr>` a script may use.
+const SYS_READ: &[&str] = &[
+    "argv",
+    "stdout",
+    "stderr",
+    "stdin",
+    "exit",
+    "version",
+    "version_info",
+    "platform",
+    "maxsize",
+];
+/// Names that run code, reach other modules or write behind the gate's back.
+const PY_BANNED: &[&str] = &[
+    "exec",
+    "eval",
+    "compile",
+    "getattr",
+    "setattr",
+    "delattr",
+    "globals",
+    "locals",
+    "vars",
+    "builtins",
+    "breakpoint",
+    "input",
+    "memoryview",
+];
+/// Path-like methods that write, move or delete. `write_text`/`write_bytes` are read on a
+/// literal `Path('<file>')` only.
+const PY_WRITE_METHODS: &[&str] = &[
+    "write_text",
+    "write_bytes",
+    "touch",
+    "mkdir",
+    "unlink",
+    "rmdir",
+    "rename",
+    "symlink_to",
+    "hardlink_to",
+    "link_to",
+    "chmod",
+    "lchmod",
+    "open",
+];
+
+/// The files a Python script writes, when every one is a literal the gate can name: `open(<f>,
+/// <mode>)` with a writing mode (`w`, `a`, `x`, `+`) and `Path(<f>).write_text|write_bytes(...)`,
+/// where `<f>` is a string literal or a name only ever bound to string literals. `None` for
+/// anything else that could write or run code: imports outside [`PY_MODULES`], `os`/`sys`
+/// beyond reading, `exec`/`eval`/`getattr`/dunders, `open` used other than as a call, a mode or
+/// path the gate cannot read, other Path writers (and `.replace` once `pathlib` is in use).
+fn python_writes(src: &str) -> Option<Vec<String>> {
+    let t = py_tokens(src)?;
+    let name = |k: usize| match t.get(k) {
+        Some(Py::Name(n)) => Some(n.as_str()),
+        _ => None,
+    };
+    let p = |k: usize, ch: char| t.get(k) == Some(&Py::P(ch));
+    let uses_pathlib = t
+        .iter()
+        .any(|x| matches!(x, Py::Name(n) if n == "pathlib" || n == "Path"));
+    let mut writes: Vec<String> = Vec::new();
+    // Statement starts, for imports.
+    let mut start = true;
+    let mut k = 0;
+    while k < t.len() {
+        let at_start = start;
+        start = t[k] == Py::End;
+        let Py::Name(n) = &t[k] else {
+            k += 1;
+            continue;
+        };
+        let n = n.as_str();
+        if n.starts_with("__") && !matches!(n, "__name__" | "__main__" | "__file__") {
+            return None;
+        }
+        let after_dot = k > 0 && p(k - 1, '.');
+        if after_dot {
+            if PY_WRITE_METHODS.contains(&n) || (uses_pathlib && n == "replace") {
+                // `Path('<lit>').write_text(` is the one writer read here.
+                let lit_path = matches!(n, "write_text" | "write_bytes")
+                    && k >= 5
+                    && p(k - 2, ')')
+                    && matches!(&t[k - 3], Py::Str(_))
+                    && p(k - 4, '(')
+                    && name(k - 5) == Some("Path")
+                    && !(k >= 6 && p(k - 6, '.'));
+                if !lit_path {
+                    return None;
+                }
+                let Py::Str(f) = &t[k - 3] else {
+                    return None;
+                };
+                writes.push(py_path(f)?);
+            }
+            k += 1;
+            continue;
+        }
+        if PY_BANNED.contains(&n) {
+            return None;
+        }
+        match n {
+            "import" | "from" if at_start => {
+                let end = t[k..]
+                    .iter()
+                    .position(|x| *x == Py::End)
+                    .map_or(t.len(), |e| k + e);
+                py_import(&t[k..end])?;
+                k = end;
+                continue;
+            }
+            "import" | "from" => return None,
+            "os" | "sys" => {
+                let allowed = if n == "os" { OS_READ } else { SYS_READ };
+                if !(p(k + 1, '.') && name(k + 2).is_some_and(|a| allowed.contains(&a))) {
+                    return None;
+                }
+                k += 3;
+                continue;
+            }
+            "open" => {
+                if !p(k + 1, '(') {
+                    return None;
+                }
+                let (args, end) = py_args(&t, k + 1)?;
+                let pos: Vec<&[Py]> = args
+                    .iter()
+                    .filter(|a| {
+                        !(a.len() >= 2 && matches!(a[0], Py::Name(_)) && a[1] == Py::P('='))
+                    })
+                    .copied()
+                    .collect();
+                let kw = |want: &str| {
+                    args.iter()
+                        .find(|a| {
+                            a.len() >= 2 && a[0] == Py::Name(want.to_owned()) && a[1] == Py::P('=')
+                        })
+                        .map(|a| &a[2..])
+                };
+                let file = pos.first().copied().or_else(|| kw("file"))?;
+                let mode = pos.get(1).copied().or_else(|| kw("mode"));
+                let writing = match mode {
+                    None => false,
+                    Some([Py::Str(m)]) => m.contains(['w', 'a', 'x', '+']),
+                    Some(_) => return None,
+                };
+                if writing {
+                    match file {
+                        [Py::Str(f)] => writes.push(py_path(f)?),
+                        [Py::Name(v)] => writes.extend(py_literal_binding(&t, v)?),
+                        _ => return None,
+                    }
+                }
+                k = end;
+                continue;
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    writes.dedup();
+    Some(writes)
+}
+
+/// A literal Python path as the gate judges it: none with a NUL or an escape it did not decode.
+fn py_path(f: &str) -> Option<String> {
+    (!f.is_empty() && !f.contains('\0')).then(|| f.to_owned())
+}
+
+/// The comma-separated arguments of the call whose `(` is at `open`, and the index after its
+/// `)`.
+fn py_args(t: &[Py], open: usize) -> Option<(Vec<&[Py]>, usize)> {
+    let mut depth = 0usize;
+    let mut args = Vec::new();
+    let mut from = open + 1;
+    let mut k = open;
+    loop {
+        match t.get(k)? {
+            Py::P('(' | '[' | '{') => depth += 1,
+            Py::P(')' | ']' | '}') => {
+                depth -= 1;
+                if depth == 0 {
+                    if k > from {
+                        args.push(&t[from..k]);
+                    }
+                    return Some((args, k + 1));
+                }
+            }
+            Py::P(',') if depth == 1 => {
+                args.push(&t[from..k]);
+                from = k + 1;
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+}
+
+/// An import statement a script may hold: modules from [`PY_MODULES`] (dotted ones by their
+/// first part), never `*`, and `os`/`sys` neither renamed nor taken apart beyond what
+/// [`OS_READ`]/[`SYS_READ`] allow.
+fn py_import(stmt: &[Py]) -> Option<()> {
+    let names: Vec<&str> = stmt
+        .iter()
+        .filter_map(|x| match x {
+            Py::Name(n) => Some(n.as_str()),
+            _ => None,
+        })
+        .collect();
+    if stmt.contains(&Py::P('*')) {
+        return None;
+    }
+    let module_ok = |m: &str| PY_MODULES.contains(&m);
+    match names.first().copied()? {
+        "import" => {
+            // `import a.b, c as d`: each first part allowed; `os`/`sys` never renamed.
+            let mut k = 1;
+            while k < stmt.len() {
+                let Py::Name(m) = &stmt[k] else {
+                    return None;
+                };
+                if !module_ok(m) {
+                    return None;
+                }
+                k += 1;
+                while matches!(stmt.get(k), Some(Py::P('.'))) {
+                    k += 2;
+                }
+                if matches!(stmt.get(k), Some(Py::Name(a)) if a == "as") {
+                    if matches!(m.as_str(), "os" | "sys") {
+                        return None;
+                    }
+                    k += 2;
+                }
+                match stmt.get(k) {
+                    None => return Some(()),
+                    Some(Py::P(',')) => k += 1,
+                    _ => return None,
+                }
+            }
+            Some(())
+        }
+        "from" => {
+            let m = *names.get(1)?;
+            if !module_ok(m) || matches!(stmt.get(1), Some(Py::P('.'))) {
+                return None;
+            }
+            let at = names.iter().position(|n| *n == "import")?;
+            let what = &names[at + 1..];
+            let dotted = stmt.get(2) == Some(&Py::P('.'));
+            match m {
+                // `from os import path` and the like; `from os.path import join`.
+                "os" if dotted => (names.get(2) == Some(&"path")).then_some(()),
+                "os" => what
+                    .iter()
+                    .all(|w| OS_READ.contains(w) && *w != "as")
+                    .then_some(()),
+                "sys" => what
+                    .iter()
+                    .all(|w| SYS_READ.contains(w) && *w != "as")
+                    .then_some(()),
+                _ => Some(()),
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The string literals `v` is bound to, when every binding of it is `v = '<lit>'` as a whole
+/// statement: any other binding (an augmented or tuple assignment, a `for`/`with`/`except`
+/// target, a parameter, `global`) is `None`.
+fn py_literal_binding(t: &[Py], v: &str) -> Option<Vec<String>> {
+    let mut found = Vec::new();
+    let is_v = |k: usize| matches!(t.get(k), Some(Py::Name(n)) if n == v);
+    for k in 0..t.len() {
+        if !is_v(k) || (k > 0 && t[k - 1] == Py::P('.')) {
+            continue;
+        }
+        let prev = if k == 0 { None } else { Some(&t[k - 1]) };
+        let next = t.get(k + 1);
+        let stmt_start = prev.is_none_or(|x| *x == Py::End);
+        // `v = '<lit>'` and nothing else on the line.
+        if stmt_start && next == Some(&Py::P('=')) && t.get(k + 2) != Some(&Py::P('=')) {
+            match (t.get(k + 2), t.get(k + 3)) {
+                (Some(Py::Str(s)), Some(Py::End)) => {
+                    found.push(py_path(s)?);
+                    continue;
+                }
+                _ => return None,
+            }
+        }
+        let binder = matches!(
+            prev,
+            Some(Py::Name(n)) if matches!(
+                n.as_str(),
+                "for" | "as" | "def" | "class" | "lambda" | "global" | "nonlocal" | "del" | "import"
+            )
+        );
+        // `v += x`, `v := x`, `v, w = ...`, `w, v = ...`, `v: T = x`, `def f(v)`.
+        let assigns = match next {
+            Some(Py::P('=')) => t.get(k + 2) != Some(&Py::P('=')),
+            Some(Py::P(':')) => true,
+            Some(Py::P(op)) if "+-*/%|&^@<>".contains(*op) => {
+                // Augmented (`+=`, `>>=`, `**=`) but not a comparison (`<=`, `>=`).
+                let mut j = k + 1;
+                while matches!(t.get(j), Some(Py::P(o)) if "+-*/%|&^@<>".contains(*o)) {
+                    j += 1;
+                }
+                t.get(j) == Some(&Py::P('='))
+                    && !(j == k + 2 && matches!(op, '<' | '>'))
+                    && t.get(j + 1) != Some(&Py::P('='))
+            }
+            _ => false,
+        };
+        let listed = prev == Some(&Py::P(',')) || next == Some(&Py::P(','));
+        if binder || assigns || listed && py_in_target(t, k) {
+            return None;
+        }
+    }
+    (!found.is_empty()).then_some(found)
+}
+
+/// Whether the name at `k`, next to a comma, may be in a binding list: in a `def` or
+/// `lambda`, between `for` and `in`, after an `as (`, or before a top-level `=` of its
+/// statement (`a, v = ...`).
+fn py_in_target(t: &[Py], k: usize) -> bool {
+    let start = t[..k]
+        .iter()
+        .rposition(|x| *x == Py::End)
+        .map_or(0, |s| s + 1);
+    let end = t[k..]
+        .iter()
+        .position(|x| *x == Py::End)
+        .map_or(t.len(), |e| k + e);
+    let word = |j: usize, w: &str| matches!(&t[j], Py::Name(n) if n == w);
+    if (start..end).any(|j| word(j, "def") || word(j, "lambda")) {
+        return true;
+    }
+    let mut in_for = false;
+    for j in start..k {
+        if word(j, "for") {
+            in_for = true;
+        } else if word(j, "in") {
+            in_for = false;
+        } else if word(j, "as") && matches!(t.get(j + 1), Some(Py::P('(' | '['))) {
+            return true;
+        }
+    }
+    if in_for {
+        return true;
+    }
+    let mut depth = 0i32;
+    for j in start..end {
+        match &t[j] {
+            Py::P('(' | '[' | '{') => depth += 1,
+            Py::P(')' | ']' | '}') => depth -= 1,
+            Py::P('=') if depth == 0 && j > k => {
+                let prev = &t[j - 1];
+                return t.get(j + 1) != Some(&Py::P('='))
+                    && !matches!(prev, Py::P('=' | '!' | '<' | '>'));
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// This binary and the running tasks the session holds.
 pub struct Own<'a> {
     pub exe: &'a std::path::Path,
@@ -3926,6 +4574,24 @@ fn classify(
             }
             continue;
         }
+        // `python - <<'EOF'` / `bash <<'EOF'`: the heredoc is the program. A shell script is
+        // read like any command; a Python one only when every file it writes is a literal.
+        if let Some(body) = c.here.as_deref()
+            && let Some(found) = heredoc_script(&texts, body, windows, own, tier)
+        {
+            match found {
+                ShellVerdict::ReadOnly => continue,
+                ShellVerdict::Unknown => return ShellVerdict::Unknown,
+                ShellVerdict::Writes(w) => {
+                    for t in w {
+                        for d in dirs.iter().map(Option::as_deref) {
+                            writes.push(rebased(&t, d));
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
         let one = match dialect {
             Dialect::Bash => posix_one(&texts),
             Dialect::PowerShell => ps_one(&texts, c.joined == Join::Pipe, windows),
@@ -3942,6 +4608,7 @@ fn classify(
                             Target::Path(p) => Target::Path(rebase(d, p)),
                             Target::Within(p) => Target::Within(rebase(d, p)),
                             Target::MkDir(p) => Target::MkDir(rebase(d, p)),
+                            Target::Staged(p) => Target::Staged(rebase(d, p)),
                             Target::Into { dest, names } => Target::Into {
                                 dest: rebase(d, dest),
                                 names: names.clone(),
@@ -5028,5 +5695,111 @@ mod tests {
             bad.len(),
             bad.join("\n")
         );
+    }
+
+    /// Gate friction: a heredoc fed to `python -` or `bash` is the program; `git add` names
+    /// what it stages.
+    #[test]
+    fn interpreter_heredocs_and_staged_paths() {
+        use Dialect::Bash as B;
+        let w = |p: &[&str]| {
+            ShellVerdict::Writes(p.iter().map(|s| Target::Path(s.to_string())).collect())
+        };
+        let py = |body: &str| format!("python - <<'EOF'\n{body}\nEOF");
+        let rows: Vec<(String, ShellVerdict)> = vec![
+            // Literal writes, through a name bound only to literals, `Path(..).write_text`.
+            (
+                py(
+                    "import re\np='src/a.rs'\ns=open(p,encoding='utf-8').read()\nopen(p,'w',encoding='utf-8',newline='\\n').write(s.replace('a','b'))",
+                ),
+                w(&["src/a.rs"]),
+            ),
+            (
+                py("with open('docs/x.md', mode='a') as f:\n    f.write('x')"),
+                w(&["docs/x.md"]),
+            ),
+            (
+                py("from pathlib import Path\nPath('src/b.rs').write_text('x')"),
+                w(&["src/b.rs"]),
+            ),
+            (
+                py("import json\nprint(json.load(open('a.json')))"),
+                ReadOnly,
+            ),
+            (
+                py("import os\nfor r, d, f in os.walk('src'):\n    print(r)"),
+                ReadOnly,
+            ),
+            (
+                py("p = 'a.txt'\nwith open(p, 'w') as f:\n    f.write('x')"),
+                w(&["a.txt"]),
+            ),
+            (py("p = 'a.txt'\na, p = 'x', y\nopen(p, 'w')"), Unknown),
+            (py("p = 'a.txt'\ndef f(q, p):\n    open(p, 'w')"), Unknown),
+            // Unreadable: computed paths and modes, rebinding, code runners, other writers.
+            (py("p='a'\np = p + 'b'\nopen(p,'w')"), Unknown),
+            (py("p='a'\nfor p in x: pass\nopen(p,'w')"), Unknown),
+            (py("open('src/' + n, 'w')"), Unknown),
+            (py("open('a', m)"), Unknown),
+            (py("import subprocess\nsubprocess.run(['rm','x'])"), Unknown),
+            (py("import os\nos.remove('x')"), Unknown),
+            (py("import os as o\no.remove('x')"), Unknown),
+            (py("from os import remove\nremove('x')"), Unknown),
+            (py("import shutil"), Unknown),
+            (py("exec('open(1)')"), Unknown),
+            (py("o = open\no('x','w')"), Unknown),
+            (py("f'{open(\"x\",\"w\")}'"), Unknown),
+            (py("().__class__.__base__"), Unknown),
+            (
+                py("from pathlib import Path\nPath('a').rename('b')"),
+                Unknown,
+            ),
+            (
+                py("from pathlib import Path\nPath(n).write_text('x')"),
+                Unknown,
+            ),
+            (py("import io\nio.open('x','w')"), Unknown),
+            ("python script.py <<'EOF'\nx\nEOF".to_owned(), Unknown),
+            ("python - <<EOF\nopen('a','w')\nEOF".to_owned(), Unknown),
+            // A shell heredoc is read like the command it holds.
+            (
+                "bash <<'EOF'\ncargo fmt --check\necho x > src/a.rs\nEOF".to_owned(),
+                w(&["src/a.rs"]),
+            ),
+            (
+                "cd src && sh -s <<'EOF'\necho x > a.rs\nEOF".to_owned(),
+                ShellVerdict::Writes(vec![
+                    Target::Within("src".into()),
+                    Target::Path("src/a.rs".into()),
+                ]),
+            ),
+            ("bash <<'EOF'\neval x\nEOF".to_owned(), Unknown),
+            ("bash -c x <<'EOF'\nls\nEOF".to_owned(), Unknown),
+            // Other heredocs stay stdin data.
+            (
+                "git commit -q -F - <<'EOF'\nfeat: x > y\nEOF".to_owned(),
+                ReadOnly,
+            ),
+            (
+                "cat > src/a.rs <<'EOF'\nimport os; os.remove('x')\nEOF".to_owned(),
+                w(&["src/a.rs"]),
+            ),
+            // `git add` stages.
+            (
+                "git add src docs/a.md".to_owned(),
+                ShellVerdict::Writes(vec![
+                    Target::Staged("src".into()),
+                    Target::Staged("docs/a.md".into()),
+                ]),
+            ),
+        ];
+        let bad: Vec<String> = rows
+            .iter()
+            .filter_map(|(cmd, want)| {
+                let got = write_targets(cmd, B);
+                (got != *want).then(|| format!("{cmd:?}: want {want:?}, got {got:?}"))
+            })
+            .collect();
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 }
