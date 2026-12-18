@@ -23,13 +23,23 @@ Goals
 2. **Code memory**: facts, conventions, interfaces and gotchas about the repo that workers record,
    that are promoted only with evidence when the task's work reaches the target, that go stale
    when their files change, and that are injected into later tasks' context.
+3. **Evidence-derived memory** (schema v14, December 2026): items the board derives from its own
+   records rank before what an agent wrote. A known failure from the failure ledger (a signature
+   seen in two or more tasks, resolved by a landing whose paths are unchanged) is an active
+   `source = 'failure'` gotcha cited to the resolution's paths at the resolution's blobs; the
+   `cochange` and `outcome` tiers are reserved for the same treatment. Candidates rank by tier,
+   then by reciprocal rank fusion of scope match, FTS5 bm25 and cited-path overlap. Agent items
+   take at most one of the six slots until their smoothed rate beats the 0.5 prior; an item
+   shown to tasks that went red or blocked three times more than they landed (`downvotes`) is
+   not injected; a newer item on the same paths and topic sets `superseded_by` on the older one,
+   which keeps its row and is never injected; and an agent gotcha that names no failure
+   signature or test id the board has seen is not promoted.
 
 Non-goals (deferred by the user; each can be added later without changing this design)
 - The judge, all of it: Tier 0 rules, Tier 1 escalation, the decision log, a session-end check in
   `thrust run`, flaky detection, plan scoring in `plan check`.
 - Preference/skill learning (lab `core/learning/*`).
 - Scheduled proposers (lab `core/roles/*`) and the judge tuning loop.
-- Evidence-derived memory (lab `core/memory/evidence.ts`): thrust-board has no handoff notes.
 - Best-of-N spawned plan drafting. The planner stays the user's own session, as today.
 
 Anti-goals (failure even if it works)

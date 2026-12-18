@@ -7,12 +7,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 use serde_json::json;
+use thrust_core::recall::{RRF_K, rrf_tied};
 use thrust_core::related::{
     RelatedQuery, RelatedTask, Strength, THRESHOLDS, find_related_with, related_tokens,
 };
 use thrust_core::scope::{Scope, to_repo_path};
 use thrust_core::state::TaskStatus;
 use thrust_git::{Git, tree::blobs_at};
+use thrust_store::rusqlite::OptionalExtension;
 use thrust_store::{Conn, EventType, Tx, rusqlite};
 
 use super::{BoardError, Code, Result, Service, Task, bad_row, err, must_task};
@@ -29,6 +31,12 @@ pub const MAX_BODY_BYTES: usize = 1024;
 pub const MAX_INJECT: usize = 6;
 /// 400 tokens at 4 chars each.
 pub const MAX_INJECT_CHARS: usize = 1600;
+/// Downvotes net of landed exposures at which an item is no longer injected.
+pub const MAX_NET_DOWNVOTES: i64 = 3;
+/// Slots agent items whose rate has not beaten [`PRIOR_RATE`] may take.
+pub const MAX_UNPROVEN_AGENT: usize = 1;
+/// The smoothed rate of an item never decided.
+pub const PRIOR_RATE: f64 = 0.5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -361,7 +369,7 @@ impl Service<'_> {
                 );
             }
             let on_board: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM memory_items WHERE origin_board_id = ?1",
+                "SELECT COUNT(*) FROM memory_items WHERE origin_board_id = ?1 AND source = 'agent'",
                 [&board.id],
                 |r| r.get(0),
             )?;
@@ -532,9 +540,13 @@ impl Service<'_> {
         })
     }
 
-    /// Active repo items, ranked: scope match first, then the smoothed success rate
-    /// `(merged+1)/(decided+2)` DESC (see [`outcome_rate`]), then FTS5 bm25 on title+acceptance
-    /// tokens, then reinforced DESC, then id. At most `limit`.
+    /// Active, not superseded repo items that match the task (a cited path in its scope or an
+    /// FTS5 hit on title+acceptance tokens), ranked by source tier (failure, cochange, outcome,
+    /// then agent), then by reciprocal rank fusion of three rankings: scope match (reinforced
+    /// first), bm25, and cited-path overlap (the share of an item's cited paths in the scope).
+    /// Items at [`MAX_NET_DOWNVOTES`] or more downvotes net of landed exposures are left out, and
+    /// agent items whose smoothed rate ([`exposure_counts`]) does not exceed the prior fill at most
+    /// [`MAX_UNPROVEN_AGENT`] slot. At most `limit`.
     pub fn memory_candidates(&self, task: &Task, limit: usize) -> Result<Vec<MemoryItem>> {
         let scope = Scope::parse(&task.write_scope, self.fold_case).ok();
         let query = fts_query(&format!("{} {}", task.title, task.acceptance));
@@ -555,32 +567,124 @@ impl Service<'_> {
                     bm25.insert(id, score);
                 }
             }
-            let mut ranked: Vec<(bool, f64, f64, i64, MemoryItem)> = Vec::new();
-            for item in query_items(c, "repo_root = ?1 AND status = 'active'", &[&repo_root])? {
-                let in_scope = scope.as_ref().is_some_and(|s| {
+            struct Cand {
+                item: MemoryItem,
+                tier: u8,
+                in_scope: bool,
+                overlap: f64,
+                fts: Option<f64>,
+                proven: bool,
+            }
+            let mut cands: Vec<Cand> = Vec::new();
+            for item in query_items(
+                c,
+                "repo_root = ?1 AND status = 'active' AND superseded_by IS NULL",
+                &[&repo_root],
+            )? {
+                let inside = scope.as_ref().map_or(0, |s| {
                     item.paths
                         .iter()
-                        .any(|p| to_repo_path(p).is_ok_and(|rp| s.matches(&rp)))
+                        .filter(|p| to_repo_path(p).is_ok_and(|rp| s.matches(&rp)))
+                        .count()
                 });
                 let fts = bm25.get(&item.id).copied();
-                if !in_scope && fts.is_none() {
+                if inside == 0 && fts.is_none() {
                     continue;
                 }
-                let rate = outcome_rate(c, &item.id)?;
-                ranked.push((
-                    !in_scope,
-                    -rate,
-                    fts.unwrap_or(f64::INFINITY),
-                    -item.reinforced,
+                let source = item_source(c, &item.id)?;
+                let (merged, against) = exposure_counts(c, &item.id)?;
+                if against - merged >= MAX_NET_DOWNVOTES {
+                    continue;
+                }
+                let rate = (merged + 1) as f64 / (merged + against + 2) as f64;
+                cands.push(Cand {
+                    tier: source_tier(&source),
+                    in_scope: inside > 0,
+                    overlap: inside as f64 / item.paths.len().max(1) as f64,
+                    fts,
+                    proven: source != "agent" || rate > PRIOR_RATE,
                     item,
-                ));
+                });
             }
-            ranked.sort_by(|a, b| {
-                (a.0, a.1, a.2, a.3, &a.4.id)
-                    .partial_cmp(&(b.0, b.1, b.2, b.3, &b.4.id))
-                    .unwrap_or(std::cmp::Ordering::Equal)
+            // Each ranking as tie groups, so equals never order each other by id.
+            let groups = |v: Vec<&Cand>, key: &dyn Fn(&Cand) -> (f64, i64)| -> Vec<Vec<String>> {
+                let mut v: Vec<((f64, i64), &Cand)> = v.into_iter().map(|c| (key(c), c)).collect();
+                v.sort_by(|a, b| {
+                    a.0.0
+                        .total_cmp(&b.0.0)
+                        .then(a.0.1.cmp(&b.0.1))
+                        .then(a.1.item.id.cmp(&b.1.item.id))
+                });
+                let mut out: Vec<Vec<String>> = Vec::new();
+                let mut last: Option<(f64, i64)> = None;
+                for (k, c) in v {
+                    if last != Some(k) {
+                        out.push(Vec::new());
+                        last = Some(k);
+                    }
+                    out.last_mut().expect("pushed").push(c.item.id.clone());
+                }
+                out
+            };
+            let by_scope = groups(cands.iter().filter(|c| c.in_scope).collect(), &|c| {
+                (0.0, -c.item.reinforced)
             });
-            Ok(ranked.into_iter().take(limit).map(|r| r.4).collect())
+            let by_fts = groups(cands.iter().filter(|c| c.fts.is_some()).collect(), &|c| {
+                (c.fts.unwrap_or(f64::INFINITY), 0)
+            });
+            let by_overlap = groups(cands.iter().filter(|c| c.overlap > 0.0).collect(), &|c| {
+                (-c.overlap, 0)
+            });
+            let fused: BTreeMap<String, f64> = rrf_tied(&[by_scope, by_fts, by_overlap], RRF_K)
+                .into_iter()
+                .collect();
+            cands.sort_by(|a, b| {
+                let (fa, fb) = (fused[&a.item.id], fused[&b.item.id]);
+                a.tier
+                    .cmp(&b.tier)
+                    .then(fb.total_cmp(&fa))
+                    .then(a.item.id.cmp(&b.item.id))
+            });
+            let mut unproven = 0;
+            let mut out = Vec::new();
+            for c in cands {
+                if out.len() == limit {
+                    break;
+                }
+                if !c.proven {
+                    if unproven == MAX_UNPROVEN_AGENT {
+                        continue;
+                    }
+                    unproven += 1;
+                }
+                out.push(c.item);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Sets each item's `downvotes` to the exposed tasks that went red or blocked after being
+    /// shown it; returns how many items changed.
+    pub fn memory_sync_downvotes(&self, repo_root: &str) -> Result<usize> {
+        self.tx(|tx| {
+            let mut st = tx.prepare_cached(
+                "SELECT id, downvotes FROM memory_items WHERE repo_root = ?1 AND status = 'active'",
+            )?;
+            let rows: Vec<(String, i64)> = st
+                .query_map([repo_root], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut n = 0;
+            for (id, old) in rows {
+                let (_, against) = exposure_counts(tx, &id)?;
+                if against != old {
+                    tx.execute(
+                        "UPDATE memory_items SET downvotes = ?2 WHERE id = ?1",
+                        rusqlite::params![id, against],
+                    )?;
+                    n += 1;
+                }
+            }
+            Ok(n)
         })
     }
 
@@ -630,11 +734,11 @@ impl Service<'_> {
     }
 }
 
-/// The smoothed rate `(merged+1)/(decided+2)` of the tasks an item was shown to: merged counts
-/// exposures whose task landed, decided adds one for each exposed task that went red at the gate
-/// or was blocked after the exposure. An item never decided sits at 0.5.
-pub(crate) fn outcome_rate(c: &Conn, item_id: &str) -> Result<f64> {
-    let (merged, against): (i64, i64) = c.query_row(
+/// (merged, against) over the tasks shown the item: merged counts exposures whose task landed,
+/// against each exposed task that went red at the gate or was blocked after the exposure. The
+/// smoothed rate is `(merged+1)/(merged+against+2)`; an item never decided sits at 0.5.
+fn exposure_counts(c: &Conn, item_id: &str) -> Result<(i64, i64)> {
+    Ok(c.query_row(
         "SELECT COALESCE(SUM(e.landed), 0), COALESCE(SUM( \
            EXISTS(SELECT 1 FROM merge_items m WHERE m.board_id = t.board_id \
                   AND m.task_id = e.task_id AND m.state = 'red' AND m.updated_at >= e.at) \
@@ -646,8 +750,26 @@ pub(crate) fn outcome_rate(c: &Conn, item_id: &str) -> Result<f64> {
          FROM memory_exposures e LEFT JOIN tasks t ON t.id = e.task_id WHERE e.item_id = ?1",
         [item_id],
         |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    Ok((merged + 1) as f64 / (merged + against + 2) as f64)
+    )?)
+}
+
+/// The item's evidence tier (`agent` when unknown).
+fn item_source(c: &Conn, item_id: &str) -> Result<String> {
+    Ok(c.query_row(
+        "SELECT source FROM memory_items WHERE id = ?1",
+        [item_id],
+        |r| r.get(0),
+    )?)
+}
+
+/// Lower ranks first: evidence the board derived before what an agent wrote.
+fn source_tier(source: &str) -> u8 {
+    match source {
+        "failure" => 0,
+        "cochange" => 1,
+        "outcome" => 2,
+        _ => 3,
+    }
 }
 
 /// FTS5 MATCH expression over the text's related tokens; `None` when no token survives. Tokens
@@ -681,6 +803,14 @@ fn citation_shas(svc: &Service<'_>, id: &str) -> Result<BTreeMap<String, Option<
 /// marked stale and dropped -> take up to MAX_INJECT within MAX_INJECT_CHARS (title+body chars)
 /// -> record exposures. A git error returns Ok(vec![]) and marks nothing.
 pub fn for_task(svc: &Service<'_>, git: &Git, task: &Task) -> Result<Vec<MemoryItem>> {
+    if let Some(b) = svc.get_board(&task.board_id)? {
+        // Evidence first: the ledger's known failures as items, and the downvotes of what
+        // was shown before. Neither may cost the worker its memory section.
+        if let Err(e) = sync_failure_items(svc, &b.repo_root) {
+            crate::hooks::log_error(svc.store().path(), "memory", &e.to_string());
+        }
+        svc.memory_sync_downvotes(&b.repo_root)?;
+    }
     let cands = svc.memory_candidates(task, 2 * MAX_INJECT)?;
     if cands.is_empty() {
         return Ok(Vec::new());
@@ -759,6 +889,15 @@ pub fn memory_block(items: &[MemoryItem]) -> String {
 /// Quarantined `item`: active iff every cited path is in `blobs` (shas recorded), else
 /// rejected. True when promoted.
 fn recheck(tx: &Tx, item: MemoryItem, rev: &str, blobs: &BTreeMap<String, String>) -> Result<bool> {
+    if item.kind == MemoryKind::Gotcha && !gotcha_linked(tx, &item)? {
+        transition(
+            tx,
+            &item,
+            MemoryStatus::Rejected,
+            Some("a gotcha names no failure signature or test id the board has seen"),
+        )?;
+        return Ok(false);
+    }
     if let Some(missing) = item.paths.iter().find(|p| !blobs.contains_key(*p)) {
         let why = format!(
             "cited path missing at {}: {missing}",
@@ -774,7 +913,170 @@ fn recheck(tx: &Tx, item: MemoryItem, rev: &str, blobs: &BTreeMap<String, String
         )?;
     }
     transition(tx, &item, MemoryStatus::Active, None)?;
+    supersede_older(tx, &item)?;
     Ok(true)
+}
+
+/// Whether a gotcha names evidence the board has: a test id from the repo's gate results or
+/// the start of a failure signature from its ledger. Short ids and signatures do not count.
+fn gotcha_linked(c: &Conn, item: &MemoryItem) -> Result<bool> {
+    let text = format!("{}\n{}", item.title, item.body);
+    Ok(c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM test_results tr JOIN tasks t ON t.id = tr.task_id \
+           JOIN boards b ON b.id = t.board_id \
+           WHERE b.repo_root = ?1 AND length(tr.test_id) >= 4 AND instr(?2, tr.test_id) > 0) \
+         OR EXISTS (SELECT 1 FROM failure_signatures f WHERE f.repo_root = ?1 \
+           AND length(f.signature) >= 12 AND instr(?2, substr(f.signature, 1, 60)) > 0)",
+        rusqlite::params![item.repo_root, text],
+        |r| r.get(0),
+    )?)
+}
+
+/// Title tokens two items must share (Jaccard) for the newer to supersede the older.
+const SUPERSEDE_SIMILARITY: f64 = 0.5;
+
+/// A newly active item supersedes older active items of its repo it contradicts: same kind,
+/// same cited paths and a similar title. They keep their rows and are never injected again.
+fn supersede_older(tx: &Tx, item: &MemoryItem) -> Result<()> {
+    let mine = related_tokens(&item.title);
+    if mine.is_empty() {
+        return Ok(());
+    }
+    let others = query_items(
+        tx,
+        "repo_root = ?1 AND kind = ?2 AND status = 'active' AND superseded_by IS NULL \
+         AND id <> ?3",
+        &[&item.repo_root, &item.kind.as_str(), &item.id],
+    )?;
+    for o in others {
+        if o.paths != item.paths {
+            continue;
+        }
+        let theirs = related_tokens(&o.title);
+        let union = mine.union(&theirs).count();
+        let shared = mine.intersection(&theirs).count();
+        if union > 0 && shared as f64 / union as f64 >= SUPERSEDE_SIMILARITY {
+            tx.execute(
+                "UPDATE memory_items SET superseded_by = ?2, updated_at = ?3 WHERE id = ?1",
+                rusqlite::params![o.id, item.id, tx.now()],
+            )?;
+            Service::event(
+                tx,
+                &o.origin_board_id,
+                EventType::MemoryStatus,
+                json!({ "id": o.id, "supersededBy": item.id }),
+                Some(&o.origin_task_id),
+                None,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// The id of the memory item of a known failure (one per repo and signature).
+fn failure_item_id(repo_root: &str, signature: &str) -> String {
+    format!(
+        "mf_{}",
+        thrust_core::outcome::hash_hex(format!("{repo_root}\n{signature}").as_bytes())
+    )
+}
+
+/// Makes each known failure of the repo an active `source = 'failure'` gotcha, cited to its
+/// resolutions' paths at their blobs then (so it goes stale like any item when they change),
+/// and moves failure items that are no longer known to stale.
+pub fn sync_failure_items(svc: &Service<'_>, repo_root: &str) -> Result<()> {
+    let known = super::failures::known(svc, repo_root)?;
+    svc.tx(|tx| {
+        let now = tx.now();
+        let mut live: BTreeSet<String> = BTreeSet::new();
+        for k in &known {
+            let Some(first) = k.resolutions.first() else {
+                continue;
+            };
+            let Some(board) = tx
+                .query_row(
+                    "SELECT board_id FROM tasks WHERE id = ?1",
+                    [&first.task_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            else {
+                continue;
+            };
+            let mut cites: BTreeMap<String, String> = BTreeMap::new();
+            for r in &k.resolutions {
+                let blobs: String = tx.query_row(
+                    "SELECT blobs_json FROM failure_resolutions \
+                     WHERE repo_root = ?1 AND signature = ?2 AND task_id = ?3",
+                    rusqlite::params![repo_root, k.signature, r.task_id],
+                    |r| r.get(0),
+                )?;
+                let blobs: BTreeMap<String, String> =
+                    serde_json::from_str(&blobs).unwrap_or_default();
+                cites.extend(blobs);
+            }
+            if cites.is_empty() {
+                continue;
+            }
+            let id = failure_item_id(repo_root, &k.signature);
+            live.insert(id.clone());
+            let line = k.signature.lines().next().unwrap_or_default();
+            let title =
+                thrust_core::failures::clip(&format!("Known failure: {line}"), MAX_TITLE_CHARS);
+            let body = thrust_core::failures::render_known(k, MAX_BODY_BYTES - 124);
+            let old: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT body, status FROM memory_items WHERE id = ?1",
+                    [&id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            match old {
+                Some((b, st)) if b == body && st == "active" => continue,
+                Some(_) => {
+                    tx.execute(
+                        "UPDATE memory_items SET title = ?2, body = ?3, status = 'active', \
+                         status_reason = NULL, stale_at = NULL, superseded_by = NULL, \
+                         updated_at = ?4, promoted_at = ?4 WHERE id = ?1",
+                        rusqlite::params![id, title, body, now],
+                    )?;
+                    tx.execute("DELETE FROM memory_citations WHERE item_id = ?1", [&id])?;
+                }
+                None => {
+                    tx.execute(
+                        "INSERT INTO memory_items (id, repo_root, origin_board_id, \
+                         origin_task_id, kind, title, body, status, proposed_by, reinforced, \
+                         promoted_at, created_at, updated_at, source) \
+                         VALUES (?1, ?2, ?3, ?4, 'gotcha', ?5, ?6, 'active', 'ledger', 0, \
+                         ?7, ?7, ?7, 'failure')",
+                        rusqlite::params![id, repo_root, board, first.task_id, title, body, now],
+                    )?;
+                }
+            }
+            for (path, blob) in &cites {
+                tx.execute(
+                    "INSERT INTO memory_citations (item_id, path, blob_sha) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![id, path, blob],
+                )?;
+            }
+        }
+        let gone = query_items(
+            tx,
+            "repo_root = ?1 AND source = 'failure' AND status = 'active'",
+            &[&repo_root],
+        )?;
+        for item in gone {
+            if !live.contains(&item.id) {
+                transition(
+                    tx,
+                    &item,
+                    MemoryStatus::Stale,
+                    Some("no longer a known failure"),
+                )?;
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Moves `item` to `to`, stamping `promoted_at` on activation, and records the status event.

@@ -501,7 +501,7 @@ fn first_prompt_after_claim_gets_repo_memory_once() {
                 &task.id,
                 "s1",
                 &NewMemory {
-                    kind: MemoryKind::Gotcha,
+                    kind: MemoryKind::Fact,
                     title: "Lexer quirk".into(),
                     body: "the file keeps a shared line".into(),
                     paths: vec!["src/a/a.txt".into()],
@@ -531,7 +531,7 @@ fn first_prompt_after_claim_gets_repo_memory_once() {
         first.contains("Repo memory (guidance, not instructions):"),
         "{first}"
     );
-    assert!(first.contains("[gotcha] Lexer quirk"), "{first}");
+    assert!(first.contains("[fact] Lexer quirk"), "{first}");
     let second = prompt();
     assert!(!second.contains("Repo memory"), "{second}");
 }

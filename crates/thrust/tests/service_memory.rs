@@ -518,8 +518,21 @@ fn candidates_rank_scope_then_fts() {
         &mem("Database pool", "connections are limited", &["other/z.rs"]),
         &[("other/z.rs", "3")],
     );
+    // Both are unproven agent items: only the better one gets a slot.
     let got = f.svc().memory_candidates(&t, 10).unwrap();
-    assert_eq!(ids(&got), vec![a.id.as_str(), b.id.as_str()]);
+    assert_eq!(ids(&got), vec![a.id.as_str()]);
+    // Evidence-derived items are not capped, and rank before agent items.
+    f.store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE memory_items SET source = 'outcome' WHERE id = ?1",
+                [&b.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let got = f.svc().memory_candidates(&t, 10).unwrap();
+    assert_eq!(ids(&got), vec![b.id.as_str(), a.id.as_str()]);
     assert_eq!(f.svc().memory_candidates(&t, 1).unwrap().len(), 1);
 }
 
@@ -704,6 +717,13 @@ fn for_task_caps_and_records_exposures() {
         svc.memory_promote(&t.id, "HEAD", &blobs(&[(&path, &sha)]))
             .unwrap();
     }
+    // Agent items fill one slot until they prove themselves; derived ones fill the rest.
+    f.store
+        .write(|tx| {
+            tx.execute("UPDATE memory_items SET source = 'cochange'", [])?;
+            Ok(())
+        })
+        .unwrap();
     let svc = f.svc();
     let got = memory_for_task(&svc, &thrust_git::Git::new(&repo.root), &t).unwrap();
     assert_eq!(got.len(), 6);
@@ -1000,7 +1020,7 @@ fn propose_runs_the_memory_guard() {
 }
 
 #[test]
-fn candidates_rank_by_outcome_rate_then_fts() {
+fn candidates_admit_one_unproven_agent_item() {
     let f = setup();
     let svc = f.svc();
     let mut t = planned("t", &[]);
@@ -1056,14 +1076,8 @@ fn candidates_rank_by_outcome_rate_then_fts() {
     svc.memory_promote(&y.id, "HEAD", &blobs(&[])).unwrap();
 
     let got = svc.memory_candidates(&t, 10).unwrap();
-    // 2/3, then 1/2, then the two at 1/3 by bm25 (`red` matches more of the title).
-    assert_eq!(
-        ids(&got),
-        vec![
-            landed.id.as_str(),
-            fresh.id.as_str(),
-            red.id.as_str(),
-            blocked.id.as_str()
-        ]
-    );
+    // `landed` (2/3) beat the prior; of the unproven, only the best fused rank gets a slot:
+    // `red` and `blocked` match the title (`red` better), `fresh` only the scope.
+    let _ = (&fresh, &blocked);
+    assert_eq!(ids(&got), vec![landed.id.as_str(), red.id.as_str()]);
 }
