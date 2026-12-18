@@ -19,6 +19,9 @@
 //! with `node tools/bench/check.mjs`, and (with a thrust binary) each fixture's route against
 //! its expected route; `--screen` also checks that each history task's tests fail at the base
 //! and pass at the merge commit 3 of 3 times.
+//!
+//! A `planner` arm (`eval/planner.rs`) does not implement a history task: it plans it, and the
+//! plan's write scopes are scored against the files the merge commit changed (docs/eval.md).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
@@ -28,6 +31,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use serde_json::{Map, Value, json};
+
+mod planner;
 
 const USAGE: &str = "usage: cargo xtask eval --fingerprint A,B[,C...] [--runs N] [--budget USD] \
 [--corpus history|fixtures|all] [--task <id>]... [--out <dir>] [--thrust <exe>] \
@@ -70,7 +75,7 @@ const STRIPPED_ENV: &[&str] = &[
     "PORT",
 ];
 
-const ARM_KINDS: &[&str] = &["thrust", "native", "auto", "oracle", "noop"];
+const ARM_KINDS: &[&str] = &["thrust", "native", "auto", "oracle", "noop", "planner"];
 
 // ---------------------------------------------------------------------------------------------
 // Options
@@ -201,6 +206,17 @@ pub fn run(root: &Path, args: &[String]) -> anyhow::Result<()> {
     }
     if tasks.is_empty() {
         bail!("no tasks selected");
+    }
+    let planners = chosen.iter().filter(|a| a.kind == "planner").count();
+    if planners > 0 && planners < chosen.len() {
+        bail!("planner arms are compared with planner arms: a plan has no hidden tests to pass");
+    }
+    if planners > 0
+        && tasks
+            .iter()
+            .any(|t| !matches!(t.source, Source::History(_)))
+    {
+        bail!("planner arms replay history tasks: use --corpus history");
     }
     run_eval(root, &o, &chosen, &tasks)
 }
@@ -665,13 +681,11 @@ fn init_repo(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A fresh repo in `dir` holding `rev`'s tree of `root` and no history: the agent cannot see
-/// the merge commit. Through a throwaway shared clone, so `root`'s index and worktrees are
-/// untouched.
-fn export_rev(root: &Path, rev: &str, dir: &Path) -> anyhow::Result<()> {
-    let tmp = dir.with_extension("clone");
-    let _ = std::fs::remove_dir_all(&tmp);
-    let parent = dir.parent().context("export dir has no parent")?;
+/// A shared clone of `root` in `dir`, detached at `rev`: `rev`'s tree and the history before it
+/// (and, through the clone's remote refs, whatever `root` has after it), so `root`'s index and
+/// worktrees are untouched.
+fn clone_at(root: &Path, rev: &str, dir: &Path) -> anyhow::Result<()> {
+    let parent = dir.parent().context("clone dir has no parent")?;
     std::fs::create_dir_all(parent)?;
     git(
         parent,
@@ -681,11 +695,11 @@ fn export_rev(root: &Path, rev: &str, dir: &Path) -> anyhow::Result<()> {
             "--shared",
             "--no-checkout",
             &root.to_string_lossy(),
-            &tmp.to_string_lossy(),
+            &dir.to_string_lossy(),
         ],
     )?;
     git(
-        &tmp,
+        dir,
         &[
             "-c",
             "core.autocrlf=false",
@@ -694,7 +708,16 @@ fn export_rev(root: &Path, rev: &str, dir: &Path) -> anyhow::Result<()> {
             "--detach",
             rev,
         ],
-    )?;
+    )
+    .map(|_| ())
+}
+
+/// A fresh repo in `dir` holding `rev`'s tree of `root` and no history: the agent cannot see
+/// the merge commit.
+fn export_rev(root: &Path, rev: &str, dir: &Path) -> anyhow::Result<()> {
+    let tmp = dir.with_extension("clone");
+    let _ = std::fs::remove_dir_all(&tmp);
+    clone_at(root, rev, &tmp)?;
     std::fs::remove_dir_all(tmp.join(".git"))?;
     std::fs::rename(&tmp, dir)?;
     Ok(())
@@ -994,9 +1017,21 @@ fn native(task: &Task, arm: &Arm, repo: &Path, cell: &Path) -> anyhow::Result<Ar
         score_dir: Some(repo.to_path_buf()),
         ..ArmRun::default()
     };
-    let markers = leak_markers(task);
+    let (result, leak) = read_stream(&r.out, &leak_markers(task));
+    run.leak = leak;
+    apply_result(&mut run, &result);
+    if result["is_error"] == true || r.code != Some(0) {
+        run.infra = infra_fault(&r.out).map(str::to_owned);
+    }
+    Ok(run)
+}
+
+/// The `result` line of a `claude -p` stream-json run, and whether any tool call's input names
+/// one of `markers` (a hidden-test path, or the merge commit).
+fn read_stream(out: &str, markers: &[String]) -> (Value, bool) {
     let mut result = Value::Null;
-    for line in r.out.lines() {
+    let mut leak = false;
+    for line in out.lines() {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
         };
@@ -1009,11 +1044,16 @@ fn native(task: &Task, arm: &Arm, repo: &Path, cell: &Path) -> anyhow::Result<Ar
             for b in blocks.iter().filter(|b| b["type"] == "tool_use") {
                 let input = b["input"].to_string().replace("\\\\", "/");
                 if markers.iter().any(|m| input.contains(m.as_str())) {
-                    run.leak = true;
+                    leak = true;
                 }
             }
         }
     }
+    (result, leak)
+}
+
+/// Tokens, turns and cost from a stream-json `result` line.
+fn apply_result(run: &mut ArmRun, result: &Value) {
     let u = &result["usage"];
     let n = |k: &str| u[k].as_u64().unwrap_or(0);
     run.tokens_in =
@@ -1022,10 +1062,6 @@ fn native(task: &Task, arm: &Arm, repo: &Path, cell: &Path) -> anyhow::Result<Ar
     run.tokens_out = n("output_tokens");
     run.turns = result["num_turns"].as_u64().unwrap_or(0);
     run.cost = result["total_cost_usd"].as_f64().unwrap_or(0.0);
-    if result["is_error"] == true || r.code != Some(0) {
-        run.infra = infra_fault(&r.out).map(str::to_owned);
-    }
-    Ok(run)
 }
 
 fn thrust_exe(root: &Path, o: &Opts, arm: &Arm) -> PathBuf {
@@ -1157,6 +1193,9 @@ fn run_cell(root: &Path, o: &Opts, task: &Task, arm: &Arm, cell: &Path) -> anyho
             export_rev(root, &h.base, &repo)?;
             init_repo(&repo)?;
         }
+    }
+    if arm.kind == "planner" {
+        return planner::cell(root, o, task, arm, &repo, &cell.join("planner"));
     }
     let run = match arm.kind.as_str() {
         "noop" => ArmRun {
@@ -1409,11 +1448,14 @@ fn run_eval(root: &Path, o: &Opts, arms: &[Arm], tasks: &[Task]) -> anyhow::Resu
                     m.insert("fingerprint".into(), json!(arm.fingerprint));
                     m.insert("attempt".into(), json!(attempt));
                     m.insert("at".into(), json!(now_ms() as u64));
+                    let result = if rec.get("planner").is_some() {
+                        planner::summary(&rec["planner"])
+                    } else {
+                        format!("hidden {}/{}", rec["hiddenPassed"], rec["hiddenTotal"])
+                    };
                     eprintln!(
-                        "eval:   {} hidden {}/{} wall {:.0}s cost ${:.2}",
+                        "eval:   {} {result} wall {:.0}s cost ${:.2}",
                         rec["status"].as_str().unwrap_or("?"),
-                        rec["hiddenPassed"],
-                        rec["hiddenTotal"],
                         rec["wallSec"].as_f64().unwrap_or(0.0),
                         rec["costUsd"].as_f64().unwrap_or(0.0)
                     );
@@ -1718,13 +1760,19 @@ fn report(arms: &[Arm], tasks: &[Task], cells: &[Value], runs: u32) -> (Value, S
             timeouts,
             leaks
         ));
-        j["arms"].as_array_mut().expect("array").push(json!({
+        let mut arm_json = json!({
             "arm": a.name, "kind": a.kind, "fingerprint": a.fingerprint, "cells": mine.len(),
             "landed": landed, "passRate": pass, "meanWallSec": mean(&walls), "costUsd": cost,
             "costPerLanded": (landed > 0).then(|| cost / landed as f64),
             "costPerTestPass": (tests > 0).then(|| cost / tests as f64),
             "infra": infra, "timeouts": timeouts, "leaks": leaks,
-        }));
+        });
+        if a.kind == "planner" {
+            let s = planner::stats(&counted);
+            text.push(planner::stats_line(&s));
+            arm_json["planner"] = s;
+        }
+        j["arms"].as_array_mut().expect("array").push(arm_json);
     }
     // Pairs: every (task, run) where both arms have a non-infra final cell.
     let cell = |t: &str, r: u64, a: &str| {
@@ -1891,6 +1939,10 @@ fn dry_run(root: &Path, o: &Opts, arms: &[Arm], tasks: &[Task]) -> anyhow::Resul
     if !fixtures.is_empty() {
         problems.extend(check_fixtures(root, o, &fixtures)?);
         routes(root, o, &fixtures)?;
+    }
+    let planner_arm = |name: &String| arms.iter().any(|a| &a.name == name && a.kind == "planner");
+    if o.arms.iter().any(planner_arm) {
+        problems.extend(planner::dry_run(root, o, &history)?);
     }
     if o.screen {
         for t in &history {

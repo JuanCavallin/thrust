@@ -36,6 +36,15 @@
       "kind": "auto",
       "description": "What `thrust plan route` picks: one native session or a board with its worker count. Pair it with native and thrust-N for route regret."
     },
+    "planner": {
+      "kind": "planner",
+      "description": "Planning only: one read-only Claude session answers `thrust plan prompt` for request.md at the base commit; the repaired plan's write scopes are scored against the merge commit's diff (docs/eval.md, Planner replay). Landed means a clean replay."
+    },
+    "planner-low": {
+      "kind": "planner",
+      "effort": "low",
+      "description": "planner at low effort."
+    },
     "ctx-never-restart": {
       "kind": "native",
       "env": { "THRUST_EVAL_CONTEXT": "never-restart" },
