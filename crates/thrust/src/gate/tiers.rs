@@ -74,6 +74,30 @@ fn criterion_argv(test: &str) -> Option<Vec<String>> {
     (!file).then_some(argv)
 }
 
+/// The learned rules of `repo` T1 consults ([`super::rules`]): the active ones, in one read on
+/// the `gate_rules (repo_key, shape)` index. An error drops them (the call then goes on to T2
+/// or T3 as if none were learned).
+pub fn rules(svc: &Service<'_>, repo: &str) -> Vec<super::rules::Rule> {
+    svc.read(|c| Ok(super::rules::active(c, repo)?))
+        .unwrap_or_default()
+}
+
+/// T1's learned rule for the shell command `cmd` run by a task with `scope` in the worktree at
+/// `root`, with the command's shape: the active rule kept under that shape, if any.
+pub fn learned<'r>(
+    rules: &'r [super::rules::Rule],
+    cmd: &str,
+    dialect: Dialect,
+    scope: &Scope,
+    root: &Path,
+) -> Option<(&'r super::rules::Rule, String)> {
+    if rules.is_empty() {
+        return None;
+    }
+    let shape = super::rules::shape_of_command(cmd, dialect, scope, root).ok()?;
+    rules.iter().find(|r| r.shape == shape).map(|r| (r, shape))
+}
+
 /// The words of `argv` as a person would type them.
 fn shown(argv: &[String]) -> String {
     let s = argv

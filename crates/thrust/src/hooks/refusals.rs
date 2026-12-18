@@ -1,6 +1,6 @@
 //! The record of scope-gate refusals: every call the PreToolUse gate denied, or could not decide
-//! (headless denies those too), appended as one JSON line to `gate-refusals.jsonl` next to the
-//! DB. `thrust gate refusals` groups them, so the read-only and runner tables grow from what
+//! (headless denies those too), and every command shape it learned to allow or pinned to deny
+//! (`gate_rules`), appended as one JSON line to `gate-refusals.jsonl` next to the DB. `thrust gate refusals` groups them, so the read-only and runner tables grow from what
 //! workers were actually refused instead of from memory.
 //!
 //! Recording never fails the hook and never opens the DB. The file is local, beside the DB and
@@ -31,6 +31,21 @@ pub enum Kind {
     /// The gate could not tell (an unknown shell command): denied headless, Claude Code's own
     /// permission flow interactive.
     Unsure,
+    /// A command shape the gate learned to allow from clean contained runs (`gate_rules`).
+    Promoted,
+    /// A command shape the gate pinned to deny after strikes (`gate_rules`).
+    Pinned,
+}
+
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Denied => "denied",
+            Kind::Unsure => "unsure",
+            Kind::Promoted => "promoted",
+            Kind::Pinned => "pinned",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
