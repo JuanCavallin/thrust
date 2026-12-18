@@ -8,9 +8,13 @@
 //! has a pending proposal.
 
 pub mod autonomy;
+pub mod knee;
+pub mod path;
 pub mod stall;
 
 pub use autonomy::{AutoEdit, AutoLimits, AutoTask, Autonomy, plan_auto};
+pub use knee::{CtxBin, knee};
+pub use path::{Decision, Path, PathFacts, decide_path};
 pub use stall::{STALL_REPLAN_AT, StallState, stall_step};
 
 use serde::Serialize;

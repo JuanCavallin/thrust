@@ -39,6 +39,7 @@ use thrust_store::{Conn, rusqlite};
 use super::{Result, Service};
 use crate::clock;
 use crate::runner::claude::{Block, StreamEvent, ToolResult, Usage, clip};
+use thrust_core::reeval::knee::{CtxBin, add_turn};
 
 /// Steps kept in memory and, per session, in `run_steps`.
 pub const MAX_STEPS: usize = 40;
@@ -50,6 +51,9 @@ pub const SUMMARY_CAP: usize = 120;
 pub const RECENT_MESSAGES: usize = 64;
 /// The `meta` key prefix of a run session's [`SessionUsage`] JSON.
 pub const USAGE_KEY: &str = "activity.usage:";
+/// The `meta` key prefix of a run session's turns and wasted turns per context bin (JSON
+/// `[CtxBin]`), what the context knee is measured from.
+pub const CTX_BINS_KEY: &str = "activity.ctxbins:";
 /// Points of the context series stored per session.
 pub const SERIES_POINTS: usize = 64;
 /// Points of the context series kept in memory; past it the series is halved.
@@ -159,6 +163,8 @@ pub struct ContextSeries {
     pub turns: u32,
     /// Each turn's context, at most [`SERIES_POINTS`] points ([`downsample`]).
     pub series: Vec<u64>,
+    /// Turns and wasted turns per context bin (`reeval::knee`).
+    pub bins: Vec<CtxBin>,
 }
 
 /// `points` cut to at most `max` points: evenly spaced ones, always the first, the last and
@@ -259,6 +265,7 @@ pub struct Activity {
     ctx_last_id: Option<String>,
     ctx_turns: u32,
     ctx_peak: u64,
+    ctx_bins: Vec<CtxBin>,
 }
 
 /// Tokens of `chars` chars of output, at four chars a token.
@@ -416,6 +423,7 @@ impl Activity {
             peak: self.ctx_peak,
             turns: self.ctx_turns,
             series: downsample(&self.ctx, SERIES_POINTS),
+            bins: self.ctx_bins.clone(),
         })
     }
 
@@ -429,6 +437,7 @@ impl Activity {
             Some(p) if repeat => *p = ctx,
             _ => {
                 self.ctx.push(ctx);
+                add_turn(&mut self.ctx_bins, ctx, 1, 0);
                 self.ctx_turns = self.ctx_turns.saturating_add(1);
                 self.ctx_last_id = id.map(str::to_owned);
             }
@@ -491,6 +500,14 @@ impl Activity {
             .saturating_add(if self.green { self.since_green } else { 0 })
     }
 
+    /// Counts a wasted call, in the context bin of the last turn too.
+    fn waste(&mut self) {
+        self.wasted = self.wasted.saturating_add(1);
+        if let Some(&ctx) = self.ctx.last() {
+            add_turn(&mut self.ctx_bins, ctx, 0, 1);
+        }
+    }
+
     /// Feeds one tool call to the wasted-turn trackers.
     fn track(&mut self, id: Option<&str>, tool: &str, input: &Value) {
         let field = |k: &str| input.get(k).and_then(Value::as_str);
@@ -507,7 +524,7 @@ impl Activity {
                 if let Some(p) = field("file_path").map(|p| self.rel(p))
                     && !self.read_seen.insert(p)
                 {
-                    self.wasted = self.wasted.saturating_add(1);
+                    self.waste();
                 }
             }
             t if WRITE_TOOLS.contains(&t) => {
@@ -521,7 +538,7 @@ impl Activity {
             "Bash" | "PowerShell" => {
                 if let Some(cmd) = field("command").map(|c| c.trim().to_owned()) {
                     if self.failed_cmds.contains(&cmd) {
-                        self.wasted = self.wasted.saturating_add(1);
+                        self.waste();
                     }
                     if let Some(id) = id {
                         self.pending_cmds.insert(id.to_owned(), cmd);
@@ -715,6 +732,14 @@ pub fn record_activity(svc: &Service<'_>, run_session_id: &str, d: &Delta) -> Re
                     n(cx.peak),
                     i64::from(cx.turns),
                     serde_json::to_string(&cx.series).unwrap_or_default(),
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![
+                    format!("{CTX_BINS_KEY}{run_session_id}"),
+                    serde_json::to_string(&cx.bins).unwrap_or_default()
                 ],
             )?;
         }
@@ -1266,5 +1291,6 @@ mod tests {
         let c = a.context().unwrap();
         assert_eq!((c.cache_read, c.cache_creation), (400, 60));
         assert_eq!((c.peak, c.turns, c.series), (311, 2, vec![151, 311]));
+        assert_eq!(c.bins.iter().map(|b| b.turns).sum::<u32>(), 2);
     }
 }

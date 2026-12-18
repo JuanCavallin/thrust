@@ -116,6 +116,10 @@ pub const NO_PROGRESS: &str = "NO_PROGRESS";
 /// Outcome (and block reason prefix) of a session that changed its worktree but ended without
 /// `task done`.
 pub const NOT_DONE: &str = "NOT_DONE";
+/// Outcome of a session the regulation tick wound down at the context knee
+/// (`service::reeval::regulate`): its task goes back to ready for a fresh session with the
+/// handoff, without counting as [`NOT_DONE`].
+pub const RESTARTED: &str = "RESTARTED";
 /// The longest a plan limit pauses a board.
 pub const MAX_PAUSE: SignedDuration = SignedDuration::from_hours(8 * 24);
 /// How often a running session's task lease is renewed.
@@ -207,6 +211,8 @@ pub struct RunOptions {
     pub unblock_every: Duration,
     /// The hard caps of every session (3M cost-weighted tokens, 300 tool calls).
     pub caps: SessionCaps,
+    /// The continuation decisions (`THRUST_CONTINUATION=1`, [`recover::continuation_enabled`]).
+    pub continuation: bool,
 }
 
 impl RunOptions {
@@ -224,6 +230,7 @@ impl RunOptions {
             step_down_wait: STEP_DOWN_WAIT,
             unblock_every: UNBLOCK_EVERY,
             caps: SessionCaps::default(),
+            continuation: recover::continuation_enabled(),
         }
     }
 }
@@ -1035,8 +1042,17 @@ impl Runner<'_> {
     /// The regulation tick (docs/autonomy.md): stall triggers and, on a Bounded board, its
     /// automatic edits. A failure is logged and never stops the run.
     fn regulate(&self, log: &mut dyn FnMut(&str)) {
-        match self.svc.regulate_tick(&self.board_id) {
+        match self
+            .svc
+            .regulate_tick_with(&self.board_id, Clock::now(), self.opts.continuation)
+        {
             Ok(r) => {
+                for r in &r.restarts {
+                    log(&format!(
+                        "continuation: task {} session {} ({}): {:?} ({})",
+                        r.task, r.session, r.source, r.decision.path, r.decision.reason
+                    ));
+                }
                 for t in &r.stalled {
                     if let thrust_core::reeval::Trigger::Stalled { task, minutes } = t {
                         log(&format!(
@@ -1619,6 +1635,20 @@ impl Runner<'_> {
                 }
             }
             End::Done if claim == Claim::Gone => ("done".to_owned(), String::new(), 0),
+            End::Done
+                if self.opts.continuation
+                    && recover::knee_restarted(self.store, &s.id).map_err(RunError::Failed)? =>
+            {
+                if claim == Claim::Held {
+                    self.svc.release(&s.task_id, &s.id).map_err(failed)?;
+                }
+                (
+                    RESTARTED.to_owned(),
+                    "wound down at the context knee; a fresh session continues from its handoff"
+                        .to_owned(),
+                    0,
+                )
+            }
             End::Done => {
                 let (outcome, detail) = self.not_done(&s, claim, log)?;
                 (outcome, detail, 0)
