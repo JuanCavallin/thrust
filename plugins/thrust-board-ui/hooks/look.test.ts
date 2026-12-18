@@ -1,5 +1,5 @@
 import { expect, test } from 'claude-code/testing'
-import { boxTable, cells, fit, look, waitsOn } from './look'
+import { boxTable, cells, fit, look, waitsOn, wrapPath } from './look'
 
 test('box_table_draws_aligned_rows_within_the_width', () => {
   const t = boxTable(
@@ -47,4 +47,9 @@ test('waits_on_lists_only_unfinished_dependencies', () => {
       'c',
     ),
   ).toEqual(['b'])
+})
+
+test('scope_wraps_at_directory_boundaries_preserving_the_path', () => {
+  expect(wrapPath('src/import/validation/Column.tsx', 18)).toBe('src/import/\nvalidation/\nColumn.tsx')
+  expect(wrapPath('src/界/abc', 7)).toBe('src/界/\nabc')
 })

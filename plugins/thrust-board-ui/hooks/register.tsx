@@ -318,7 +318,9 @@ async function openBoard($: EngineInterface, arg: string, columns: number) {
   if (!page) return display($, columns)
   const got = await refresh($)
   if (got.error !== null || !hasBoard(got.map) || got.map.ui?.version !== 1) return display($, columns, got)
-  const placed = await panel.open(hostFor($), page, arg === 'pane' ? 'dock' : 'full').catch(() => false)
+  const placed = await panel
+    .open(hostFor($), page, arg === 'pane' ? 'dock' : arg === 'full' ? 'full' : undefined)
+    .catch(() => false)
   if (!placed) return display($, columns, got)
   return { text: 'Board opened · Esc steps back, then returns here.', isTextDisplayOnly: true as const }
 }

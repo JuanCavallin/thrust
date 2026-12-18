@@ -292,34 +292,38 @@ pub struct TaskEstimate {
 /// `sim::estimate` of its facts once the priors have enough samples), else `sim::estimate` of its
 /// facts with `priors`.
 pub fn plan_estimates(plan: &PlanFile, priors: &Priors) -> BTreeMap<String, TaskEstimate> {
+    let mut out = BTreeMap::new();
+    for t in &plan.tasks {
+        if out.contains_key(&t.key) {
+            continue;
+        }
+        out.insert(t.key.clone(), task_estimate(t, priors));
+    }
+    out
+}
+
+/// Same forecast for the live board as for a planned task.
+pub fn task_estimate(t: &PlannedTask, priors: &Priors) -> TaskEstimate {
     let fallback = if priors.samples > 0 {
         EstimateSource::History
     } else {
         EstimateSource::Default
     };
     let w = priors.blend_weight();
-    let mut out = BTreeMap::new();
-    for t in &plan.tasks {
-        if out.contains_key(&t.key) {
-            continue;
-        }
-        let e = match t.estimate() {
-            Some(est) if w > 0.0 => TaskEstimate {
-                est: estimate::blend(&est, &estimate::estimate(&task_facts(t), priors), w),
-                source: EstimateSource::Blended,
-            },
-            Some(est) => TaskEstimate {
-                est,
-                source: EstimateSource::Plan,
-            },
-            None => TaskEstimate {
-                est: estimate::estimate(&task_facts(t), priors),
-                source: fallback,
-            },
-        };
-        out.insert(t.key.clone(), e);
+    match t.estimate() {
+        Some(est) if w > 0.0 => TaskEstimate {
+            est: estimate::blend(&est, &estimate::estimate(&task_facts(t), priors), w),
+            source: EstimateSource::Blended,
+        },
+        Some(est) => TaskEstimate {
+            est,
+            source: EstimateSource::Plan,
+        },
+        None => TaskEstimate {
+            est: estimate::estimate(&task_facts(t), priors),
+            source: fallback,
+        },
     }
-    out
 }
 
 /// The history prior of each key's first task, once the priors have enough samples to blend

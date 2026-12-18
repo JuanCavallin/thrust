@@ -131,6 +131,8 @@ export type Row = {
   fix: string | null
   branch: string | null
   scope: string[]
+  acceptance?: string
+  estimate?: { low: number; mode: number; high: number; tokens: number; source: string }
   /** The latest headless run of this task; absent from older binaries. */
   run?: RunInfo | null
   /** The fix generation reached in this task's chain, 0 when none; absent from older binaries. */

@@ -136,6 +136,9 @@ fn snapshot_extends_map_v1_with_rows_role_and_board_counts() {
     assert_eq!(a["headless"], false);
     assert!(a["start"].is_string(), "{a}");
     assert!(a["rev"].as_str().unwrap().contains(":running:"), "{a}");
+    assert_eq!(a["acceptance"], "w");
+    assert!(a["estimate"]["mode"].as_f64().unwrap() > 0.0);
+    assert!(a["estimate"]["tokens"].as_f64().unwrap() > 0.0);
     assert_eq!(a["scope"], json!(["src/a.ts"]));
     assert_eq!(snapshot(c, db, "w")["ui"]["role"], "worker");
 }

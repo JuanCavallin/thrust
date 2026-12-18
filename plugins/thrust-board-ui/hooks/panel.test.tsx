@@ -154,7 +154,11 @@ function host(on: On, reply: (argv: string[]) => Reply | undefined = () => undef
   on('command.register', (_, e) => ({ value: { command: e.name } }))
   on('session.id', () => ({ value: 'sid-main' }))
   on('agent.list', () => ({ value: [AGENT] }))
-  on('ui.open', () => ({ value: { isPlaced: true } }))
+  const placements: string[] = []
+  on('ui.open', (_, e) => {
+    placements.push(e.placement ?? 'pane')
+    return { value: { isPlaced: true } }
+  })
   on('ui.close', () => ({ value: undefined }) as never)
   const views: unknown[] = []
   on('ui.view', (_, e) => {
@@ -205,6 +209,7 @@ function host(on: On, reply: (argv: string[]) => Reply | undefined = () => undef
   const clock = mock.clock(on)
   return {
     files,
+    placements,
     paths,
     runs,
     sends,
@@ -485,16 +490,17 @@ test('switching_boards_reads_at_once_even_with_the_database_unchanged', async ($
   await ui.unmount()
 })
 
-test('map_page_draws_each_chain_of_tasks_and_opens_a_step', async ($, on) => {
+test('map_branches_from_a_shared_root_and_opens_a_step', async ($, on) => {
   host(on)
   await $.command.run(typed('thrust-board', 'map'))
   const ui = await $.ui.mount(PANE)
   const shown = await texts(ui)
   expect(shown).toContain('Dependency map')
-  // root feeds left directly; right and side start their own chains from root.
+  expect(shown).toContain('─┬─▶')
+  expect(shown).toContain('└─▶')
   expect(shown).toContain('▸ ✓ root')
   expect(shown).toContain('▸ ● w2 · left')
-  // Each step is a card: its key line, title and status word; arrows join the cards.
+
   expect(shown).toContain('Fix expiry handling')
   expect(shown).toContain('──▶')
   expect(shown).toContain('into target')
@@ -719,5 +725,99 @@ test('decision_shows_branch_target_and_checks', async ($, on) => {
   expect(shown).toContain('✓ 24/24 passed')
   await ui.press({ key: 'discuss' })
   expect(await ui.find({ key: 'discussion-main' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('task_keeps_long_text_and_selection_when_changing_placement', async ($, on) => {
+  const title = 'Handle token refresh '.repeat(12) + 'without signing out'
+  const goal = 'Keep active sessions working '.repeat(9) + 'after rotation'
+  const scope = Array.from({ length: 8 }, (_, i) => 'src/' + 'long/'.repeat(16) + i + '.ts')
+  const snap = JSON.parse(JSON.stringify(SNAP))
+  snap.ui.title = goal
+  snap.layers[1][0].title = title
+  snap.ui.rows[1].scope = scope
+  snap.ui.rows[1].acceptance = 'Sessions survive rotation'
+  const h = host(on, () => ({ stdout: snap }))
+  await $.command.run(typed('thrust-board', 'sessions'))
+  const ui = await $.ui.mount(PANE)
+  await ui.press({ key: 'task-left' })
+  await ui.press({ key: 'task-details' })
+  await ui.press({ key: 'placement' })
+  await ui.redraw({ ...PANE.props, placement: 'dock', bodyColumns: 32 })
+  const shown = await texts(ui)
+  expect(shown).toContain(goal)
+  expect(shown).toContain(title)
+  expect(shown.replaceAll('\n', '')).toContain(scope[7]!)
+  expect(shown).toContain('Sessions survive rotation')
+  await ui.press({ key: 'placement' })
+  expect(h.placements).toEqual(['full', 'pane', 'full'])
+  await ui.redraw(PANE.props)
+  expect(await texts(ui)).toContain(scope[7]!)
+  await ui.unmount()
+})
+
+test('options_control_forecast_rate_and_map_titles', async ($, on) => {
+  const snap = JSON.parse(JSON.stringify(SNAP))
+  snap.ui.rows[1].estimate = { low: 1, mode: 5, high: 10, tokens: 50000, source: 'plan' }
+  host(on, () => ({ stdout: snap }))
+  await $.command.run(typed('thrust-board', 'options'))
+  const ui = await $.ui.mount(PANE)
+  await ui.press({ key: 'map-detail' })
+  await ui.input({ key: 'hourly', text: '12', kind: 'submit' })
+  await ui.press({ key: 'tab-Map' })
+  expect(await texts(ui)).not.toContain('Fix expiry handling')
+  await ui.press({ key: 'tab-Sessions' })
+  await ui.press({ key: 'task-left' })
+  expect(await texts(ui)).toContain('Plan ~5m · ~$1.00')
+  await ui.press({ key: 'tab-Options' })
+  await ui.press({ key: 'forecasts' })
+  await ui.press({ key: 'tab-Sessions' })
+  await ui.press({ key: 'task-left' })
+  expect(await texts(ui)).not.toContain('Plan ~5m')
+  await ui.unmount()
+})
+
+test('short_inline_pane_keeps_work_visible_and_only_advertises_active_keys', async ($, on) => {
+  host(on)
+  await $.command.run(typed('thrust-board', 'pane'))
+  const ui = await $.ui.mount(PANE)
+  await ui.redraw({
+    ...PANE.props,
+    placement: 'inline',
+    isFocused: false,
+    bodyColumns: 76,
+    scroll: { offset: 0, bodyRows: 6 },
+  })
+  const shown = await texts(ui)
+  expect(shown).toContain('Fix expiry handling')
+  expect(shown).not.toContain('Auth refresh')
+  expect(shown).not.toContain('Shared branch')
+  await ui.press({ key: 'tab-Map' })
+  expect(await texts(ui)).toContain('Dependency map')
+  await ui.unmount()
+})
+
+test('folds_survive_switching_between_cards_and_detailed_rows', async ($, on) => {
+  const snap = structuredClone(SNAP)
+  Object.assign(snap.ui.rows[1]!, { estimate: { low: 1, mode: 5, high: 10, tokens: 50000, source: 'plan' } })
+  host(on, () => ({ stdout: snap }))
+  await $.command.run(typed('thrust-board', 'map'))
+  const ui = await $.ui.mount(PANE)
+  await ui.press({ key: 'fold-root' })
+  expect(await texts(ui)).toContain('[+] 3 hidden')
+  await ui.press({ key: 'placement' })
+  await ui.redraw({...PANE.props, placement:'dock', bodyColumns:62})
+  expect(await texts(ui)).not.toContain('Fix expiry handling')
+  await ui.press({key:'fold-root'})
+  const shown = await texts(ui)
+  expect(shown).toContain('Fix expiry handling')
+  expect(shown).toContain('Plan ~5m')
+  expect(shown).toContain('1 path')
+  expect(shown).toContain('├─ ')
+  await ui.press({key:'fold-all'})
+  await ui.redraw(PANE.props)
+  expect(await texts(ui)).not.toContain('Fix expiry handling')
+  await ui.press({key:'fold-all'})
+  expect(await texts(ui)).toContain('Fix expiry handling')
   await ui.unmount()
 })
