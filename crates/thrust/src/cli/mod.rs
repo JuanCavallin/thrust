@@ -138,6 +138,9 @@ pub const USAGE: &str = "usage: thrust <command> [--json] [--session <id>] [--bo
   tune promote <param> --evidence <file>   (refused without 6+ pairs, an interval above zero,
                                             no landed loss and a matching manifest)
   tune manifest [--board <a,b>]     (the frozen manifest an evidence file must carry)
+  tune propose <knob> <from> <to> --evidence <results> [--board <id>]
+               (staged replay and a held-out split; a winner is filed as a proposal, never applied)
+  tune regressions [--json]         (accepted changes after which tasks land less often)
   failures ls [--json]              (known failures: repeated signatures and what resolved them)
   plan recall <text> [--kind <k>] [--json]   (similar past tasks as record-only cards)
   doctor [--json]

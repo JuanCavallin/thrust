@@ -35,6 +35,7 @@ pub mod setup;
 pub mod stats;
 mod task;
 pub mod timings;
+pub mod tune;
 mod unblock;
 mod verify;
 pub mod wait;
