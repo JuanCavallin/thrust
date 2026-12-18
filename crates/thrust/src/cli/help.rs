@@ -3,7 +3,7 @@
 //! The topics' single source is `docs/help/<topic>.md`; `card` is the session card
 //! (`docs/card.md`, see [`crate::hooks::context::card`]).
 
-use crate::cli::USAGE;
+use crate::cli::registry::{group_usage, usage};
 use crate::hooks::context::card;
 
 /// The help topics in the order `thrust help` lists them, each with its `docs/help` text.
@@ -40,41 +40,19 @@ pub fn text(topic: &str) -> String {
         .iter()
         .find(|(name, _)| *name == topic)
         .map(|(_, doc)| doc.lines().collect::<Vec<_>>().join("\n"));
-    match (usage_group(topic), doc) {
+    match (group_usage(topic), doc) {
         (Some(usage), Some(doc)) => format!("{usage}\n\n{doc}"),
         (None, Some(doc)) => doc,
         (Some(usage), None) => usage,
         (None, None) => {
             let names: Vec<&str> = TOPICS.iter().map(|(name, _)| *name).collect();
             format!(
-                "{USAGE}\nHelp topics: `thrust help <topic>` for card, {}.",
+                "{}\nHelp topics: `thrust help <topic>` for card, {}.",
+                usage(),
                 names.join(", ")
             )
         }
     }
-}
-
-/// The usage header and the [`USAGE`] entries for `topic`, with their continuation lines;
-/// `None` for no topic or one with no entry.
-fn usage_group(topic: &str) -> Option<String> {
-    let mut lines = USAGE.lines();
-    let mut out: Vec<&str> = lines.next().into_iter().collect();
-    let mut keep = false;
-    let mut found = false;
-    for line in lines {
-        if line.starts_with("   ") {
-            // A continuation of the entry above.
-        } else if let Some(entry) = line.strip_prefix("  ") {
-            keep = entry.split_whitespace().next() == Some(topic);
-            found |= keep;
-        } else {
-            keep = false;
-        }
-        if keep {
-            out.push(line);
-        }
-    }
-    (!topic.is_empty() && found).then(|| out.join("\n"))
 }
 
 #[cfg(test)]
@@ -89,7 +67,7 @@ mod tests {
         assert!(board.contains("board wait"), "{board}");
         assert!(!board.contains("task claim"), "{board}");
         let all = text("");
-        assert!(all.starts_with(USAGE), "{all}");
+        assert!(all.starts_with(&usage()), "{all}");
         assert!(all.ends_with("memory, wait, report."), "{all}");
         assert_eq!(text("nope"), all);
     }
