@@ -1,0 +1,349 @@
+//! Execution modes (`thrust run --mode`, `run.mode` in `.thrust/settings.json`): a preset over
+//! the worker count and the continuation decisions that fills only what the person did not set,
+//! and changes nothing without a mode. Runs the real binary with the fake `claude`.
+
+#[path = "common/fake_claude.rs"]
+mod fake_claude;
+mod gitrepo;
+
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+
+use gitrepo::*;
+use serde_json::Value;
+use thrust_board::clock::{self, iso};
+use thrust_board::runner::recover::CONTINUATION_ENV;
+use thrust_board::service::{BoardMode, Service};
+use thrust_core::state::TaskStatus;
+use thrust_store::rusqlite::params;
+use thrust_store::{OpenMode, Store};
+
+const GIB: u64 = 1 << 30;
+const WORK: &str = "commit src\n";
+const QUICK: &str = "init\ncommit src\ndone\nresult\n";
+
+struct Env {
+    repo: Repo,
+    db: PathBuf,
+    store: Store,
+    board: String,
+}
+
+impl Env {
+    /// A worktree board on `tasks`; `settings` is committed as `.thrust/settings.json` first.
+    fn new(tasks: &[(&str, &str)], settings: Option<&str>) -> Env {
+        let repo = Repo::new();
+        if let Some(s) = settings {
+            write(&repo.root, ".thrust/settings.json", s);
+            commit_all(&repo.root, "settings");
+        }
+        let db = repo.dir.path().join("board.sqlite");
+        let mut store = Store::open(&db, OpenMode::ReadWrite).unwrap();
+        clock::install(&mut store);
+        let board = {
+            let svc = Service::new(&store, repo.id().fold_case);
+            gitrepo::board(
+                &svc,
+                &repo,
+                BoardMode::Worktree,
+                Some("main"),
+                tasks,
+                Some(&["git", "--version"]),
+            )
+        };
+        Env {
+            repo,
+            db,
+            store,
+            board,
+        }
+    }
+
+    fn one(settings: Option<&str>) -> Env {
+        Env::new(&[("a", "src/a/**")], settings)
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.repo.dir.path().join(name)
+    }
+
+    fn p(&self, name: &str) -> String {
+        self.path(name).display().to_string().replace('\\', "/")
+    }
+
+    fn status(&self, key: &str) -> TaskStatus {
+        let svc = Service::new(&self.store, self.repo.id().fold_case);
+        svc.show(&self.board)
+            .unwrap()
+            .tasks
+            .into_iter()
+            .find(|t| t.key == key)
+            .unwrap()
+            .status
+    }
+
+    /// `thrust run --board <id> <args>` with `script` for the fake `claude`; `continuation` sets
+    /// or (when `None`) removes `THRUST_CONTINUATION`.
+    fn run(&self, script: &str, args: &[&str], continuation: Option<&str>) -> Output {
+        let script_path = self.path("script.txt");
+        std::fs::write(&script_path, script).unwrap();
+        let mut c = Command::new(env!("CARGO_BIN_EXE_thrust"));
+        c.arg("run")
+            .args(["--board", &self.board])
+            .args(args)
+            .current_dir(&self.repo.root)
+            .env("THRUST_BOARD_DB", &self.db)
+            .env("THRUST_CLAUDE_BIN", fake_claude::fake_claude())
+            .env("FAKE_CLAUDE_SCRIPT", &script_path)
+            .env("THRUST_TEST_MEM", format!("{},{}", 64 * GIB, 64 * GIB))
+            .env("THRUST_TEST_CPUS", "8")
+            .env_remove("THRUST_RUN_RESERVE")
+            .env_remove("CARGO_BUILD_JOBS")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove(CONTINUATION_ENV)
+            .stdin(Stdio::null());
+        if let Some(v) = continuation {
+            c.env(CONTINUATION_ENV, v);
+        }
+        c.output().unwrap()
+    }
+
+    /// The peak-concurrency readings `enter <name>` appended.
+    fn counts(&self, name: &str) -> Vec<usize> {
+        std::fs::read_to_string(self.path(&format!("{name}.count")))
+            .unwrap()
+            .lines()
+            .map(|l| l.parse().unwrap())
+            .collect()
+    }
+
+    /// A session of a dead runner on task `a`, for the next run's recovery to requeue.
+    fn dead_session(&self) {
+        let svc = Service::new(&self.store, self.repo.id().fold_case);
+        let a = svc
+            .show(&self.board)
+            .unwrap()
+            .tasks
+            .into_iter()
+            .find(|t| t.key == "a")
+            .unwrap();
+        let (_, wt) = svc
+            .start_task(&a.id, "crashed", None, &self.repo.root)
+            .unwrap();
+        write(&wt.path, "src/a/half.txt", "half done\n");
+        let started = iso(jiff::Timestamp::now());
+        let run_id = uuid::Uuid::new_v4().to_string();
+        self.store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO runs (id, board_id, pid, started_at, workers)
+                     VALUES (?1, ?2, 0, ?3, 1)",
+                    params![run_id, self.board, started],
+                )?;
+                tx.execute(
+                    "INSERT INTO run_sessions (id, run_id, task_id, pid, worktree, started_at)
+                     VALUES ('crashed', ?1, ?2, 0, ?3, ?4)",
+                    params![run_id, a.id, wt.path.display().to_string(), started],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn restarts(&self) -> Vec<Value> {
+        self.store
+            .read(|c| {
+                let mut st = c.prepare(
+                    "SELECT data_json FROM events WHERE board_id = ?1 AND type = 'session.restart'
+                      ORDER BY seq",
+                )?;
+                let rows = st
+                    .query_map([&self.board], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .unwrap()
+            .into_iter()
+            .map(|s| serde_json::from_str(&s).unwrap())
+            .collect()
+    }
+}
+
+fn text(o: &Output) -> String {
+    format!(
+        "exit {:?}\nstdout: {}\nstderr: {}",
+        o.status.code(),
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+}
+
+fn stderr(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+#[test]
+fn overnight_works_one_task_at_a_time() {
+    let env = Env::new(
+        &[("a", "src/a/**"), ("b", "src/b/**"), ("c", "src/c/**")],
+        None,
+    );
+    let dir = env.p("live");
+    // Each session stays long enough that a second admitted one would overlap it.
+    let script = format!("init\nenter {dir}\nsleep 1000\nleave {dir}\n{WORK}done\nresult\n");
+    let out = env.run(&script, &["--mode", "overnight"], None);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let counts = env.counts("live");
+    assert_eq!(counts.len(), 3, "three sessions: {}", text(&out));
+    assert_eq!(counts.iter().max(), Some(&1), "{counts:?}");
+    let log = stderr(&out);
+    assert!(
+        log.contains("mode overnight: workers 1 (preset), continuation on (preset)"),
+        "{log}"
+    );
+    assert!(log.contains("workers 1, reserve"), "{log}");
+    for k in ["a", "b", "c"] {
+        assert_eq!(env.status(k), TaskStatus::Done, "{k}\n{}", text(&out));
+    }
+}
+
+#[test]
+fn a_workers_flag_beats_the_preset() {
+    let env = Env::new(&[("a", "src/a/**"), ("b", "src/b/**")], None);
+    let dir = env.p("live");
+    let script = format!("init\nenter {dir}\nsleep 2500\nleave {dir}\n{WORK}done\nresult\n");
+    let out = env.run(&script, &["--mode", "overnight", "--workers", "2"], None);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let log = stderr(&out);
+    assert!(
+        log.contains("mode overnight: workers 2 (flag), continuation on (preset)"),
+        "{log}"
+    );
+    assert_eq!(env.counts("live").iter().max(), Some(&2), "{log}");
+}
+
+#[test]
+fn the_settings_mode_applies_and_a_settings_workers_beats_the_preset() {
+    // run.mode alone: the preset's one worker.
+    let env = Env::one(Some(r#"{"run": {"mode": "overnight"}}"#));
+    let out = env.run(QUICK, &[], None);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert!(
+        stderr(&out).contains("mode overnight: workers 1 (preset), continuation on (preset)"),
+        "{}",
+        text(&out)
+    );
+    // A workers the person chose beats it.
+    let env = Env::one(Some(r#"{"workers": "3", "run": {"mode": "overnight"}}"#));
+    let out = env.run(QUICK, &[], None);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert!(
+        stderr(&out).contains("workers 3 (.thrust/settings.json), continuation on (preset)"),
+        "{}",
+        text(&out)
+    );
+    // The `auto` that `thrust setup` writes is no choice.
+    let env = Env::one(Some(r#"{"workers": "auto", "run": {"mode": "overnight"}}"#));
+    let out = env.run(QUICK, &[], None);
+    assert!(
+        stderr(&out).contains("mode overnight: workers 1 (preset)"),
+        "{}",
+        text(&out)
+    );
+}
+
+#[test]
+fn the_mode_flag_beats_the_settings_mode() {
+    let env = Env::one(Some(r#"{"run": {"mode": "overnight"}}"#));
+    let out = env.run(QUICK, &["--mode", "sprint"], None);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let log = stderr(&out);
+    assert!(
+        log.contains("mode sprint: workers 2 (preset), continuation off (preset)"),
+        "{log}"
+    );
+    assert!(!log.contains("mode overnight"), "{log}");
+}
+
+#[test]
+fn without_a_mode_nothing_changes() {
+    // A settings `workers` is not read by `thrust run` today, so it is not read now.
+    let env = Env::one(Some(r#"{"workers": "3", "rails": {"timeout": "1h"}}"#));
+    let out = env.run(QUICK, &[], None);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let log = stderr(&out);
+    assert!(!log.contains("mode "), "{log}");
+    assert!(log.contains("workers 2, reserve"), "{log}");
+    assert_eq!(env.status("a"), TaskStatus::Done);
+    assert!(env.restarts().is_empty());
+}
+
+#[test]
+fn an_unknown_mode_is_refused_before_anything_runs() {
+    let env = Env::one(None);
+    let out = env.run(QUICK, &["--mode", "fast"], None);
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    let log = stderr(&out);
+    assert!(log.contains("--mode: unknown mode `fast`"), "{log}");
+    assert!(log.contains("[--mode sprint|overnight]"), "{log}");
+    assert_eq!(env.status("a"), TaskStatus::Ready);
+
+    let env = Env::one(Some(r#"{"run": {"mode": "fast"}}"#));
+    let out = env.run(QUICK, &[], None);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(
+        stderr(&out).contains(".thrust/settings.json run.mode: unknown mode `fast`"),
+        "{}",
+        text(&out)
+    );
+    assert_eq!(env.status("a"), TaskStatus::Ready);
+
+    // The flag wins, so a bad settings mode does not matter.
+    let out = env.run(QUICK, &["--mode", "sprint"], None);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+
+    let env = Env::one(Some(r#"{"workers": "0", "run": {"mode": "overnight"}}"#));
+    let out = env.run(QUICK, &[], None);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(
+        stderr(&out).contains(".thrust/settings.json workers:"),
+        "{}",
+        text(&out)
+    );
+}
+
+#[test]
+fn overnight_turns_the_continuation_choice_on_unless_the_variable_says_otherwise() {
+    // (args, THRUST_CONTINUATION, decisions recorded for the recovered session)
+    let cases: [(&[&str], Option<&str>, usize); 5] = [
+        (&[], None, 0),
+        (&["--mode", "overnight"], None, 1),
+        (&["--mode", "overnight"], Some("0"), 0),
+        (&["--mode", "sprint"], None, 0),
+        (&["--mode", "sprint"], Some("1"), 1),
+    ];
+    for (args, var, want) in cases {
+        let env = Env::one(None);
+        env.dead_session();
+        let out = env.run(QUICK, args, var);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{args:?} {var:?}: {}",
+            text(&out)
+        );
+        assert_eq!(
+            env.restarts().len(),
+            want,
+            "{args:?} {var:?}: {}",
+            text(&out)
+        );
+    }
+    let env = Env::one(None);
+    let out = env.run(QUICK, &["--mode", "overnight"], Some("0"));
+    assert!(
+        stderr(&out).contains("continuation off (THRUST_CONTINUATION)"),
+        "{}",
+        text(&out)
+    );
+}

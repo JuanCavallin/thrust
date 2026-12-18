@@ -108,8 +108,9 @@ pub const USAGE: &str = "usage: thrust <command> [--json] [--session <id>] [--bo
   msg send [--to <sessionId>] <text> | inbox
   merge run [--board <id>] [--once] | status [--json] | approve <taskId> | reject <taskId> <reason>
   run --board <id> [--workers N|auto|auto:N] [--reserve <size>] [--session-mem <size>]
-      [--turn-cap N] [--timeout 30m]
-      [--json]   (headless claude sessions)
+      [--turn-cap N] [--timeout 30m] [--mode sprint|overnight]
+      [--json]   (headless claude sessions; a mode presets workers and continuation,
+                  flags and settings win; docs/operations.md)
   ui snapshot [--board <id>]        (the Claude Code pane's read model; never creates the DB)
   ui ask --board <id> --body <question>   (a question for the person; any session)
   ui answer --board <id> --key <questionId> --body <reply> | accept|dismiss --key <proposalId>

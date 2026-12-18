@@ -7,7 +7,8 @@ a handoff, or recommend an escalation to the planner. All of it is off by defaul
 ## Switches
 
 - `THRUST_CONTINUATION=1` turns the decisions on. Unset (or any other value), `thrust run`
-  behaves as before.
+  behaves as before. `thrust run --mode overnight` turns them on when the variable is not set
+  (the variable, set, always wins; [operations.md](operations.md#execution-modes)).
 - The context knee is the `meta` value `restart.knee_tokens` (`regulate::set_knee_tokens`, and
   the tuning registry's `restart.knee_tokens` once that lands). With no knee set, the regulation
   tick decides nothing, so nothing restarts early.

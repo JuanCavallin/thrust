@@ -1,11 +1,11 @@
 //! The headless runner, `thrust run` (spec §10.4).
 //!
 //! `thrust run --board <id> [--workers N|auto|auto:N] [--reserve 2G] [--turn-cap N]
-//! [--timeout 30m]` holds `runner-<boardId>.lock` next to the DB, recovers the sessions an
-//! earlier runner left open, then loops: reap finished sessions, claim the ready tasks
-//! [`admit::decide`] allows (`task start` semantics: a worktree per task), spawn one `claude`
-//! session each, and drain the board's merge queue. It ends when nothing is running, nothing
-//! is claimable and no merge is in flight.
+//! [--timeout 30m] [--mode sprint|overnight]` holds `runner-<boardId>.lock` next to the DB,
+//! recovers the sessions an earlier runner left open, then loops: reap finished sessions,
+//! claim the ready tasks [`admit::decide`] allows (`task start` semantics: a worktree per
+//! task), spawn one `claude` session each, and drain the board's merge queue. It ends when
+//! nothing is running, nothing is claimable and no merge is in flight.
 //!
 //! Admission (runner resilience spec §3): each tick decides from live free memory (sampled at
 //! most once a second), the CPUs, the ready tasks and the sessions running. It is machine-wide:
@@ -54,6 +54,10 @@
 //! While sessions are live the run keeps Windows awake (`SetThreadExecutionState`; a no-op
 //! elsewhere).
 //!
+//! An execution mode ([`mode`], docs/operations.md), from `--mode` or `run.mode` in
+//! `.thrust/settings.json`, is a preset over the worker count and the continuation decisions
+//! that fills only what the person did not set. Without one the run is unchanged.
+//!
 //! SIGINT, SIGTERM and SIGHUP (Ctrl-C, Ctrl-Break and console close on Windows) stop the run:
 //! every session's tree is killed, its worktree checkpoint-reset, its task released without counting
 //! anything, and the run closed. Sessions never outlive the runner unsupervised.
@@ -63,6 +67,7 @@ pub mod cap;
 pub mod cargo_env;
 pub mod claude;
 pub mod limits;
+pub mod mode;
 mod pattern;
 pub mod recover;
 pub mod spawn;
@@ -78,6 +83,7 @@ use std::time::{Duration, Instant};
 
 use fs4::fs_std::FileExt;
 use jiff::{SignedDuration, Timestamp};
+use thrust_core::execmode::ExecMode;
 use thrust_core::sim::estimate::{self, Priors};
 use thrust_core::state::{BoardStatus, TaskStatus};
 use thrust_store::rusqlite::{OptionalExtension, params};
@@ -211,7 +217,8 @@ pub struct RunOptions {
     pub unblock_every: Duration,
     /// The hard caps of every session (3M cost-weighted tokens, 300 tool calls).
     pub caps: SessionCaps,
-    /// The continuation decisions (`THRUST_CONTINUATION=1`, [`recover::continuation_enabled`]).
+    /// The continuation decisions (`THRUST_CONTINUATION=1`, [`recover::continuation_enabled`]),
+    /// or what an execution mode ([`mode`]) sets when the variable is not.
     pub continuation: bool,
 }
 
@@ -718,7 +725,7 @@ pub fn run(
         )));
     }
     let _lock = RunnerLock::acquire(&opts.session.db, &board.id)?;
-    for r in recover::on_start(&svc, &board.id).map_err(RunError::Failed)? {
+    for r in recover::on_start_with(&svc, &board.id, opts.continuation).map_err(RunError::Failed)? {
         log(&format!(
             "recovered session {}: {:?}",
             r.session_id, r.action
@@ -1830,13 +1837,55 @@ fn install_stop_handlers() -> Vec<String> {
 
 const USAGE: &str = concat!(
     "usage: thrust run --board <id> [--workers N|auto|auto:N] [--reserve <size>]",
-    " [--session-mem <size>] [--turn-cap N] [--timeout 30m] [--json]",
+    " [--session-mem <size>] [--turn-cap N] [--timeout 30m] [--mode sprint|overnight] [--json]",
 );
+
+/// Applies the execution mode, when there is one, to `opts`: `--mode`, else `run.mode` in the
+/// main worktree's `.thrust/settings.json`. Returns the log line naming what the mode decided.
+/// `None` and no settings mode leave `opts` as it is, and nothing but the one settings file
+/// is read for it. An unreadable mode or workers setting refuses the run.
+fn apply_mode(
+    opts: &mut RunOptions,
+    flag: Option<ExecMode>,
+    flag_workers: Option<Workers>,
+) -> Result<Option<String>, String> {
+    let main = thrust_git::Git::new(&opts.cwd);
+    let settings = crate::service::merge::main_worktree(&main)
+        .map(|m| mode::read_settings(&m))
+        .unwrap_or_default();
+    let m = match (flag, settings.mode) {
+        (Some(m), _) => m,
+        (None, Some(raw)) => {
+            ExecMode::parse(&raw).map_err(|e| format!(".thrust/settings.json run.mode: {e}"))?
+        }
+        (None, None) => return Ok(None),
+    };
+    let from_settings = match &settings.workers {
+        Some(w) => Some((
+            Workers::parse(w).map_err(|e| format!(".thrust/settings.json workers: {e}"))?,
+            mode::Source::Settings,
+        )),
+        None => None,
+    };
+    let r = mode::resolve(
+        m,
+        &mode::Explicit {
+            workers: flag_workers
+                .map(|w| (w, mode::Source::Flag))
+                .or(from_settings),
+            continuation: recover::continuation_env(),
+        },
+    );
+    opts.workers = r.workers;
+    opts.continuation = r.continuation;
+    Ok(Some(r.to_string()))
+}
 
 /// `thrust run ...`: exit 0 when the run ends, 1 when it is refused or aborted, 2 on usage.
 pub fn cli(argv: &[String]) -> i32 {
     let mut board = None;
-    let mut workers = Workers::Fixed(2);
+    let mut workers = None;
+    let mut mode = None;
     let mut reserve = None;
     let mut session_mem = None;
     let mut turn_cap = None;
@@ -1851,8 +1900,12 @@ pub fn cli(argv: &[String]) -> i32 {
         match a.as_str() {
             "--board" => board = it.next().cloned(),
             "--workers" => match Workers::parse(it.next().map_or("", String::as_str)) {
-                Ok(w) => workers = w,
+                Ok(w) => workers = Some(w),
                 Err(e) => return usage(&e),
+            },
+            "--mode" => match ExecMode::parse(it.next().map_or("", String::as_str)) {
+                Ok(m) => mode = Some(m),
+                Err(e) => return usage(&format!("--mode: {e}")),
             },
             "--reserve" => match admit::parse_size(it.next().map_or("", String::as_str)) {
                 Ok(n) => reserve = Some(n),
@@ -1939,9 +1992,17 @@ pub fn cli(argv: &[String]) -> i32 {
         },
         cwd,
     );
-    opts.workers = workers;
+    opts.workers = workers.unwrap_or(opts.workers);
     opts.reserve = reserve;
     opts.session_mem = session_mem;
+    match apply_mode(&mut opts, mode, workers) {
+        Ok(Some(line)) => say_err!("thrust run: {line}"),
+        Ok(None) => {}
+        Err(e) => {
+            say_err!("thrust run: {e}");
+            return 1;
+        }
+    }
     let mut log = |line: &str| say_err!("thrust run: {line}");
     for h in install_stop_handlers() {
         log(&format!(

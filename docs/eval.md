@@ -36,7 +36,11 @@ A task id is `history/<key>` or `fixtures/<name>`.
 the bench isolation), `thrust` (a board on plan.json with `workers`), `auto` (what
 `thrust plan route` picks), `oracle` (the reference: fixture `solution/` or the merge commit),
 `noop` (nothing) or `planner` (plans a history task instead of doing it; see
-[Planner replay](#planner-replay-tier-1)). `effort`, `model`, `thrust` (a binary) and `env` complete the config. An arm's
+[Planner replay](#planner-replay-tier-1)). `effort`, `model`, `thrust` (a binary) and `env` complete the config.
+A `thrust` arm may name a `mode` (`sprint` or `overnight`): its board runs with `thrust run --mode`
+([operations.md](operations.md#execution-modes)), and the mode's preset sets the worker count unless
+the arm names `workers` too. `thrust-sprint` is today's defaults under that name, so a pair with
+`thrust-2` should show no difference; `thrust-overnight` is one worker with continuation on. An arm's
 fingerprint is a hash of its config without the description; `--fingerprint` takes arm names (or
 fingerprint prefixes).
 

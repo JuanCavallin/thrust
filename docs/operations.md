@@ -37,6 +37,53 @@ session needs far less.
   its forecast matches what the run can do.
 - Close other heavy programs before a run rather than raising the worker count.
 
+## Execution modes
+
+`thrust run --mode sprint|overnight`, or `run.mode` in `.thrust/settings.json`, is a preset over
+knobs `thrust run` already has. It fills only what you did not set. With no mode `thrust run`
+is exactly what it was.
+
+| Knob | `sprint` | `overnight` |
+| --- | --- | --- |
+| Sessions at once (`--workers`) | 2, today's default | 1 |
+| Continuation decisions (`THRUST_CONTINUATION`, [continuation.md](continuation.md)) | off | on |
+| Per-task checks (stop check, `thrust check`) | on | on |
+| Merge gate | the board's full verify | the board's full verify |
+
+The last two rows are on in every run, so a mode has nothing to set for them. `sprint` is
+today's defaults under a name; `overnight` is one session at a time with the continuation
+decisions on ([continuation.md](continuation.md)): each stop gets a recorded choice (resume,
+fork or fresh, with its reason), and with a context knee measured (`restart.knee_tokens`) a
+session that reaches it is wound down and restarted fresh with its handoff. Without a knee
+nothing restarts early. Every task already gets its own session, and a requeued one starts
+fresh with the last checkpoint in its prompt, in either mode.
+
+What you set wins, strongest first:
+
+1. `--workers` on the command line. `--mode` itself beats `run.mode` in settings.
+2. `workers` in `.thrust/settings.json`, read by `thrust run` only when a mode is set. The
+   `auto` that `thrust setup` writes counts as unset (setup writes every key), so ask for it
+   with `--workers auto`.
+3. `THRUST_CONTINUATION`, when set to anything but blank: `1` is on, any other value is off.
+4. The preset.
+
+The run's log prints one line, `mode overnight: workers 1 (preset), continuation on (preset)`,
+naming each value and who decided it. An unknown mode or an unreadable `workers` in the settings
+refuses the run (exit 1); `--mode fast` is a usage error (exit 2). Settings example:
+
+```json
+{ "run": { "mode": "overnight" } }
+```
+
+`overnight` was meant to use the strictest restart and stall caps, but those are constants, not
+knobs: `ESCALATE_AFTER_RESTARTS` (2), `MAX_NOT_DONE_RESPAWNS` (1), `MAX_INTERRUPTIONS` (3),
+`MAX_LAUNCH_RELAUNCHES` (2), `MAX_PLAN_LIMIT_REQUEUES` (5) and the stall step and replan count.
+The session token and tool-call caps exist only as a field of the runner. The fix-chain limit is
+per board (`thrust ui set --fix-limit`, `rails.fixLimit` is not read by the run), and it is
+persistent, so a run's mode does not touch it. A mode sets none of these; make one a flag or a
+registry parameter first. To compare the modes on the same plans, use the `thrust-sprint` and
+`thrust-overnight` arms of [eval.md](eval.md) (`thrust-2` is the null pair of `thrust-sprint`).
+
 ## Dev Drive setup (Windows)
 
 A Dev Drive is a ReFS volume that Defender scans asynchronously (performance mode), which makes

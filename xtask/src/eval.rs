@@ -76,6 +76,9 @@ const STRIPPED_ENV: &[&str] = &[
 ];
 
 const ARM_KINDS: &[&str] = &["thrust", "native", "auto", "oracle", "noop", "planner"];
+/// The execution modes `thrust run --mode` takes (`thrust_core::execmode`); a `thrust` arm names
+/// one in `mode`.
+const ARM_MODES: &[&str] = &["sprint", "overnight"];
 
 // ---------------------------------------------------------------------------------------------
 // Options
@@ -231,6 +234,9 @@ struct Arm {
     config: Map<String, Value>,
     fingerprint: String,
     workers: u32,
+    /// `thrust run --mode` for a `thrust` arm. Its preset sets the worker count unless the arm
+    /// names `workers` too.
+    mode: Option<String>,
     env: BTreeMap<String, String>,
     pending: Option<String>,
 }
@@ -269,6 +275,21 @@ fn parse_arm(name: &str, v: &Value) -> anyhow::Result<Arm> {
                 .with_context(|| format!("arm {name}: workers must be 1..16"))? as u32
         }
     };
+    let mode = match config.get("mode") {
+        None => None,
+        Some(m) => {
+            let m = m
+                .as_str()
+                .filter(|m| ARM_MODES.contains(m))
+                .with_context(|| {
+                    format!("arm {name}: mode must be one of {}", ARM_MODES.join("|"))
+                })?;
+            if kind != "thrust" {
+                bail!("arm {name}: mode only applies to a thrust arm, not {kind}");
+            }
+            Some(m.to_owned())
+        }
+    };
     let mut env = BTreeMap::new();
     if let Some(e) = config.get("env") {
         for (k, v) in e
@@ -299,6 +320,7 @@ fn parse_arm(name: &str, v: &Value) -> anyhow::Result<Arm> {
         config,
         fingerprint,
         workers,
+        mode,
         env,
         pending,
     })
@@ -1076,11 +1098,30 @@ fn thrust_exe(root: &Path, o: &Opts, arm: &Arm) -> PathBuf {
         .join(format!("thrust{}", std::env::consts::EXE_SUFFIX))
 }
 
+/// The `thrust run` arguments after the program: the board, then the worker count unless a mode
+/// is to set it, then the mode.
+fn run_args(board: &str, workers: Option<u32>, mode: Option<&str>) -> Vec<String> {
+    let mut a = sv(&["run", "--board", board]);
+    if let Some(w) = workers {
+        a.extend(sv(&["--workers", &w.to_string()]));
+    }
+    if let Some(m) = mode {
+        a.extend(sv(&["--mode", m]));
+    }
+    a
+}
+
+/// The worker count a `thrust` arm passes: its own, unless it names a `mode` and no `workers`
+/// (then the mode's preset decides).
+fn arm_workers(arm: &Arm) -> Option<u32> {
+    (arm.mode.is_none() || arm.config.contains_key("workers")).then_some(arm.workers)
+}
+
 fn board(
     task: &Task,
     arm: &Arm,
     exe: &Path,
-    workers: u32,
+    workers: Option<u32>,
     repo: &Path,
     cell: &Path,
 ) -> anyhow::Result<ArmRun> {
@@ -1137,13 +1178,7 @@ fn board(
         });
     }
     let mut a = vec![exe_s.clone()];
-    a.extend(sv(&[
-        "run",
-        "--board",
-        &id,
-        "--workers",
-        &workers.to_string(),
-    ]));
+    a.extend(run_args(&id, workers, arm.mode.as_deref()));
     let r = exec(&a, repo, &env, None, task.max_wall)?;
     std::fs::write(cell.join("run.txt"), &r.out)?;
     let mut run = ArmRun {
@@ -1222,7 +1257,7 @@ fn run_cell(root: &Path, o: &Opts, task: &Task, arm: &Arm, cell: &Path) -> anyho
             task,
             arm,
             &thrust_exe(root, o, arm),
-            arm.workers,
+            arm_workers(arm),
             &repo,
             cell,
         )?,
@@ -1232,7 +1267,7 @@ fn run_cell(root: &Path, o: &Opts, task: &Task, arm: &Arm, cell: &Path) -> anyho
             let mut run = if route == "single" {
                 native(task, arm, &repo, cell)?
             } else {
-                board(task, arm, &exe, workers.max(1), &repo, cell)?
+                board(task, arm, &exe, Some(workers.max(1)), &repo, cell)?
             };
             run.route = Some(route);
             run
@@ -2308,6 +2343,50 @@ mod tests {
     }
 
     #[test]
+    fn a_mode_arm_runs_the_board_under_the_preset_unless_it_names_workers() {
+        let sprint = arm(
+            "s",
+            json!({"kind": "thrust", "mode": "sprint", "description": "x"}),
+        );
+        assert_eq!(arm_workers(&sprint), None);
+        assert_eq!(
+            run_args("b1", arm_workers(&sprint), sprint.mode.as_deref()),
+            ["run", "--board", "b1", "--mode", "sprint"]
+        );
+        let wide = arm(
+            "w",
+            json!({"kind": "thrust", "mode": "overnight", "workers": 3}),
+        );
+        assert_eq!(
+            run_args("b1", arm_workers(&wide), wide.mode.as_deref()),
+            [
+                "run",
+                "--board",
+                "b1",
+                "--workers",
+                "3",
+                "--mode",
+                "overnight"
+            ]
+        );
+        // Without a mode the arguments are what they were.
+        let plain = arm("p", json!({"kind": "thrust", "workers": 4}));
+        assert_eq!(
+            run_args("b1", arm_workers(&plain), plain.mode.as_deref()),
+            ["run", "--board", "b1", "--workers", "4"]
+        );
+        let two = arm("t", json!({"kind": "thrust"}));
+        assert_eq!(arm_workers(&two), Some(2));
+        // The mode is config: it changes the fingerprint and shows as the one difference.
+        assert_ne!(sprint.fingerprint, two.fingerprint);
+        assert_eq!(arm_differences(&sprint, &two), vec!["mode".to_owned()]);
+        // Only a thrust arm, and only a mode `thrust run` knows.
+        assert!(parse_arm("n", &json!({"kind": "native", "mode": "sprint"})).is_err());
+        assert!(parse_arm("x", &json!({"kind": "thrust", "mode": "fast"})).is_err());
+        assert!(parse_arm("x", &json!({"kind": "thrust", "mode": 1})).is_err());
+    }
+
+    #[test]
     fn lock_drift_names_what_changed() {
         let old = json!({"arms": {"a": "1"}, "runs": 3, "tasks": {"t": "h1"}});
         assert!(lock_drift(&old, &old).is_empty());
@@ -2360,6 +2439,14 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let arms = load_arms(&root.join("eval/arms.json")).unwrap();
         assert!(arms.iter().any(|a| a.name == "oracle") && arms.iter().any(|a| a.name == "noop"));
+        for (name, mode) in [
+            ("thrust-sprint", "sprint"),
+            ("thrust-overnight", "overnight"),
+        ] {
+            let a = arms.iter().find(|a| a.name == name).unwrap();
+            assert_eq!((a.kind.as_str(), a.mode.as_deref()), ("thrust", Some(mode)));
+            assert_eq!(arm_workers(a), None, "{name}: the preset sets the workers");
+        }
         let o = parse_opts(root, &sv(&["--dry-run", "--corpus", "history"])).unwrap();
         let tasks = load_tasks(root, &o).unwrap();
         let history = tasks

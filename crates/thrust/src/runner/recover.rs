@@ -52,7 +52,17 @@ pub const CONTINUATION_ENV: &str = "THRUST_CONTINUATION";
 
 /// Whether [`CONTINUATION_ENV`] is `1`.
 pub fn continuation_enabled() -> bool {
-    std::env::var(CONTINUATION_ENV).is_ok_and(|v| v.trim() == "1")
+    continuation_env().unwrap_or(false)
+}
+
+/// What [`CONTINUATION_ENV`] says when it is set to anything but blank: on for `1`, off for
+/// any other value. An execution mode only fills the choice in when this is `None`.
+pub fn continuation_env() -> Option<bool> {
+    std::env::var(CONTINUATION_ENV)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .map(|v| v == "1")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

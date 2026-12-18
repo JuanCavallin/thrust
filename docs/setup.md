@@ -120,6 +120,7 @@ Every field is optional when read; a missing field takes its default. Unknown fi
 | `rails.maxDepth` | `2` | Child-board nesting depth below the root board. |
 | `rails.maxChildren` | `1` | Unsettled child boards per task. |
 | `rails.maxDescendants` | `16` | Boards under one root board. |
+| `run.mode` | absent | `sprint` or `overnight`: `thrust run`'s execution mode when `--mode` is not given ([operations.md](operations.md#execution-modes)). Not written by `thrust setup`; `--write` keeps it. With it set, `thrust run` also reads `workers` (unless it is the default `auto`). |
 
 ## The plugin catalog
 

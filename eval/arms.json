@@ -32,6 +32,16 @@
       "workers": 4,
       "description": "A thrust board on plan.json, four workers."
     },
+    "thrust-sprint": {
+      "kind": "thrust",
+      "mode": "sprint",
+      "description": "A thrust board run with `thrust run --mode sprint`: today's two workers, continuation off. Pair it with thrust-2 as a null check."
+    },
+    "thrust-overnight": {
+      "kind": "thrust",
+      "mode": "overnight",
+      "description": "A thrust board run with `thrust run --mode overnight`: one worker, continuation on."
+    },
     "auto": {
       "kind": "auto",
       "description": "What `thrust plan route` picks: one native session or a board with its worker count. Pair it with native and thrust-N for route regret."
