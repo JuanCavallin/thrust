@@ -122,6 +122,32 @@ accuracy at 95% confidence (`0.05^(1/16)`); the report prints the bound for its 
 the tests must fail at the base and pass at the merge `--stability` times (default 3). It builds
 the workspace at each commit, so give it a `CARGO_TARGET_DIR` of its own.
 
+## Planner replay (Tier 1)
+
+A plan is judged without running its tasks: its write scopes against the files a real landing
+changed. The scorer is pure (`thrust-core::planscore`) and has its own command:
+
+```
+thrust plan score --plan <plan.json> --diff-files <file|-> [--json]
+```
+
+`--diff-files` is `git diff --name-only --no-renames <base> <merge>` (one path per line, or
+`-z`; `-` reads stdin). Run it in a checkout of the landing's base commit: the architecture map
+there gives the contract files, the hot files and the tree. Outside a repository it scores
+scopes alone. The plan must pass `plan check`; the file is never changed.
+
+| Measure | Meaning |
+|---|---|
+| recall, spillover | changed files some task's scope covers, over changed files; the rest is spillover (changed files in no scope) |
+| precision | the share of the files the scopes declare that were changed: over the base tree's files and the changed ones when there is a map (`precisionBasis` `files`), else over scope entries that matched a changed file (`entries`) |
+| collisions | changed files covered by two or more tasks with no dependency path between them: tasks that can run in the same wave |
+| barriers | changed hub files the plan leaves unordered: a contract (`CONTRACTS_NOT_FIRST`: its writer is not in wave 0 or does not precede a reader) or a hot file (`HOT_FILE`: two concurrent writers). A contract an `interfaces.spec` entry stubs (`at`) is skipped: the scaffold lands first |
+
+`clean` means something changed and nothing spilled, collided or lacked a barrier. Read the
+rates, not one landing: a landing is one sample of what the work needed, and every changed file
+counts (lockfiles and docs included), so a plan that is right can still show spillover. A scope
+broader than the landing costs precision and risks a collision; a narrower one costs recall.
+
 ## Sources
 
 terminal-bench (oracle and no-op checks, whole-cell reruns), SWE-bench (FAIL_TO_PASS and

@@ -66,6 +66,7 @@ pub const USAGE: &str = "usage: thrust <command> [--json] [--session <id>] [--bo
               (--apply needs --session: the board's planner)
   plan subplan <taskId> <file>
   plan backtest [--threshold 0.8] [--write-policy]   (score every lint on stored boards)
+  plan score --plan <plan.json> --diff-files <file|->   (a plan's scopes against the files a landing changed)
   map arch [--write] [--budget N] [--refresh]
   decision raise --task <id> --question <q> --option <a> [--option <b>...] [--default <a>]
                  [--touch <path>...] [--reversible yes|no]
@@ -708,6 +709,10 @@ impl Cx {
         }
         if action_name == "plan.recall" {
             return self.plan_recall(&e);
+        }
+        // A read of a plan file and a file list; the DB only caches the architecture map.
+        if action_name == "plan.score" {
+            return self.plan_score(&e);
         }
         // Before the role gate: neither opens the board DB, even with --session.
         if group == "setup" {

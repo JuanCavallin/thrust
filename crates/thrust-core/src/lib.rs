@@ -18,6 +18,7 @@ pub mod optimize;
 pub mod outcome;
 pub mod plan;
 pub mod planlint;
+pub mod planscore;
 pub mod preflight;
 pub mod recall;
 pub mod reeval;

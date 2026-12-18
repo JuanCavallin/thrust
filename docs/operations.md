@@ -67,6 +67,9 @@ One run is mostly noise. Compare a change with paired runs as
   `thrust board report --compare <board>`.
 - Before tuning a lint or the planner against a score, run `thrust plan backtest`: it scores
   each rule against recorded outcomes and says when there are too few boards to judge.
+- To judge a plan without running it, score its write scopes against what a real landing
+  changed with `thrust plan score` ([docs/eval.md](eval.md)): recall, spillover, collisions
+  and missing barriers.
 - To pool results across machines or repos, use `thrust stats export --out <file>`: outcomes
   with no titles and hashed paths, repo-specific rows apart from the general rates. It never
   uses the network; sharing the file is up to you.

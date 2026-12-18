@@ -70,6 +70,9 @@ const VALUE_FLAGS: &[&str] = &[
     "compare",
     // plan backtest
     "threshold",
+    // plan score
+    "plan",
+    "diff-files",
     // stats export
     "out",
     // plan apply and board start: blocking preflight codes to accept
