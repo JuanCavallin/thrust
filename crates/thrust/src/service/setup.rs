@@ -467,13 +467,19 @@ pub fn render_architecture(map: Option<&ArchMap>) -> String {
 
 // ---- settings ---------------------------------------------------------------------------------
 
-/// The settings `--write` would write: each answer given, else the one already in
-/// `.thrust/settings.json`, else its default; verify from the report.
-pub fn settings(root: &Path, report: &SetupReport, answers: &IntakeAnswers) -> Settings {
-    let prev: Value = std::fs::read_to_string(root.join(SETTINGS_FILE))
+/// The `.thrust/settings.json` already there, or `Null`.
+fn previous_settings(root: &Path) -> Value {
+    std::fs::read_to_string(root.join(SETTINGS_FILE))
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or(Value::Null);
+        .unwrap_or(Value::Null)
+}
+
+/// The settings `--write` would write: each answer given, else the one already in
+/// `.thrust/settings.json`, else its default; verify from the report. An existing `worktrees`
+/// setting is kept.
+pub fn settings(root: &Path, report: &SetupReport, answers: &IntakeAnswers) -> Settings {
+    let prev = previous_settings(root);
     let field = |k: &str| prev.get(k).cloned();
     let answers = IntakeAnswers {
         mode: answers
@@ -488,7 +494,11 @@ pub fn settings(root: &Path, report: &SetupReport, answers: &IntakeAnswers) -> S
                 .filter(|w| workers_ok(w))
         }),
     };
-    core::render_settings(report, &answers)
+    let mut out = core::render_settings(report, &answers);
+    if let Some(w) = field("worktrees").and_then(|v| serde_json::from_value(v).ok()) {
+        out.worktrees = w;
+    }
+    out
 }
 
 /// `auto`, `auto:N` or `N` with N a positive integer (as `thrust run --workers` takes it).
@@ -500,6 +510,29 @@ pub fn workers_ok(w: &str) -> bool {
 /// `settings.json` as written: pretty JSON, LF, a trailing newline.
 pub fn render_settings_json(s: &Settings) -> String {
     let mut text = serde_json::to_string_pretty(s).expect("settings serialize");
+    text.push('\n');
+    text
+}
+
+/// [`render_settings_json`] plus every top-level key of the existing `.thrust/settings.json`
+/// that [`Settings`] does not carry (such as `publish`), so `--write` never drops them.
+pub fn settings_json(root: &Path, s: &Settings) -> String {
+    let Value::Object(prev) = previous_settings(root) else {
+        return render_settings_json(s);
+    };
+    let Ok(Value::Object(mut next)) = serde_json::to_value(s) else {
+        return render_settings_json(s);
+    };
+    let extra: Vec<(String, Value)> = prev
+        .into_iter()
+        .filter(|(k, _)| !next.contains_key(k))
+        .collect();
+    if extra.is_empty() {
+        // Field order as the struct declares it, as every earlier write had.
+        return render_settings_json(s);
+    }
+    next.extend(extra);
+    let mut text = serde_json::to_string_pretty(&Value::Object(next)).expect("settings serialize");
     text.push('\n');
     text
 }
