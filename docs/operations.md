@@ -54,6 +54,11 @@ build-dir lock, which blocks every later build. Per-worker target dirs run to se
   once and goes on when space is back. `thrust doctor` shows the free space and warns under the
   threshold. This repo's `.cargo/config.toml` sets it to `0` for `cargo test` and `cargo run`,
   so tests never depend on the host's disk.
+- One target dir per checkout. Cargo hashes workspace path packages relative to the workspace, so
+  two checkouts of a repo building into one `CARGO_TARGET_DIR` swap artifacts and a build can see
+  the other tree's modules. `thrust doctor` reads the dep-info files cargo leaves under
+  `<target>/debug` and `<target>/release` and warns when they name another checkout of this repo
+  (best effort: an empty target dir raises nothing).
 - Sessions the runner spawns get `CARGO_INCREMENTAL=0` (a value the run already sets is kept):
   incremental artifacts double a build's disk use.
 - The cargo calls the runner makes before a session (`cargo metadata`, `cargo clean -p`) are

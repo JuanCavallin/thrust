@@ -262,3 +262,108 @@ fn doctor_reports_the_real_disk_when_nothing_is_faked() {
     );
     assert_eq!(v["disk"]["low"], false);
 }
+
+fn git(cwd: &Path, args: &[&str]) {
+    let ok = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "git {args:?}");
+}
+
+/// A repo with one commit, its sources in `src/`.
+fn repo(at: &Path) {
+    std::fs::create_dir_all(at.join("src")).unwrap();
+    git(at, &["init", "-q", "-b", "main"]);
+    git(at, &["commit", "-q", "--allow-empty", "-m", "init"]);
+}
+
+/// What cargo uplifts to `<target>/debug/thrust.d`: absolute paths, spaces escaped.
+fn dep_info(target: &Path, sources: &[&Path]) {
+    let esc = |p: &Path| p.display().to_string().replace(' ', "\\ ");
+    let deps: Vec<String> = sources
+        .iter()
+        .map(|p| esc(&p.join("src").join("lib.rs")))
+        .collect();
+    let mut text = format!(
+        "{}: {}\n",
+        esc(&target.join("debug").join("thrust.exe")),
+        deps.join(" ")
+    );
+    for d in &deps {
+        text.push_str(&format!("{d}:\n"));
+    }
+    std::fs::create_dir_all(target.join("debug")).unwrap();
+    std::fs::write(target.join("debug").join("thrust.d"), text).unwrap();
+}
+
+#[test]
+fn doctor_warns_when_the_target_dir_holds_another_checkouts_build() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (main, wt, stranger) = (
+        tmp.path().join("main"),
+        tmp.path().join("wt"),
+        tmp.path().join("stranger"),
+    );
+    repo(&main);
+    git(
+        &main,
+        &["worktree", "add", "-q", "--detach", wt.to_str().unwrap()],
+    );
+    repo(&stranger);
+    let target = tmp.path().join("shared-target");
+    let env = [("CARGO_TARGET_DIR", target.to_str().unwrap())];
+    let run = |cwd: &Path| {
+        let (code, out, err) = doctor(cwd, &env, &["--json"]);
+        assert_eq!(code, 0, "a warning, not an error: {out} {err}");
+        json(&out)
+    };
+
+    // Nothing built yet: the dir is named, nothing is shared.
+    let v = run(&main);
+    assert_eq!(v["targetDir"]["path"], target.to_str().unwrap(), "{v}");
+    assert_eq!(v["targetDir"]["sharedWith"], serde_json::json!([]), "{v}");
+
+    // Built from this checkout (and an unrelated repo): fine.
+    dep_info(&target, &[&main, &stranger]);
+    let v = run(&main);
+    assert_eq!(v["targetDir"]["sharedWith"], serde_json::json!([]), "{v}");
+    assert!(
+        !v["warnings"].to_string().contains("CARGO_TARGET_DIR"),
+        "{v}"
+    );
+
+    // Last built from the linked worktree: warn, from either side.
+    dep_info(&target, &[&wt]);
+    let v = run(&main);
+    assert_eq!(
+        v["targetDir"]["sharedWith"],
+        serde_json::json!([wt.display().to_string()]),
+        "{v}"
+    );
+    let warnings = v["warnings"].to_string();
+    assert!(warnings.contains("CARGO_TARGET_DIR"), "{warnings}");
+    assert!(warnings.contains("its own target dir"), "{warnings}");
+    dep_info(&target, &[&main]);
+    let v = run(&wt);
+    assert_eq!(
+        v["targetDir"]["sharedWith"],
+        serde_json::json!([main.display().to_string()]),
+        "{v}"
+    );
+    dep_info(&target, &[&wt]);
+    let (_, text, _) = doctor(&main, &env, &[]);
+    assert!(text.contains("shared with another checkout"), "{text}");
+    assert!(text.contains("warning: CARGO_TARGET_DIR"), "{text}");
+
+    // No CARGO_TARGET_DIR, no check.
+    let (_, out, _) = doctor(&main, &[("CARGO_TARGET_DIR", "")], &["--json"]);
+    assert_eq!(json(&out)["targetDir"]["path"], Value::Null);
+}
