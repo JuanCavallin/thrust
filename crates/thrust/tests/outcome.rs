@@ -158,6 +158,14 @@ fn a_landed_task_records_its_ledger_once() {
     assert_eq!((l.sessions, l.interruptions, l.compactions), (2, 2, 2));
     assert_eq!(l.first_turn_cache_write, 1000);
     assert_eq!(l.first_turn_cache_read, 10);
+    // The schema v13 columns: four turns a session, the cache split summed over both, the
+    // largest context (3 in + 5 read + 700 written) kept.
+    assert_eq!(rows[0].peak_ctx_tokens, Some(708));
+    assert_eq!(
+        (l.cache_read_tokens, l.cache_creation_tokens),
+        (Some(40), Some(1000))
+    );
+    assert_eq!((l.peak_ctx_tokens, l.turns), (Some(708), Some(8)));
     // One re-read per session; the config is the real one.
     assert_eq!((l.wasted_turns, e.record.wasted_turns), (2, 2));
     let c = &l.config;

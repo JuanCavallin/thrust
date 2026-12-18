@@ -76,6 +76,14 @@ pub struct Ledger {
     pub fix_tasks: u32,
     /// Wasted tool calls over the sessions (see `activity`).
     pub wasted_turns: u32,
+    /// Cache reads and writes summed over the sessions that recorded them; `None` when none
+    /// did (unknown, not zero).
+    pub cache_read_tokens: Option<u64>,
+    pub cache_creation_tokens: Option<u64>,
+    /// The largest context any session reached, when one recorded it.
+    pub peak_ctx_tokens: Option<u64>,
+    /// Model turns summed over the sessions that recorded them.
+    pub turns: Option<u32>,
     /// The config the task ran with.
     pub config: Config,
 }
@@ -181,6 +189,19 @@ pub(crate) fn ledger(c: &Conn, task: &Task) -> Result<Ledger> {
         l.output.add(&u.output);
         l.compactions += u.compactions;
         l.wasted_turns += u.wasted_turns;
+        let sum = |to: &mut Option<u64>, v: Option<u64>| {
+            if let Some(v) = v {
+                *to = Some(to.unwrap_or(0).saturating_add(v));
+            }
+        };
+        sum(&mut l.cache_read_tokens, s.cache_read_tokens);
+        sum(&mut l.cache_creation_tokens, s.cache_creation_tokens);
+        if let Some(p) = s.peak_ctx_tokens {
+            l.peak_ctx_tokens = Some(l.peak_ctx_tokens.map_or(p, |q| q.max(p)));
+        }
+        if let Some(t) = s.turns {
+            l.turns = Some(l.turns.unwrap_or(0).saturating_add(t));
+        }
     }
     l.config = config(c, task);
 

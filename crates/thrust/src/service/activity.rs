@@ -22,6 +22,12 @@
 //! also drops `system/compact_boundary` lines, so compactions are counted only from raw lines
 //! passed to [`Activity::observe_line`]. [`record_activity`] stores the usage in `meta` under
 //! [`USAGE_KEY`]`<run session id>`; [`load`] reads a task's sessions back.
+//!
+//! It also keeps each turn's context size (input plus cache read plus cache creation of that
+//! message's usage) as a [`ContextSeries`]; [`record_activity`] writes the session's cache split,
+//! peak context, turns and a series downsampled to [`SERIES_POINTS`] points ([`downsample`]
+//! keeps the first, the last and the maximum) to `run_sessions` (schema v13). A session whose
+//! stream has no usage leaves those columns NULL: unknown, not zero.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -44,6 +50,10 @@ pub const SUMMARY_CAP: usize = 120;
 pub const RECENT_MESSAGES: usize = 64;
 /// The `meta` key prefix of a run session's [`SessionUsage`] JSON.
 pub const USAGE_KEY: &str = "activity.usage:";
+/// Points of the context series stored per session.
+pub const SERIES_POINTS: usize = 64;
+/// Points of the context series kept in memory; past it the series is halved.
+const SERIES_KEEP: usize = 4096;
 /// Tools whose input is content the agent wrote: their output counts as `toolInput`.
 const WRITE_TOOLS: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
 
@@ -133,6 +143,46 @@ pub struct Delta {
     pub text: Option<String>,
     pub cost_usd: Option<f64>,
     pub usage: SessionUsage,
+    /// `None` until a message with usage arrived.
+    pub context: Option<ContextSeries>,
+}
+
+/// A session's context over its turns, as `run_sessions` stores it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContextSeries {
+    /// The session's cache reads and writes (the `result` totals once they came).
+    pub cache_read: u64,
+    pub cache_creation: u64,
+    /// The largest context of a turn.
+    pub peak: u64,
+    /// Messages with usage: the model's turns.
+    pub turns: u32,
+    /// Each turn's context, at most [`SERIES_POINTS`] points ([`downsample`]).
+    pub series: Vec<u64>,
+}
+
+/// `points` cut to at most `max` points: evenly spaced ones, always the first, the last and
+/// (the first) maximum, in order. `max` below 3 counts as 3.
+pub fn downsample(points: &[u64], max: usize) -> Vec<u64> {
+    let max = max.max(3);
+    if points.len() <= max {
+        return points.to_vec();
+    }
+    let last = points.len() - 1;
+    let slots = max - 1;
+    let mut idx: Vec<usize> = (0..slots)
+        .map(|k| (k * last + (slots - 1) / 2) / (slots - 1))
+        .collect();
+    idx.dedup();
+    let top = points
+        .iter()
+        .enumerate()
+        .fold(0, |best, (i, &p)| if p > points[best] { i } else { best });
+    if !idx.contains(&top) {
+        idx.push(top);
+        idx.sort_unstable();
+    }
+    idx.into_iter().map(|i| points[i]).collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,6 +254,11 @@ pub struct Activity {
     /// A green test run was seen; calls made since it.
     green: bool,
     since_green: u32,
+    /// Each turn's context size, and the id of the last turn's message.
+    ctx: Vec<u64>,
+    ctx_last_id: Option<String>,
+    ctx_turns: u32,
+    ctx_peak: u64,
 }
 
 /// Tokens of `chars` chars of output, at four chars a token.
@@ -345,7 +400,42 @@ impl Activity {
             text: self.text.clone(),
             cost_usd: self.cost,
             usage: self.session_usage(),
+            context: self.context(),
         })
+    }
+
+    /// The context series so far; `None` before any message with usage.
+    pub fn context(&self) -> Option<ContextSeries> {
+        if self.ctx_turns == 0 {
+            return None;
+        }
+        let u = self.usage();
+        Some(ContextSeries {
+            cache_read: u.cache_read,
+            cache_creation: u.cache_creation,
+            peak: self.ctx_peak,
+            turns: self.ctx_turns,
+            series: downsample(&self.ctx, SERIES_POINTS),
+        })
+    }
+
+    /// Records one message's context: a repeat of the last message's id (the CLI repeats it on
+    /// each content line) updates its point instead of adding a turn.
+    fn add_context(&mut self, id: Option<&str>, usage: &Usage) {
+        let ctx = usage.tokens_in();
+        self.ctx_peak = self.ctx_peak.max(ctx);
+        let repeat = id.is_some() && self.ctx_last_id.as_deref() == id;
+        match self.ctx.last_mut() {
+            Some(p) if repeat => *p = ctx,
+            _ => {
+                self.ctx.push(ctx);
+                self.ctx_turns = self.ctx_turns.saturating_add(1);
+                self.ctx_last_id = id.map(str::to_owned);
+            }
+        }
+        if self.ctx.len() > SERIES_KEEP {
+            self.ctx = downsample(&self.ctx, SERIES_KEEP / 2);
+        }
     }
 
     /// Counts a context compaction from a raw stdout line. The stream parser drops
@@ -462,6 +552,7 @@ impl Activity {
 
     fn add_usage(&mut self, id: Option<&str>, usage: Usage, shape: Shape) {
         self.changed = true;
+        self.add_context(id, &usage);
         match &mut self.first {
             None => self.first = Some((id.map(str::to_owned), usage)),
             Some((Some(first), u)) if Some(first.as_str()) == id => *u = usage,
@@ -612,6 +703,21 @@ pub fn record_activity(svc: &Service<'_>, run_session_id: &str, d: &Delta) -> Re
         if n == 0 {
             return Ok(());
         }
+        if let Some(cx) = &d.context {
+            let n = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+            tx.execute(
+                "UPDATE run_sessions SET cache_read_tokens = ?2, cache_creation_tokens = ?3,
+                   peak_ctx_tokens = ?4, turns = ?5, ctx_series_json = ?6 WHERE id = ?1",
+                rusqlite::params![
+                    run_session_id,
+                    n(cx.cache_read),
+                    n(cx.cache_creation),
+                    n(cx.peak),
+                    i64::from(cx.turns),
+                    serde_json::to_string(&cx.series).unwrap_or_default(),
+                ],
+            )?;
+        }
         tx.execute(
             "INSERT INTO meta (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -664,17 +770,24 @@ pub struct SessionRow {
     /// Default (zeros) for a session that never recorded activity or whose stored usage does
     /// not parse.
     pub usage: SessionUsage,
+    /// The schema v13 context columns; `None` when the session's stream had no usage.
+    pub cache_read_tokens: Option<u64>,
+    pub cache_creation_tokens: Option<u64>,
+    pub peak_ctx_tokens: Option<u64>,
+    pub turns: Option<u32>,
 }
 
 /// `task_id`'s headless sessions with their usage, oldest first.
 pub fn load(c: &Conn, task_id: &str) -> Result<Vec<SessionRow>> {
     let mut st = c.prepare(
         "SELECT s.id, s.started_at, s.ended_at, s.outcome, s.interruptions, s.tokens_in,
-           s.tokens_out, s.cost_usd, m.value
+           s.tokens_out, s.cost_usd, m.value, s.cache_read_tokens, s.cache_creation_tokens,
+           s.peak_ctx_tokens, s.turns
          FROM run_sessions s LEFT JOIN meta m ON m.key = ?2 || s.id
          WHERE s.task_id = ?1 ORDER BY s.started_at, s.rowid",
     )?;
     let count = |n: i64| u64::try_from(n).unwrap_or(0);
+    let known = |n: Option<i64>| n.map(count);
     let rows = st.query_map(rusqlite::params![task_id, USAGE_KEY], |r| {
         let usage: Option<String> = r.get(8)?;
         Ok(SessionRow {
@@ -689,6 +802,12 @@ pub fn load(c: &Conn, task_id: &str) -> Result<Vec<SessionRow>> {
             usage: usage
                 .and_then(|u| serde_json::from_str(&u).ok())
                 .unwrap_or_default(),
+            cache_read_tokens: known(r.get(9)?),
+            cache_creation_tokens: known(r.get(10)?),
+            peak_ctx_tokens: known(r.get(11)?),
+            turns: r
+                .get::<_, Option<i64>>(12)?
+                .map(|t| u32::try_from(t.max(0)).unwrap_or(u32::MAX)),
         })
     })?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
@@ -952,6 +1071,7 @@ mod tests {
                 text: None,
                 cost_usd: None,
                 usage: SessionUsage::default(),
+                context: None,
             },
         )
         .unwrap();
@@ -1112,5 +1232,39 @@ mod tests {
         assert_eq!(split(7, [0, 0, 0]), [0, 0, 0]);
         let big = split(u64::MAX, [u64::MAX, 1, 0]);
         assert_eq!(big.iter().sum::<u64>(), u64::MAX);
+    }
+
+    #[test]
+    fn downsample_keeps_first_last_and_max() {
+        let short = [3, 1, 2];
+        assert_eq!(downsample(&short, 64), short.to_vec());
+        let mut pts: Vec<u64> = (0..1000).collect();
+        pts[501] = 5000;
+        for max in [3, 4, 64, 999] {
+            let d = downsample(&pts, max);
+            assert!(d.len() <= max, "{max}: {}", d.len());
+            assert_eq!((d[0], *d.last().unwrap()), (0, 999), "{max}");
+            assert!(d.contains(&5000), "{max}");
+        }
+    }
+
+    #[test]
+    fn context_series_sums_the_messages_without_a_result() {
+        let mut a = Activity::new(None);
+        assert_eq!(a.context(), None, "no usage yet");
+        let now = t("2026-01-01T00:00:00Z");
+        for (id, read, write) in [("m1", 100, 50), ("m1", 100, 50), ("m2", 300, 10)] {
+            a.observe(
+                &ev(json!({"type": "assistant", "message": {"id": id,
+                    "content": [{"type": "text", "text": "x"}],
+                    "usage": {"input_tokens": 1, "output_tokens": 1,
+                        "cache_read_input_tokens": read,
+                        "cache_creation_input_tokens": write}}})),
+                now,
+            );
+        }
+        let c = a.context().unwrap();
+        assert_eq!((c.cache_read, c.cache_creation), (400, 60));
+        assert_eq!((c.peak, c.turns, c.series), (311, 2, vec![151, 311]));
     }
 }
