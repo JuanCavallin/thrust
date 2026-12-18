@@ -17,31 +17,53 @@ the full suite at checkpoints.
   check-tools, hooks-channel, adr-scaffold, evidence-doc, autonomy-core, autonomy-apply,
   test-reruns, report, gate-t4, small-fixes, worker-start-held, release-binary.
 - Verification: `cargo fmt --check`, clippy `-D warnings` and `cargo test --workspace
-  --no-fail-fast` are green at the gate-t4 merge; `cargo xtask ci` is green on the final head (2a70036).
+  --no-fail-fast` are green at the gate-t4 merge; `cargo xtask ci` was green at 2a70036 (first pass); `cargo xtask ci` is green on the final lane merge (0bcbc7b).
 - Not merged: `codex/board-ui` (uncommitted work by another tool).
+
+## Second pass: seven lanes
+
+After the first wave, the rest of the board ran as seven long-lived subagents ("lanes"), one
+per dependency chain, each in one worktree for its whole life, committing per task and
+merging `main` before each task. All of them landed on main:
+
+1. Gate: scope-routing, gate-friction.
+2. Pool and context: pool-cargo-env, pool-hardening, context (section manifest,
+   `THRUST_CTX_OFF`), report context deciles.
+3. Scaffold: scaffold-apply, scaffold-planner, scaffold-worker, co-change, scaffold-prove.
+4. Plan quality: calib-loops, lint-backtest, preflight-context, preflight-wire, ops-export.
+5. Runner and autonomy: continuation-choice, session-series, restart-policy (context knee),
+   tuning-registry, canaries.
+6. Bench and eval: bench-check, fixtures-strata/edge/long, replay-eval, judge-shadow.
+7. Learning: learn-contracts (schema v14), failure-ledger, memory-evidence, context-ppr,
+   plan-recall, tune-loop.
+
+Every board task's code is now on `main`. Integration fixes the planner made at merge time:
+four conflicts in the shared hot files (cli/mod.rs, args.rs, service/mod.rs, roles.rs,
+gate/mod.rs; each resolved by keeping both sides), `--judge` in the usage text, the action
+count (61), and a route test that only passed on a low-memory host.
 
 ## Board bookkeeping still to do
 
-The board is paused and doesn't know about the direct landings. To close it: fast-forward
-`feat/tuning-2` to `main` (done at the final head), then close each
-landed task (the merge queue sees an ancestor branch), and drop the four `*-fix-1` tasks,
-whose parents' code is on main and green.
+The board is paused and doesn't know about the direct landings. Its tasks can only be closed
+through `task verify` or the merge queue, which runs a full `cargo xtask ci` per item (about
+45 items at ~6 min each). Options: let the merge queue land them (slow, but the board's
+record becomes accurate), or leave the board as history and start the next board from `main`.
+The four `*-fix-1` tasks are obsolete: their parents' code is on main and green.
 
-## Next steps (open tasks, by lane)
+## Next steps
 
-1. Gate: scope-routing, then gate-friction.
-2. Merge and pool: pool-cargo-env, then pool-hardening. Turn on `worktrees.pool` in
-   `.thrust/settings.json` once they land.
-3. Scaffold: scaffold-apply, scaffold-planner, scaffold-worker, co-change, scaffold-prove.
-4. Plan quality: calib-loops, lint-backtest, preflight-context, preflight-wire (write
-   `plan.forecast` as `data.p50`/`data.p80` in minutes; board replay and report read that
-   shape), ops-export.
-5. Runner and autonomy: continuation-choice, session-series, restart-policy (with the context
-   knee task), tuning-registry, canaries.
-6. Bench and eval: bench-check, fixtures-strata/edge/long, replay-eval, judge-shadow.
-7. Learning: finish context (section manifest, `THRUST_CTX_OFF`), learn-contracts (schema v14),
-   failure-ledger, memory-evidence, context-ppr, plan-recall, tune-loop (last).
-8. Report: build the context-size-decile view (its note was truncated in the brief).
+- Decide the board bookkeeping above.
+- Turn on `worktrees.pool` in `.thrust/settings.json` and try it on the next board.
+- Rerun the PreToolUse bench on an idle machine or the Windows CI runner (lane runs measured
+  17-18 ms idle but 49-430 ms under parallel builds).
+- Canaries for the 19 lint codes that still have none (they need an archmap or scaffold
+  context), and docs/tuning.md for `tune propose` / `tune regressions`.
+- Wire `tune propose` to `cargo xtask eval` results; make the context-budget and PPR knobs
+  registry-backed so an accepted proposal needs no code change.
+- Scaffold: replay showed -17% critical path on Tuning 1 (under the ADR 0002 20% kill bar);
+  measure on a board planned with interfaces before turning it on.
+- Merge `codex/board-ui` when its owner finishes; delete the merged agent worktrees and the
+  old `.thrust/worktrees/*` task worktrees.
 
 ## Decisions to look over
 
@@ -68,6 +90,19 @@ whose parents' code is on main and green.
   promoted is inferred from the rule source. Red classification is by keyword.
 - release-binary: the whole release profile is now opt-level "z": 5,977,088 bytes, about
   300 KB of headroom. Hook p95 is 18 ms when the machine is idle.
+- gate-t2 lanes: scope routing L5 writes a one-way decision directly; L2/L3 capped at 8 per
+  generation. gate-friction allows redirects in the worktree only in scope or under a scratch
+  dir (narrower than its acceptance), and agent-config fixture names under `tests/fixtures/**`.
+- context: the manifest is an `observed` event (no schema change); repo memory is now an
+  optional spawn section, so its prompt position moved and the budget grew ~34k chars.
+- preflight: context cap from `THRUST_PREFLIGHT_CONTEXT_CAP` until tuned; MCP board start and
+  `board resume` skip preflight; Defender performance-mode mapping is unverified.
+- restarts: only with `THRUST_CONTINUATION=1`; no knee under 30 sessions; tune promote needs
+  6+ pairs, an interval excluding zero and no landed loss.
+- judge: opt-in `THRUST_JUDGE=shadow`, blocks memory propose up to 45 s, CLI flags untested
+  against the real `claude`.
+- learning: one unproven agent memory per prompt; failure resolutions only for gate reds;
+  recall guesses task kind from the first word.
 - skills: board-worker is at 348 of 350 words, so any growth in the card breaks `cli_help`.
 
 ## Dogfooding findings for thrust
@@ -103,3 +138,12 @@ whose parents' code is on main and green.
     running tasks went back to ready with WIP only in stashes.
 12. Agent worktrees started from an old commit, not main HEAD. Each brief had to begin with
     `git merge --ff-only main`.
+13. Disk: per-worker target dirs (~6.5 GB each) plus old task-worktree targets filled C: to 0
+    bytes mid-run (LNK1180/1318). The runner and doctor should check free disk, and workers
+    should build with `CARGO_INCREMENTAL=0`.
+14. A rustc hung for 50+ min after the disk filled and held cargo's build-dir lock; later
+    checks waited on "Blocking waiting for file lock" with no timeout.
+15. Route tests depend on live machine memory (the admission cap): pin `THRUST_TEST_MEM` in
+    every test that routes.
+16. Parallel lanes conflict only in the shared hot files (USAGE text, flag lists, stub list,
+    action enum). Generating those from one registry would remove the merge work.
