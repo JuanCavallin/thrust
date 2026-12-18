@@ -59,6 +59,7 @@ pub const USAGE: &str = "usage: thrust <command> [--json] [--session <id>] [--bo
   plan prompt [<draft>] [--request <t>] [--board <id>] [--budget N] [--no-intake]
   plan apply <file> [--yes] [--parent <taskId> | --board <id>]
              [--mode shared|worktree] [--target <branch>] [--approval auto|manual]  (a new board)
+             [--override <CODE,...>]  (accept the blocking preflight findings it names)
   plan reeval [--board <id>] [--trigger landed:<task>|red:<task>|...] [--apply]
               (--apply needs --session: the board's planner)
   plan subplan <taskId> <file>
@@ -71,6 +72,7 @@ pub const USAGE: &str = "usage: thrust <command> [--json] [--session <id>] [--bo
                [--approval auto|manual]
   board create <file> --parent <taskId> [--title <t>]  (child board; inherits mode and target)
   board start | pause | resume | cancel | show | list [--all] | edit <ops.json>
+  board start [--override <CODE,...>]  (preflight first: a blocking finding refuses the start)
   board map [--json] [--width <n>] [--ascii]
   board replan <planFile> [--dry-run]
   board push [--api <url>] [--plan-only]
@@ -732,7 +734,7 @@ impl Cx {
             A::PlanCheck => self.plan_check(&e),
             A::BoardCreate => self.board_create(&e),
             A::BoardList => self.board_list(&e),
-            A::BoardStart => self.lifecycle(&e, |s, id| s.start(id)),
+            A::BoardStart => self.board_start(&e),
             A::BoardPause => self.lifecycle(&e, |s, id| s.pause(id)),
             A::BoardResume => self.lifecycle(&e, |s, id| s.resume(id)),
             A::BoardCancel => self.lifecycle(&e, |s, id| s.cancel(id)),

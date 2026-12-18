@@ -18,6 +18,7 @@ mod messages;
 pub mod nest;
 pub mod observations;
 pub mod outcome;
+pub mod preflight;
 mod proposals;
 pub mod publish;
 pub mod reeval;

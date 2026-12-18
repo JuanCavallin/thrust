@@ -27,6 +27,12 @@
 //! run as they are. `--yes` runs each command through the same command table (and role gate)
 //! as typing it, and stops at the first failure, naming what already ran.
 //!
+//! Preflight runs on every apply (the lints, the repo's lint policy, the session cap and the
+//! context findings): the preview prints its verdict and findings; `--yes` refuses a `Block`
+//! unless `--override <CODE,...>` names every blocking code, records that override as a
+//! `board.override` event, and records the route's forecast as a `plan.forecast` event on the
+//! board the plan went to. `board start` runs the same preflight over the board's tasks.
+//!
 //! Plan keys and titles are the caller's text and board titles another session's: the text form
 //! prints them only inside the untrusted block. Ids, counts and commands stay outside.
 
@@ -50,6 +56,9 @@ use crate::cli::*;
 use crate::service::Role;
 use crate::service::calibrate::{RouteOpts, route_out};
 use crate::service::merge::main_worktree;
+use crate::service::preflight::{
+    PreflightInputs, PreflightOut, forecast_data, fuse_candidates, parse_overrides,
+};
 use crate::service::scaffold::{self, LandCx, ScaffoldOut};
 
 /// The most tasks a plan file (and so a replan file) holds.
@@ -128,6 +137,10 @@ struct ApplyOut {
     /// The scaffold landed (or not) on a new worktree board, with `--yes` and the scaffold on.
     #[serde(skip_serializing_if = "Option::is_none")]
     scaffold: Option<ScaffoldOut>,
+    preflight: PreflightOut,
+    /// The `plan.forecast` event recorded with `--yes` (minutes).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    forecast: Option<Value>,
 }
 
 impl Cx {
@@ -154,6 +167,18 @@ impl Cx {
         let single = route == "single" && plan.tasks.len() > 1;
 
         let svc = self.svc()?;
+        let fuse = fuse_candidates(&routed.suggestions);
+        let preflight = svc.plan_preflight(
+            &plan,
+            PreflightInputs {
+                facts: &facts,
+                priors: &priors,
+                root: Some(&repo.toplevel),
+                repo_key: Some(&repo.key),
+                fuse: &fuse,
+                overrides: parse_overrides(&self.a.values("override")),
+            },
+        )?;
         let (pick, skipped) = self.pick_target(&svc, &repo, &plan, session.as_deref(), fold)?;
         let board_flags: Vec<(&str, &str)> = ["mode", "target", "approval"]
             .into_iter()
@@ -194,6 +219,8 @@ impl Cx {
             applied: false,
             results: Vec::new(),
             scaffold: None,
+            preflight,
+            forecast: None,
         };
         // The plan a new board is made from, for the scaffold.
         let mut created: Option<PlanFile> = None;
@@ -375,6 +402,7 @@ impl Cx {
         out.commands = out.argv.iter().map(|a| command_line(a)).collect();
 
         if self.a.has("yes") {
+            out.preflight.check("plan apply --yes")?;
             let mut child: Option<String> = None;
             for argv in out.argv.clone() {
                 let argv: Vec<String> = match &child {
@@ -407,6 +435,25 @@ impl Cx {
                     .collect();
             }
             out.applied = true;
+            let board = match out.target {
+                Target::New => out
+                    .results
+                    .first()
+                    .and_then(|v| v.get("board"))
+                    .and_then(|b| b.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                Target::Child => child.clone(),
+                Target::Add | Target::Replan => out.board_id.clone(),
+            };
+            if let Some(id) = &board {
+                if out.preflight.overridden() {
+                    svc.record_override(id, &out.preflight, "plan.apply", session.as_deref())?;
+                }
+                let data = forecast_data(&routed.report);
+                svc.record_forecast(id, data.clone())?;
+                out.forecast = Some(data);
+            }
             if out.target == Target::New
                 && let Some(p) = &created
             {
@@ -1036,6 +1083,38 @@ fn stopped(err: CliError, argv: &[String], ran: &[&str]) -> CliError {
     }
 }
 
+/// A serialized enum's string (`block` for `Verdict::Block`).
+fn word(v: &impl Serialize) -> String {
+    serde_json::to_value(v)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+impl Cx {
+    /// `board start [--override <CODE,...>]`: preflight over the board's tasks first (see the
+    /// module doc); a block refuses the start unless every blocking code is overridden.
+    pub(in crate::cli) fn board_start(&self, e: &Emit) -> Out {
+        let svc = self.svc()?;
+        let id = self.board_id(&svc)?;
+        let (facts, priors) = self.plan_context(false)?;
+        let repo = self.repo()?.cloned();
+        let (v, _) = svc.start_checked(
+            &id,
+            PreflightInputs {
+                facts: &facts,
+                priors: &priors,
+                root: repo.as_ref().map(|r| r.toplevel.as_path()),
+                repo_key: repo.as_ref().map(|r| r.key.as_str()),
+                fuse: &[],
+                overrides: parse_overrides(&self.a.values("override")),
+            },
+            self.a.nonempty("session"),
+        )?;
+        e.ok(&v, || summary(&v))
+    }
+}
+
 fn apply_text(o: &ApplyOut) -> String {
     let n = |k: usize| {
         if k == 1 {
@@ -1078,6 +1157,28 @@ fn apply_text(o: &ApplyOut) -> String {
         }
     ));
     lines.push(format!("reason: {}", o.reason));
+    let pf = &o.preflight;
+    lines.push(format!(
+        "preflight: {}, {} findings{}",
+        word(&pf.preflight.verdict),
+        pf.preflight.findings.len(),
+        if pf.blocking.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; blocking {} (--override {} to apply anyway)",
+                pf.blocking.join(", "),
+                pf.blocking.join(",")
+            )
+        }
+    ));
+    if let Some(f) = &o.forecast {
+        lines.push(format!(
+            "forecast recorded: P50 {:.0} min, P80 {:.0} min",
+            f["p50"].as_f64().unwrap_or(0.0),
+            f["p80"].as_f64().unwrap_or(0.0)
+        ));
+    }
     if o.written {
         lines.push(format!("wrote {}", o.file));
     }
@@ -1098,6 +1199,14 @@ fn apply_text(o: &ApplyOut) -> String {
             .map(|s| format!("skipped board {} ({}): {}", s.board_id, s.title, s.reason)),
     );
     items.extend(o.warnings.iter().map(|w| format!("warning: {w}")));
+    items.extend(pf.preflight.findings.iter().map(|f| {
+        format!(
+            "{} {}: {}",
+            if f.blocking { "block" } else { "advice" },
+            f.code.name(),
+            f.message
+        )
+    }));
     let block = untrusted(&items, Cap::ALL);
     if !block.is_empty() {
         lines.push(block);

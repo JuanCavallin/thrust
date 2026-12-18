@@ -72,6 +72,8 @@ const VALUE_FLAGS: &[&str] = &[
     "threshold",
     // stats export
     "out",
+    // plan apply and board start: blocking preflight codes to accept
+    "override",
 ];
 
 const BOOL_FLAGS: &[&str] = &[
