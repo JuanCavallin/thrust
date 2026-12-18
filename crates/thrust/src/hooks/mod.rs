@@ -596,7 +596,13 @@ impl Hook<'_> {
                 let Some(cwd) = cwd.as_deref().filter(|_| o.stdout.is_empty()) else {
                     return Ok(o);
                 };
-                match audit::at_stop(&svc, &session, Path::new(cwd)) {
+                match audit::at_stop(
+                    &svc,
+                    &session,
+                    Path::new(cwd),
+                    &self.env.db,
+                    self.env.headless,
+                ) {
                     Ok(Some(why)) => Ok(Outcome::out(stopcheck::block_json(&why))),
                     Ok(None) => Ok(o),
                     Err(e) => {
@@ -771,6 +777,12 @@ impl Hook<'_> {
             ),
             None => (Vec::new(), GateSettings::default()),
         };
+        let tiered = gate.interactive == GateInteractive::Tiered;
+        // The learned rules: one indexed read, for a shell call with the tiers or T2 on.
+        let rules = match &worktree {
+            Some(w) if shell && (tiered || gate.contained) => gate::tiers::rules(&svc, &w.key),
+            _ => Vec::new(),
+        };
         let ctx = GateCtx {
             headless,
             held: tasks,
@@ -779,8 +791,9 @@ impl Hook<'_> {
             agent_task,
             agent_scope,
             declared,
-            tiered: gate.interactive == GateInteractive::Tiered,
+            tiered,
             contained: gate.contained,
+            rules,
         };
         let decision = decide(&call, &ctx);
         self.record_refusal(session, &call, &decision, headless, keys);
@@ -1095,7 +1108,14 @@ impl Hook<'_> {
             return o;
         }
         let trimmed = trim::trimmed(cx.input);
-        let note = audit::after(cx.svc, cx.session, cx.input).unwrap_or_else(|e| {
+        let note = audit::after(
+            cx.svc,
+            cx.session,
+            cx.input,
+            &self.env.db,
+            self.env.headless,
+        )
+        .unwrap_or_else(|e| {
             self.log(&format!("audit: {e}"));
             None
         });

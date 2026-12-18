@@ -172,6 +172,7 @@ impl Fx {
             declared: Vec::new(),
             tiered: true,
             contained: true,
+            rules: Vec::new(),
         }
     }
 }

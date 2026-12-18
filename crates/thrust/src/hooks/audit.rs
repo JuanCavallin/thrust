@@ -24,6 +24,7 @@ use thrust_store::rusqlite::{self, OptionalExtension};
 use crate::gate::shell::{self, Dialect};
 use crate::gate::tiers::{self, Change};
 use crate::gate::{self, GateCtx, rules};
+use crate::hooks::refusals;
 use crate::service::{BoardMode, Service};
 
 /// The `meta` key prefix of a snapshot: `gate.audit:<session>:<tool_use_id>`.
@@ -88,6 +89,8 @@ pub(super) fn after(
     svc: &Service<'_>,
     session: &str,
     input: &Value,
+    db: &Path,
+    headless: bool,
 ) -> Result<Option<String>, String> {
     if !matches!(
         input.get("tool_name").and_then(Value::as_str),
@@ -118,7 +121,7 @@ pub(super) fn after(
         .get("hook_event_name")
         .and_then(Value::as_str)
         .unwrap_or("PostToolUse");
-    let r = finish(svc, session, id, &snap, event);
+    let r = finish(svc, session, id, &snap, event, db, headless);
     forget(svc, &k)?;
     r
 }
@@ -129,6 +132,8 @@ pub(super) fn at_stop(
     svc: &Service<'_>,
     session: &str,
     cwd: &Path,
+    db: &Path,
+    headless: bool,
 ) -> Result<Option<String>, String> {
     // Calls whose PostToolUse never came (an interrupted turn): finish their audit now.
     let prefix = format!("{PREFIX}{session}:");
@@ -146,7 +151,7 @@ pub(super) fn at_stop(
     let mut notes = Vec::new();
     for (k, v) in pending {
         let id = k[prefix.len()..].to_owned();
-        let r = finish(svc, session, &id, &v, "Stop");
+        let r = finish(svc, session, &id, &v, "Stop", db, headless);
         forget(svc, &k)?;
         if let Some(n) = r? {
             notes.push(n);
@@ -245,28 +250,17 @@ fn shown_paths(paths: &[String]) -> String {
     out.join(", ")
 }
 
-/// The shape a run is recorded under: [`rules::shape`] of the command's words, or (until the
-/// rules fill it in, or for a command of several parts) its programs.
+/// The shape a run is recorded under: [`rules::shape_of_command`], or for a command it cannot
+/// shape (several parts, a variable) `<programs>` and its programs, which no rule is made from.
 fn shape_of(cmd: &str, dialect: Dialect, scope: &Scope, root: &Path) -> String {
-    let argv = match dialect {
-        Dialect::Bash => shell::argv(cmd),
-        Dialect::PowerShell => None,
-    }
-    .or_else(|| {
-        shell::simple_commands(cmd, dialect)
-            .filter(|c| c.len() == 1)
-            .map(|mut c| c.remove(0).words)
-    });
-    if let Some(argv) = argv
-        && let Ok(shape) = rules::shape(&argv, scope, root)
-    {
+    if let Ok(shape) = rules::shape_of_command(cmd, dialect, scope, root) {
         return shape;
     }
     let progs = shell::programs(cmd, dialect);
     if progs.is_empty() {
         "<unreadable>".to_owned()
     } else {
-        progs.join(" | ")
+        format!("<programs> {}", progs.join(" | "))
     }
 }
 
@@ -277,6 +271,8 @@ fn finish(
     tool_use_id: &str,
     snap: &str,
     event: &str,
+    db: &Path,
+    headless: bool,
 ) -> Result<Option<String>, String> {
     let snap: Value =
         serde_json::from_str(snap).map_err(|e| format!("unreadable audit snapshot: {e}"))?;
@@ -343,7 +339,7 @@ fn finish(
         "revertError": reverted.as_ref().err(),
     });
     let repo = field("repo");
-    svc.tx(|tx| {
+    let made = svc.tx(|tx| {
         let at = tx.now();
         tx.execute(
             "INSERT INTO gate_runs (repo_key, shape, tier, outcome, task_id, session_id, detail_json, at)
@@ -358,9 +354,29 @@ fn finish(
                 at
             ],
         )?;
-        Ok(())
+        Ok(rules::observe(tx, repo, &shape, &at)?)
     })
     .map_err(s)?;
+    // A promoted or pinned shape goes to the refusal record (`thrust gate refusals`).
+    if let Some(m) = &made {
+        let kind = if m.verdict == "allow" {
+            refusals::Kind::Promoted
+        } else {
+            refusals::Kind::Pinned
+        };
+        refusals::record(
+            db,
+            &refusals::Refusal::new(
+                session,
+                kind,
+                headless,
+                field("tool"),
+                &json!({ "command": m.shape }),
+                &m.line(),
+                vec![task.key.clone()],
+            ),
+        );
+    }
 
     if !strike {
         return Ok(None);

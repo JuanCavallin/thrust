@@ -54,7 +54,8 @@ pub struct PreToolUse<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
     NoOpinion,
-    /// Headless only: an explicit allow, with the reason shown.
+    /// An explicit allow, with the reason shown: headless, or (interactive too) a learned
+    /// `allow` rule.
     Allow(String),
     Deny(String),
     /// The gate cannot tell: headless denies, interactive logs and has no opinion.
@@ -94,6 +95,9 @@ pub struct GateCtx {
     pub tiered: bool,
     /// A call the gate cannot read may run contained (settings `gate.contained`).
     pub contained: bool,
+    /// The repo's active learned rules ([`tiers::rules`]): loaded for a shell call when the
+    /// tiers or T2 are on.
+    pub rules: Vec<rules::Rule>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -263,10 +267,51 @@ fn unbound_subagent(task: &HeldTask) -> Decision {
 /// A shell call neither T0 nor T1 could read: T2 when it may run contained ([`contained`]),
 /// else undecided with `why` (and, with `gate.contained` on, why T2 refused it).
 fn unread(input: &PreToolUse<'_>, ctx: &GateCtx, why: String) -> Decision {
+    if let Some(d) = learned(input, ctx) {
+        return d;
+    }
     match contained(input, ctx) {
         Ok(reason) => Decision::Contained(reason),
         Err(no) if ctx.contained => Decision::Unsure(format!("{why} Not run contained: {no}.")),
         Err(_) => Decision::Unsure(why),
+    }
+}
+
+/// T1's learned rules ([`rules`], [`tiers::learned`]) for a shell call T0 could not read, bound
+/// to one task of this repository: a pinned shape is denied; a promoted one is allowed when it
+/// could run contained ([`containable`]) and then runs without the audit. Applies with the
+/// tiers or T2 on, headless and interactive alike (like T2's allow).
+fn learned(input: &PreToolUse<'_>, ctx: &GateCtx) -> Option<Decision> {
+    if ctx.rules.is_empty() || !matches!(input.tool_name, "Bash" | "PowerShell") {
+        return None;
+    }
+    let wt = ctx.worktree.as_ref()?;
+    let task = bound_task(ctx, wt).filter(|t| t.repo_key == wt.key)?;
+    let root = match task.task.review_worktree.as_deref().map(PathBuf::from) {
+        Some(p) if p.is_dir() => p,
+        _ => wt.toplevel.clone(),
+    };
+    let scope = Scope::parse(&task.task.write_scope, ctx.fold_case).ok()?;
+    let cmd = input.tool_input.get("command").and_then(Value::as_str)?;
+    let d = if input.tool_name == "Bash" {
+        Dialect::Bash
+    } else {
+        Dialect::PowerShell
+    };
+    let (rule, shape) = tiers::learned(&ctx.rules, cmd, d, &scope, &root)?;
+    match rule.verdict.as_str() {
+        "deny" => Some(Decision::Deny(format!(
+            "thrust gate: learned rule {id} denies commands shaped `{shape}`: contained runs of it wrote outside the writeScope.{t3}",
+            id = rule.id,
+            t3 = tiers::reroute(cmd, d, &ctx.declared, &task.task.id)
+        ))),
+        "allow" => containable(input, ctx).ok().map(|_| {
+            Decision::Allow(format!(
+                "thrust gate: learned rule {id} allows commands shaped `{shape}` (T1: promoted after clean contained runs across tasks)",
+                id = rule.id
+            ))
+        }),
+        _ => None,
     }
 }
 
@@ -360,6 +405,11 @@ fn contained(input: &PreToolUse<'_>, ctx: &GateCtx) -> Result<String, String> {
     if !ctx.contained {
         return Err("gate.contained is off".into());
     }
+    containable(input, ctx)
+}
+
+/// [`contained`] without the `gate.contained` switch: whether the call could run contained.
+fn containable(input: &PreToolUse<'_>, ctx: &GateCtx) -> Result<String, String> {
     if !matches!(input.tool_name, "Bash" | "PowerShell") {
         return Err(format!("{} is not a shell call", input.tool_name));
     }

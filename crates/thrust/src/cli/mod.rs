@@ -303,10 +303,7 @@ fn gate_refusals(e: &Emit, db: &Path, since: Option<&str>) -> Out {
         let items: Vec<String> = groups
             .iter()
             .map(|g| {
-                let kind = match g.kind {
-                    refusals::Kind::Denied => "denied",
-                    refusals::Kind::Unsure => "unsure",
-                };
+                let kind = g.kind.as_str();
                 format!(
                     "{}x {kind} {} -- {} -- e.g. {}",
                     g.count, g.program, g.reason, g.example
