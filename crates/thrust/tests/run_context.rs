@@ -3,6 +3,8 @@
 //! merged, the archmap slice of its scope and the board's observations (base red, flaky tests,
 //! recent environment failures, rebase conflicts), all fitted to a budget.
 
+#[path = "common/fake_claude.rs"]
+mod fake_claude;
 mod gitrepo;
 
 use std::path::Path;
@@ -11,7 +13,8 @@ use gitrepo::*;
 use serde_json::json;
 use thrust_board::clock;
 use thrust_board::runner::spawn::{
-    self, CONTEXT_BUDGET, DROP_ORDER, INTERFACES_CAP, Section, fit_sections,
+    self, CONTEXT_BUDGET, ContextError, DROP_ORDER, INTERFACES_CAP, REQUIRED_BUDGET, Section,
+    fit_sections, parse_ctx_off,
 };
 use thrust_board::service::{BoardMode, Service, Task};
 use thrust_core::plan::{Criterion, PlanFile, PlannedTask};
@@ -291,6 +294,7 @@ fn sections_drop_in_a_fixed_order_over_budget() {
         [
             Section::ArchmapSlice,
             Section::Interfaces,
+            Section::Memory,
             Section::Dependencies,
             Section::Observations
         ]
@@ -305,4 +309,258 @@ fn sections_drop_in_a_fixed_order_over_budget() {
     assert_eq!(one, s('o', 100));
     assert_eq!(fit_sections(&sections, 10), "");
     assert_eq!(INTERFACES_CAP, 16_000);
+}
+
+#[test]
+fn ctx_off_names_the_switchable_sections() {
+    let (off, unknown) = parse_ctx_off(" memory,ARCHMAP,,observations,memory,dependencies,nope ");
+    assert_eq!(
+        off,
+        [
+            Section::ArchmapSlice,
+            Section::Observations,
+            Section::Memory
+        ]
+    );
+    assert_eq!(
+        unknown,
+        ["dependencies", "nope"],
+        "dependencies is not switchable"
+    );
+    let (off, unknown) = parse_ctx_off("");
+    assert!(off.is_empty() && unknown.is_empty());
+    let (off, _) = parse_ctx_off("interfaces");
+    assert_eq!(off, [Section::Interfaces]);
+}
+
+fn sections() -> Vec<(Section, String)> {
+    vec![
+        (Section::Memory, "MEMORY block".into()),
+        (Section::Dependencies, "DEPS block".into()),
+        (Section::Interfaces, "IFACES block".into()),
+        (Section::ArchmapSlice, "ARCHMAP block".into()),
+        (Section::Observations, "OBS block".into()),
+    ]
+}
+
+#[test]
+fn the_manifest_measures_every_part_and_the_switch_leaves_one_out() {
+    let env = Env::new();
+    let main = env.task("main");
+    let build = |sid: &str, off: &[Section]| {
+        spawn::build_prompt(
+            &main,
+            Path::new("/w"),
+            sid,
+            Path::new("/bin/thrust"),
+            "VERIFY line",
+            &sections(),
+            off,
+        )
+        .unwrap()
+    };
+    let all = build("s1", &[]);
+    let names: Vec<&str> = all
+        .manifest
+        .sections
+        .iter()
+        .map(|e| e.name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "task",
+            "runner",
+            "memory",
+            "dependencies",
+            "interfaces",
+            "archmap",
+            "observations"
+        ]
+    );
+    assert!(all.manifest.sections[0].required);
+    assert!(all.manifest.sections[1..].iter().all(|e| !e.required));
+    let mem = &all.manifest.sections[2];
+    assert_eq!(mem.bytes, "MEMORY block".len());
+    assert_eq!(mem.hash.len(), 16);
+    assert!(all.manifest.omitted.is_empty() && all.manifest.off.is_empty());
+    for want in ["VERIFY line", "MEMORY block", "ARCHMAP block", "OBS block"] {
+        assert!(all.text.contains(want), "{want} in\n{}", all.text);
+    }
+
+    // Another session of the same task: the same parts, the same hashes.
+    let again = build("s2", &[]);
+    assert_eq!(again.manifest, all.manifest);
+
+    // Memory off: only that section differs, and the manifest says so.
+    let off = build("s1", &[Section::Memory]);
+    assert!(!off.text.contains("MEMORY block"));
+    assert_eq!(off.manifest.off, ["memory"]);
+    assert_eq!(off.manifest.omitted.len(), 1);
+    assert_eq!(off.manifest.omitted[0].name, "memory");
+    assert_eq!(off.manifest.omitted[0].reason, "off");
+    let rest: Vec<_> = all
+        .manifest
+        .sections
+        .iter()
+        .filter(|e| e.name != "memory")
+        .cloned()
+        .collect();
+    assert_eq!(off.manifest.sections, rest);
+    assert!(
+        !off.text.contains("context omitted"),
+        "no budget marker for a switch"
+    );
+}
+
+#[test]
+fn optional_parts_drop_with_a_marker_and_required_parts_error() {
+    let env = Env::new();
+    let main = env.task("main");
+    let mut big = sections();
+    big[3].1 = "a".repeat(CONTEXT_BUDGET);
+    let b = spawn::build_prompt(
+        &main,
+        Path::new("/w"),
+        "s1",
+        Path::new("/bin/thrust"),
+        "",
+        &big,
+        &[],
+    )
+    .unwrap();
+    assert!(!b.text.contains("aaaa"));
+    assert!(
+        b.text
+            .contains("[context omitted over budget: archmap; read the files you need]"),
+        "{}",
+        b.text
+    );
+    assert_eq!(b.manifest.omitted.len(), 1);
+    assert_eq!(
+        (
+            b.manifest.omitted[0].name.as_str(),
+            b.manifest.omitted[0].reason.as_str()
+        ),
+        ("archmap", "budget")
+    );
+    assert!(
+        b.text.contains("Criteria:\n- C1: runs"),
+        "required parts stay"
+    );
+
+    // The required part is never cut: over its budget the prompt is a typed error.
+    let mut huge = main.clone();
+    huge.acceptance = "x".repeat(REQUIRED_BUDGET + 1);
+    let err = spawn::build_prompt(
+        &huge,
+        Path::new("/w"),
+        "s1",
+        Path::new("/bin/thrust"),
+        "",
+        &sections(),
+        &[],
+    )
+    .unwrap_err();
+    match err {
+        ContextError::RequiredOverBudget { chars, budget } => {
+            assert!(chars > REQUIRED_BUDGET);
+            assert_eq!(budget, REQUIRED_BUDGET);
+        }
+    }
+}
+
+#[test]
+fn switched_off_sections_are_not_built() {
+    let env = Env::new();
+    let main = env.task("main");
+    let all = spawn::worker_sections(&env.svc(), &main, &env.repo.root, &[]);
+    let slice = |v: &[(Section, String)], s: Section| {
+        v.iter()
+            .find(|(x, _)| *x == s)
+            .map(|(_, t)| t.clone())
+            .unwrap_or_default()
+    };
+    assert!(!slice(&all, Section::ArchmapSlice).is_empty());
+    let off = spawn::worker_sections(
+        &env.svc(),
+        &main,
+        &env.repo.root,
+        &[Section::ArchmapSlice, Section::Interfaces],
+    );
+    assert!(slice(&off, Section::ArchmapSlice).is_empty());
+    assert!(slice(&off, Section::Interfaces).is_empty());
+}
+
+/// `thrust run` records each session's manifest on the board, with the switch it ran under.
+#[test]
+fn a_run_records_the_manifest_with_the_switch() {
+    let repo = Repo::new();
+    let db = repo.dir.path().join("board.sqlite");
+    let mut store = Store::open(&db, OpenMode::ReadWrite).unwrap();
+    clock::install(&mut store);
+    let board = {
+        let svc = Service::new(&store, repo.id().fold_case);
+        gitrepo::board(
+            &svc,
+            &repo,
+            BoardMode::Worktree,
+            Some("main"),
+            &[("a", "src/a/**")],
+            Some(&["git", "--version"]),
+        )
+    };
+    let script = repo.dir.path().join("script.txt");
+    std::fs::write(&script, "init\ncommit src\ndone\nresult\n").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_thrust"))
+        .args(["run", "--board", &board, "--workers", "1"])
+        .args(["--session-mem", "512M"])
+        .current_dir(&repo.root)
+        .env("THRUST_BOARD_DB", &db)
+        .env("THRUST_CLAUDE_BIN", fake_claude::fake_claude())
+        .env("FAKE_CLAUDE_SCRIPT", &script)
+        .env(
+            "THRUST_TEST_MEM",
+            format!("{},{}", 64u64 << 30, 64u64 << 30),
+        )
+        .env("THRUST_TEST_CPUS", "8")
+        .env("THRUST_CTX_OFF", "memory,bogus")
+        .env_remove("THRUST_RUN_RESERVE")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rows: Vec<(Option<String>, String)> = store
+        .read(|c| {
+            let mut st = c.prepare(
+                "SELECT session_id, data_json FROM events WHERE type = 'observed' ORDER BY seq",
+            )?;
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .unwrap();
+    let data: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|(_, d)| serde_json::from_str(d).unwrap())
+        .collect();
+    let m = data
+        .iter()
+        .find(|d| d["action"] == "context-manifest")
+        .unwrap_or_else(|| panic!("no manifest in {data:?}"));
+    assert_eq!(m["off"], json!(["memory"]));
+    assert_eq!(m["sections"][0]["name"], "task");
+    assert_eq!(m["sections"][0]["required"], true);
+    let sid = &rows[data.iter().position(|d| d == m).unwrap()].0;
+    assert!(sid.is_some(), "stored with the session");
+    // The unknown name is a run warning, not silently ignored.
+    assert!(
+        data.iter()
+            .any(|d| d["action"] == "run-warning" && d["option"] == "context"),
+        "{data:?}"
+    );
 }
