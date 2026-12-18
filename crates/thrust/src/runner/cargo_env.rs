@@ -15,6 +15,10 @@
 //! clean is `--locked`: a repo without a committed lockfile gets no new one in the worktree, and
 //! its sessions build in the worktree's own target dir instead.
 //!
+//! A worktree-pool slot (`.thrust/worktrees/pool-<n>` or `pool-base`) gets no slot dir: it keeps
+//! its own persistent `target/` from task to task, needs no `cargo clean -p`, and the merge gate's
+//! verify in the same slot reuses those artifacts.
+//!
 //! A `CARGO_TARGET_DIR` or `CARGO_BUILD_JOBS` the run already has is left alone.
 
 use std::ffi::OsString;
@@ -38,9 +42,10 @@ pub fn is_set(extra: &[(OsString, OsString)], var: &str) -> bool {
 }
 
 /// The slot's warm target dir for a session in `worktree`, or `None` when the worktree is not a
-/// Cargo project or its git dir cannot be found.
+/// Cargo project, is a worktree-pool slot (it builds in its own `target/`) or its git dir cannot
+/// be found.
 pub fn slot_target(worktree: &Path, slot: u16) -> Option<PathBuf> {
-    if !worktree.join("Cargo.toml").is_file() {
+    if !worktree.join("Cargo.toml").is_file() || is_pool_slot(worktree) {
         return None;
     }
     let out = Command::new("git")
@@ -55,6 +60,13 @@ pub fn slot_target(worktree: &Path, slot: u16) -> Option<PathBuf> {
     }
     let common = PathBuf::from(String::from_utf8(out.stdout).ok()?.trim());
     Some(common.join("thrust-target").join(format!("w{slot}")))
+}
+
+/// Whether `worktree` is a worktree-pool slot of its repo.
+fn is_pool_slot(worktree: &Path) -> bool {
+    let git = thrust_git::Git::new(worktree);
+    crate::service::merge::main_worktree(&git)
+        .is_ok_and(|main| crate::service::merge::pool::is_slot(&main, worktree))
 }
 
 /// Readies `target` for `worktree`: when another worktree built in it last, removes the

@@ -11,7 +11,7 @@ use thrust_core::related::{
     RelatedCommit, RelatedHit, RelatedQuery, RelatedTask, Strength, find_related,
 };
 use thrust_core::state::{BoardStatus, TaskStatus};
-use thrust_git::Git;
+use thrust_git::{Git, worktree};
 use thrust_store::{Conn, EventType, Tx, rusqlite};
 
 use super::merge::{self, StartedWorktree};
@@ -427,11 +427,13 @@ impl<'s> Service<'s> {
             self.claim(&board.id, session, Some(&task.id), agent)?
                 .ok_or_else(|| BoardError::new(Code::Conflict, "task could not be claimed"))?
         };
+        // Only while it is still checked out on the task's own branch: a pool slot released
+        // since then may hold another task, or be detached, and the task leases a slot again.
         let recorded = task
             .review_worktree
             .as_deref()
             .zip(task.review_branch.as_deref())
-            .filter(|(wt, _)| Path::new(wt).is_dir());
+            .filter(|(wt, branch)| on_branch(Path::new(wt), branch));
         let made = match recorded {
             Some((wt, branch)) => Ok(StartedWorktree {
                 path: wt.into(),
@@ -852,7 +854,35 @@ impl<'s> Service<'s> {
         })
     }
 
+    /// Cancels a task. When its worktree is a worktree-pool slot, a clean slot goes back to the
+    /// pool (the branch is kept); a dirty one stays as it is and the task's note says so.
     pub fn cancel_task(&self, task_id: &str) -> Result<Task> {
+        let t = self.cancel_status(task_id)?;
+        let Some(wt) = t.review_worktree.as_deref().map(Path::new) else {
+            return Ok(t);
+        };
+        let git = Git::new(wt);
+        let Ok(main) = merge::main_worktree(&git) else {
+            return Ok(t);
+        };
+        if !wt.is_dir() || !merge::pool::is_slot(&main, wt) {
+            return Ok(t);
+        }
+        let msg = match worktree::is_dirty(wt) {
+            Ok(false) => match merge::pool::release(&Git::new(&main), &main, wt, None) {
+                Ok(()) => return Ok(t),
+                Err(e) => format!("pool slot {} not released: {}", wt.display(), e.message),
+            },
+            Ok(true) => format!(
+                "pool slot {} kept on cancel: it has uncommitted changes",
+                wt.display()
+            ),
+            Err(e) => format!("pool slot {} kept on cancel: {e}", wt.display()),
+        };
+        self.note(&t.id, "thrust", &msg)
+    }
+
+    fn cancel_status(&self, task_id: &str) -> Result<Task> {
         self.tx(|tx| {
             let t = Self::set_status(
                 tx,
@@ -1074,6 +1104,14 @@ fn evidence_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<Evidence> {
         data: serde_json::from_str(&data).unwrap_or_else(|_| json!({})),
         at: r.get(6)?,
     })
+}
+
+/// Whether `wt` is a directory checked out on `branch`.
+fn on_branch(wt: &Path, branch: &str) -> bool {
+    wt.is_dir()
+        && Git::new(wt)
+            .run(&["symbolic-ref", "-q", "--short", "HEAD"])
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == branch)
 }
 
 #[cfg(test)]
