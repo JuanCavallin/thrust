@@ -5,6 +5,8 @@
 //! same signature, the commit, the paths it changed and the tests that flipped to passing.
 //! The service records and reads the rows; this module decides and renders.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 /// What kind of record a failure came from.
@@ -85,6 +87,19 @@ pub const MAX_FAILED_REUSE: u32 = 2;
 /// changed since are filtered out before this is asked.
 pub fn is_known(seen_tasks: u32, resolutions: usize, failed_reuse: u32) -> bool {
     seen_tasks >= MIN_SEEN_TASKS && resolutions >= 1 && failed_reuse < MAX_FAILED_REUSE
+}
+
+/// Whether a resolution still describes the code: every path it changed has the same blob at
+/// HEAD as at the resolution (`at_head` lacks a path that was deleted since). A resolution that
+/// recorded no blobs proves nothing and does not hold.
+pub fn resolution_holds(
+    at_resolution: &BTreeMap<String, String>,
+    at_head: &BTreeMap<String, String>,
+) -> bool {
+    !at_resolution.is_empty()
+        && at_resolution
+            .iter()
+            .all(|(path, blob)| at_head.get(path) == Some(blob))
 }
 
 /// A known failure as plain text for a worker's prompt, at most `max_chars` characters (cut on

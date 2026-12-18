@@ -1,7 +1,9 @@
 //! Observations for a worker's prompt: what the board learned about a task's earlier attempts
 //! (gate runs, failing tests, checkpoints) as one bounded block.
 //!
-//! Three kinds, all read from the task's board:
+//! First, known failures from the repo's failure ledger ([`super::failures`]): signatures the
+//! task's fix chain hit that other tasks hit and resolved, each shown once per task. Then three
+//! kinds, all read from the task's board:
 //! - red tests that were not the task's fault: a base red (the gate's `base` step failed, so the
 //!   target itself was red, with the tests that failed in that gate) and flaky tests (failed and
 //!   passed within one gate attempt);
@@ -49,6 +51,16 @@ pub fn block(svc: &Service<'_>, task_id: &str, cap: usize) -> Result<String> {
     let board = task.board_id.as_str();
     let mut lines: Vec<String> = Vec::new();
 
+    let known = known_failures(svc, &task)?;
+    if !known.is_empty() {
+        lines.push(
+            "Known failures this task's chain hit, with what landed after them elsewhere \
+             (evidence: commit, changed paths, tests that then passed):"
+                .into(),
+        );
+        lines.extend(known);
+    }
+
     let reds = red_tests(svc, board)?;
     if !reds.is_empty() {
         lines.push("Red tests that were not this task's fault:".into());
@@ -68,6 +80,31 @@ pub fn block(svc: &Service<'_>, task_id: &str, cap: usize) -> Result<String> {
         lines.extend(conflicts);
     }
     Ok(render(&lines, cap))
+}
+
+/// Characters of one known failure.
+const KNOWN_CHARS: usize = 700;
+
+/// Known failures for the signatures of the task's fix chain, each shown to a task once (no
+/// time window: a resolution stops counting when its paths change, not when it ages). The
+/// ledger is brought up to date first; a ledger that cannot be read leaves the rest of the
+/// block as it was.
+fn known_failures(svc: &Service<'_>, task: &super::Task) -> Result<Vec<String>> {
+    let Some(b) = svc.get_board(&task.board_id)? else {
+        return Ok(Vec::new());
+    };
+    let shown = super::failures::ingest(svc, &b.repo_root)
+        .and_then(|_| super::failures::unseen_known_for_task(svc, &task.id));
+    match shown {
+        Ok(known) => Ok(known
+            .iter()
+            .map(|k| thrust_core::failures::render_known(k, KNOWN_CHARS))
+            .collect()),
+        Err(e) => {
+            crate::hooks::log_error(svc.store().path(), "failures", &e.to_string());
+            Ok(Vec::new())
+        }
+    }
 }
 
 /// `lines` inside the untrusted block, cut at a line boundary to fit `cap`; `""` when there are
