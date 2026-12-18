@@ -9,4 +9,5 @@ mod prompt;
 mod reeval;
 mod repair;
 mod route;
+mod scaffold;
 mod subplan;

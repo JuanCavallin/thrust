@@ -10,16 +10,23 @@
 //! the session's `interruptions` is set. A task interrupted more than
 //! [`MAX_INTERRUPTIONS`] times (since it was last retried) is blocked instead: something about
 //! it keeps killing runners.
+//!
+//! With [`CONTINUATION_ENV`]` = 1` each requeued session also gets a continuation choice
+//! ([`thrust_core::continuation::choose_continuation`] over [`stop_facts`]), recorded as a
+//! `session.restart` event with its reason code and the context size at the stop. Unset, recovery
+//! behaves as before.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use thrust_core::continuation::{Continuation, StopCause, StopFacts, choose_continuation};
 use thrust_core::handoff::Handoff;
 use thrust_core::state::TaskStatus;
 use thrust_git::{Git, snapshot};
+use thrust_store::EventType;
 use thrust_store::rusqlite::{OptionalExtension, params};
 
-use crate::clock::{Clock, iso};
+use crate::clock::{Clock, iso, parse_iso};
 use crate::proc::{kill_orphan_group, pid_alive};
 use crate::service::{Service, Task};
 
@@ -36,6 +43,16 @@ pub struct Recovered {
     pub action: RecoverAction,
     /// Something recovery could not do (the checkpoint failed), for the log.
     pub warning: Option<String>,
+    /// How the requeued task should go on, and why, when [`CONTINUATION_ENV`] is on.
+    pub continuation: Option<(Continuation, &'static str)>,
+}
+
+/// The flag (`1`) that turns the continuation choice on. Default off.
+pub const CONTINUATION_ENV: &str = "THRUST_CONTINUATION";
+
+/// Whether [`CONTINUATION_ENV`] is `1`.
+pub fn continuation_enabled() -> bool {
+    std::env::var(CONTINUATION_ENV).is_ok_and(|v| v.trim() == "1")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,8 +68,18 @@ pub enum RecoverAction {
     StillAlive { pid: u32 },
 }
 
-/// Recovers the open sessions of `board_id`'s earlier runs and closes those runs.
+/// Recovers the open sessions of `board_id`'s earlier runs and closes those runs; the
+/// continuation choice follows [`continuation_enabled`].
 pub fn on_start(svc: &Service<'_>, board_id: &str) -> Result<Vec<Recovered>, String> {
+    on_start_with(svc, board_id, continuation_enabled())
+}
+
+/// [`on_start`] with the continuation choice on or off.
+pub fn on_start_with(
+    svc: &Service<'_>,
+    board_id: &str,
+    continuation: bool,
+) -> Result<Vec<Recovered>, String> {
     let store = svc.store();
     let open: Vec<(String, String, Option<i64>, String)> = store
         .read(|c| {
@@ -87,6 +114,7 @@ pub fn on_start(svc: &Service<'_>, board_id: &str) -> Result<Vec<Recovered>, Str
                 task_id,
                 action: RecoverAction::StillAlive { pid: p },
                 warning: None,
+                continuation: None,
             });
             continue;
         }
@@ -102,10 +130,24 @@ pub fn on_start(svc: &Service<'_>, board_id: &str) -> Result<Vec<Recovered>, Str
                 task_id,
                 action: RecoverAction::Closed,
                 warning: None,
+                continuation: None,
             });
             continue;
         }
         let task = task.expect("held implies a task");
+        // Read before the checkpoint resets the worktree.
+        let facts = if continuation {
+            Some(stop_facts(
+                store,
+                &task_id,
+                &sid,
+                StopCause::Interrupted,
+                Path::new(&worktree),
+                None,
+            )?)
+        } else {
+            None
+        };
         let warning = checkpoint(
             svc,
             &task,
@@ -132,11 +174,18 @@ pub fn on_start(svc: &Service<'_>, board_id: &str) -> Result<Vec<Recovered>, Str
             }
         };
         close_session(store, &sid, &now, "interrupted", 1)?;
+        let chosen = match (&action, facts) {
+            (RecoverAction::Requeued { .. }, Some(f)) => {
+                Some(record_continuation(svc, board_id, &task_id, &sid, &f)?)
+            }
+            _ => None,
+        };
         out.push(Recovered {
             session_id: sid,
             task_id,
             action,
             warning,
+            continuation: chosen,
         });
     }
     let now = iso(Clock::now());
@@ -150,6 +199,124 @@ pub fn on_start(svc: &Service<'_>, board_id: &str) -> Result<Vec<Recovered>, Str
         })
         .map_err(|e| e.to_string())?;
     Ok(out)
+}
+
+/// The facts about session `sid`'s stop on `task_id` from the store: the minutes since its
+/// last step (or its start), its context size at the stop (`peak_ctx_tokens`' last series
+/// point; unknown when NULL), compactions, same red twice (its task's two latest ended sessions
+/// failed with the same code), stuck (a session of the task since its last retry ended
+/// `NO_PROGRESS`), a failed relaunch, and whether `worktree` is gone (it gets recreated). The
+/// model is not recorded per session, so `model_changed` stays false.
+pub fn stop_facts(
+    store: &thrust_store::Store,
+    task_id: &str,
+    sid: &str,
+    cause: StopCause,
+    worktree: &Path,
+    knee_tokens: Option<u64>,
+) -> Result<StopFacts, String> {
+    type Row = (
+        String,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+    );
+    let (started, last_step, peak, series, usage): Row = store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT s.started_at, (SELECT MAX(at) FROM run_steps WHERE session_id = s.id),
+                        s.peak_ctx_tokens, s.ctx_series_json,
+                        (SELECT value FROM meta WHERE key = ?2 || s.id)
+                   FROM run_sessions s WHERE s.id = ?1",
+                params![sid, crate::service::activity::USAGE_KEY],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )?)
+        })
+        .map_err(|e| e.to_string())?;
+    let last_turn = last_step.as_deref().unwrap_or(&started);
+    let minutes = parse_iso(last_turn).map(|t| {
+        let secs = Clock::now().duration_since(t).as_secs();
+        u64::try_from(secs.max(0)).unwrap_or(0) / 60
+    });
+    // The series' last point is the context at the stop; the peak stands in without one.
+    let last_point = series
+        .and_then(|j| serde_json::from_str::<Vec<u64>>(&j).ok())
+        .and_then(|v| v.last().copied());
+    let context_tokens = last_point.or_else(|| peak.and_then(|p| u64::try_from(p).ok()));
+    let compacted = usage
+        .and_then(|u| serde_json::from_str::<crate::service::activity::SessionUsage>(&u).ok())
+        .is_some_and(|u| u.compactions > 0);
+    let reds: Vec<String> = store
+        .read(|c| {
+            let mut st = c.prepare(&format!(
+                "SELECT outcome FROM run_sessions
+                  WHERE task_id = ?1 AND ended_at IS NOT NULL AND outcome IS NOT NULL
+                    AND id <> ?2 AND {SINCE_RETRY}
+                  ORDER BY ended_at DESC, rowid DESC LIMIT 2"
+            ))?;
+            let rows = st
+                .query_map(params![task_id, sid], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            Ok(rows)
+        })
+        .map_err(|e| e.to_string())?;
+    let not_red = [
+        "done",
+        "interrupted",
+        "PLAN_LIMIT",
+        super::LAUNCH_FAILED,
+        super::CONTINUED,
+        super::TURNS_EXTENDED,
+        super::NOT_DONE,
+        super::NO_PROGRESS,
+    ];
+    let same_red_twice =
+        reds.len() == 2 && reds[0] == reds[1] && !not_red.contains(&reds[0].as_str());
+    Ok(StopFacts {
+        cause,
+        model_changed: false,
+        minutes_since_last_turn: minutes,
+        context_tokens,
+        knee_tokens,
+        same_red_twice,
+        stuck: outcomes(store, task_id, super::NO_PROGRESS)? > 0,
+        compacted,
+        worktree_recreated: !worktree.is_dir(),
+        resume_failed: outcomes(store, task_id, super::LAUNCH_FAILED)? > 0,
+    })
+}
+
+/// Chooses how `task_id` goes on after session `sid` stopped and records it as a
+/// `session.restart` event: `{choice, reason, cause, contextTokens}` (`contextTokens` null when
+/// unknown).
+pub fn record_continuation(
+    svc: &Service<'_>,
+    board_id: &str,
+    task_id: &str,
+    sid: &str,
+    facts: &StopFacts,
+) -> Result<(Continuation, &'static str), String> {
+    let (choice, reason) = choose_continuation(facts);
+    let data = serde_json::json!({
+        "choice": choice.as_str(),
+        "reason": reason,
+        "cause": format!("{:?}", facts.cause),
+        "contextTokens": facts.context_tokens,
+    });
+    svc.store()
+        .write(|tx| {
+            tx.append_event(
+                board_id,
+                EventType::SessionRestart,
+                Some(task_id),
+                Some(sid),
+                data,
+            )?;
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
+    Ok((choice, reason))
 }
 
 fn close_session(

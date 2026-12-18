@@ -64,6 +64,10 @@ pub struct Fingerprint {
     pub profile_hash: Option<String>,
     /// The repo's worker scaffold (the setup skills) was in place.
     pub scaffold: bool,
+    /// Worker-context sections switched off (`THRUST_CTX_OFF`) in the task's latest session,
+    /// sorted; empty (and not written) when every section was on.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ctx_off: Vec<String>,
 }
 
 /// One `task_outcomes` row. A task has at most one: a later outcome (a failed merge a person

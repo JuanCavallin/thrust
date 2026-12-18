@@ -209,15 +209,6 @@ fn doctor_and_db_check_report_schema_12() {
 }
 
 #[test]
-fn the_contracts_2_commands_exit_not_implemented() {
-    let repo = Repo::new();
-    let (cwd, db) = (&repo.root, repo.dir.path().join("board.sqlite"));
-    let o = thrust(cwd, &db, &["plan", "scaffold", "plan.json"]);
-    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
-    assert!(stderr(&o).contains("not implemented"), "{}", stderr(&o));
-}
-
-#[test]
 fn board_create_stores_the_plan_check_and_refuses_a_bad_one() {
     let check = json!({"verify": ["cargo", "test"], "check": ["cargo", "check"]});
     let repo = repo_with_plan(check);

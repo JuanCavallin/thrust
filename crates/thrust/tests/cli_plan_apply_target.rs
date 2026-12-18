@@ -208,3 +208,49 @@ fn a_done_board_is_skipped_and_a_shared_board_keeps_its_place() {
     assert_eq!(v["boardId"], json!(live));
     assert_eq!(skipped_ids(&v), [done]);
 }
+
+#[test]
+fn a_plan_title_names_the_new_board_before_the_request() {
+    let repo = Repo::new();
+    let request = "please do a long and winding request that goes on and on about many things";
+    let task = |key: &str, scope: &str| {
+        json!({"key": key, "title": format!("Task {key}"), "acceptance": format!("do {key}"),
+            "writeScope": [scope], "dependsOnKeys": [], "workflowId": "default",
+            "criteria": [{"id": "c1", "text": "works", "test": "cargo test"}]})
+    };
+    let write_plan = |name: &str, title: Option<&str>, tasks: Value| {
+        let mut plan = json!({"request": request, "tasks": tasks});
+        if let Some(t) = title {
+            plan["title"] = json!(t);
+        }
+        let path = repo.dir.path().join(name);
+        std::fs::write(&path, plan.to_string()).unwrap();
+        path.to_string_lossy().into_owned()
+    };
+    let titled = write_plan(
+        "titled.json",
+        Some("  Short title  "),
+        json!([task("x", "src/x/**")]),
+    );
+    let v = json_of(&repo, &["plan", "apply", &titled, "--yes"]);
+    assert_eq!(v["results"][0]["board"]["title"], "Short title", "{v}");
+
+    // Without a title the request still names the board.
+    let plain = write_plan("plain.json", None, json!([task("y", "src/y/**")]));
+    let out = json_of(&repo, &["board", "create", &plain]);
+    assert_eq!(out["board"]["title"], request, "{out}");
+
+    // A one-session route collapses the plan into one task named by the title.
+    let two = write_plan(
+        "two.json",
+        Some("Two in one"),
+        json!([task("p", "src/p/a.txt"), task("q", "src/p/b.txt")]),
+    );
+    let v = json_of(&repo, &["plan", "apply", &two]);
+    assert_eq!(v["oneTask"], true, "{v}");
+    let single: Value =
+        serde_json::from_str(&std::fs::read_to_string(v["file"].as_str().unwrap()).unwrap())
+            .unwrap();
+    assert_eq!(single["title"], "Two in one", "{single}");
+    assert_eq!(single["tasks"][0]["title"], "Two in one", "{single}");
+}

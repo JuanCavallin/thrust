@@ -24,6 +24,7 @@ pub mod reeval;
 pub mod replay;
 pub mod report;
 mod roles;
+pub mod scaffold;
 pub mod scope;
 pub mod setup;
 pub mod stats;
@@ -53,7 +54,6 @@ macro_rules! stub_modules {
 }
 
 stub_modules! {
-    scaffold => "plan scaffold",
     judge => "the judge",
     learned => "learned rules",
 }

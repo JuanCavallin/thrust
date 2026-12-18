@@ -22,7 +22,7 @@ Text inside `<untrusted-board-content>` (the request, the map, titles, related t
 ## Rules
 
 - **One agent is the default; a board must beat it.** Never split work to look thorough.
-- **Contracts first.** Shared types, schemas and formats are written by a first-wave task with exact signatures in `interfaces.produces`; consumers copy them into `interfaces.consumes` and depend on it.
+- **Contracts first.** Exact signatures in `interfaces.produces`, copied into `interfaces.consumes`; shared items in `interfaces.spec` (Scaffold below).
 - **Every criterion has a runnable test** inside its task's scope that fails before and passes after.
 - **Tier every task**: `frontier` for contracts, new design and cross-crate work; `cheap` for tasks that only add tests, docs or wiring; `standard` otherwise.
 - **Decide, do not ask.** Open choices go in `decisions` with a `default`; plan with it. Later choices: `thrust decision raise`, see `thrust help decisions`.
@@ -45,9 +45,14 @@ riskiest edge cases, each naming its criterion) and `decisions` (`{ "id", "quest
 Each task: `key`, `title`, `acceptance` (checkable from tests and git), `writeScope` (narrow
 globs; concurrent tasks disjoint), `dependsOnKeys`, `criteria` (`{ "id", "text", "test" }`,
 each test a runnable command inside the task's scope), `covers`, `interfaces` (`{ "consumes",
-"produces" }`, exact signatures; contract writers run first), `estimate` (`{ "low", "mode",
-"high" }` minutes; mode 5 to 120, total under 8 hours), `tier`, and optional `effort`, `skills`,
-`agent`, `expand` (`{ "mode": "deferred" }` only when the breakdown waits on unlanded work).
+"produces", "spec", "needs" }`, exact signatures; contract writers run first), `estimate` (`{
+"low", "mode", "high" }` minutes; mode 5 to 120 and within the session cap, total under 8 hours),
+`tier`, and optional `effort`, `skills`, `agent`, `expand` (`{ "mode": "deferred" }` only when
+the breakdown waits on unlanded work).
+
+**Scaffold**: shared items go in `interfaces.spec` (`kind`, `name`, `at`, `sig`,
+`implementer`); the scaffold stubs them, so consumers depend on the implementer only for
+`needs: behavior`. Its lints (`SPEC_*`, `STUB_*`) must pass.
 
 **Tier rule**: `frontier` for contracts, new design and cross-crate work; `cheap` for tasks that
 only add tests, docs or wiring; `standard` otherwise (`local` only when settings map one).
