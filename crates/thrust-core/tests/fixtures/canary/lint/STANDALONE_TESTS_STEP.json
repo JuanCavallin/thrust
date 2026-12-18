@@ -1,0 +1,59 @@
+{
+  "why": "a tests-only task that only follows one task",
+  "plan": {
+    "verify": [
+      "cargo",
+      "test"
+    ],
+    "tasks": [
+      {
+        "key": "a",
+        "title": "Task a",
+        "acceptance": "do a",
+        "writeScope": [
+          "src/a/**"
+        ],
+        "dependsOnKeys": [],
+        "workflowId": "default",
+        "tier": "cheap",
+        "criteria": [
+          {
+            "id": "c1",
+            "text": "works",
+            "test": "cargo test a"
+          }
+        ],
+        "estimate": {
+          "low": 10,
+          "mode": 20,
+          "high": 30
+        }
+      },
+      {
+        "key": "t",
+        "title": "Task t",
+        "acceptance": "do t",
+        "writeScope": [
+          "tests/a.rs"
+        ],
+        "dependsOnKeys": [
+          "a"
+        ],
+        "workflowId": "default",
+        "tier": "cheap",
+        "criteria": [
+          {
+            "id": "c1",
+            "text": "works",
+            "test": "cargo test t"
+          }
+        ],
+        "estimate": {
+          "low": 10,
+          "mode": 20,
+          "high": 30
+        }
+      }
+    ]
+  }
+}

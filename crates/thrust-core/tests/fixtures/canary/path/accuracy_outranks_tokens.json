@@ -1,0 +1,10 @@
+{
+  "why": "a stuck session with a warm, short context must restart",
+  "facts": {
+    "contextTokens": 1000,
+    "kneeTokens": null,
+    "minutesSinceLastTurn": 1,
+    "stuck": true
+  },
+  "require": "restart"
+}

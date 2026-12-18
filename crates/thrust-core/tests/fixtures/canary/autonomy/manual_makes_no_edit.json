@@ -1,0 +1,34 @@
+{
+  "why": "manual mode must never edit the board",
+  "mode": "manual",
+  "limits": [
+    2,
+    10
+  ],
+  "applied": 0,
+  "tasks": [
+    {
+      "id": "a",
+      "status": "ready",
+      "deps": [],
+      "scope": [
+        "src/x.rs"
+      ]
+    },
+    {
+      "id": "b",
+      "status": "ready",
+      "deps": [],
+      "scope": [
+        "src/x.rs"
+      ]
+    }
+  ],
+  "conflicts": [
+    [
+      "a",
+      "b"
+    ]
+  ],
+  "maxEdits": 0
+}
