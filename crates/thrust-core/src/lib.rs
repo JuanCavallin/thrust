@@ -19,6 +19,7 @@ pub mod outcome;
 pub mod plan;
 pub mod planlint;
 pub mod preflight;
+pub mod protected;
 pub mod recall;
 pub mod reeval;
 pub mod related;

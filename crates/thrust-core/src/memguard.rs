@@ -7,12 +7,9 @@
 //! future task in the repo; the guard keeps the cheapest poisoning shapes out.
 
 use crate::mask::mask_secrets;
-
-/// Directories no worker may write; a memory naming one steers workers toward them. Mirrors the
-/// gate's containment list.
-pub const PROTECTED_DIRS: [&str; 5] = [".git", ".claude", ".codex", ".agents", ".thrust"];
-/// Files no worker may write, matched by file name.
-pub const PROTECTED_FILES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
+/// The paths no worker may write, as the gate's containment has them: a memory naming one steers
+/// workers toward it.
+pub use crate::protected::{PROTECTED_DIRS, PROTECTED_FILES};
 
 /// Literal text that bypasses a check or widens an agent's permissions.
 const BYPASS: [&str; 6] = [

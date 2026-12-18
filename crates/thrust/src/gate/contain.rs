@@ -19,9 +19,9 @@ fn deny<T>(why: impl Into<String>) -> Result<T, Refusal> {
     Err(Refusal::Deny(why.into()))
 }
 
-/// Writable by no worker: agent config, the board's own files and git internals.
-pub const PROTECTED_DIRS: [&str; 5] = [".git", ".claude", ".codex", ".agents", ".thrust"];
-pub const PROTECTED_FILES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
+/// Writable by no worker: agent config, the board's own files and git internals. The memory
+/// guard reads the same list.
+pub use thrust_core::protected::{PROTECTED_DIRS, PROTECTED_FILES};
 
 /// Spellings no worker needs and that escape simple containment: `~`, device and verbatim
 /// prefixes, UNC shares and drive-relative paths (`C:x`).
@@ -276,6 +276,25 @@ fn parts(p: &Path) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One list, two readers: whatever the gate protects, the memory guard refuses to have a
+    /// memory (or a cited path) name, and the other way round.
+    #[test]
+    fn the_memory_guard_and_the_gate_protect_the_same_paths() {
+        let guard = |name: &str| thrust_core::memguard::check("Note", &format!("see {name}"), &[]);
+        let dirs = PROTECTED_DIRS.iter().map(|d| format!("{d}/x"));
+        let files = PROTECTED_FILES.iter().map(|f| (*f).to_owned());
+        for p in dirs.chain(files) {
+            assert!(protected_segment(&p, false).is_some(), "gate misses {p}");
+            assert!(guard(&p).is_err(), "memguard misses {p}");
+        }
+        for p in ["src/lib.rs", ".gitignore", "docs/CLAUDE.md.bak"] {
+            assert_eq!(protected_segment(p, false), None, "{p}");
+            assert!(guard(p).is_ok(), "{p}");
+        }
+        assert_eq!(PROTECTED_DIRS, thrust_core::memguard::PROTECTED_DIRS);
+        assert_eq!(PROTECTED_FILES, thrust_core::memguard::PROTECTED_FILES);
+    }
 
     #[test]
     fn agent_config_names_are_fixtures_only_under_tests_fixtures() {
