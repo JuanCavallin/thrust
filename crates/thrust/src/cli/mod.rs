@@ -55,7 +55,7 @@ use output::{Cap, JsNum, clean, json_line, summary, summary_until, task_line, un
 
 pub const USAGE: &str = "usage: thrust <command> [--json] [--session <id>] [--board <id>]
   plan check <file>
-  plan lint <file> | repair <file> [--write] | route <file> [--workers-max N] [--runs N] [--seed N]
+  plan lint <file> [--write] | repair <file> [--write] | route <file> [--workers-max N] [--runs N] [--seed N]
   plan prompt [<draft>] [--request <t>] [--board <id>] [--budget N] [--no-intake]
   plan apply <file> [--yes] [--parent <taskId> | --board <id>]
              [--mode shared|worktree] [--target <branch>] [--approval auto|manual]  (a new board)

@@ -75,6 +75,9 @@ pub enum LintCode {
     HighFanoutHelper,
     /// A consumer whose criterion calls a producer's stub, with a consume not `needs: behavior`.
     BehaviorDepMissing,
+    /// A scope with a path past runs needed another one with (`.thrust/learned.json`), without
+    /// that one.
+    LearnedPair,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -115,6 +118,8 @@ pub struct LintContext<'a> {
     pub files: Option<&'a [String]>,
     /// The architecture map's source -> test links (`ArchMap::tests_for`), for `UnownedTests`.
     pub tests_for: Option<&'a BTreeMap<String, Vec<String>>>,
+    /// The repo's learned needed pairs (`.thrust/learned.json`), for `LearnedPair`.
+    pub learned: Option<&'a crate::learned::Learned>,
 }
 
 /// `max_tasks` when the context leaves it 0.
@@ -155,6 +160,7 @@ pub fn lint_plan_frozen(plan: &PlanFile, ctx: &LintContext<'_>, frozen: &[String
     lint_contracts(&a, ctx, &mut out);
     lint_hot_files(&a, ctx, &mut out);
     lint_coupling(&a, ctx, &mut out);
+    lint_learned(&a, ctx, &mut out);
     lint_budget(plan, ctx, &mut out);
     lint_coverage(plan, &mut out);
     lint_interfaces(&a, ctx, &mut out);
@@ -548,6 +554,54 @@ fn lint_coupling(a: &Analysis<'_>, ctx: &LintContext<'_>, out: &mut Out) {
                     ),
                 );
             }
+        }
+    }
+}
+
+/// Learned pairs per task, at most this many.
+const MAX_LEARNED_PER_TASK: usize = 3;
+
+/// `LearnedPair`: a task whose scope has a path that past runs needed another with (a scope
+/// miss, or files that change together), and lacks that one, unless another task of the plan
+/// writes it.
+fn lint_learned(a: &Analysis<'_>, ctx: &LintContext<'_>, out: &mut Out) {
+    let Some(l) = ctx.learned.filter(|l| !l.pairs.is_empty()) else {
+        return;
+    };
+    for (i, t) in a.tasks.iter().enumerate() {
+        let hits = crate::learned::suggestions(l, &t.write_scope, false);
+        let mut n = 0;
+        for p in hits {
+            let elsewhere = a.tasks.iter().enumerate().any(|(j, o)| {
+                j != i && crate::learned::scope_has(&o.write_scope, &p.needed, false)
+            });
+            if elsewhere {
+                continue;
+            }
+            if n == MAX_LEARNED_PER_TASK {
+                break;
+            }
+            n += 1;
+            let why = match p.source {
+                crate::learned::PairSource::ScopeMiss => format!(
+                    "a task touching it needed {} {} time(s) and lacked it",
+                    p.needed, p.weight
+                ),
+                crate::learned::PairSource::CoChange => format!(
+                    "it changes together with {} in git (coupling {})",
+                    p.needed, p.weight
+                ),
+            };
+            out.push(
+                i,
+                LintCode::LearnedPair,
+                Severity::Warn,
+                vec![a.key(i)],
+                format!(
+                    "task {} writes {} but not {}: {why}; add {} to its writeScope if it will need it",
+                    t.key, p.when, p.needed, p.needed
+                ),
+            );
         }
     }
 }
