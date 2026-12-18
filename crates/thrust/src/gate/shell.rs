@@ -1559,6 +1559,30 @@ fn runner_args(args: &[&str], o: &Opts, f: impl Fn(&[&str]) -> Option<One>) -> O
 /// paths the gate keeps inside the worktree. Read-only for the gate: their output goes to
 /// ignored dirs. The gate is not a sandbox: a runner runs project code a worker may have
 /// written (spec §6). `None`: not an allowed runner call.
+/// The project's own xtask commands that only build and test: `ci` (the repo's check script,
+/// `--brief` for its filtered output) and `brief`, whose cargo command must itself pass as a
+/// `cargo test` here. Its raw log goes under the target dir, as a build's output does.
+fn xtask(rest: &[&str]) -> Option<One> {
+    match rest {
+        ["ci"] | ["ci", "--brief"] | ["brief"] => Some(One::ReadOnly),
+        ["brief", tail @ ..] => {
+            let tail = match tail {
+                ["--max-lines", n, t @ ..] if n.parse::<u16>().is_ok() => t,
+                t => t,
+            };
+            match tail {
+                [] => Some(One::ReadOnly),
+                ["--", "test", args @ ..] => {
+                    let words: Vec<&str> = ["cargo", "test"].iter().chain(args).copied().collect();
+                    runner(&words)
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 fn runner(words: &[&str]) -> Option<One> {
     // After `--` a runner passes words on to the tool it runs (dotnet's test host settings,
     // pytest's plugins): only cargo's libtest passthrough is read, below.
@@ -1586,16 +1610,17 @@ fn runner(words: &[&str]) -> Option<One> {
         }
         "cargo" if sub == "fmt" => cargo_fmt(rest),
         "rustfmt" => rustfmt(&words[1..]),
-        // The project's own `xtask ci` (the repo's check script): its checks only build and test.
-        "cargo" if sub == "xtask" => (rest == ["ci"]).then_some(One::ReadOnly),
+        "cargo" if sub == "xtask" => xtask(rest),
         "cargo" if sub == "run" => {
             let args: Vec<&str> = rest
                 .iter()
                 .copied()
                 .filter(|a| !matches!(*a, "-q" | "--quiet"))
                 .collect();
-            (args == ["-p", "xtask", "--", "ci"] || args == ["--package", "xtask", "--", "ci"])
-                .then_some(One::ReadOnly)
+            match args.as_slice() {
+                ["-p" | "--package", "xtask", "--", task @ ..] => xtask(task),
+                _ => None,
+            }
         }
         "cargo" => {
             if !matches!(

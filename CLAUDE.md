@@ -3,6 +3,10 @@
 Rust workspace: crates `thrust-core`, `thrust-store`, `thrust-git`, and `thrust` (package `thrust-board`,
 binary `thrust`). Spec and plan in `docs/superpowers/`.
 
+Checks: `cargo xtask ci` (every commit). `cargo xtask ci --brief`, or `cargo xtask brief [-- test <args>]`,
+prints only errors, failing tests and a count, with the full log under `target/xtask-brief/`;
+hand that log to the read-only `triage` agent instead of reading it whole.
+
 ## Rules
 
 - Env prefix `THRUST_`, home `~/.thrust`, DB `THRUST_BOARD_DB` else `~/.thrust/board.sqlite`.

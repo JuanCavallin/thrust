@@ -928,7 +928,7 @@ pub fn tier_models(settings: &Settings, tier: &str) -> (Option<String>, Option<S
 }
 
 /// The `--agents` JSON that defines the searcher from [`SEARCHER_MD`]'s frontmatter (`name`,
-/// `description`, `tools`, `model`) and body (its prompt).
+/// `description`, `tools`, `model`, `effort`, `maxTurns`) and body (its prompt).
 pub fn searcher_agents() -> String {
     let (front, body) = split_frontmatter(SEARCHER_MD);
     let field = |k: &str| {
@@ -953,6 +953,12 @@ pub fn searcher_agents() -> String {
     def.insert("tools".into(), serde_json::json!(tools));
     if let Some(m) = field("model") {
         def.insert("model".into(), Value::String(m));
+    }
+    if let Some(e) = field("effort") {
+        def.insert("effort".into(), Value::String(e));
+    }
+    if let Some(n) = field("maxTurns").and_then(|n| n.parse::<u64>().ok()) {
+        def.insert("maxTurns".into(), Value::from(n));
     }
     let mut agents = serde_json::Map::new();
     agents.insert(name, Value::Object(def));
@@ -1700,6 +1706,8 @@ Options:
         let v: Value = serde_json::from_str(&searcher_agents()).unwrap();
         let s = &v["searcher"];
         assert_eq!(s["model"], "haiku");
+        assert_eq!(s["effort"], "low");
+        assert_eq!(s["maxTurns"], 12);
         assert_eq!(s["tools"], json!(["Read", "Grep", "Glob"]));
         assert!(!s["description"].as_str().unwrap().is_empty());
         let prompt = s["prompt"].as_str().unwrap();
