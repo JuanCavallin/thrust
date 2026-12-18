@@ -207,6 +207,8 @@ struct PromptOut {
     boards: Vec<BoardOut>,
     related: Vec<RelatedOut>,
     memory: Vec<MemoryOut>,
+    /// Similar past tasks of the request's kind (`thrust plan recall`), record only.
+    recall: Vec<thrust_core::recall::RecallCard>,
     /// `null` when skipped; see `intakeSkipped`.
     intake: Option<Vec<Question>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -361,6 +363,22 @@ impl Cx {
             _ => Vec::new(),
         };
 
+        // Similar past work: the request and the draft's scopes against the repo's outcomes.
+        let recall = match (&svc, &repo) {
+            (Some(s), Some(r)) if !request_text.is_empty() || !draft_scopes.is_empty() => {
+                let text = format!("{request_text} {}", draft_scopes.join(" "));
+                let kind = thrust_core::recall::kind_of("", &request_text);
+                crate::service::recall::recall(
+                    s,
+                    &r.key,
+                    &text,
+                    Some(kind),
+                    crate::service::recall::MAX_CARDS,
+                )?
+            }
+            _ => Vec::new(),
+        };
+
         let (intake, intake_skipped) = match asker {
             Asker::Worker => (None, Some("worker")),
             Asker::Headless => (None, Some("headless")),
@@ -400,6 +418,7 @@ impl Cx {
             boards,
             related,
             memory,
+            recall,
             intake,
             intake_skipped,
             next,
@@ -769,6 +788,12 @@ fn render(o: &PromptOut) -> String {
             .map(|m| format!("{}: {}", m.id, m.paths.join(", ")))
             .collect();
         s.push(untrusted(&paths, Cap::ALL));
+    }
+
+    let recall = crate::cli::failures::recall_brief(&o.recall);
+    if !recall.is_empty() {
+        s.push(String::new());
+        s.push(recall);
     }
 
     s.push(String::new());

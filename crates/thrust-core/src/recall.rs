@@ -73,6 +73,27 @@ pub fn rrf_tied(rankings: &[Vec<Vec<String>>], k: f64) -> Vec<(String, f64)> {
     out.into_iter().map(|(_, id, s)| (id, s)).collect()
 }
 
+/// The kind of a task from its key and title (or of a request from its text): `fix` for a fix
+/// task or a title that starts with fixing, then `test`, `docs` and `refactor` by the first
+/// word, else `feature`.
+pub fn kind_of(key: &str, title: &str) -> &'static str {
+    if key.contains("-fix-") {
+        return "fix";
+    }
+    let first = title
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .find(|w| !w.is_empty())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match first.as_str() {
+        "fix" | "fixes" | "fixed" | "repair" | "bug" | "bugfix" | "hotfix" => "fix",
+        "test" | "tests" | "testing" | "cover" => "test",
+        "doc" | "docs" | "document" | "documentation" | "readme" => "docs",
+        "refactor" | "rename" | "move" | "extract" | "split" | "inline" | "cleanup" => "refactor",
+        _ => "feature",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -93,6 +114,17 @@ mod tests {
         let t = rrf(&[v(&["x"]), v(&["y"])], k);
         assert_eq!(t[0].0, "x");
         assert!(rrf(&[], k).is_empty());
+    }
+
+    #[test]
+    fn kinds_come_from_the_key_and_first_word() {
+        assert_eq!(kind_of("a-fix-1", "Anything"), "fix");
+        assert_eq!(kind_of("k", "Fix the lexer"), "fix");
+        assert_eq!(kind_of("k", "tests: lexer"), "test");
+        assert_eq!(kind_of("k", "Docs for deploy"), "docs");
+        assert_eq!(kind_of("k", "Rename the lexer"), "refactor");
+        assert_eq!(kind_of("k", "Add a lexer cache"), "feature");
+        assert_eq!(kind_of("", ""), "feature");
     }
 
     #[test]
