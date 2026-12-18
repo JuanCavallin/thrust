@@ -29,6 +29,12 @@ and `fixture.json` (the own-tests and hidden-tests commands, how to parse them, 
 
 `kit` is the one that shows parallel workers: run it with `--workers 4` or more.
 
+These five are schema v1. New fixtures use v2 ([FIXTURES.md](FIXTURES.md)): stratum metadata,
+an expected route and a reference `solution/`. `node tools/bench/check.mjs` validates every v2
+fixture without a model (hidden tests fail on the untouched repo and pass on the solution) and
+lists v1 ones as legacy. `cargo xtask eval` reads the v2 fixtures as a corpus; `bench.mjs`
+stays for ad hoc runs.
+
 Compare runs with the paired method in [docs/measurement.md](../../docs/measurement.md): one run
 is mostly noise.
 
