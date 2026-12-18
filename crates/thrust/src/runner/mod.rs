@@ -1456,15 +1456,17 @@ impl Runner<'_> {
         self.store
             .write(|tx| {
                 tx.execute(
-                    "INSERT INTO run_sessions (id, run_id, task_id, pid, worktree, started_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    "INSERT INTO run_sessions (id, run_id, task_id, pid, worktree, started_at,
+                                               prompt_prefix_hash)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                     params![
                         sid,
                         self.run_id,
                         task.id,
                         session.pid,
                         wt.path.display().to_string(),
-                        iso(Clock::now())
+                        iso(Clock::now()),
+                        session.prefix_hash
                     ],
                 )?;
                 Ok(())

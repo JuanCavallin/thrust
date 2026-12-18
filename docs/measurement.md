@@ -180,8 +180,10 @@ plan, not a promise.
 ## Cache by prompt prefix and gap
 
 The prompt cache lives about 5 minutes, and only a session that starts with the same prompt
-prefix can read it. **cache.byPrefix** groups the sessions by `run_sessions.prompt_prefix_hash`
-when the store has that column (`unrecorded` otherwise, which is every session today).
+prefix can read it. **cache.byPrefix** groups the sessions by `run_sessions.prompt_prefix_hash`, which the runner
+sets when it spawns a session (store v16): a hash of the task part of the first prompt, without the
+worktree path, the session id and the context sections, so the sessions of one task share it.
+Sessions from before v16, or from a store without the column, are `unrecorded`.
 **cache.byGap** groups them by the gap since an earlier session with the same prefix last held the
 cache: `first` (no earlier session), `under5m` (another was running at the start, or ended less
 than 5 minutes before) and `over5m`. Each group has its **sessions**, the **measured** ones with
@@ -264,8 +266,9 @@ several runs before acting on one comparison.
 ## Known gaps
 
 - Cache reads and writes are columns of `run_sessions` since store v13, `null` until the runner
-  fills them (see [Tokens](#tokens)). No prompt prefix hash is stored yet, so `cache.byPrefix`
-  is one `unrecorded` group.
+  fills them (see [Tokens](#tokens)). The prompt prefix hash is stored from v16 on: older sessions
+  stay `unrecorded`. It covers the task part of the prompt only, not the model or the CLI's own
+  system prompt and tools, which are the same for every worker of a run.
 - Startup is measured only on sessions with fewer than 40 tool steps.
 - Merge items do not record when they started waiting for approval, so `merge_approval: manual`
   waits count as `merge`, not as person waits.

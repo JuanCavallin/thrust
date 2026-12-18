@@ -562,7 +562,8 @@ fn v4_db_migrates_to_v5() {
                     "cache_creation_tokens",
                     "peak_ctx_tokens",
                     "turns",
-                    "ctx_series_json"
+                    "ctx_series_json",
+                    "prompt_prefix_hash"
                 ]
             );
             let mode: String =
@@ -1161,8 +1162,9 @@ fn v12_db_migrates_to_session_context_columns() {
     store
         .write(|tx| {
             let cols = columns(tx, "run_sessions");
+            // v13's five columns, then v16's prompt prefix hash.
             assert_eq!(
-                &cols[cols.len() - 5..],
+                &cols[cols.len() - 6..cols.len() - 1],
                 [
                     "cache_read_tokens",
                     "cache_creation_tokens",
@@ -1239,6 +1241,58 @@ fn v14_db_gains_the_gate_runs_shape_index() {
     drop(store);
     assert_eq!(version_of(&path), SCHEMA_VERSION.to_string());
     assert_eq!(version_of(&thrust_store::backup_path(&path, 14)), "14");
+}
+
+/// v16 on a v15 file: sessions keep their rows and get a NULL prompt prefix hash (unrecorded,
+/// never an empty string), and the column takes a value.
+#[test]
+fn v15_db_gains_the_prompt_prefix_hash_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("board.sqlite");
+    {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        for sql in &thrust_store::MIGRATIONS[..15] {
+            c.execute_batch(sql).unwrap();
+        }
+        c.execute_batch(
+            "INSERT INTO meta (key, value) VALUES ('version', '15');
+             INSERT INTO boards (id, repo_root, title, status, created_at, updated_at, mode)
+               VALUES ('b1', '/r/.git', 't', 'running', 'x', 'x', 'worktree');
+             INSERT INTO runs (id, board_id, pid, started_at, workers)
+               VALUES ('r1', 'b1', 1, 'x', 1);
+             INSERT INTO run_sessions (id, run_id, task_id, worktree, started_at, tokens_in)
+               VALUES ('s1', 'r1', 't1', '/w', 'x', 7);",
+        )
+        .unwrap();
+    }
+    let store = Store::open(&path, OpenMode::ReadWrite).unwrap();
+    assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+    store
+        .write(|tx| {
+            assert_eq!(
+                columns(tx, "run_sessions").last().map(String::as_str),
+                Some("prompt_prefix_hash")
+            );
+            let (tokens_in, hash): (i64, Option<String>) = tx.query_row(
+                "SELECT tokens_in, prompt_prefix_hash FROM run_sessions WHERE id = 's1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(
+                (tokens_in, hash),
+                (7, None),
+                "v15 rows preserved, unrecorded"
+            );
+            tx.execute(
+                "UPDATE run_sessions SET prompt_prefix_hash = 'abc' WHERE id = 's1'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    assert_eq!(version_of(&path), SCHEMA_VERSION.to_string());
+    assert_eq!(version_of(&thrust_store::backup_path(&path, 15)), "15");
 }
 
 fn version_of(path: &Path) -> String {

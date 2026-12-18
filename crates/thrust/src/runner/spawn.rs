@@ -321,6 +321,8 @@ pub struct Session {
     /// What the first prompt was made of; `None` for a resumed session. The runner records it
     /// on the board ([`record_manifest`]).
     pub manifest: Option<ContextManifest>,
+    /// [`prefix_hash`] of the task: what the runner stores as `run_sessions.prompt_prefix_hash`.
+    pub prefix_hash: String,
     /// The largest tree memory seen so far, and when it was last sampled.
     peak_mem: Option<u64>,
     mem_sampled: Option<Instant>,
@@ -831,6 +833,7 @@ fn start(
         mem_sampled: None,
         warnings,
         manifest,
+        prefix_hash: prefix_hash(task),
         start_state,
         last_text: None,
         turn_cap: cfg.turn_cap,
@@ -1141,6 +1144,16 @@ pub fn prompt(
         id = task.id,
         sid = session_id,
     )
+}
+
+/// The hash of what every session of `task` starts its prompt with: the task part of the first
+/// prompt, left without the worktree path, the session id and the context sections (the manifest's
+/// `task` entry). Sessions with one hash can read each other's prompt cache, so the board report
+/// groups cache reads by it; a resumed session starts from its transcript, whose head is this
+/// prompt, so it takes the same hash.
+pub fn prefix_hash(task: &Task) -> String {
+    let head = prompt(task, Path::new("."), "", Path::new("thrust"), "");
+    thrust_core::outcome::hash_hex(head.as_bytes())
 }
 
 /// The prompt's line about the merge gate: it runs `verify` on the merged result, so a session

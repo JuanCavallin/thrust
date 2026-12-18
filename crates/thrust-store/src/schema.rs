@@ -233,6 +233,9 @@ pub const MIGRATIONS: &[&str] = &[
     // v15: `(repo_key, shape)` on `gate_runs`. The gate's `observe()` totals a shape's runs
     // after every contained call; without the index that scan reads the whole table.
     "CREATE INDEX gate_runs_shape ON gate_runs(repo_key, shape);",
+    // v16: the hash of a session's prompt prefix, set when the runner spawns it (the board
+    // report groups cache reads by it). NULL: the session predates the column.
+    "ALTER TABLE run_sessions ADD COLUMN prompt_prefix_hash TEXT;",
 ];
 
 /// The schema version this binary writes.
