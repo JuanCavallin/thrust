@@ -318,6 +318,9 @@ pub struct Session {
     pub ports: PortBlock,
     /// The plan's per-task options the session started without (also recorded on the board).
     pub warnings: Vec<OptionWarning>,
+    /// What the first prompt was made of; `None` for a resumed session. The runner records it
+    /// on the board ([`record_manifest`]).
+    pub manifest: Option<ContextManifest>,
     /// The largest tree memory seen so far, and when it was last sampled.
     peak_mem: Option<u64>,
     mem_sampled: Option<Instant>,
@@ -730,6 +733,45 @@ fn start(
             }
         }
     }
+    // The prompt before the spawn: required parts over their budget start no session.
+    let (prompt, manifest) = if resume {
+        (resume_prompt(task), None)
+    } else {
+        let (off, unknown) = ctx_off();
+        if !unknown.is_empty() {
+            warnings.push(OptionWarning {
+                option: "context",
+                detail: format!(
+                    "{CTX_OFF_ENV} names no section {}; it takes {}",
+                    unknown.join(", "),
+                    SWITCHABLE.map(Section::name).join(", ")
+                ),
+            });
+        }
+        let sections = worker_sections_at(&cfg.db, task, worktree, &off);
+        match build_prompt(
+            task,
+            worktree,
+            session_id,
+            &cfg.thrust,
+            context,
+            &sections,
+            &off,
+        ) {
+            Ok(b) => {
+                let mut prompt = b.text;
+                if std::env::var(SUB_SCOPE_HINT_ENV).is_ok_and(|v| v.trim() == "1") {
+                    prompt.push_str(&sub_scope_hint(task));
+                }
+                (prompt, Some(b.manifest))
+            }
+            Err(e) => {
+                ports.release();
+                let _ = std::fs::remove_dir_all(&settings_dir);
+                return Err(std::io::Error::other(e));
+            }
+        }
+    };
     // Before the spawn: anything different at the end is the session's doing.
     let start_state = WorkState::read(worktree);
     let mut child = match spawn_tree(&argv, worktree, &EnvPolicy::StripBilling, &extra) {
@@ -743,22 +785,6 @@ fn start(
     let pid = child.child.id();
     record_warnings(&cfg.db, task, session_id, &warnings);
 
-    let prompt = if resume {
-        resume_prompt(task)
-    } else {
-        let hint = std::env::var(SUB_SCOPE_HINT_ENV).is_ok_and(|v| v.trim() == "1");
-        let extra = worker_context_at(&cfg.db, task, worktree);
-        let context = match (context.is_empty(), extra.is_empty()) {
-            (_, true) => context.to_owned(),
-            (true, false) => extra,
-            (false, false) => format!("{context}\n\n{extra}"),
-        };
-        let mut prompt = prompt(task, worktree, session_id, &cfg.thrust, &context);
-        if hint {
-            prompt.push_str(&sub_scope_hint(task));
-        }
-        prompt
-    };
     if let Some(mut stdin) = child.child.stdin.take() {
         // A child that never reads stdin must not block the runner.
         std::thread::spawn(move || {
@@ -804,6 +830,7 @@ fn start(
         peak_mem: None,
         mem_sampled: None,
         warnings,
+        manifest,
         start_state,
         last_text: None,
         turn_cap: cfg.turn_cap,
@@ -1189,46 +1216,312 @@ const OBSERVATIONS_CAP: usize = 4_000;
 const SIG_CHARS: usize = 200;
 /// Most callers listed for one file of the slice.
 const MAX_CALLERS: usize = 8;
-/// All worker-context sections together; past it sections go in [`DROP_ORDER`].
-pub const CONTEXT_BUDGET: usize = 24_000;
+/// All optional worker-context sections together (repo memory included, at most
+/// [`MEMORY_MAX`]); past it sections go in [`DROP_ORDER`].
+pub const CONTEXT_BUDGET: usize = 24_000 + MEMORY_MAX;
+/// The most the repo memory block can take: its item cap times its item count.
+const MEMORY_MAX: usize = crate::service::MAX_INJECT * (crate::service::MAX_INJECT_CHARS + 16);
+/// Room kept inside [`CONTEXT_BUDGET`] for the omitted-sections marker.
+const MARKER_ROOM: usize = 120;
+/// The required part of the prompt (the task: acceptance, criteria, its interfaces, scope, note
+/// and the fixed instructions) is never cut; past this many characters no session starts.
+pub const REQUIRED_BUDGET: usize = 40_000;
+/// The variable naming optional sections to leave out, comma-separated: `archmap`,
+/// `interfaces`, `observations`, `memory`. For paired ablation runs; recorded in each session's
+/// context manifest and in the task's config fingerprint.
+pub const CTX_OFF_ENV: &str = "THRUST_CTX_OFF";
 
 /// A section of the worker context.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Section {
     Dependencies,
     Interfaces,
     ArchmapSlice,
     Observations,
+    Memory,
 }
+
+impl Section {
+    /// The name in [`CTX_OFF_ENV`] and in the manifest.
+    pub fn name(self) -> &'static str {
+        match self {
+            Section::Dependencies => "dependencies",
+            Section::Interfaces => "interfaces",
+            Section::ArchmapSlice => "archmap",
+            Section::Observations => "observations",
+            Section::Memory => "memory",
+        }
+    }
+}
+
+/// The sections [`CTX_OFF_ENV`] can switch off.
+pub const SWITCHABLE: [Section; 4] = [
+    Section::ArchmapSlice,
+    Section::Interfaces,
+    Section::Observations,
+    Section::Memory,
+];
 
 /// The order sections are dropped in when the context is over budget: the map slice first (the
 /// worker can read the files), the observations last.
-pub const DROP_ORDER: [Section; 4] = [
+pub const DROP_ORDER: [Section; 5] = [
     Section::ArchmapSlice,
     Section::Interfaces,
+    Section::Memory,
     Section::Dependencies,
     Section::Observations,
 ];
 
+/// The switched-off sections a [`CTX_OFF_ENV`] value names (sorted, once each), and the names
+/// it holds that are no switchable section.
+pub fn parse_ctx_off(v: &str) -> (Vec<Section>, Vec<String>) {
+    let mut off = Vec::new();
+    let mut unknown = Vec::new();
+    for name in v.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        match SWITCHABLE
+            .iter()
+            .find(|s| s.name().eq_ignore_ascii_case(name))
+        {
+            Some(s) => off.push(*s),
+            None => unknown.push(name.to_owned()),
+        }
+    }
+    off.sort();
+    off.dedup();
+    (off, unknown)
+}
+
+/// [`parse_ctx_off`] of this process's [`CTX_OFF_ENV`].
+pub fn ctx_off() -> (Vec<Section>, Vec<String>) {
+    parse_ctx_off(&std::env::var(CTX_OFF_ENV).unwrap_or_default())
+}
+
+/// The sections that fit: kept ones in their order, and the ones dropped for the budget.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fitted {
+    pub kept: Vec<(Section, String)>,
+    pub dropped: Vec<Section>,
+}
+
+/// The non-empty `sections` in their order; while the total is over `budget`, whole sections
+/// go in [`DROP_ORDER`].
+pub fn fit(sections: &[(Section, String)], budget: usize) -> Fitted {
+    let mut kept: Vec<(Section, String)> = sections
+        .iter()
+        .filter(|(_, s)| !s.is_empty())
+        .cloned()
+        .collect();
+    let total = |k: &[(Section, String)]| -> usize {
+        k.iter().map(|(_, s)| s.chars().count() + 2).sum::<usize>()
+    };
+    let mut dropped = Vec::new();
+    for drop in DROP_ORDER {
+        if total(&kept) <= budget {
+            break;
+        }
+        if kept.iter().any(|(s, _)| *s == drop) {
+            kept.retain(|(s, _)| *s != drop);
+            dropped.push(drop);
+        }
+    }
+    Fitted { kept, dropped }
+}
+
 /// The non-empty `sections`, in their order, joined by a blank line; while the total is over
 /// `budget`, whole sections go in [`DROP_ORDER`].
 pub fn fit_sections(sections: &[(Section, String)], budget: usize) -> String {
-    let mut keep: Vec<&(Section, String)> =
-        sections.iter().filter(|(_, s)| !s.is_empty()).collect();
-    let total = |k: &[&(Section, String)]| -> usize {
-        k.iter().map(|(_, s)| s.chars().count() + 2).sum::<usize>()
-    };
-    for drop in DROP_ORDER {
-        if total(&keep) <= budget {
-            break;
-        }
-        keep.retain(|(s, _)| *s != drop);
-    }
-    keep.iter()
+    join_sections(&fit(sections, budget).kept)
+}
+
+fn join_sections(kept: &[(Section, String)]) -> String {
+    kept.iter()
         .map(|(_, s)| s.as_str())
         .collect::<Vec<_>>()
         .join("\n\n")
 }
+
+/// The line that tells the worker which sections the budget left out.
+pub fn omitted_marker(dropped: &[Section]) -> String {
+    if dropped.is_empty() {
+        return String::new();
+    }
+    format!(
+        "[context omitted over budget: {}; read the files you need]",
+        dropped
+            .iter()
+            .map(|s| s.name())
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+/// The required part of a prompt is over [`REQUIRED_BUDGET`]: it is never cut, so the session
+/// does not start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContextError {
+    RequiredOverBudget { chars: usize, budget: usize },
+}
+
+impl std::fmt::Display for ContextError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ContextError::RequiredOverBudget { chars, budget } => write!(
+                f,
+                "the task's required prompt (acceptance, criteria, interfaces, scope, note) is \
+                 {chars} characters, over its budget of {budget}; shorten or split the task"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ContextError {}
+
+/// One part of a prompt in its [`ContextManifest`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ManifestEntry {
+    /// `task` (required), `runner` (verify line, tracked files, previous attempt) or a
+    /// [`Section::name`].
+    pub name: String,
+    pub bytes: usize,
+    /// [`thrust_core::outcome::hash_hex`] of the part's text.
+    pub hash: String,
+    pub required: bool,
+}
+
+/// A section left out of a prompt, and why: `off` ([`CTX_OFF_ENV`]) or `budget`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OmittedEntry {
+    pub name: String,
+    pub reason: String,
+}
+
+/// What a session's first prompt was made of, so context composition is a measured variable.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ContextManifest {
+    pub sections: Vec<ManifestEntry>,
+    pub omitted: Vec<OmittedEntry>,
+    /// The switched-off section names, sorted.
+    pub off: Vec<String>,
+}
+
+/// A first prompt and its manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltPrompt {
+    pub text: String,
+    pub manifest: ContextManifest,
+}
+
+fn entry(name: &str, text: &str, required: bool) -> ManifestEntry {
+    ManifestEntry {
+        name: name.to_owned(),
+        bytes: text.len(),
+        hash: thrust_core::outcome::hash_hex(text.as_bytes()),
+        required,
+    }
+}
+
+/// The first prompt of `task`: the required task part, `runner` context, then the optional
+/// `sections` minus the `off` ones, fitted to [`CONTEXT_BUDGET`] with an omitted marker. The
+/// required part is measured without the session's paths and id, so its hash is the same in
+/// every session of the task.
+pub fn build_prompt(
+    task: &Task,
+    worktree: &Path,
+    session_id: &str,
+    thrust: &Path,
+    runner: &str,
+    sections: &[(Section, String)],
+    off: &[Section],
+) -> Result<BuiltPrompt, ContextError> {
+    let required = prompt(task, Path::new("."), "", Path::new("thrust"), "");
+    let chars = required.chars().count();
+    if chars > REQUIRED_BUDGET {
+        return Err(ContextError::RequiredOverBudget {
+            chars,
+            budget: REQUIRED_BUDGET,
+        });
+    }
+    let mut omitted: Vec<OmittedEntry> = Vec::new();
+    let on: Vec<(Section, String)> = sections
+        .iter()
+        .filter(|(s, text)| {
+            let is_off = off.contains(s);
+            if is_off && !text.is_empty() {
+                omitted.push(OmittedEntry {
+                    name: s.name().to_owned(),
+                    reason: "off".to_owned(),
+                });
+            }
+            !is_off
+        })
+        .cloned()
+        .collect();
+    let fitted = fit(&on, CONTEXT_BUDGET - MARKER_ROOM);
+    omitted.extend(fitted.dropped.iter().map(|s| OmittedEntry {
+        name: s.name().to_owned(),
+        reason: "budget".to_owned(),
+    }));
+    let mut manifest = ContextManifest {
+        sections: vec![entry("task", &required, true)],
+        omitted,
+        off: off.iter().map(|s| s.name().to_owned()).collect(),
+    };
+    if !runner.is_empty() {
+        manifest.sections.push(entry("runner", runner, false));
+    }
+    manifest.sections.extend(
+        fitted
+            .kept
+            .iter()
+            .map(|(s, text)| entry(s.name(), text, false)),
+    );
+    let extra = [join_sections(&fitted.kept), omitted_marker(&fitted.dropped)]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let context = [runner.to_owned(), extra]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    Ok(BuiltPrompt {
+        text: prompt(task, worktree, session_id, thrust, &context),
+        manifest,
+    })
+}
+
+/// Records `manifest` as an `observed` board event (`action: context-manifest`) of `task` and
+/// session `session_id`. Best effort: a failure is logged and the session goes on.
+pub fn record_manifest(db: &Path, task: &Task, session_id: &str, manifest: &ContextManifest) {
+    let res = Store::open(db, OpenMode::NoCreate).and_then(|mut store| {
+        crate::clock::install(&mut store);
+        store.write(|tx| {
+            let mut data = serde_json::to_value(manifest).unwrap_or(Value::Null);
+            if let Some(o) = data.as_object_mut() {
+                o.insert("action".into(), json!(MANIFEST_ACTION));
+            }
+            tx.append_event(
+                &task.board_id,
+                EventType::Observed,
+                Some(&task.id),
+                Some(session_id),
+                data,
+            )?;
+            Ok(())
+        })
+    });
+    if let Err(e) = res {
+        crate::hooks::log_error(
+            db,
+            "run",
+            &format!("could not record the context manifest: {e}"),
+        );
+    }
+}
+
+/// The `action` of a context-manifest event.
+pub const MANIFEST_ACTION: &str = "context-manifest";
 
 fn untrusted(s: &str) -> String {
     format!(
@@ -1465,47 +1758,97 @@ fn slice_section(task: &Task, map: &thrust_core::archmap::ArchMap, fold_case: bo
     )
 }
 
-/// The worker context for `task` in `worktree`: its dependencies' notes and changed paths, the
-/// interfaces they merged, the archmap slice for its scope and the board's observations, fitted
-/// to [`CONTEXT_BUDGET`]. A section that cannot be read is left out.
-pub fn worker_context(svc: &Service<'_>, task: &Task, worktree: &Path) -> String {
+/// The worker context's optional sections for `task` in `worktree`: repo memory, its
+/// dependencies' notes and changed paths, the interfaces they merged, the archmap slice for its
+/// scope and the board's observations. A section in `off` is not built; one that cannot be read
+/// is empty.
+pub fn worker_sections(
+    svc: &Service<'_>,
+    task: &Task,
+    worktree: &Path,
+    off: &[Section],
+) -> Vec<(Section, String)> {
+    let on = |s: Section| !off.contains(&s);
+    let memory = if on(Section::Memory) {
+        match crate::service::memory_for_task(svc, &Git::new(worktree), task) {
+            Ok(items) => crate::service::memory_block(&items),
+            Err(e) => {
+                crate::hooks::log_error(svc.store().path(), "memory", &e.to_string());
+                String::new()
+            }
+        }
+    } else {
+        String::new()
+    };
     let deps = dependencies(svc, task).unwrap_or_default();
     let fold_case = thrust_git::repo_key(worktree)
         .ok()
         .flatten()
         .is_some_and(|r| r.fold_case);
-    let map = match svc.arch_map_cached(worktree) {
-        Ok(Some(m)) => Some(m),
-        _ => svc.arch_map(worktree, false).ok(),
+    let map = if on(Section::Interfaces) || on(Section::ArchmapSlice) {
+        match svc.arch_map_cached(worktree) {
+            Ok(Some(m)) => Some(m),
+            _ => svc.arch_map(worktree, false).ok(),
+        }
+    } else {
+        None
     };
     let (interfaces, slice) = match &map {
         Some(m) => (
-            interfaces_section(&deps, m, worktree),
-            slice_section(task, m, fold_case),
+            if on(Section::Interfaces) {
+                interfaces_section(&deps, m, worktree)
+            } else {
+                String::new()
+            },
+            if on(Section::ArchmapSlice) {
+                slice_section(task, m, fold_case)
+            } else {
+                String::new()
+            },
         ),
         None => (String::new(), String::new()),
     };
-    let observations =
-        crate::service::observations::block(svc, &task.id, OBSERVATIONS_CAP).unwrap_or_default();
-    fit_sections(
-        &[
-            (Section::Dependencies, deps_section(&deps)),
-            (Section::Interfaces, interfaces),
-            (Section::ArchmapSlice, slice),
-            (Section::Observations, observations),
-        ],
-        CONTEXT_BUDGET,
-    )
+    let observations = if on(Section::Observations) {
+        crate::service::observations::block(svc, &task.id, OBSERVATIONS_CAP).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    vec![
+        (Section::Memory, memory),
+        (Section::Dependencies, deps_section(&deps)),
+        (Section::Interfaces, interfaces),
+        (Section::ArchmapSlice, slice),
+        (Section::Observations, observations),
+    ]
 }
 
-/// [`worker_context`] over the board at `db`; empty when it cannot be opened.
-fn worker_context_at(db: &Path, task: &Task, worktree: &Path) -> String {
+/// The worker context for `task` in `worktree` ([`worker_sections`], all on), fitted to
+/// [`CONTEXT_BUDGET`] with the omitted marker.
+pub fn worker_context(svc: &Service<'_>, task: &Task, worktree: &Path) -> String {
+    let fitted = fit(
+        &worker_sections(svc, task, worktree, &[]),
+        CONTEXT_BUDGET - MARKER_ROOM,
+    );
+    [join_sections(&fitted.kept), omitted_marker(&fitted.dropped)]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// [`worker_sections`] over the board at `db`; none when it cannot be opened.
+fn worker_sections_at(
+    db: &Path,
+    task: &Task,
+    worktree: &Path,
+    off: &[Section],
+) -> Vec<(Section, String)> {
     let Ok(mut store) = Store::open(db, OpenMode::NoCreate) else {
-        return String::new();
+        return Vec::new();
     };
     crate::clock::install(&mut store);
     let svc = Service::new(&store, false);
-    worker_context(&svc, task, worktree)
+    worker_sections(&svc, task, worktree, off)
 }
 
 pub fn verify_line(verify: Option<&[String]>) -> String {
