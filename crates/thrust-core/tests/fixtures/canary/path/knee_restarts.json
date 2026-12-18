@@ -1,0 +1,9 @@
+{
+  "why": "context at the knee restarts",
+  "facts": {
+    "contextTokens": 80000,
+    "kneeTokens": 80000,
+    "minutesSinceLastTurn": 1
+  },
+  "require": "restart"
+}

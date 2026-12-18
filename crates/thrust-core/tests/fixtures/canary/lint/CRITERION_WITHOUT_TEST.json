@@ -1,0 +1,34 @@
+{
+  "why": "a criterion with no test, not manual",
+  "plan": {
+    "verify": [
+      "cargo",
+      "test"
+    ],
+    "tasks": [
+      {
+        "key": "a",
+        "title": "Task a",
+        "acceptance": "do a",
+        "writeScope": [
+          "src/a/**"
+        ],
+        "dependsOnKeys": [],
+        "workflowId": "default",
+        "tier": "cheap",
+        "criteria": [
+          {
+            "id": "c1",
+            "text": "works",
+            "test": null
+          }
+        ],
+        "estimate": {
+          "low": 10,
+          "mode": 20,
+          "high": 30
+        }
+      }
+    ]
+  }
+}

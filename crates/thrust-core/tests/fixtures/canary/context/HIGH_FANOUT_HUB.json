@@ -1,0 +1,164 @@
+{
+  "why": "five tasks depend on one",
+  "plan": {
+    "verify": [
+      "cargo",
+      "test"
+    ],
+    "tasks": [
+      {
+        "key": "h",
+        "title": "Task h",
+        "acceptance": "do h",
+        "writeScope": [
+          "src/h/**"
+        ],
+        "dependsOnKeys": [],
+        "workflowId": "default",
+        "tier": "cheap",
+        "criteria": [
+          {
+            "id": "c1",
+            "text": "works",
+            "test": "cargo test h"
+          }
+        ],
+        "estimate": {
+          "low": 10,
+          "mode": 20,
+          "high": 30
+        }
+      },
+      {
+        "key": "t0",
+        "title": "Task t0",
+        "acceptance": "do t0",
+        "writeScope": [
+          "src/t0/**"
+        ],
+        "dependsOnKeys": [
+          "h"
+        ],
+        "workflowId": "default",
+        "tier": "cheap",
+        "criteria": [
+          {
+            "id": "c1",
+            "text": "works",
+            "test": "cargo test t0"
+          }
+        ],
+        "estimate": {
+          "low": 10,
+          "mode": 20,
+          "high": 30
+        }
+      },
+      {
+        "key": "t1",
+        "title": "Task t1",
+        "acceptance": "do t1",
+        "writeScope": [
+          "src/t1/**"
+        ],
+        "dependsOnKeys": [
+          "h"
+        ],
+        "workflowId": "default",
+        "tier": "cheap",
+        "criteria": [
+          {
+            "id": "c1",
+            "text": "works",
+            "test": "cargo test t1"
+          }
+        ],
+        "estimate": {
+          "low": 10,
+          "mode": 20,
+          "high": 30
+        }
+      },
+      {
+        "key": "t2",
+        "title": "Task t2",
+        "acceptance": "do t2",
+        "writeScope": [
+          "src/t2/**"
+        ],
+        "dependsOnKeys": [
+          "h"
+        ],
+        "workflowId": "default",
+        "tier": "cheap",
+        "criteria": [
+          {
+            "id": "c1",
+            "text": "works",
+            "test": "cargo test t2"
+          }
+        ],
+        "estimate": {
+          "low": 10,
+          "mode": 20,
+          "high": 30
+        }
+      },
+      {
+        "key": "t3",
+        "title": "Task t3",
+        "acceptance": "do t3",
+        "writeScope": [
+          "src/t3/**"
+        ],
+        "dependsOnKeys": [
+          "h"
+        ],
+        "workflowId": "default",
+        "tier": "cheap",
+        "criteria": [
+          {
+            "id": "c1",
+            "text": "works",
+            "test": "cargo test t3"
+          }
+        ],
+        "estimate": {
+          "low": 10,
+          "mode": 20,
+          "high": 30
+        }
+      },
+      {
+        "key": "t4",
+        "title": "Task t4",
+        "acceptance": "do t4",
+        "writeScope": [
+          "src/t4/**"
+        ],
+        "dependsOnKeys": [
+          "h"
+        ],
+        "workflowId": "default",
+        "tier": "cheap",
+        "criteria": [
+          {
+            "id": "c1",
+            "text": "works",
+            "test": "cargo test t4"
+          }
+        ],
+        "estimate": {
+          "low": 10,
+          "mode": 20,
+          "high": 30
+        }
+      }
+    ]
+  },
+  "inputs": {
+    "predictedCtx": {},
+    "fuseCandidates": [],
+    "contextCapTokens": null
+  }
+}

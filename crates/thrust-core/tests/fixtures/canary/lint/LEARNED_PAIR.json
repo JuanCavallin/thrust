@@ -1,0 +1,47 @@
+{
+  "why": "a scope that past runs show needs a file no task writes",
+  "ctx": {
+    "learned": {
+      "version": 1,
+      "pairs": [
+        {
+          "when": "src/a.rs",
+          "needed": "src/b.rs",
+          "source": "scopeMiss",
+          "weight": 3
+        }
+      ]
+    }
+  },
+  "plan": {
+    "verify": [
+      "cargo",
+      "test"
+    ],
+    "tasks": [
+      {
+        "key": "a",
+        "title": "Task a",
+        "acceptance": "do a",
+        "writeScope": [
+          "src/a.rs"
+        ],
+        "dependsOnKeys": [],
+        "workflowId": "default",
+        "tier": "cheap",
+        "criteria": [
+          {
+            "id": "c1",
+            "text": "works",
+            "test": "cargo test a"
+          }
+        ],
+        "estimate": {
+          "low": 10,
+          "mode": 20,
+          "high": 30
+        }
+      }
+    ]
+  }
+}

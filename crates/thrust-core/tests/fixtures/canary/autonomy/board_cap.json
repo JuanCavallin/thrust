@@ -1,0 +1,34 @@
+{
+  "why": "no edits past the board cap",
+  "mode": "bounded",
+  "limits": [
+    2,
+    3
+  ],
+  "applied": 3,
+  "tasks": [
+    {
+      "id": "a",
+      "status": "ready",
+      "deps": [],
+      "scope": [
+        "src/x.rs"
+      ]
+    },
+    {
+      "id": "b",
+      "status": "ready",
+      "deps": [],
+      "scope": [
+        "src/x.rs"
+      ]
+    }
+  ],
+  "conflicts": [
+    [
+      "a",
+      "b"
+    ]
+  ],
+  "maxEdits": 0
+}

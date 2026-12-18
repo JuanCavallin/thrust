@@ -1,0 +1,92 @@
+{
+  "why": "a consumed signature nobody it depends on produces",
+  "plan": {
+    "verify": [
+      "cargo",
+      "test"
+    ],
+    "tasks": [
+      {
+        "key": "p",
+        "title": "Task p",
+        "acceptance": "do p",
+        "writeScope": [
+          "src/p/**"
+        ],
+        "dependsOnKeys": [],
+        "workflowId": "default",
+        "tier": "cheap",
+        "criteria": [
+          {
+            "id": "c1",
+            "text": "works",
+            "test": "cargo test p"
+          }
+        ],
+        "estimate": {
+          "low": 10,
+          "mode": 20,
+          "high": 30
+        },
+        "interfaces": {
+          "produces": [
+            "fn parse(s: &str) -> u32"
+          ]
+        }
+      },
+      {
+        "key": "q",
+        "title": "Task q",
+        "acceptance": "do q",
+        "writeScope": [
+          "src/q/**"
+        ],
+        "dependsOnKeys": [],
+        "workflowId": "default",
+        "tier": "cheap",
+        "criteria": [
+          {
+            "id": "c1",
+            "text": "works",
+            "test": "cargo test q"
+          }
+        ],
+        "estimate": {
+          "low": 10,
+          "mode": 20,
+          "high": 30
+        }
+      },
+      {
+        "key": "c",
+        "title": "Task c",
+        "acceptance": "do c",
+        "writeScope": [
+          "src/c/**"
+        ],
+        "dependsOnKeys": [
+          "q"
+        ],
+        "workflowId": "default",
+        "tier": "cheap",
+        "criteria": [
+          {
+            "id": "c1",
+            "text": "works",
+            "test": "cargo test c"
+          }
+        ],
+        "estimate": {
+          "low": 10,
+          "mode": 20,
+          "high": 30
+        },
+        "interfaces": {
+          "consumes": [
+            "fn parse(s: &str) -> u32"
+          ]
+        }
+      }
+    ]
+  }
+}

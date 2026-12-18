@@ -1,0 +1,58 @@
+{
+  "why": "no more edits than the generation cap",
+  "mode": "bounded",
+  "limits": [
+    1,
+    10
+  ],
+  "applied": 0,
+  "tasks": [
+    {
+      "id": "a",
+      "status": "ready",
+      "deps": [],
+      "scope": [
+        "src/x.rs"
+      ]
+    },
+    {
+      "id": "b",
+      "status": "ready",
+      "deps": [],
+      "scope": [
+        "src/x.rs"
+      ]
+    },
+    {
+      "id": "c",
+      "status": "ready",
+      "deps": [],
+      "scope": [
+        "src/x.rs"
+      ]
+    },
+    {
+      "id": "d",
+      "status": "ready",
+      "deps": [],
+      "scope": [
+        "src/x.rs"
+      ]
+    }
+  ],
+  "conflicts": [
+    [
+      "a",
+      "b"
+    ],
+    [
+      "c",
+      "d"
+    ],
+    [
+      "a",
+      "c"
+    ]
+  ],
+  "maxEdits": 1
+}

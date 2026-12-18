@@ -1,0 +1,99 @@
+{
+  "why": "a contract file written after the work that reads it",
+  "ctx": {
+    "contracts": [
+      "src/api.rs"
+    ]
+  },
+  "plan": {
+    "verify": [
+      "cargo",
+      "test"
+    ],
+    "tasks": [
+      {
+        "key": "x",
+        "title": "Task x",
+        "acceptance": "do x",
+        "writeScope": [
+          "src/x/**"
+        ],
+        "dependsOnKeys": [],
+        "workflowId": "default",
+        "tier": "cheap",
+        "criteria": [
+          {
+            "id": "c1",
+            "text": "works",
+            "test": "cargo test x"
+          }
+        ],
+        "estimate": {
+          "low": 10,
+          "mode": 20,
+          "high": 30
+        }
+      },
+      {
+        "key": "api",
+        "title": "Task api",
+        "acceptance": "do api",
+        "writeScope": [
+          "src/api.rs"
+        ],
+        "dependsOnKeys": [
+          "x"
+        ],
+        "workflowId": "default",
+        "tier": "cheap",
+        "criteria": [
+          {
+            "id": "c1",
+            "text": "works",
+            "test": "cargo test api"
+          }
+        ],
+        "estimate": {
+          "low": 10,
+          "mode": 20,
+          "high": 30
+        },
+        "interfaces": {
+          "produces": [
+            "fn api()"
+          ]
+        }
+      },
+      {
+        "key": "u",
+        "title": "Task u",
+        "acceptance": "do u",
+        "writeScope": [
+          "src/u/**"
+        ],
+        "dependsOnKeys": [
+          "api"
+        ],
+        "workflowId": "default",
+        "tier": "cheap",
+        "criteria": [
+          {
+            "id": "c1",
+            "text": "works",
+            "test": "cargo test u"
+          }
+        ],
+        "estimate": {
+          "low": 10,
+          "mode": 20,
+          "high": 30
+        },
+        "interfaces": {
+          "consumes": [
+            "fn api()"
+          ]
+        }
+      }
+    ]
+  }
+}
