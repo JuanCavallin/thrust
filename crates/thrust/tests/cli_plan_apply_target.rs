@@ -27,6 +27,12 @@ fn run(repo: &Repo, args: &[&str]) -> (i32, String, String) {
         .env_remove("THRUST_ASCII")
         .env_remove("THRUST_SESSION")
         .env_remove("THRUST_HEADLESS")
+        // `plan route` caps workers at the runner's memory admission; pin a machine that
+        // admits one session (1 GiB free of 16 GiB) so the single route is deterministic on
+        // any host.
+        .env("THRUST_TEST_MEM", format!("{},{}", 1u64 << 30, 16u64 << 30))
+        .env("THRUST_TEST_CPUS", "16")
+        .env_remove("THRUST_RUN_RESERVE")
         .output()
         .unwrap();
     (

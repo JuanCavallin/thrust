@@ -1302,7 +1302,7 @@ fn planner_command_roles() {
 
 #[test]
 fn board_actions_round_trip() {
-    assert_eq!(BoardAction::ALL.len(), 60);
+    assert_eq!(BoardAction::ALL.len(), 61);
     for a in BoardAction::ALL {
         assert_eq!(a.as_str().parse::<BoardAction>().unwrap(), *a);
     }

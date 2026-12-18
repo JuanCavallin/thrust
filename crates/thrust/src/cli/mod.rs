@@ -101,7 +101,7 @@ pub const USAGE: &str = "usage: thrust <command> [--json] [--session <id>] [--bo
   check output <handle> [--failure <n>] [--page <n>]   (more of a check's output)
   memory propose <taskId> --kind fact|convention|interface|gotcha --title <t> --body <b>
                  --paths <a,b>
-  memory ls [--status <s>] [--board <id>] | show <id> | reject <id> [<reason>] | restore <id>
+  memory ls [--status <s>] [--board <id>] [--judge] | show <id> | reject <id> [<reason>] | restore <id>
   msg send [--to <sessionId>] <text> | inbox
   merge run [--board <id>] [--once] | status [--json] | approve <taskId> | reject <taskId> <reason>
   run --board <id> [--workers N|auto|auto:N] [--reserve <size>] [--session-mem <size>]
