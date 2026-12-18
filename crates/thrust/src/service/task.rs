@@ -447,6 +447,22 @@ impl<'s> Service<'s> {
                 &base,
             ),
         };
+        // A fresh claim starts from the target's current tip, whatever base the branch (or the
+        // worktree it was released from) was first made at; the fork point is recorded for the
+        // merge queue's revert check.
+        if let Ok(w) = &made
+            && !held
+            && let Some(fork) = merge::start_from(&w.path, &base)
+        {
+            let _ = self.tx(|tx| {
+                tx.execute(
+                    "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    rusqlite::params![merge::base_key(&task.id), fork],
+                )?;
+                Ok(())
+            });
+        }
         match made {
             // Recorded now, not only at review: the gate judges a worker's writes against the
             // task's recorded worktree, and a worker whose cwd is the main checkout would

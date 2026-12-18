@@ -238,6 +238,43 @@ pub(crate) fn make_task_worktree(
     })
 }
 
+/// The `meta` key holding the target commit task `task_id`'s branch was made from: what the
+/// merge queue measures "changed on the target since" against ([`holds`]).
+pub(crate) fn base_key(task_id: &str) -> String {
+    format!("task.base:{task_id}")
+}
+
+/// The commit recorded for `task_id` by [`Service::start_task`], if any.
+pub fn recorded_base(c: &thrust_store::Conn, task_id: &str) -> Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+    Ok(c.query_row(
+        "SELECT value FROM meta WHERE key = ?1",
+        [base_key(task_id)],
+        |r| r.get(0),
+    )
+    .optional()?)
+}
+
+/// A task's branch starts from the target's current tip, not from the one it was first made
+/// from: when the branch at `wt` holds no work of its own (its tip is an ancestor of `base`) and
+/// the worktree is clean, it is moved up to `base`. Returns the commit the branch now forks from
+/// the target at (`base` for a branch that holds no work, the old fork point for one that does),
+/// or `None` when git cannot say.
+pub(crate) fn start_from(wt: &Path, base: &str) -> Option<String> {
+    let git = Git::new(wt);
+    let head = commit_of(&git, "HEAD").ok()?;
+    if head != base
+        && worktree::is_ancestor(&git, &head, base).unwrap_or(false)
+        && matches!(worktree::is_dirty(wt), Ok(false))
+    {
+        git.run(&["merge", "--ff-only", "-q", base]).ok()?;
+    }
+    git.run(&["merge-base", "HEAD", base])
+        .ok()
+        .map(|o| o.text().trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
 // ---- git helpers for the merge path (hooks are off in every `Git` call) -------------------------
 
 /// `git rev-parse --verify <rev>^{commit}`.
