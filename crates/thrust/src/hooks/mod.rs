@@ -783,6 +783,14 @@ impl Hook<'_> {
             Some(w) if shell && (tiered || gate.contained) => gate::tiers::rules(&svc, &w.key),
             _ => Vec::new(),
         };
+        // Files a landed scaffold froze: one indexed read per board of the held tasks.
+        let mut frozen: Vec<String> = Vec::new();
+        let mut boards: Vec<&str> = tasks.iter().map(|t| t.task.board_id.as_str()).collect();
+        boards.sort_unstable();
+        boards.dedup();
+        for b in boards {
+            frozen.extend(svc.scaffold_frozen(b).unwrap_or_default());
+        }
         let ctx = GateCtx {
             headless,
             held: tasks,
@@ -794,6 +802,7 @@ impl Hook<'_> {
             tiered,
             contained: gate.contained,
             rules,
+            frozen,
         };
         let decision = decide(&call, &ctx);
         self.record_refusal(session, &call, &decision, headless, keys);

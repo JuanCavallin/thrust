@@ -443,6 +443,18 @@ fn ignore_marker(t: &str, lang: Lang) -> Option<bool> {
     }
 }
 
+/// A scaffold placeholder's ignore (`#[ignore = "thrust-scaffold:<key>:<criterion>"]`, ADR
+/// 0002): the scaffold adds it and the implementer removes it, so it neither weakens the suite
+/// nor, removed, offsets another ignore added in the same file.
+fn scaffold_ignore(t: &str, lang: Lang) -> bool {
+    lang == Lang::Rust
+        && t.strip_prefix("#[ignore")
+            .map(str::trim_start)
+            .and_then(|r| r.strip_prefix('='))
+            .map(str::trim_start)
+            .is_some_and(|r| r.starts_with("\"thrust-scaffold:"))
+}
+
 fn asserts(t: &str) -> bool {
     !t.starts_with("//") && (t.contains("assert") || t.contains("expect("))
 }
@@ -451,7 +463,7 @@ fn content(f: &mut FileDiff, sign: char, text: &str) {
     let lang = Lang::of(&f.path);
     let t = text.trim();
     let test_file = is_test_path(&f.path);
-    if let Some(named) = ignore_marker(t, lang) {
+    if let Some(named) = ignore_marker(t, lang).filter(|_| !scaffold_ignore(t, lang)) {
         match sign {
             '+' => {
                 f.ignores
@@ -570,6 +582,39 @@ mod tests {
         );
         let w = scan(&d).unwrap();
         assert_eq!(w.ignored_added, vec!["src/a.rs::slow".to_owned()]);
+    }
+
+    #[test]
+    fn scaffold_ignores_are_exempt_and_offset_nothing() {
+        // The scaffold adds a placeholder: not a weakening.
+        let d = diff(
+            "tests/route.rs",
+            &[
+                "+#[test]",
+                "+#[ignore = \"thrust-scaffold:router:c1\"]",
+                "+fn route_works() {}",
+            ],
+        );
+        assert!(scan(&d).unwrap().ignored_added.is_empty());
+        // Un-ignoring a placeholder does not hide a real ignore added beside it.
+        let d = diff(
+            "tests/route.rs",
+            &[
+                "-#[ignore = \"thrust-scaffold:router:c1\"]",
+                "+#[ignore]",
+                " fn slow() {}",
+            ],
+        );
+        assert_eq!(
+            scan(&d).unwrap().ignored_added,
+            vec!["tests/route.rs::slow".to_owned()]
+        );
+        // Any other ignore with a reason still counts.
+        let d = diff(
+            "src/a.rs",
+            &["+    #[ignore = \"flaky\"]", "+    fn t() {}"],
+        );
+        assert_eq!(scan(&d).unwrap().ignored_added.len(), 1);
     }
 
     #[test]

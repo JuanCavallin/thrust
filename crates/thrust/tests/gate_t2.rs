@@ -173,6 +173,7 @@ impl Fx {
             tiered: true,
             contained: true,
             rules: Vec::new(),
+            frozen: Vec::new(),
         }
     }
 }
