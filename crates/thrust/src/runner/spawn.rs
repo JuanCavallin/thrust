@@ -1179,18 +1179,33 @@ pub fn files_line(git: &thrust_git::Git) -> String {
 }
 
 /// The prompt's `## Previous attempt` section: where the last checkpoint of the task is saved,
-/// how to take what is worth keeping from it, and its handoff (at most `max_chars` characters;
-/// the session's own words stay inside an untrusted block). Empty when the handoff cannot fit.
-pub fn previous_attempt(c: &super::recover::Checkpoint, max_chars: usize) -> String {
+/// whether its work is already back in the worktree (`restored`) or how to take what is worth
+/// keeping from it, and its handoff (at most `max_chars` characters; the session's own words
+/// stay inside an untrusted block). Empty when the handoff cannot fit.
+pub fn previous_attempt(
+    c: &super::recover::Checkpoint,
+    max_chars: usize,
+    restored: bool,
+) -> String {
     let Ok(handoff) = thrust_core::handoff::render(&c.handoff, max_chars) else {
         return String::new();
+    };
+    let how = if restored {
+        "it is restored in this worktree as uncommitted changes (`git status` lists them). Carry \
+         on from it instead of starting over"
+            .to_owned()
+    } else {
+        format!(
+            "build on it instead of starting over: if the worktree does not hold that work, \
+             compare with `git diff HEAD {sha}` and restore what is worth keeping with \
+             `git checkout {sha} -- <path>`",
+            sha = c.sha
+        )
     };
     format!(
         "## Previous attempt\n\
          An earlier session of this task stopped before task done; its work is saved as commit \
-         {sha} (ref {r}). Build on it instead of starting over: if the worktree does not hold \
-         that work, compare with `git diff HEAD {sha}` and restore what is worth keeping with \
-         `git checkout {sha} -- <path>`.\n{handoff}",
+         {sha} (ref {r}); {how}.\n{handoff}",
         sha = c.sha,
         r = c.ref_name,
     )

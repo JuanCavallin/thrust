@@ -576,6 +576,79 @@ fn handoff_of(
     }
 }
 
+/// What starting a session did with its task's latest checkpoint ([`resume`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resumed {
+    pub checkpoint: Checkpoint,
+    /// The checkpoint's work was put back in the worktree by this start, uncommitted.
+    pub restored: bool,
+    /// Why it was not put back, when it could not be (a conflict with what landed since).
+    pub warning: Option<String>,
+}
+
+/// The `meta` key holding the newest attempt of `task_id` whose checkpoint a start has handled.
+fn restored_key(task_id: &str) -> String {
+    format!("checkpoint.restored:{task_id}")
+}
+
+/// A new session's start from the task's latest checkpoint: while no earlier start has handled
+/// it and `worktree` is clean (the runner reset it when it ended the session), the WIP commit's
+/// changes are put back as uncommitted files ([`snapshot::restore`]), so the session carries on
+/// where the last one stopped. A dirty worktree is left as it is (work is already there), and a
+/// restore that conflicts with what landed since is undone and reported. Each checkpoint is
+/// handled once: a later start of the same task leaves the worktree to the session that used it.
+/// `Ok(None)` when the task has no checkpoint.
+pub fn resume(svc: &Service<'_>, task: &Task, worktree: &Path) -> Result<Option<Resumed>, String> {
+    let store = svc.store();
+    let Some(c) = last_checkpoint(store, &task.id)? else {
+        return Ok(None);
+    };
+    let key = restored_key(&task.id);
+    let handled: u32 = store
+        .read(|conn| {
+            Ok(conn
+                .query_row("SELECT value FROM meta WHERE key = ?1", [&key], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()?)
+        })
+        .map_err(|e| e.to_string())?
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let mut out = Resumed {
+        checkpoint: c,
+        restored: false,
+        warning: None,
+    };
+    if handled >= out.checkpoint.attempt || !worktree.is_dir() {
+        return Ok(Some(out));
+    }
+    if matches!(thrust_git::worktree::is_dirty(worktree), Ok(false)) {
+        match snapshot::restore(&Git::new(worktree), &out.checkpoint.sha) {
+            Ok(()) => out.restored = true,
+            Err(e) => {
+                out.warning = Some(format!(
+                    "could not restore checkpoint {} in {}: {e}",
+                    out.checkpoint.ref_name,
+                    worktree.display()
+                ));
+            }
+        }
+    }
+    let attempt = out.checkpoint.attempt.to_string();
+    store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, attempt],
+            )?;
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(Some(out))
+}
+
 /// `task_id`'s latest checkpoint, if any.
 pub fn last_checkpoint(
     store: &thrust_store::Store,

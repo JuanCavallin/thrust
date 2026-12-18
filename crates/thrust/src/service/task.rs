@@ -447,6 +447,22 @@ impl<'s> Service<'s> {
                 &base,
             ),
         };
+        // A fresh claim starts from the target's current tip, whatever base the branch (or the
+        // worktree it was released from) was first made at; the fork point is recorded for the
+        // merge queue's revert check.
+        if let Ok(w) = &made
+            && !held
+            && let Some(fork) = merge::start_from(&w.path, &base)
+        {
+            let _ = self.tx(|tx| {
+                tx.execute(
+                    "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    rusqlite::params![merge::base_key(&task.id), fork],
+                )?;
+                Ok(())
+            });
+        }
         match made {
             // Recorded now, not only at review: the gate judges a worker's writes against the
             // task's recorded worktree, and a worker whose cwd is the main checkout would
@@ -545,6 +561,14 @@ impl<'s> Service<'s> {
                 .map(|head| has_changes(Path::new(&w.worktree), target, head)),
             _ => None,
         };
+        // A branch whose tip is a WIP commit is not finished work: it is not offered to the queue.
+        let wip = match (target.as_deref(), wt) {
+            (Some(_), Some(w)) if !w.main => w
+                .head
+                .as_deref()
+                .and_then(|head| merge::wip_tip(&Git::new(Path::new(&w.worktree)), head)),
+            _ => None,
+        };
         let resubmit = self.unchanged_fix_resubmit(task_id, target.as_deref(), wt)?;
         let done = self.tx(|tx| {
             let t = must_task(tx, task_id)?;
@@ -631,6 +655,14 @@ impl<'s> Service<'s> {
                     }
                     // enqueue refuses every case where there is nothing to compare.
                     None => return err(Code::Conflict, "task done needs the worktree's HEAD"),
+                }
+                if let Some(sha) = &wip {
+                    return err(
+                        Code::Conflict,
+                        format!(
+                            "task done refused: the branch tip {sha} is a WIP commit, so the work looks unfinished; finish it and commit it with a real message (`git commit --amend -m <message>`), then run task done again"
+                        ),
+                    );
                 }
                 if resubmit {
                     return err(

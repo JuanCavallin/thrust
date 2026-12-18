@@ -238,6 +238,99 @@ pub(crate) fn make_task_worktree(
     })
 }
 
+/// Whether a person paused the board (`board pause`), so no new merge gate starts on it: paused,
+/// and not by the runner waiting out a plan limit, which holds nothing back from merging.
+pub fn held_by_pause(c: &thrust_store::Conn, board: &super::Board) -> Result<bool> {
+    use rusqlite::OptionalExtension;
+    if board.status != thrust_core::state::BoardStatus::Paused {
+        return Ok(false);
+    }
+    let plan_limit = c
+        .query_row(
+            "SELECT 1 FROM meta WHERE key = ?1",
+            [crate::runner::pause_key(&board.id)],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    Ok(!plan_limit)
+}
+
+/// Whether a commit subject marks unfinished work: `wip`, `wip: ...`, `WIP(scope): ...`,
+/// `[wip] ...` (also the checkpoint commits' `WIP: <key> attempt N`), but not `wipe the cache`.
+pub fn is_wip_subject(subject: &str) -> bool {
+    let s = subject.trim_start().to_ascii_lowercase();
+    if s.starts_with("[wip]") || s.starts_with("(wip)") {
+        return true;
+    }
+    s.strip_prefix("wip").is_some_and(|rest| {
+        rest.is_empty() || rest.starts_with(['(', ':', ' ', '-', '!', '.', '/', '['])
+    })
+}
+
+/// `rev`'s short sha when its commit subject marks unfinished work ([`is_wip_subject`]): the tip
+/// of a branch that is not ready to land. Only the sha is returned, never the subject, which is
+/// text a session wrote. `None` when `rev` is not WIP or git cannot say.
+pub fn wip_tip(git: &Git, rev: &str) -> Option<String> {
+    let out = git
+        .run(&["log", "-1", "--format=%h%x00%s", rev, "--"])
+        .ok()?;
+    let text = out.text();
+    let (sha, subject) = text.split_once('\0')?;
+    is_wip_subject(subject).then(|| sha.trim().to_owned())
+}
+
+/// Why the branch of a merge item is not complete work, for `merge status`: its task is not in
+/// review (the work may still change) or its tip is a WIP commit.
+pub(crate) fn incomplete_reason(
+    status: thrust_core::state::TaskStatus,
+    worktree: Option<&Path>,
+) -> Option<String> {
+    use thrust_core::state::TaskStatus;
+    if status != TaskStatus::Review && status != TaskStatus::Done {
+        return Some(format!("task is {status}, not done"));
+    }
+    let wt = worktree.filter(|w| w.is_dir())?;
+    wip_tip(&Git::new(wt), "HEAD").map(|sha| format!("the branch tip {sha} is a WIP commit"))
+}
+
+/// The `meta` key holding the target commit task `task_id`'s branch was made from: what the
+/// merge queue measures "changed on the target since" against ([`holds`]).
+pub(crate) fn base_key(task_id: &str) -> String {
+    format!("task.base:{task_id}")
+}
+
+/// The commit recorded for `task_id` by [`Service::start_task`], if any.
+pub fn recorded_base(c: &thrust_store::Conn, task_id: &str) -> Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+    Ok(c.query_row(
+        "SELECT value FROM meta WHERE key = ?1",
+        [base_key(task_id)],
+        |r| r.get(0),
+    )
+    .optional()?)
+}
+
+/// A task's branch starts from the target's current tip, not from the one it was first made
+/// from: when the branch at `wt` holds no work of its own (its tip is an ancestor of `base`) and
+/// the worktree is clean, it is moved up to `base`. Returns the commit the branch now forks from
+/// the target at (`base` for a branch that holds no work, the old fork point for one that does),
+/// or `None` when git cannot say.
+pub(crate) fn start_from(wt: &Path, base: &str) -> Option<String> {
+    let git = Git::new(wt);
+    let head = commit_of(&git, "HEAD").ok()?;
+    if head != base
+        && worktree::is_ancestor(&git, &head, base).unwrap_or(false)
+        && matches!(worktree::is_dirty(wt), Ok(false))
+    {
+        git.run(&["merge", "--ff-only", "-q", base]).ok()?;
+    }
+    git.run(&["merge-base", "HEAD", base])
+        .ok()
+        .map(|o| o.text().trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
 // ---- git helpers for the merge path (hooks are off in every `Git` call) -------------------------
 
 /// `git rev-parse --verify <rev>^{commit}`.
@@ -469,5 +562,36 @@ impl Service<'_> {
             )?;
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_wip_subject;
+
+    #[test]
+    fn wip_subjects() {
+        for s in [
+            "wip",
+            "WIP",
+            "wip: half the parser",
+            "WIP: a attempt 1 (low memory)",
+            "wip(gate): scope routing",
+            "  Wip - halfway",
+            "[WIP] parser",
+            "wip!",
+        ] {
+            assert!(is_wip_subject(s), "{s}");
+        }
+        for s in [
+            "wipe the cache",
+            "feat(gate): wip is a word here",
+            "fix: wiping",
+            "wiper",
+            "",
+            "thrust: leftover edits for a",
+        ] {
+            assert!(!is_wip_subject(s), "{s}");
+        }
     }
 }

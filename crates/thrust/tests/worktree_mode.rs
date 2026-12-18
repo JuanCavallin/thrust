@@ -264,6 +264,72 @@ fn start_creates_worktree_on_target() {
     );
 }
 
+/// A task worktree starts from the target's tip as it is now, not from the base an earlier start
+/// or an older cached checkout used: a new task, a requeued task whose worktree was kept and one
+/// whose worktree was removed all begin at the current tip, while a branch holding work of its own
+/// keeps it. The commit the branch forks from the target at is recorded for the merge queue.
+#[test]
+fn a_started_task_begins_at_the_targets_current_tip() {
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let b = board(
+        &svc,
+        &repo,
+        BoardMode::Worktree,
+        Some("main"),
+        &[("a", "src/a/**"), ("b", "src/b/**"), ("c", "src/c/**")],
+        None,
+    );
+    let (a, bt, c) = (
+        task_by_key(&svc, &b, "a"),
+        task_by_key(&svc, &b, "b"),
+        task_by_key(&svc, &b, "c"),
+    );
+    let old = repo.sha("main");
+    let (_, wa) = svc.start_task(&a.id, "s1", None, &repo.root).unwrap();
+    let (_, wc) = svc.start_task(&c.id, "s1", None, &repo.root).unwrap();
+    write(&wc.path, "src/c/c.txt", "own work\n");
+    let own = commit_all(&wc.path, "own work");
+    let recorded = |id: &str| {
+        f.store
+            .read(|c| Ok(merge::recorded_base(c, id)))
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(recorded(&a.id).as_deref(), Some(old.as_str()));
+
+    // The target moves on while a and c are running.
+    write(&repo.root, "src/z/z.txt", "landed\n");
+    let tip = commit_all(&repo.root, "landed elsewhere");
+    assert_ne!(tip, old);
+
+    // A task started now begins at the tip, however old a cached checkout may be.
+    let (_, wb) = svc.start_task(&bt.id, "s1", None, &repo.root).unwrap();
+    assert_eq!(git(&wb.path, &["rev-parse", "HEAD"]), tip);
+    assert_eq!(recorded(&bt.id).as_deref(), Some(tip.as_str()));
+
+    // Requeued with its worktree kept: still no work of its own, so it catches up.
+    svc.release(&a.id, "s1").unwrap();
+    let (_, again) = svc.start_task(&a.id, "s2", None, &repo.root).unwrap();
+    assert_eq!(dunce(&again.path), dunce(&wa.path));
+    assert_eq!(git(&again.path, &["rev-parse", "HEAD"]), tip);
+    assert_eq!(recorded(&a.id).as_deref(), Some(tip.as_str()));
+
+    // Requeued after its worktree was removed (the branch survives): same.
+    svc.release(&a.id, "s2").unwrap();
+    thrust_git::worktree::remove(&thrust_git::Git::new(&repo.root), &wa.path, true).unwrap();
+    git(&repo.root, &["branch", "-f", &wa.branch, &old]);
+    let (_, back) = svc.start_task(&a.id, "s3", None, &repo.root).unwrap();
+    assert_eq!(git(&back.path, &["rev-parse", "HEAD"]), tip);
+
+    // A branch with work of its own keeps it; its recorded fork point stays where it forked.
+    svc.release(&c.id, "s1").unwrap();
+    let (_, kept) = svc.start_task(&c.id, "s2", None, &repo.root).unwrap();
+    assert_eq!(git(&kept.path, &["rev-parse", "HEAD"]), own);
+    assert_eq!(recorded(&c.id).as_deref(), Some(old.as_str()));
+}
+
 /// Final review I2: `task done` in the person's main checkout is refused (the drain would commit,
 /// rebase and reset there); any linked worktree, thrust's or Claude Code's, still enqueues.
 #[test]

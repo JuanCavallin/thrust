@@ -1,10 +1,14 @@
 //! Holds that run before the gate's verify (spec §5): a branch whose green may have been bought
-//! rather than earned. The rebased branch is read against the target and held for a person when
-//! it weakens tests (an added ignore, a net loss of tests, a deleted test file), when it is
-//! oversized (over [`MAX_LINES`] changed lines or [`MAX_FILES`] files), or when a `Cargo.lock`
-//! gains a registry or git source the plan never named a manifest for. A clean diff passes
-//! unchanged. Fewer assertions only warn, in the landed note.
+//! rather than earned, or that would land unfinished or someone else's work out from under them.
+//! The rebased branch is read against the target and held for a person when its tip is a WIP
+//! commit, when it removes lines from files outside the task's scope that the target changed since
+//! the task started (a squash on a stale base reverts landed work), when it weakens tests (an
+//! added ignore, a net loss of tests, a deleted test file), when it is oversized (over
+//! [`MAX_LINES`] changed lines or [`MAX_FILES`] files), or when a `Cargo.lock` gains a registry or
+//! git source the plan never named a manifest for. A clean diff passes unchanged. Fewer assertions
+//! only warn, in the landed note.
 
+use thrust_core::scope::{Scope, to_repo_path};
 use thrust_core::weaken::{self, Weakening};
 use thrust_git::Git;
 
@@ -33,14 +37,43 @@ pub struct Found {
     pub warn: Vec<String>,
 }
 
-/// Reads the diff of `HEAD` (already rebased on `t0`) against `t0` for `task`. With `approved`
-/// a person already looked: nothing is held again, but the warnings stay.
-pub fn check(git: &Git, t0: &str, task: &Task, approved: bool) -> Result<Found> {
+/// Reads the diff of `HEAD` (already rebased on `t0`) against `t0` for `task`, whose branch
+/// forked from the target at `base` (when known: [`super::recorded_base`]). With `approved` a
+/// person already looked: nothing is held again, but the warnings stay.
+pub fn check(
+    git: &Git,
+    t0: &str,
+    task: &Task,
+    base: Option<&str>,
+    fold_case: bool,
+    approved: bool,
+) -> Result<Found> {
+    let mut found = Found::default();
+    if !approved && let Some(sha) = super::wip_tip(git, "HEAD") {
+        found.hold = Some(format!(
+            "{HOLD_MARK}the branch tip {sha} is a WIP commit, so the work looks unfinished"
+        ));
+        return Ok(found);
+    }
+    if let Some(base) = base {
+        match reverted_outside_scope(git, t0, base, task, fold_case) {
+            Ok(files) if !files.is_empty() && !approved => {
+                found.hold = Some(format!(
+                    "{HOLD_MARK}the diff removes lines from files outside the task's scope that the target changed since the task started: {} (landed work may be reverted: a squash on a stale base)",
+                    list(&files)
+                ));
+                return Ok(found);
+            }
+            Ok(_) => {}
+            Err(e) => found
+                .warn
+                .push(format!("warning: could not check for reverted work: {e}")),
+        }
+    }
     let stat = git
         .run(&["diff", "--numstat", "-M", "--no-color", t0, "HEAD", "--"])
         .map_err(git_err)?;
     let (files, lines, has_lock) = totals(&stat.text());
-    let mut found = Found::default();
     if !approved && (lines > MAX_LINES || files > MAX_FILES) {
         found.hold = Some(format!(
             "{HOLD_MARK}the diff is too large to merge unseen: {lines} changed lines in {files} files (limit {MAX_LINES} lines or {MAX_FILES} files)"
@@ -104,6 +137,68 @@ pub fn check(git: &Git, t0: &str, task: &Task, approved: bool) -> Result<Found> 
         found.hold = weakened(&w, removes_tests(&task.acceptance));
     }
     Ok(found)
+}
+
+/// Files the branch (`HEAD`, rebased on `t0`) removes lines from (or deletes) outside `task`'s
+/// write scope that the target also changed between `base` and `t0`: the signature of a branch
+/// built on a stale base whose tree undoes work that landed since. Sorted. A scope that cannot be
+/// parsed names no file (the task's own scope checks report it).
+fn reverted_outside_scope(
+    git: &Git,
+    t0: &str,
+    base: &str,
+    task: &Task,
+    fold_case: bool,
+) -> Result<Vec<String>> {
+    thrust_git::validate_rev(base).map_err(git_err)?;
+    let Ok(scope) = Scope::parse(&task.write_scope, fold_case) else {
+        return Ok(Vec::new());
+    };
+    let stat = git
+        .run(&[
+            "diff",
+            "--numstat",
+            "-z",
+            "--no-renames",
+            "--no-color",
+            t0,
+            "HEAD",
+            "--",
+        ])
+        .map_err(git_err)?;
+    let mut outside: Vec<String> = removing_paths(&stat.stdout)
+        .into_iter()
+        .filter(|p| to_repo_path(p).map_or(true, |rp| !scope.matches(&rp)))
+        .collect();
+    if outside.is_empty() {
+        return Ok(outside);
+    }
+    let moved = git
+        .run(&["diff", "--name-only", "-z", "--no-renames", base, t0, "--"])
+        .map_err(git_err)?;
+    let moved: Vec<String> = moved
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|p| !p.is_empty())
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .collect();
+    outside.retain(|p| moved.contains(p));
+    outside.sort();
+    Ok(outside)
+}
+
+/// The paths of a `git diff --numstat -z --no-renames` that lose at least one line (a binary
+/// file, shown as `-`, is not counted).
+fn removing_paths(numstat: &[u8]) -> Vec<String> {
+    numstat
+        .split(|b| *b == 0)
+        .filter_map(|rec| {
+            let rec = String::from_utf8_lossy(rec);
+            let mut cols = rec.splitn(3, '\t');
+            let (_, deleted, path) = (cols.next()?, cols.next()?, cols.next()?);
+            (deleted.parse::<u64>().ok()? > 0).then(|| path.to_owned())
+        })
+        .collect()
 }
 
 /// The hold for `w`; an acceptance that removes tests excuses lost tests and deleted files, never
@@ -230,6 +325,13 @@ mod tests {
     fn lock_sources_net_of_removed() {
         let d = "--- a/Cargo.lock\n+++ b/Cargo.lock\n@@ -1 +1 @@\n-source = \"registry+x\"\n+source = \"registry+x\"\n@@ -9,0 +10 @@\n+source = \"git+y\"\n";
         assert_eq!(gained_sources(d), vec!["source = \"git+y\"".to_owned()]);
+    }
+
+    #[test]
+    fn removing_paths_lists_files_that_lose_lines() {
+        let z = b"3\t0\tadded.rs\x001\t2\tedited.rs\x00-\t-\tpic.png\x000\t7\tgone.txt\x00";
+        assert_eq!(removing_paths(z), vec!["edited.rs", "gone.txt"]);
+        assert!(removing_paths(b"").is_empty());
     }
 
     #[test]

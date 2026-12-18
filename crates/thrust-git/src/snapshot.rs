@@ -76,6 +76,25 @@ pub fn reset_to_head(git: &Git) -> Result<(), GitError> {
     Ok(())
 }
 
+/// Puts a checkpoint's work back: what commit `sha` changed against its parent is applied to the
+/// worktree (3-way, so HEAD need not be that parent) and left uncommitted and unstaged, the way
+/// it was when the checkpoint was taken. Added files come back untracked and deleted ones deleted.
+///
+/// The worktree must be clean. On a conflict (or any git failure) it is reset to HEAD again and
+/// the error is returned, so a failed restore leaves nothing half applied.
+pub fn restore(git: &Git, sha: &str) -> Result<(), GitError> {
+    validate_rev(sha)?;
+    let applied = git
+        .run(&["cherry-pick", "--no-commit", sha])
+        .and_then(|_| git.run(&["reset", "-q"]));
+    if applied.is_err() {
+        // Nothing but this call touched the clean worktree, so putting it back is safe.
+        let _ = git.run(&["cherry-pick", "--quit"]);
+        let _ = reset_to_head(git);
+    }
+    applied.map(|_| ())
+}
+
 /// HEAD's sha, `None` on an unborn branch.
 fn head(git: &Git) -> Result<Option<String>, GitError> {
     match git.run(&["rev-parse", "--verify", "-q", "HEAD"]) {
@@ -286,5 +305,77 @@ mod tests {
         let s = snapshot(&git, "WIP").unwrap().unwrap();
         assert_eq!(s.parent, None);
         assert!(show(&git, &format!("{}:f", s.sha)).is_some());
+    }
+
+    #[test]
+    fn restore_brings_the_work_back_uncommitted_after_a_reset() {
+        let (d, git) = repo();
+        fs::write(d.path().join("a.txt"), "changed\n").unwrap();
+        fs::write(d.path().join("u.txt"), "u\n").unwrap();
+        let s = checkpoint(&git, "WIP: a", "refs/thrust/checkpoints/a/1")
+            .unwrap()
+            .unwrap();
+        reset_to_head(&git).unwrap();
+        assert_eq!(git.run(&["status", "--porcelain"]).unwrap().text(), "");
+
+        restore(&git, &s.sha).unwrap();
+        assert_eq!(
+            fs::read_to_string(d.path().join("a.txt")).unwrap(),
+            "changed\n"
+        );
+        assert_eq!(fs::read_to_string(d.path().join("u.txt")).unwrap(), "u\n");
+        // Uncommitted and unstaged, as it was when it was saved; HEAD has not moved.
+        assert_eq!(
+            git.run(&["status", "--porcelain"]).unwrap().text(),
+            " M a.txt\n?? u.txt"
+        );
+        assert_eq!(
+            git.run(&["rev-parse", "HEAD"]).unwrap().text(),
+            s.parent.unwrap()
+        );
+    }
+
+    #[test]
+    fn restore_keeps_a_deletion_and_applies_onto_a_moved_head() {
+        let (d, git) = repo();
+        fs::write(d.path().join("b.txt"), "b\n").unwrap();
+        git.run(&["add", "-A"]).unwrap();
+        git.run(&["commit", "-qm", "b"]).unwrap();
+        fs::remove_file(d.path().join("b.txt")).unwrap();
+        fs::write(d.path().join("w.txt"), "w\n").unwrap();
+        let s = checkpoint(&git, "WIP: a", "refs/thrust/checkpoints/a/1")
+            .unwrap()
+            .unwrap();
+        reset_to_head(&git).unwrap();
+        // The base moved on since the checkpoint: another file changed.
+        fs::write(d.path().join("a.txt"), "moved\n").unwrap();
+        git.run(&["commit", "-qam", "moved"]).unwrap();
+
+        restore(&git, &s.sha).unwrap();
+        assert!(!d.path().join("b.txt").exists(), "the deletion is restored");
+        assert_eq!(fs::read_to_string(d.path().join("w.txt")).unwrap(), "w\n");
+        assert_eq!(
+            fs::read_to_string(d.path().join("a.txt")).unwrap(),
+            "moved\n"
+        );
+    }
+
+    #[test]
+    fn a_conflicting_restore_leaves_the_worktree_clean() {
+        let (d, git) = repo();
+        fs::write(d.path().join("a.txt"), "mine\n").unwrap();
+        let s = checkpoint(&git, "WIP: a", "refs/thrust/checkpoints/a/1")
+            .unwrap()
+            .unwrap();
+        reset_to_head(&git).unwrap();
+        fs::write(d.path().join("a.txt"), "theirs\n").unwrap();
+        git.run(&["commit", "-qam", "theirs"]).unwrap();
+
+        assert!(restore(&git, &s.sha).is_err());
+        assert_eq!(git.run(&["status", "--porcelain"]).unwrap().text(), "");
+        assert_eq!(
+            fs::read_to_string(d.path().join("a.txt")).unwrap(),
+            "theirs\n"
+        );
     }
 }

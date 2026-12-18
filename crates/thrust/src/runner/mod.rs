@@ -24,11 +24,16 @@
 //! blocked with its code; a plan limit checkpoint-resets the worktree, requeues the task without
 //! counting an attempt and pauses the board until the reset (at most 8 days).
 //!
+//! A board a person pauses (`board pause`): the sessions running finish, but no new session and no
+//! merge gate starts ([`crate::service::merge::held_by_pause`]), and the run ends once idle. The
+//! runner's own plan-limit pause (above) only waits for the reset and still merges.
+//!
 //! Checkpoints ([`recover::checkpoint`]): whenever the runner ends a session itself (kill, plan
 //! limit, interruption, startup recovery) the worktree's leftovers become a WIP commit on
 //! `refs/thrust/checkpoints/<key>/<attempt>` and the worktree is reset to its parent. A session
 //! that ends without landing its task (a block, a continuation) is checkpointed too, without a
-//! reset. The next session's prompt carries the latest checkpoint as `## Previous attempt`.
+//! reset. The next session starts from the latest checkpoint ([`recover::resume`] puts its work back
+//! in the clean worktree) and its prompt carries it as `## Previous attempt`.
 //!
 //! A session that ends well while its task is still its own (held, or released by its own
 //! `SessionEnd` hook) never ran `task done`. When neither HEAD nor the worktree status changed
@@ -440,7 +445,8 @@ fn quote_untrusted(text: &str) -> String {
     )
 }
 
-fn pause_key(board_id: &str) -> String {
+/// The `meta` key of a board the runner paused until a plan limit resets (not a person's pause).
+pub(crate) fn pause_key(board_id: &str) -> String {
     format!("runner.pausedUntil:{board_id}")
 }
 
@@ -528,14 +534,22 @@ fn write_session_mem(store: &Store, mem: SessionMem) -> Result<(), RunError> {
         .map_err(failed)
 }
 
-/// Whether the board has merge items still to drain.
+/// Whether the board has merge items still to drain. The queued items of a board a person
+/// paused do not count: no new merge gate starts while it is paused ([`merge::held_by_pause`]),
+/// so the run must not wait for them. A gate already running does.
+///
+/// [`merge::held_by_pause`]: crate::service::merge::held_by_pause
 fn merges_in_flight(store: &Store, board_id: &str) -> Result<bool, RunError> {
     store
         .read(|c| {
             Ok(c.query_row(
-                "SELECT EXISTS (SELECT 1 FROM merge_items
-                   WHERE board_id = ?1 AND state IN ('queued', 'running'))",
-                [board_id],
+                "SELECT EXISTS (SELECT 1 FROM merge_items m JOIN boards b ON b.id = m.board_id
+                   WHERE m.board_id = ?1
+                     AND (m.state = 'running'
+                          OR (m.state = 'queued'
+                              AND (b.status <> 'paused'
+                                   OR EXISTS (SELECT 1 FROM meta WHERE key = ?2)))))",
+                params![board_id, pause_key(board_id)],
                 |r| r.get::<_, bool>(0),
             )?)
         })
@@ -648,6 +662,8 @@ struct Runner<'s> {
     window: Option<(PlanWindow, Timestamp)>,
     /// Whether the closed plan window was logged (once per closing).
     window_logged: bool,
+    /// Whether the person's pause of the board was logged (once per pause).
+    pause_logged: bool,
     awake: KeepAwake,
 }
 
@@ -793,6 +809,7 @@ pub fn run(
         priors,
         window: None,
         window_logged: false,
+        pause_logged: false,
         awake: KeepAwake::default(),
     };
     let result = r.drive(log);
@@ -1088,10 +1105,23 @@ impl Runner<'_> {
         } else if !window_closed {
             self.window_logged = false;
         }
+        let status = self.board()?.status;
+        // A person's pause (a plan-limit pause is the runner's own, handled by `drive`): the
+        // sessions running finish, nothing new starts, no merge gate starts either.
+        let person_paused =
+            status == BoardStatus::Paused && read_pause(self.store, &self.board_id)?.is_none();
+        if person_paused != self.pause_logged {
+            self.pause_logged = person_paused;
+            log(if person_paused {
+                "board paused: running sessions finish; no new session or merge gate starts"
+            } else {
+                "board resumed"
+            });
+        }
         let claiming = !self.stop_claiming
             && !window_closed
             && self.claim_after.is_none_or(|t| Instant::now() >= t)
-            && self.board()?.status == BoardStatus::Running;
+            && status == BoardStatus::Running;
         if !claiming && self.active.len() < 2 {
             return Ok(());
         }
@@ -1319,10 +1349,20 @@ impl Runner<'_> {
         // Repo memory is a worker-context section of the spawn (`spawn::worker_sections`), so
         // `THRUST_CTX_OFF=memory` can switch it off and the manifest measures it.
         let verify = self.board().ok().and_then(|b| b.verify_argv());
-        let files = spawn::files_line(&thrust_git::Git::new(&wt.path));
-        // A read failure only leaves the section out.
-        let previous = match recover::last_checkpoint(self.store, &task.id) {
-            Ok(Some(c)) => spawn::previous_attempt(&c, HANDOFF_CHARS),
+        // The last checkpoint's work goes back into the clean worktree first, so the session
+        // carries on from it. A read failure only leaves the section out.
+        let previous = match recover::resume(&self.svc, &task, &wt.path) {
+            Ok(Some(r)) => {
+                if let Some(w) = &r.warning {
+                    log(&format!("{}: {w}", task.key));
+                } else if r.restored {
+                    log(&format!(
+                        "{}: restored checkpoint {} ({})",
+                        task.key, r.checkpoint.ref_name, r.checkpoint.sha
+                    ));
+                }
+                spawn::previous_attempt(&r.checkpoint, HANDOFF_CHARS, r.restored)
+            }
             Ok(None) => String::new(),
             Err(e) => {
                 log(&format!(
@@ -1332,6 +1372,7 @@ impl Runner<'_> {
                 String::new()
             }
         };
+        let files = spawn::files_line(&thrust_git::Git::new(&wt.path));
         let context = [spawn::verify_line(verify.as_deref()), files, previous]
             .into_iter()
             .filter(|s| !s.is_empty())
