@@ -37,7 +37,8 @@ not record yet, and describes the paired method for comparing two ways of doing 
   [Estimate error](#estimate-error)).
 - **tasks**: one entry per task, in board order.
 - **forecast**, **idle**, **counterfactuals**, **cache**, **reds**, **quarantine**,
-  **gateRules**: see the sections below. **comparison** is set only with `--compare`.
+  **gateRules**, **context**: see the sections below. **comparison** is set only with
+  `--compare`.
 
 ## Task numbers
 
@@ -187,6 +188,24 @@ than 5 minutes before) and `over5m`. Each group has its **sessions**, the **meas
 recorded cache reads, their **input** and **cacheRead**, and **rate** (`cacheRead / input`). A low
 `under5m` rate means the prefix is not stable; a large `over5m` group means sessions start too far
 apart for the cache to help.
+
+## Context by size decile
+
+**context** asks whether sessions do worse as their context grows. Its sessions are the board's
+headless sessions with a recorded peak context (`run_sessions.peak_ctx_tokens`, store v13):
+**known** counts them, **unknown** counts those where it is NULL (never read as 0). They are
+ranked by peak context and cut into ten equal-count buckets; a session at rank `i` of `n` goes
+in decile `i * 10 / n + 1`, and empty deciles (fewer than ten sessions) are left out. Each
+decile has its **sessions**, the peak-context range **ctxMin**-**ctxMax** in tokens, and:
+
+- **turns** and **wastedTurns**: assistant turns (`run_sessions.turns`) and wasted tool calls
+  (the session's stored usage, see the outcome ledger) summed over the decile's sessions that
+  record both; `null` when none does.
+- **wastedRate**: `wastedTurns / turns`, `null` when unknown.
+- **redRate**: the share of the decile's sessions whose task had at least one red gate run.
+
+A wasted rate or red rate that rises with the decile says long contexts hurt; with few sessions
+per decile, read it as a hint, not a result.
 
 ## Red gate classes
 

@@ -74,6 +74,8 @@ pub struct BoardReport {
     pub gate_rules: Vec<GateRule>,
     /// Set by `--compare <board>`.
     pub comparison: Option<Comparison>,
+    /// Wasted-turn and red rates by the sessions' peak context size.
+    pub context: ContextView,
 }
 
 /// Tokens of headless sessions by kind. `input` is the whole prompt side, cache reads and
@@ -258,6 +260,11 @@ struct Session {
     steps: usize,
     /// The hash of the session's prompt prefix, when the store records one.
     prefix: Option<String>,
+    /// The session's peak context and assistant turns; `None` when not recorded.
+    peak_ctx: Option<u64>,
+    turns: Option<u64>,
+    /// Wasted tool calls from the session's stored usage; `None` without one.
+    wasted: Option<u64>,
 }
 
 struct Decision {
@@ -350,15 +357,24 @@ fn load_sessions(c: &Conn, board_id: &str, now_ms: i64) -> Result<Vec<Session>> 
     } else {
         "NULL".to_owned()
     };
+    let opt = |col: &str| -> Result<String> {
+        Ok(if has_column(c, "run_sessions", col)? {
+            format!("rs.{col}")
+        } else {
+            "NULL".to_owned()
+        })
+    };
+    let (peak, turns) = (opt(PEAK_CTX_COL)?, opt(TURNS_COL)?);
     let mut st = c.prepare(&format!(
         "SELECT rs.task_id, rs.started_at, rs.ended_at, rs.outcome, rs.tokens_in, rs.tokens_out,
                 rs.cost_usd, {cache}, {prefix},
                 (SELECT MIN(s.at) FROM run_steps s WHERE s.session_id = rs.id),
-                (SELECT COUNT(*) FROM run_steps s WHERE s.session_id = rs.id)
+                (SELECT COUNT(*) FROM run_steps s WHERE s.session_id = rs.id),
+                {peak}, {turns}, (SELECT m.value FROM meta m WHERE m.key = ?2 || rs.id)
          FROM run_sessions rs JOIN runs r ON r.id = rs.run_id
          WHERE r.board_id = ?1 ORDER BY rs.started_at, rs.id"
     ))?;
-    let rows = st.query_map([board_id], |r| {
+    let rows = st.query_map([board_id, super::activity::USAGE_KEY], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
@@ -372,11 +388,30 @@ fn load_sessions(c: &Conn, board_id: &str, now_ms: i64) -> Result<Vec<Session>> 
             r.get::<_, Option<String>>(9)?,
             r.get::<_, Option<String>>(10)?,
             r.get::<_, i64>(11)?,
+            r.get::<_, Option<i64>>(12)?,
+            r.get::<_, Option<i64>>(13)?,
+            r.get::<_, Option<String>>(14)?,
         ))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (task_id, start, end, outcome, t_in, t_out, cost, cr, cc, prefix, first, steps) = row?;
+        let (
+            task_id,
+            start,
+            end,
+            outcome,
+            t_in,
+            t_out,
+            cost,
+            cr,
+            cc,
+            prefix,
+            first,
+            steps,
+            peak_ctx,
+            turns,
+            usage,
+        ) = row?;
         let Some(start) = ms(&start) else { continue };
         let end_ms = end.as_deref().and_then(ms);
         out.push(Session {
@@ -392,6 +427,11 @@ fn load_sessions(c: &Conn, board_id: &str, now_ms: i64) -> Result<Vec<Session>> 
             first_step: first.as_deref().and_then(ms),
             steps: usize::try_from(steps).unwrap_or(usize::MAX),
             prefix: prefix.filter(|p| !p.is_empty()),
+            peak_ctx: peak_ctx.map(u64_of),
+            turns: turns.map(u64_of),
+            wasted: usage
+                .and_then(|u| serde_json::from_str::<super::activity::SessionUsage>(&u).ok())
+                .map(|u| u64::from(u.wasted_turns)),
         });
     }
     Ok(out)
@@ -798,6 +838,7 @@ fn build(
     let counterfactuals = counterfactuals(tasks, &reports, inp, &tokens);
     let cache = cache_view(&inp.sessions);
     let reds = red_gates(tasks, &inp.reds, inp.fold);
+    let context = context_view(&inp.sessions, &inp.reds);
 
     BoardReport {
         board_id,
@@ -820,6 +861,7 @@ fn build(
         quarantine: inp.flaky.clone(),
         gate_rules: inp.rules.clone(),
         comparison: None,
+        context,
     }
 }
 
@@ -1013,6 +1055,11 @@ pub struct PairedMetric {
 
 /// Optional per-session prompt prefix hash column.
 const PREFIX_COL: &str = "prompt_prefix_hash";
+/// Per-session peak context and turn columns (store v13); NULL or missing reads as unknown.
+const PEAK_CTX_COL: &str = "peak_ctx_tokens";
+const TURNS_COL: &str = "turns";
+/// The context view's buckets.
+const CTX_BUCKETS: usize = 10;
 /// A task under this many work minutes is short enough to fuse.
 const SHORT_MIN: f64 = 15.0;
 /// A task at or over this many work minutes is L/XL.
@@ -1609,6 +1656,89 @@ const FORMAT_MARKS: &[&str] = &[
     "black --check",
 ];
 
+/// Wasted-turn and red rates by context-size decile: the sessions with a recorded peak
+/// context (`run_sessions.peak_ctx_tokens`), ranked by it and cut into ten equal-count buckets.
+/// Sessions without one are counted as unknown, never as zero.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextView {
+    /// Sessions with a recorded peak context.
+    pub known: usize,
+    /// Sessions whose peak context is not recorded (NULL).
+    pub unknown: usize,
+    /// Smallest contexts first; empty buckets (fewer than ten sessions) are left out.
+    pub deciles: Vec<ContextDecile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextDecile {
+    /// 1 (smallest contexts) to 10.
+    pub decile: usize,
+    pub sessions: usize,
+    /// The bucket's peak-context range, in tokens.
+    pub ctx_min: u64,
+    pub ctx_max: u64,
+    /// Turns and wasted tool calls over the bucket's sessions that record both; `None` when
+    /// none does.
+    pub turns: Option<u64>,
+    pub wasted_turns: Option<u64>,
+    /// `wastedTurns / turns`; `None` when unknown or without turns.
+    pub wasted_rate: Option<f64>,
+    /// The share of the bucket's sessions whose task had a red gate run.
+    pub red_rate: f64,
+}
+
+fn context_view(sessions: &[Session], reds: &[RedRow]) -> ContextView {
+    let red: BTreeSet<&str> = reds.iter().map(|r| r.task_id.as_str()).collect();
+    let mut known: Vec<&Session> = sessions.iter().filter(|s| s.peak_ctx.is_some()).collect();
+    known.sort_by_key(|s| s.peak_ctx);
+    let n = known.len();
+    let mut buckets: Vec<Vec<&Session>> = vec![Vec::new(); CTX_BUCKETS];
+    for (i, s) in known.iter().enumerate() {
+        buckets[i * CTX_BUCKETS / n].push(s);
+    }
+    let deciles = buckets
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| !b.is_empty())
+        .map(|(i, b)| {
+            let ctx: Vec<u64> = b.iter().filter_map(|s| s.peak_ctx).collect();
+            let both: Vec<(u64, u64)> = b.iter().filter_map(|s| s.turns.zip(s.wasted)).collect();
+            let (turns, wasted) = if both.is_empty() {
+                (None, None)
+            } else {
+                (
+                    Some(both.iter().map(|(t, _)| t).sum::<u64>()),
+                    Some(both.iter().map(|(_, w)| w).sum::<u64>()),
+                )
+            };
+            let reds = b
+                .iter()
+                .filter(|s| red.contains(s.task_id.as_str()))
+                .count();
+            ContextDecile {
+                decile: i + 1,
+                sessions: b.len(),
+                ctx_min: ctx.iter().copied().min().unwrap_or(0),
+                ctx_max: ctx.iter().copied().max().unwrap_or(0),
+                turns,
+                wasted_turns: wasted,
+                wasted_rate: turns
+                    .zip(wasted)
+                    .filter(|(t, _)| *t > 0)
+                    .map(|(t, w)| r2(w as f64 / t as f64)),
+                red_rate: r2(reds as f64 / b.len() as f64),
+            }
+        })
+        .collect();
+    ContextView {
+        known: n,
+        unknown: sessions.len() - n,
+        deciles,
+    }
+}
+
 /// The files of `panicked at <file>:<line>` lines, `/`-separated.
 fn panic_files(output: &str) -> Vec<String> {
     output
@@ -1830,6 +1960,9 @@ mod tests {
             first_step: first,
             steps,
             prefix: None,
+            peak_ctx: None,
+            turns: None,
+            wasted: None,
         }
     }
 

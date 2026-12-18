@@ -823,3 +823,113 @@ fn cli_text_wraps_test_names_and_rule_shapes_and_compares() {
     let v: Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(v["comparison"]["metrics"][1]["verdict"], "improved");
 }
+
+/// The context view: sessions ranked by peak context into deciles, with wasted-turn and red
+/// rates; a NULL peak context or turn count is unknown, never zero.
+#[test]
+fn context_view_buckets_sessions_by_peak_context() {
+    let f = setup();
+    let svc = f.svc();
+    let v = create(
+        &svc,
+        "/repo",
+        "ctx",
+        vec![planned("x", &[]), planned("y", &[])],
+        None,
+    );
+    let (b, x, y) = (
+        v.board.id.clone(),
+        v.tasks[0].id.clone(),
+        v.tasks[1].id.clone(),
+    );
+    let s = &f.store;
+    board_status(s, &b, 0, "draft", "running");
+    s.write(|tx| {
+        tx.execute(
+            "INSERT INTO runs (id, board_id, pid, started_at, workers) VALUES ('r1', ?1, 1, ?2, 1)",
+            rusqlite::params![b, at(0)],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    // (id, task, peak ctx, turns, wasted): s4 records no peak; s3 no turns or usage.
+    type Row<'a> = (&'a str, &'a str, Option<i64>, Option<i64>, Option<u32>);
+    let rows: [Row<'_>; 4] = [
+        ("s1", &x, Some(10_000), Some(10), Some(1)),
+        ("s2", &y, Some(90_000), Some(20), Some(5)),
+        ("s3", &y, Some(50_000), None, None),
+        ("s4", &x, None, Some(7), Some(0)),
+    ];
+    for (i, (id, task, peak, turns, wasted)) in rows.iter().enumerate() {
+        let from = i64::try_from(i).unwrap() * 10;
+        session(
+            s,
+            &Sess {
+                id,
+                task,
+                from,
+                to: from + 5,
+                outcome: "DONE",
+                tokens: (100, 10),
+                steps: &[],
+            },
+        );
+        s.write(|tx| {
+            tx.execute(
+                "UPDATE run_sessions SET peak_ctx_tokens = ?2, turns = ?3 WHERE id = ?1",
+                rusqlite::params![id, peak, turns],
+            )?;
+            if let Some(w) = wasted {
+                tx.execute(
+                    "INSERT INTO meta (key, value) VALUES (?1, ?2)",
+                    rusqlite::params![
+                        format!("activity.usage:{id}"),
+                        json!({"wastedTurns": w}).to_string()
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    // A red gate run on y.
+    red(s, &y, 1, Some("assertion failed"));
+
+    let r = report_json(&svc, &b, 60);
+    let c = &r["context"];
+    assert_eq!(c["known"], 3, "{c}");
+    assert_eq!(c["unknown"], 1, "{c}");
+    let d = c["deciles"].as_array().unwrap();
+    assert_eq!(d.len(), 3, "{c}");
+    // Three sessions fall in deciles 1, 4 and 7, smallest context first.
+    assert_eq!(
+        d.iter().map(|x| x["decile"].clone()).collect::<Vec<_>>(),
+        [json!(1), json!(4), json!(7)]
+    );
+    assert_eq!(d[0]["ctxMin"], 10_000);
+    assert_eq!(d[0]["turns"], 10);
+    assert_eq!(d[0]["wastedTurns"], 1);
+    assert_eq!(d[0]["wastedRate"], 0.1);
+    assert_eq!(d[0]["redRate"], 0.0);
+    // No turns or usage recorded: unknown, not zero.
+    assert_eq!(d[1]["ctxMax"], 50_000);
+    assert!(
+        d[1]["turns"].is_null() && d[1]["wastedTurns"].is_null(),
+        "{c}"
+    );
+    assert!(d[1]["wastedRate"].is_null(), "{c}");
+    assert_eq!(d[1]["redRate"], 1.0);
+    assert_eq!(d[2]["wastedRate"], 0.25);
+
+    let cwd = tempfile::tempdir().unwrap();
+    let o = thrust(cwd.path(), &f.path(), &["board", "report", "--board", &b]);
+    assert!(o.status.success());
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    for want in [
+        "context by size decile: 3 sessions with a peak context, 1 unknown",
+        "  d1 10000-10000 tokens: 1 sessions, wasted 1 of 10 turns (10.0%), red 0.0%",
+        "  d4 50000-50000 tokens: 1 sessions, wasted unknown, red 100.0%",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in:\n{text}");
+    }
+}
