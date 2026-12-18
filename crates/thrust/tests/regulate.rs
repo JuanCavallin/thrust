@@ -143,6 +143,49 @@ fn bounded_orders_overlapping_tasks_within_the_caps_and_audits_each_edit() {
 }
 
 #[test]
+fn an_automatic_edit_and_its_audit_event_land_together_or_not_at_all() {
+    let f = setup();
+    let svc = f.svc();
+    let (b, ids) = overlapping(&svc);
+    bounded(&svc, &b);
+    // The audit write fails: the edit made just before it must not stay behind unaudited.
+    svc.store()
+        .write(|tx| {
+            tx.execute_batch(
+                "CREATE TRIGGER audit_down BEFORE INSERT ON events \
+                 WHEN NEW.type = 'board.autoedit' \
+                 BEGIN SELECT RAISE(ABORT, 'audit down'); END",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let err = svc.regulate_tick_at(&b, at(0)).unwrap_err();
+    assert!(err.to_string().contains("audit down"), "{err}");
+    for id in &ids {
+        assert!(
+            svc.get_task(id).unwrap().unwrap().depends_on.is_empty(),
+            "an unaudited edge stayed on {id}"
+        );
+    }
+    assert!(events_of(&svc, &b, "board.autoedit").is_empty());
+    assert!(events_of(&svc, &b, "board.edited").is_empty());
+
+    // With the audit back, the same tick edits and audits in one go.
+    svc.store()
+        .write(|tx| {
+            tx.execute_batch("DROP TRIGGER audit_down")?;
+            Ok(())
+        })
+        .unwrap();
+    let r = svc.regulate_tick_at(&b, at(1)).unwrap();
+    assert!(!r.edits.is_empty(), "{r:?}");
+    assert_eq!(
+        events_of(&svc, &b, "board.autoedit").len(),
+        events_of(&svc, &b, "board.edited").len()
+    );
+}
+
+#[test]
 fn a_quiet_running_task_sends_one_stalled_trigger() {
     let f = setup();
     let svc = f.svc();
