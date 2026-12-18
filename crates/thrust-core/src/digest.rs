@@ -110,6 +110,140 @@ pub fn failures(output: &str) -> Vec<(String, String)> {
     parse(output).sections
 }
 
+/// One test target of a cargo run to rerun: cargo's own selector for it, as printed after
+/// "to rerun pass" (`-p pkg --test name`), and the ids that failed in it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RerunTarget {
+    pub selector: Vec<String>,
+    pub tests: Vec<String>,
+}
+
+/// The most failing tests a targeted rerun takes; more is no flake.
+pub const RERUN_MAX_TESTS: usize = 32;
+
+/// The failing tests of a cargo test run grouped by target, for a rerun of just those: each
+/// `Running ...` block with failures, paired in order with cargo's "to rerun pass `...`" (or
+/// "N targets failed:") selectors. `None` when the output does not say exactly which tests
+/// failed where: no failures, a failing doctest, a count that does not pair up, an id or
+/// selector word that is not a plain name, or more than [`RERUN_MAX_TESTS`] tests.
+pub fn rerun_targets(output: &str) -> Option<Vec<RerunTarget>> {
+    // Each block: whether it is a doctest run, and its lines.
+    let mut blocks: Vec<(bool, Vec<&str>)> = Vec::new();
+    let mut selectors: Vec<Vec<String>> = Vec::new();
+    let mut summary = false;
+    for raw in output.lines() {
+        let line = raw.trim_end_matches('\r');
+        let t = line.trim();
+        if t.starts_with("Running ") {
+            blocks.push((false, Vec::new()));
+            continue;
+        }
+        if t.starts_with("Doc-tests ") {
+            blocks.push((true, Vec::new()));
+            continue;
+        }
+        if let Some(i) = t.find("to rerun pass `") {
+            let rest = &t[i + "to rerun pass `".len()..];
+            selectors.push(selector(rest.strip_suffix('`')?)?);
+            continue;
+        }
+        if t.starts_with("error: ") && t.ends_with(" targets failed:") {
+            summary = true;
+            continue;
+        }
+        if summary {
+            if let Some(s) = t.strip_prefix('`').and_then(|s| s.strip_suffix('`')) {
+                selectors.push(selector(s)?);
+                continue;
+            }
+            summary = false;
+        }
+        if let Some((_, lines)) = blocks.last_mut() {
+            lines.push(line);
+        }
+    }
+    let mut failing: Vec<Vec<String>> = Vec::new();
+    for (doc, lines) in &blocks {
+        let ids = parse(&lines.join("\n")).failing;
+        if ids.is_empty() {
+            continue;
+        }
+        if *doc {
+            return None;
+        }
+        failing.push(ids);
+    }
+    let total: usize = failing.iter().map(Vec::len).sum();
+    if failing.is_empty() || failing.len() != selectors.len() || total > RERUN_MAX_TESTS {
+        return None;
+    }
+    let plain_id = |id: &String| {
+        !id.starts_with('-') && !id.chars().any(|c| c.is_whitespace() || c.is_control())
+    };
+    if !failing.iter().flatten().all(plain_id) {
+        return None;
+    }
+    Some(
+        selectors
+            .into_iter()
+            .zip(failing)
+            .map(|(selector, tests)| RerunTarget { selector, tests })
+            .collect(),
+    )
+}
+
+/// A selector like `-p pkg --test name` as argv words; `None` for a doctest (`--doc`) or a word
+/// that is neither a known target flag nor a plain name.
+fn selector(s: &str) -> Option<Vec<String>> {
+    const FLAGS: [&str; 7] = [
+        "-p",
+        "--package",
+        "--lib",
+        "--bin",
+        "--test",
+        "--example",
+        "--bench",
+    ];
+    let words: Vec<String> = s.split_whitespace().map(str::to_owned).collect();
+    let ok = !words.is_empty()
+        && words.iter().all(|w| {
+            FLAGS.contains(&w.as_str())
+                || (!w.starts_with('-')
+                    && w.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+        });
+    ok.then_some(words)
+}
+
+/// How many tests ran and how many failed: libtest's `test result:` lines added up, else
+/// cargo-nextest's `Summary [..] N tests run: P passed, F failed` line. `None` when the output
+/// has neither.
+pub fn run_counts(output: &str) -> Option<(u32, u32)> {
+    let p = parse(output);
+    if p.tally {
+        return Some((p.passed.saturating_add(p.failed), p.failed));
+    }
+    let line = output
+        .lines()
+        .map(str::trim)
+        .rfind(|t| t.starts_with("Summary ["))?;
+    let (_, rest) = line.split_once(']')?;
+    let (run, rest) = rest.split_once(" run:")?;
+    let run = run.split_whitespace().next()?.parse::<u32>().ok()?;
+    let mut failed = 0u32;
+    for part in rest.split(',') {
+        let mut words = part.split_whitespace();
+        let (Some(n), Some(what)) = (words.next(), words.next()) else {
+            continue;
+        };
+        let Ok(n) = n.parse::<u32>() else { continue };
+        if matches!(what, "failed" | "timed") {
+            failed = failed.saturating_add(n);
+        }
+    }
+    Some((run, failed))
+}
+
 /// `s` cut to at most `max` characters: its head and tail around a marker naming the cut.
 pub fn head_tail(s: &str, max: usize) -> String {
     let n = chars(s);
@@ -448,6 +582,98 @@ warning: 1 warning emitted
         assert_eq!(f.len(), 1);
         assert_eq!(f[0].0, "a::bad");
         assert!(f[0].1.contains("right: 2"));
+    }
+
+    const CARGO_FAIL_FAST: &str = "\
+     Running unittests src/lib.rs (target/debug/deps/thrust_core-0a1b)
+
+running 2 tests
+test a::ok ... ok
+test a::bad ... FAILED
+
+failures:
+
+---- a::bad stdout ----
+boom
+
+failures:
+    a::bad
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
+error: test failed, to rerun pass `-p thrust-core --lib`
+";
+
+    #[test]
+    fn rerun_targets_pair_blocks_with_cargo_selectors() {
+        let t = rerun_targets(CARGO_FAIL_FAST).unwrap();
+        assert_eq!(
+            t,
+            vec![RerunTarget {
+                selector: vec!["-p".into(), "thrust-core".into(), "--lib".into()],
+                tests: vec!["a::bad".into()],
+            }]
+        );
+
+        let many = "\
+     Running unittests src/lib.rs (target/debug/deps/x-1)
+test m::one ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored
+     Running tests/merge.rs (target/debug/deps/merge-2)
+test result: ok. 3 passed; 0 failed; 0 ignored
+     Running tests/gate.rs (target/debug/deps/gate-3)
+test g::two ... FAILED
+test g::three ... FAILED
+test result: FAILED. 0 passed; 2 failed; 0 ignored
+   Doc-tests x
+test result: ok. 1 passed; 0 failed; 0 ignored
+error: 2 targets failed:
+    `-p x --lib`
+    `-p x --test gate`
+";
+        let t = rerun_targets(many).unwrap();
+        assert_eq!(t.len(), 2);
+        assert_eq!(t[0].selector, vec!["-p", "x", "--lib"]);
+        assert_eq!(t[0].tests, vec!["m::one"]);
+        assert_eq!(t[1].selector, vec!["-p", "x", "--test", "gate"]);
+        assert_eq!(t[1].tests, vec!["g::two", "g::three"]);
+    }
+
+    #[test]
+    fn rerun_targets_refuse_what_they_cannot_pin() {
+        // No selector line.
+        assert_eq!(rerun_targets(LIBTEST), None);
+        // A failing doctest stays with the full verify.
+        let doc = "\
+   Doc-tests x
+test src/lib.rs - f (line 3) ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored
+error: test failed, to rerun pass `-p x --doc`
+";
+        assert_eq!(rerun_targets(doc), None);
+        // A selector word that is no plain name.
+        let odd = CARGO_FAIL_FAST.replace("--lib`", "--lib; rm`");
+        assert_eq!(rerun_targets(&odd), None);
+        // More failing blocks than selectors.
+        let extra = format!(
+            "     Running tests/b.rs (target/debug/deps/b-1)\ntest z ... FAILED\n{CARGO_FAIL_FAST}"
+        );
+        assert_eq!(rerun_targets(&extra), None);
+        // Nothing failed.
+        assert_eq!(rerun_targets("test result: ok. 1 passed; 0 failed"), None);
+    }
+
+    #[test]
+    fn run_counts_read_libtest_and_nextest() {
+        assert_eq!(run_counts(LIBTEST), Some((2, 1)));
+        assert_eq!(
+            run_counts("     Summary [   0.012s] 3 tests run: 2 passed, 1 failed, 0 skipped"),
+            Some((3, 1))
+        );
+        assert_eq!(
+            run_counts("     Summary [   0.012s] 1 test run: 1 passed (1 flaky), 4 skipped"),
+            Some((1, 0))
+        );
+        assert_eq!(run_counts("error: no such package"), None);
     }
 
     #[test]
