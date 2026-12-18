@@ -72,7 +72,7 @@ pub const USAGE: &str = "usage: thrust <command> [--json] [--session <id>] [--bo
   board push [--api <url>] [--plan-only]
   board context [--json]
   board intent --mode <m> (--explicit | --inferred)
-  board report [--json]             (what landed and failed, with attempts and spend)
+  board report [--compare <board>] [--json]  (what landed and failed, what-ifs, reds; --compare: paired CI)
   board wait [--timeout 30m]        (until no task can move on its own; exit 0 done, 1 failure, 3 needs a person, 4 timeout)
   task add --title <t> --acceptance <a> --scope <a,b> [--after <k1,k2>] [--key <k>]
            [--related <id> --reason <why>]  (needed to add past a strong match)

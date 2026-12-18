@@ -66,6 +66,8 @@ const VALUE_FLAGS: &[&str] = &[
     "path",
     // board replay
     "policy",
+    // board report
+    "compare",
 ];
 
 const BOOL_FLAGS: &[&str] = &[

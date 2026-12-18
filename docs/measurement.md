@@ -1,6 +1,7 @@
 # Measurement
 
-`thrust board report [--board <id>] [--json]` is the automated retrospective of one board. It
+`thrust board report [--board <id>] [--compare <board>] [--json]` is the automated retrospective
+of one board. It
 reads the board's store and nothing else: no git, no transcripts, no network. Any session may run
 it, and it works on a running board, where open intervals end at the time of the report (`at`).
 
@@ -17,6 +18,11 @@ not record yet, and describes the paired method for comparing two ways of doing 
 | `decisions` (`created_at` to `answered_at`) | person waits |
 | `task_outcomes` | landed or failed, gate attempts, `fixOf` |
 | each task's planned `estimate` (`plan_json`) | estimate error |
+| `events` of type `plan.forecast` (`p50`, `p80` in minutes) | forecast against measured wall |
+| `runs` (`workers`, start and end) | idle capacity, the workers of the what-ifs |
+| `evidence` of kind `verify` with `gate: true`, red | red gate classes |
+| `test_results` of the board's merge items | the flaky quarantine list |
+| `gate_rules` not revoked | gate rules in force |
 
 ## Board numbers
 
@@ -30,6 +36,8 @@ not record yet, and describes the paired method for comparing two ways of doing 
 - **estimate**: estimate error over done tasks that have an estimate (see
   [Estimate error](#estimate-error)).
 - **tasks**: one entry per task, in board order.
+- **forecast**, **idle**, **counterfactuals**, **cache**, **reds**, **quarantine**,
+  **gateRules**: see the sections below. **comparison** is set only with `--compare`.
 
 ## Task numbers
 
@@ -117,9 +125,128 @@ estimate and work minutes:
 
 The board-level `estimateMin` and `actualMin` are the two sums.
 
+## Forecast against measured wall
+
+`plan apply` records the plan-time forecast as a `plan.forecast` event (`p50`, `p80`, minutes).
+**forecast** shows the last one beside **measuredMin** (the board's `wallMin`), **errorPct**
+(`(measured - p50) / p50` in percent, positive when slower than forecast) and **withinP80**.
+Boards created before the event existed have no forecast: the field is `null` and the text line
+is left out. The per-task estimate error is in [Estimate error](#estimate-error).
+
+## Idle capacity
+
+The runner's capacity is the workers of each of the board's `runs` times its minutes, in
+**worker-minutes** (a run that never closed counts until the board ended, else until `at`).
+**busyMin** is the worker-minutes a headless session ran (at most the capacity at any moment).
+Each idle worker-minute goes to one cause:
+
+| Cause | When |
+|---|---|
+| `paused` | the board was paused |
+| `admissionBound` | a task was `ready` or `queued` but did not start: memory admission, build slots, plan limits or the runner's own pacing held it back |
+| `dagBound` | nothing was ready: the dependency graph held the work back |
+
+When fewer tasks are ready than workers are idle, the rest of the idle workers are dag-bound. A
+large `dagBound` asks for a wider plan (fewer, looser edges); a large `admissionBound` asks for
+more memory per worker or fewer workers.
+
+## Counterfactuals
+
+The simulator (`thrust_core::sim::list_schedule`, the one `plan route` uses) runs the board's
+tasks again on their **real durations**: each task's `workMin`, else its estimate's mode, else 0.
+Cancelled tasks and edges to them are left out, conflicts count as 0. The spin-up per session is
+the board's measured mean (the time to the first tool step and the startup tokens of the measured
+sessions), else the simulator's defaults; the merge gate is the simulator's 3 minutes.
+**baselineMin** is that simulation with the board's workers (the most any run had, 1 without
+runs). Each counterfactual compares a changed board with the baseline, so the model's own error
+mostly cancels:
+
+- **fuse**: every task under 15 work minutes joins another: one with a single dependency joins
+  that dependency's task, ones without dependencies join each other in pairs. Each task fused
+  away saves one session's spin-up tokens.
+- **split**: every task on the critical path with 45 or more work minutes (L or XL) becomes two
+  halves of half the time that run in parallel; its dependents wait for both. Each split costs
+  one more spin-up (negative tokens saved).
+- **workers**: the same board with 1 or 2 workers more or fewer (never under 1). Tokens do not
+  change.
+
+Each item has **makespanMin**, **deltaMin** (`makespan - baseline`, negative is faster) and
+**tokensSaved**. Kinds with nothing to change (no short task to fuse, no large critical task) are
+left out. These are what-ifs on one run's durations: a fused task may take longer than the sum of
+its parts, and a split task rarely halves cleanly. Treat a large delta as a lead for the next
+plan, not a promise.
+
+## Cache by prompt prefix and gap
+
+The prompt cache lives about 5 minutes, and only a session that starts with the same prompt
+prefix can read it. **cache.byPrefix** groups the sessions by `run_sessions.prompt_prefix_hash`
+when the store has that column (`unrecorded` otherwise, which is every session today).
+**cache.byGap** groups them by the gap since an earlier session with the same prefix last held the
+cache: `first` (no earlier session), `under5m` (another was running at the start, or ended less
+than 5 minutes before) and `over5m`. Each group has its **sessions**, the **measured** ones with
+recorded cache reads, their **input** and **cacheRead**, and **rate** (`cacheRead / input`). A low
+`under5m` rate means the prefix is not stable; a large `over5m` group means sessions start too far
+apart for the cache to help.
+
+## Red gate classes
+
+Each red gate verify run of the board's tasks (the `verify` evidence the merge gate writes, not
+the base check of the target) gets one class from its output tail, in this order:
+
+| Class | When |
+|---|---|
+| `unknown` | a cached red, or no output kept |
+| `infra` | the output names an environment failure: `os error`, a missing path or file, a file in use or locked, access denied, no space, a timeout or refused connection |
+| `format` | a format check: `Diff in`, `rustfmt`, `cargo fmt`, `prettier`, `would reformat`, `gofmt` |
+| `ownTest` | tests panicked, all in files inside the task's write scope |
+| `outsideScope` | a test panicked in a file outside the task's write scope: a test that pins behavior the task changed |
+| `semantic` | anything else: a compile error, a lint, a failure without a location |
+
+Only `semantic` and `ownTest` reds are the task's own work; the rest point at the environment,
+the formatting step or the scope. A board with many `format` reds should set a fast `check` with
+the formatter; many `infra` reds point at shared target dirs or stale paths; many
+`outsideScope` reds ask for wider scopes. The classes read text and can be wrong: the list
+(**reds.list**, oldest first, with task id and time) lets a person check them.
+
+## Quarantine and gate rules
+
+- **quarantine**: tests that failed and passed in the same gate (same merge item and attempt),
+  newest first, with the task of their latest such gate and how many gates they flaked in. These
+  are the candidates to quarantine or fix; a test that failed in one attempt and passed in a later
+  one is not listed, since the code changed between them.
+- **gateRules**: learned gate rules in force (not revoked) for the board's repo: keyed by its
+  root, or by a repo key its tasks' judged calls used. Each has its command **shape**, **verdict**,
+  **source**, **kind** (`pinned` when its source says a person pinned it, else `promoted`) and its
+  evidence (**cleanRuns**, **tasks**, **strikes**).
+
+Test names and command shapes are process text: the text output prints them only inside the
+untrusted block.
+
+## Comparing two boards: `--compare`
+
+`thrust board report --board <B> --compare <A>` adds **comparison**: a paired comparison of B
+against A, task by task. A pair is a task of B and the task of A with the same key (fix tasks left
+out), so run the same plan twice. Per pair, the difference is B minus A of:
+
+| Metric | Per task | Better |
+|---|---|---|
+| `landedFirstTry` | 1 when it landed with 1 gate attempt, else 0; pairs where both have an outcome | higher |
+| `costPerLanded` | its sessions' cost in USD; pairs where both landed and both costs are known | lower |
+| `queueWaitMin` | its lost `queue` minutes | lower |
+
+Each metric reports the **medianDiff** of the pairs and a **bootstrap 95% confidence interval**:
+2000 resamples of the pairs with replacement, the median of each, and the 2.5th and 97.5th
+percentiles of those medians. The generator is seeded with a fixed **seed**, so the same boards
+give the same interval. The **verdict** is `improved` (or `worse`) only when the interval excludes
+zero on the better (or worse) side, `no difference` otherwise, and `too few pairs` under 3 pairs.
+A board run once per arm still varies a lot between runs: prefer the paired method below across
+several runs before acting on one comparison.
+
 ## Known gaps
 
-- Cache reads and writes are not stored per session yet (see [Tokens](#tokens)).
+- Cache reads and writes are columns of `run_sessions` since store v13, `null` until the runner
+  fills them (see [Tokens](#tokens)). No prompt prefix hash is stored yet, so `cache.byPrefix`
+  is one `unrecorded` group.
 - Startup is measured only on sessions with fewer than 40 tool steps.
 - Merge items do not record when they started waiting for approval, so `merge_approval: manual`
   waits count as `merge`, not as person waits.

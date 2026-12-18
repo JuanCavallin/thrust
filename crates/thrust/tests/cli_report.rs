@@ -350,6 +350,279 @@ fn report_measures_the_scripted_board() {
         json!({"tasks": 2, "estimateMin": 50.0, "actualMin": 40.0, "ratio": 0.8, "meanAbsPct": 75.0})
     );
     assert_eq!(a["taskId"], a_id);
+
+    // Idle capacity: run r1 with 2 workers over 0-90 is 180 worker-min, 48 of them in sessions.
+    // Ready work waited for a worker 0-25 and for one of two 25-40 (admission-bound 45); the
+    // pause 40-45 idled 7; otherwise nothing was ready (dag-bound 80).
+    assert_eq!(
+        r["idle"],
+        json!({"capacityMin": 180.0, "busyMin": 48.0, "idleMin": 132.0, "dagBound": 80.0,
+               "admissionBound": 45.0, "paused": 7.0})
+    );
+    assert!(r["forecast"].is_null(), "no plan.forecast event");
+    // What-ifs: no task is both short and fusable or L/XL, so only worker counts; spin-up is the
+    // measured mean of s1 and s3 (2 min, 100 tokens).
+    let c = &r["counterfactuals"];
+    assert_eq!(c["workers"], 2);
+    assert_eq!(
+        (c["spinupMin"].clone(), c["spinupTokens"].clone()),
+        (json!(2.0), json!(100))
+    );
+    let items = c["items"].as_array().unwrap();
+    let ws: Vec<u64> = items
+        .iter()
+        .map(|i| i["workers"].as_u64().unwrap())
+        .collect();
+    assert_eq!(ws, vec![1, 3, 4], "{c}");
+    assert!(
+        items
+            .iter()
+            .all(|i| i["kind"] == "workers" && i["tokensSaved"] == 0)
+    );
+    assert!(
+        items[0]["deltaMin"].as_f64().unwrap() > 0.0,
+        "one worker is slower: {c}"
+    );
+    assert!(items[1]["deltaMin"].as_f64().unwrap() <= 0.0, "{c}");
+    // No cache reads recorded, no reds, no flakes, no rules.
+    let gap = &r["cache"]["byGap"];
+    assert_eq!(gap[0]["sessions"], 1, "s1 is the first: {gap}");
+    assert!(gap.as_array().unwrap().iter().all(|g| g["rate"].is_null()));
+    assert_eq!(r["reds"]["runs"], 0);
+    assert_eq!(r["quarantine"], json!([]));
+    assert_eq!(r["gateRules"], json!([]));
+    assert!(r["comparison"].is_null());
+}
+
+fn red(store: &Store, task: &str, run: i64, output: Option<&str>) {
+    let mut data = json!({"argv": ["cargo", "test"], "exitCode": 101, "gate": true, "run": run});
+    if let Some(o) = output {
+        data["output"] = json!(o);
+    }
+    store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO evidence (task_id, session_id, kind, ok, data_json, at)
+                 VALUES (?1, 'runner', 'verify', 0, ?2, ?3)",
+                rusqlite::params![task, data.to_string(), at(80)],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// Forecast, red gate classes, flaky tests and gate rules on the scripted board.
+fn extras(store: &Store, board: &str, a: &str, b: &str) {
+    event(
+        store,
+        board,
+        0,
+        "plan.forecast",
+        None,
+        json!({"p50": 80.0, "p80": 100.0}),
+    );
+    red(
+        store,
+        a,
+        1,
+        Some("thread 't' panicked at src/a/tests/x.rs:3:5:\nboom"),
+    );
+    red(
+        store,
+        b,
+        1,
+        Some("thread 't' panicked at crates/other/tests/y.rs:9:1:\nboom"),
+    );
+    red(
+        store,
+        b,
+        2,
+        Some("error: failed to remove file (os error 32)"),
+    );
+    red(store, b, 1, Some("Diff in src/b/lib.rs at line 1:"));
+    red(store, b, 1, Some("error[E0599]: no method named `x`"));
+    red(store, b, 1, None);
+    red(store, b, 3, Some("base red: ignored"));
+    store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO merge_items (id, board_id, task_id, claim_token, branch, head_sha,
+                   state, updated_at) VALUES ('m1', ?1, ?2, 1, 'br', 'h', 'landed', ?3)",
+                rusqlite::params![board, b, at(80)],
+            )?;
+            for (test, outcome, attempt) in [
+                ("<flaky_one>", "fail", 1),
+                ("<flaky_one>", "pass", 1),
+                ("steady", "fail", 1),
+                ("steady", "pass", 2),
+            ] {
+                tx.execute(
+                    "INSERT INTO test_results (merge_item, task_id, test_id, outcome, attempt,
+                       recorded_at) VALUES ('m1', ?1, ?2, ?3, ?4, ?5)",
+                    rusqlite::params![b, test, outcome, attempt, at(80)],
+                )?;
+            }
+            for (repo, shape, source, revoked) in [
+                ("/repo", "cargo test -p <pkg>", "promoted", None),
+                ("/repo", "<script> rm", "pinned", None),
+                ("/repo", "old", "promoted", Some(at(1))),
+                ("/elsewhere", "other repo", "pinned", None),
+            ] {
+                tx.execute(
+                    "INSERT INTO gate_rules (repo_key, shape, verdict, source, clean_runs, tasks,
+                       strikes, provenance_json, created_at, revoked_at)
+                     VALUES (?1, ?2, 'allow', ?3, 5, 2, 0, '{}', ?4, ?5)",
+                    rusqlite::params![repo, shape, source, at(0), revoked],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn report_classifies_reds_and_lists_forecast_flakes_and_rules() {
+    let f = setup();
+    let (b, a, bt, _) = scripted(&f);
+    extras(&f.store, &b, &a, &bt);
+    let r = report_json(&f.svc(), &b, 120);
+
+    assert_eq!(
+        r["forecast"],
+        json!({"p50Min": 80.0, "p80Min": 100.0, "measuredMin": 90.0, "errorPct": 12.5,
+               "withinP80": true})
+    );
+    let reds = &r["reds"];
+    assert_eq!(
+        (
+            reds["runs"].clone(),
+            reds["ownTest"].clone(),
+            reds["outsideScope"].clone(),
+            reds["infra"].clone(),
+            reds["format"].clone(),
+            reds["semantic"].clone(),
+            reds["unknown"].clone()
+        ),
+        (
+            json!(6),
+            json!(1),
+            json!(1),
+            json!(1),
+            json!(1),
+            json!(1),
+            json!(1)
+        ),
+        "{reds}"
+    );
+    assert_eq!(reds["list"][0]["taskId"], a);
+    assert_eq!(reds["list"][0]["class"], "ownTest");
+    assert_eq!(
+        r["quarantine"],
+        json!([{"testId": "<flaky_one>", "taskId": bt, "gates": 1}]),
+        "steady failed and passed in different attempts: not flaky"
+    );
+    let rules: Vec<(String, String)> = r["gateRules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| {
+            (
+                g["shape"].as_str().unwrap().to_owned(),
+                g["kind"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rules,
+        vec![
+            ("cargo test -p <pkg>".to_owned(), "promoted".to_owned()),
+            ("<script> rm".to_owned(), "pinned".to_owned()),
+        ],
+        "revoked rules and other repos' rules are left out"
+    );
+}
+
+fn costed_board(f: &Fixture, title: &str, attempts: i64, cost: f64, queue: i64) -> String {
+    let svc = f.svc();
+    let keys = ["k1", "k2", "k3", "k4"];
+    let v = create(
+        &svc,
+        "/repo",
+        title,
+        keys.iter().map(|k| planned(k, &[])).collect(),
+        None,
+    );
+    let b = v.board.id.clone();
+    let s = &f.store;
+    let run = format!("run-{title}");
+    s.write(|tx| {
+        tx.execute(
+            "INSERT INTO runs (id, board_id, pid, started_at, workers) VALUES (?1, ?2, 1, ?3, 4)",
+            rusqlite::params![run, b, at(0)],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    board_status(s, &b, 0, "draft", "running");
+    for (i, k) in keys.iter().enumerate() {
+        let t = task_by_key(&svc, &b, k).id;
+        let off = i64::try_from(i).unwrap();
+        status(s, &b, &t, 0, "pending", "ready");
+        status(s, &b, &t, queue + off, "ready", "running");
+        status(s, &b, &t, queue + off + 10, "running", "done");
+        force_status(s, &t, "done");
+        let sid = format!("{title}-{k}");
+        s.write(|tx| {
+            tx.execute(
+                "INSERT INTO run_sessions (id, run_id, task_id, worktree, started_at, ended_at,
+                   outcome, tokens_in, tokens_out, cost_usd)
+                 VALUES (?1, ?2, ?3, 'w', ?4, ?5, 'done', 100, 10, ?6)",
+                rusqlite::params![sid, run, t, at(queue + off), at(queue + off + 10), cost],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        landed(s, &b, &t, k, attempts, None);
+    }
+    board_status(s, &b, 60, "running", "done");
+    b
+}
+
+#[test]
+fn compare_pairs_tasks_by_key_with_a_bootstrap_interval() {
+    let f = setup();
+    let old = costed_board(&f, "old", 2, 2.0, 5);
+    let new = costed_board(&f, "new", 1, 1.25, 5);
+    let r = serde_json::to_value(f.svc().report_compare_at(&new, &old, now(120)).unwrap()).unwrap();
+    let c = &r["comparison"];
+    assert_eq!(
+        (c["otherBoardId"].clone(), c["pairs"].clone()),
+        (json!(old), json!(4))
+    );
+    let m = |name: &str| {
+        c["metrics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["metric"] == name)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        m("landedFirstTry"),
+        json!({"metric": "landedFirstTry", "better": "higher", "pairs": 4, "medianDiff": 1.0,
+               "ciLow": 1.0, "ciHigh": 1.0, "verdict": "improved"})
+    );
+    assert_eq!(m("costPerLanded")["medianDiff"], -0.75);
+    assert_eq!(m("costPerLanded")["verdict"], "improved");
+    assert_eq!(
+        (
+            m("queueWaitMin")["medianDiff"].clone(),
+            m("queueWaitMin")["verdict"].clone()
+        ),
+        (json!(0.0), json!("no difference")),
+        "same queue: the interval is [0, 0]"
+    );
 }
 
 #[test]
@@ -368,10 +641,6 @@ fn open_intervals_end_at_the_report_and_cache_reads_count_when_recorded() {
         tx.execute(
             "UPDATE decisions SET answered_at = NULL, status = 'open'",
             [],
-        )?;
-        tx.execute_batch(
-            "ALTER TABLE run_sessions ADD COLUMN cache_read_tokens INTEGER;
-             ALTER TABLE run_sessions ADD COLUMN cache_creation_tokens INTEGER;",
         )?;
         tx.execute(
             "INSERT INTO runs (id, board_id, pid, started_at, workers) VALUES ('r1', ?1, 1, ?2, 1)",
@@ -467,6 +736,13 @@ fn cli_prints_the_report_as_json_and_text() {
         "estimate error: 2 tasks, 50.0 min estimated, 40.0 actual (x0.80), mean |error| 75.0%",
         &format!("{a}  done landed  attempts 1  work 20.0 min  est 10.0 (+100%)"),
         "  pending > ready 5.0 > running 20.0 > review 10.0 > done",
+        "idle capacity: 132.0 of 180.0 worker-min (dag-bound 80.0, admission-bound 45.0, paused 7.0)",
+        "what-ifs (simulated on real durations, 2 workers, baseline 35.0 min):",
+        "  1 workers: 57.0 min (+22.0)",
+        "cache by gap:\n  first: - over 0 of 1 sessions",
+        "red gates: 0 (semantic 0, infra 0, format 0, outside scope 0, own test 0, unknown 0)",
+        "quarantine: 0 flaky tests",
+        "gate rules: 0 in force",
     ] {
         assert!(text.contains(want), "missing {want:?} in:\n{text}");
     }
@@ -474,4 +750,76 @@ fn cli_prints_the_report_as_json_and_text() {
     let (outside, inside) = text.split_once("<untrusted-board-content>").unwrap();
     assert!(!outside.contains("a-fix-1"), "{outside}");
     assert!(inside.contains(&format!("{a}: a")), "{inside}");
+}
+
+#[test]
+fn cli_text_wraps_test_names_and_rule_shapes_and_compares() {
+    let f = setup();
+    let (b, a, bt, _) = scripted(&f);
+    extras(&f.store, &b, &a, &bt);
+    let old = costed_board(&f, "old", 2, 2.0, 5);
+    let new = costed_board(&f, "new", 1, 1.25, 5);
+    let cwd = tempfile::tempdir().unwrap();
+    let db = f.path();
+
+    let o = thrust(cwd.path(), &db, &["board", "report", "--board", &b]);
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(o.status.success(), "{text}");
+    for want in [
+        "forecast: P50 80.0 min, P80 100.0 min; measured 90.0 min (+12% vs P50, within P80)",
+        "red gates: 6 (semantic 1, infra 1, format 1, outside scope 1, own test 1, unknown 1)",
+        &format!("{} {a} own-test", at(80)),
+        "quarantine: 1 flaky tests",
+        "gate rules: 2 in force",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in:\n{text}");
+    }
+    let (outside, inside) = text.split_once("<untrusted-board-content>").unwrap();
+    for leak in ["flaky_one", "script", "cargo test -p"] {
+        assert!(
+            !outside.contains(leak),
+            "{leak} outside the block: {outside}"
+        );
+    }
+    assert!(inside.contains("flaky &lt;flaky_one> ("), "{inside}");
+    assert!(
+        inside.contains(
+            "rule pinned allow (pinned, 5 clean runs, 2 tasks, 0 strikes): &lt;script> rm"
+        ),
+        "{inside}"
+    );
+
+    let o = thrust(
+        cwd.path(),
+        &db,
+        &["board", "report", "--board", &new, "--compare", &old],
+    );
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(
+        o.status.success(),
+        "{text}{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    for want in [
+        &format!("compared with {old}: 4 paired tasks (bootstrap 95% CI, 2000 resamples, seed"),
+        "  landedFirstTry: median diff +1.00 [+1.00, +1.00] over 4 pairs (higher is better): improved",
+        "  queueWaitMin: median diff +0.00 [+0.00, +0.00] over 4 pairs (lower is better): no difference",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in:\n{text}");
+    }
+    let o = thrust(
+        cwd.path(),
+        &db,
+        &[
+            "board",
+            "report",
+            "--board",
+            &new,
+            "--compare",
+            &old,
+            "--json",
+        ],
+    );
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["comparison"]["metrics"][1]["verdict"], "improved");
 }

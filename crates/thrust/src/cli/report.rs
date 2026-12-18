@@ -1,10 +1,11 @@
-//! `thrust board report [--board <id>] [--json]`: the board's retrospective (see
-//! `docs/measurement.md`). Numbers and generated ids print plainly; task keys and outcome reasons
-//! are planner and process text, so they go in the untrusted block.
+//! `thrust board report [--board <id>] [--compare <board>] [--json]`: the board's retrospective
+//! (see `docs/measurement.md`). Numbers, hashes and generated ids print plainly; task keys,
+//! outcome reasons, test names and gate-rule command shapes are planner and process text, so they
+//! go in the untrusted block.
 
 use crate::cli::*;
 use crate::service::BoardReport;
-use crate::service::report::{Lost, Segment, Tokens};
+use crate::service::report::{CacheGroup, Comparison, Counterfactuals, Lost, Segment, Tokens};
 
 fn pct(share: f64) -> String {
     format!("{:.1}%", share * 100.0)
@@ -93,6 +94,58 @@ fn report_text(r: &BoardReport) -> String {
         )),
         _ => lines.push("estimate error: no done task with an estimate".to_owned()),
     }
+    if let Some(f) = &r.forecast {
+        let mut l = format!(
+            "forecast: P50 {:.1} min, P80 {:.1} min",
+            f.p50_min, f.p80_min
+        );
+        if let (Some(m), Some(e)) = (f.measured_min, f.error_pct) {
+            let within = if f.within_p80 == Some(true) {
+                "within"
+            } else {
+                "over"
+            };
+            l.push_str(&format!(
+                "; measured {m:.1} min ({e:+.0}% vs P50, {within} P80)"
+            ));
+        }
+        lines.push(l);
+    }
+    if let Some(i) = &r.idle {
+        lines.push(format!(
+            "idle capacity: {:.1} of {:.1} worker-min (dag-bound {:.1}, admission-bound {:.1}, paused {:.1})",
+            i.idle_min, i.capacity_min, i.dag_bound, i.admission_bound, i.paused
+        ));
+    }
+    if let Some(c) = &r.counterfactuals {
+        lines.extend(counterfactual_lines(c));
+    }
+    lines.extend(cache_lines("cache by prefix", &r.cache.by_prefix));
+    lines.extend(cache_lines("cache by gap", &r.cache.by_gap));
+    let g = &r.reds;
+    lines.push(format!(
+        "red gates: {} (semantic {}, infra {}, format {}, outside scope {}, own test {}, unknown {})",
+        g.runs, g.semantic, g.infra, g.format, g.outside_scope, g.own_test, g.unknown
+    ));
+    for red in &g.list {
+        lines.push(format!(
+            "  {} {} {}",
+            red.at,
+            red.task_id,
+            red.class.as_str()
+        ));
+    }
+    lines.push(format!(
+        "quarantine: {} flaky tests (names below)",
+        r.quarantine.len()
+    ));
+    lines.push(format!(
+        "gate rules: {} in force (shapes below)",
+        r.gate_rules.len()
+    ));
+    if let Some(c) = &r.comparison {
+        lines.extend(comparison_lines(c));
+    }
     if r.outcomes.is_empty() {
         lines.push("no outcomes yet".to_owned());
     }
@@ -137,6 +190,17 @@ fn report_text(r: &BoardReport) -> String {
             .as_ref()
             .map(|why| format!("{} ({}): {why}", o.task_id, o.key))
     }));
+    items.extend(
+        r.quarantine
+            .iter()
+            .map(|f| format!("flaky {} ({}, {} gates)", f.test_id, f.task_id, f.gates)),
+    );
+    items.extend(r.gate_rules.iter().map(|g| {
+        format!(
+            "rule {} {} ({}, {} clean runs, {} tasks, {} strikes): {}",
+            g.kind, g.verdict, g.source, g.clean_runs, g.tasks, g.strikes, g.shape
+        )
+    }));
     let block = untrusted(&items, Cap::ALL);
     if !block.is_empty() {
         lines.push(block);
@@ -144,11 +208,76 @@ fn report_text(r: &BoardReport) -> String {
     lines.join("\n")
 }
 
+fn counterfactual_lines(c: &Counterfactuals) -> Vec<String> {
+    let mut lines = vec![format!(
+        "what-ifs (simulated on real durations, {} workers, baseline {:.1} min):",
+        c.workers, c.baseline_min
+    )];
+    for i in &c.items {
+        let what = match i.kind.as_str() {
+            "fuse" => format!("fuse {} short tasks", i.task_ids.len()),
+            "split" => format!("split {} L/XL critical tasks", i.task_ids.len()),
+            _ => format!("{} workers", i.workers),
+        };
+        let mut l = format!("  {what}: {:.1} min ({:+.1})", i.makespan_min, i.delta_min);
+        if i.tokens_saved != 0 {
+            l.push_str(&format!(", {:+} spin-up tokens saved", i.tokens_saved));
+        }
+        if !i.task_ids.is_empty() {
+            l.push_str(&format!(" [{}]", i.task_ids.join(", ")));
+        }
+        lines.push(l);
+    }
+    lines
+}
+
+fn cache_lines(title: &str, groups: &[CacheGroup]) -> Vec<String> {
+    let mut lines = vec![format!("{title}:")];
+    for g in groups.iter().filter(|g| g.sessions > 0) {
+        let rate = g.rate.map_or_else(|| "-".to_owned(), pct);
+        lines.push(format!(
+            "  {}: {rate} over {} of {} sessions",
+            g.group, g.measured, g.sessions
+        ));
+    }
+    if lines.len() == 1 {
+        lines[0].push_str(" no sessions");
+    }
+    lines
+}
+
+fn comparison_lines(c: &Comparison) -> Vec<String> {
+    let mut lines = vec![format!(
+        "compared with {}: {} paired tasks (bootstrap 95% CI, {} resamples, seed {})",
+        c.other_board_id, c.pairs, c.resamples, c.seed
+    )];
+    for m in &c.metrics {
+        let num = |v: Option<f64>| v.map_or_else(|| "-".to_owned(), |x| format!("{x:+.2}"));
+        lines.push(format!(
+            "  {}: median diff {} [{}, {}] over {} pairs ({} is better): {}",
+            m.metric,
+            num(m.median_diff),
+            num(m.ci_low),
+            num(m.ci_high),
+            m.pairs,
+            m.better,
+            m.verdict
+        ));
+    }
+    lines
+}
+
 impl Cx {
     pub(super) fn board_report(&self, e: &Emit) -> Out {
         let svc = self.svc()?;
         let id = self.board_id(&svc)?;
-        let r = svc.report(&id)?;
+        let r = match self.a.nonempty("compare") {
+            Some(other) => {
+                let other = svc.resolve_board("", Some(other))?.id;
+                svc.report_compare(&id, &other)?
+            }
+            None => svc.report(&id)?,
+        };
         e.ok(&r, || report_text(&r))
     }
 }

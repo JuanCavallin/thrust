@@ -1,19 +1,30 @@
 //! `board report`: the automated retrospective of one board, read from the store and nothing
 //! else. Per task: a status timeline, work minutes, tokens by kind, startup against work tokens,
 //! the estimate's error and the time lost by cause; for the board: their sums, the fix share and
-//! the outcome totals. `docs/measurement.md` defines every number and how to compare two runs.
+//! the outcome totals, the forecast against the measured wall, idle capacity by cause,
+//! counterfactuals from the simulator, cache reads by prompt prefix and by gap, red gate runs by
+//! class, flaky tests and gate rules in force, and with `--compare` a paired comparison with
+//! another board. `docs/measurement.md` defines every number and how to compare two runs.
 //!
 //! Sources: `task.status` and `board.status` events (timelines, pauses, the board's wall time),
 //! `run_sessions` and `run_steps` (sessions, tokens, spin-up), `decisions` (person waits),
-//! `task_outcomes` (landed or failed, gate attempts) and each task's planned `estimate`.
+//! `task_outcomes` (landed or failed, gate attempts) and each task's planned `estimate`;
+//! `plan.forecast` events, `runs` (workers), gate `verify` evidence, `test_results` and
+//! `gate_rules`.
 //!
 //! Lost time is counted in task-minutes and each minute goes to one cause: a minute a person was
 //! being waited on (an open decision of the task or of the whole board) is a person wait and is
 //! subtracted from the cause; of the rest, a minute the board was paused is `paused`.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde::Serialize;
 use serde_json::Value;
 use thrust_core::outcome::{OutcomeRecord, OutcomeTotals, totals};
+use thrust_core::scope::{Scope, to_repo_path};
+use thrust_core::sim::replay::FORECAST_EVENT;
+use thrust_core::sim::rng::Rng;
+use thrust_core::sim::{self, CostModel, Estimate, SimTask};
 use thrust_core::state::{BoardStatus, TaskStatus};
 use thrust_store::Conn;
 
@@ -48,6 +59,21 @@ pub struct BoardReport {
     pub estimate: EstimateError,
     /// In board order.
     pub tasks: Vec<TaskReport>,
+    /// The plan-time forecast against the measured wall; `None` on boards without a
+    /// `plan.forecast` event.
+    pub forecast: Option<ForecastCheck>,
+    /// Idle worker capacity by why it was idle; `None` without runner runs.
+    pub idle: Option<Idle>,
+    /// What-ifs from the simulator on the board's real durations; `None` without durations.
+    pub counterfactuals: Option<Counterfactuals>,
+    pub cache: CacheView,
+    pub reds: RedGates,
+    /// Tests that failed and passed in the same gate: candidates for quarantine.
+    pub quarantine: Vec<FlakyTest>,
+    /// Gate rules in force for the board's repo.
+    pub gate_rules: Vec<GateRule>,
+    /// Set by `--compare <board>`.
+    pub comparison: Option<Comparison>,
 }
 
 /// Tokens of headless sessions by kind. `input` is the whole prompt side, cache reads and
@@ -151,6 +177,24 @@ impl Service<'_> {
         self.report_at(board_id, Clock::now())
     }
 
+    /// The report of `board_id` with a paired comparison against `other` (see
+    /// `docs/measurement.md`): differences are `board_id` minus `other`.
+    pub fn report_compare(&self, board_id: &str, other: &str) -> Result<BoardReport> {
+        self.report_compare_at(board_id, other, Clock::now())
+    }
+
+    pub fn report_compare_at(
+        &self,
+        board_id: &str,
+        other: &str,
+        now: jiff::Timestamp,
+    ) -> Result<BoardReport> {
+        let mut r = self.report_at(board_id, now)?;
+        let o = self.report_at(other, now)?;
+        r.comparison = Some(compare(&r, &o));
+        Ok(r)
+    }
+
     /// The report with open intervals closed at `now`.
     pub fn report_at(&self, board_id: &str, now: jiff::Timestamp) -> Result<BoardReport> {
         self.read(|c| {
@@ -160,6 +204,10 @@ impl Service<'_> {
             let events = load_events(c, board_id)?;
             let sessions = load_sessions(c, board_id, now_ms)?;
             let decisions = load_decisions(c, board_id, now_ms)?;
+            let runs = load_runs(c, board_id)?;
+            let reds = load_reds(c, board_id)?;
+            let flaky = load_flaky(c, board_id)?;
+            let rules = load_rules(c, board_id)?;
             Ok(build(
                 v.board.id,
                 v.board.status,
@@ -170,6 +218,11 @@ impl Service<'_> {
                     events,
                     sessions,
                     decisions,
+                    runs,
+                    reds,
+                    flaky,
+                    rules,
+                    fold: cfg!(any(windows, target_os = "macos")),
                     now_ms,
                     at: clock::iso(now),
                 },
@@ -188,6 +241,7 @@ struct Event {
     task_id: Option<String>,
     from: Option<String>,
     to: Option<String>,
+    data: Value,
 }
 
 struct Session {
@@ -202,6 +256,8 @@ struct Session {
     cost_usd: Option<f64>,
     first_step: Option<i64>,
     steps: usize,
+    /// The hash of the session's prompt prefix, when the store records one.
+    prefix: Option<String>,
 }
 
 struct Decision {
@@ -213,6 +269,12 @@ struct Inputs {
     events: Vec<Event>,
     sessions: Vec<Session>,
     decisions: Vec<Decision>,
+    runs: Vec<RunSpan>,
+    reds: Vec<RedRow>,
+    flaky: Vec<FlakyTest>,
+    rules: Vec<GateRule>,
+    /// Match write scopes case-insensitively.
+    fold: bool,
     now_ms: i64,
     /// `now_ms` as stored text.
     at: String,
@@ -229,9 +291,9 @@ fn u64_of(n: i64) -> u64 {
 fn load_events(c: &Conn, board_id: &str) -> Result<Vec<Event>> {
     let mut st = c.prepare(
         "SELECT at, type, task_id, data_json FROM events
-         WHERE board_id = ?1 AND type IN ('task.status', 'board.status') ORDER BY seq",
+         WHERE board_id = ?1 AND type IN ('task.status', 'board.status', ?2) ORDER BY seq",
     )?;
-    let rows = st.query_map([board_id], |r| {
+    let rows = st.query_map([board_id, FORECAST_EVENT], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
@@ -245,16 +307,27 @@ fn load_events(c: &Conn, board_id: &str) -> Result<Vec<Event>> {
         let Some(at) = ms(&at_text) else { continue };
         let data: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
         let field = |k: &str| data.get(k).and_then(Value::as_str).map(str::to_owned);
+        let (from, to) = (field("from"), field("to"));
         out.push(Event {
             at,
-            from: field("from"),
-            to: field("to"),
+            from,
+            to,
             at_text,
             kind,
             task_id,
+            data,
         });
     }
     Ok(out)
+}
+
+fn has_column(c: &Conn, table: &str, col: &str) -> Result<bool> {
+    let n: i64 = c.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+        [table, col],
+        |r| r.get(0),
+    )?;
+    Ok(n > 0)
 }
 
 fn has_cache_columns(c: &Conn) -> Result<bool> {
@@ -272,9 +345,14 @@ fn load_sessions(c: &Conn, board_id: &str, now_ms: i64) -> Result<Vec<Session>> 
     } else {
         "NULL, NULL".to_owned()
     };
+    let prefix = if has_column(c, "run_sessions", PREFIX_COL)? {
+        format!("rs.{PREFIX_COL}")
+    } else {
+        "NULL".to_owned()
+    };
     let mut st = c.prepare(&format!(
         "SELECT rs.task_id, rs.started_at, rs.ended_at, rs.outcome, rs.tokens_in, rs.tokens_out,
-                rs.cost_usd, {cache},
+                rs.cost_usd, {cache}, {prefix},
                 (SELECT MIN(s.at) FROM run_steps s WHERE s.session_id = rs.id),
                 (SELECT COUNT(*) FROM run_steps s WHERE s.session_id = rs.id)
          FROM run_sessions rs JOIN runs r ON r.id = rs.run_id
@@ -292,12 +370,13 @@ fn load_sessions(c: &Conn, board_id: &str, now_ms: i64) -> Result<Vec<Session>> 
             r.get::<_, Option<i64>>(7)?,
             r.get::<_, Option<i64>>(8)?,
             r.get::<_, Option<String>>(9)?,
-            r.get::<_, i64>(10)?,
+            r.get::<_, Option<String>>(10)?,
+            r.get::<_, i64>(11)?,
         ))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (task_id, start, end, outcome, t_in, t_out, cost, cr, cc, first, steps) = row?;
+        let (task_id, start, end, outcome, t_in, t_out, cost, cr, cc, prefix, first, steps) = row?;
         let Some(start) = ms(&start) else { continue };
         let end_ms = end.as_deref().and_then(ms);
         out.push(Session {
@@ -312,6 +391,7 @@ fn load_sessions(c: &Conn, board_id: &str, now_ms: i64) -> Result<Vec<Session>> 
             cost_usd: cost,
             first_step: first.as_deref().and_then(ms),
             steps: usize::try_from(steps).unwrap_or(usize::MAX),
+            prefix: prefix.filter(|p| !p.is_empty()),
         });
     }
     Ok(out)
@@ -575,6 +655,7 @@ fn build(
     let (mut fix_min, mut all_min) = (0.0f64, 0.0f64);
     let mut est = EstimateError::default();
     let mut abs_pct = Vec::new();
+    let mut ready_spans: Vec<Span> = Vec::new();
 
     for t in tasks {
         let outcome = outcomes.iter().find(|o| o.task_id == t.id);
@@ -638,6 +719,12 @@ fn build(
                 .map(|d| d.span)
                 .chain(board_waits.iter().copied())
                 .collect(),
+        );
+        ready_spans.extend(
+            spans
+                .iter()
+                .filter(|(s, _)| matches!(s, TaskStatus::Ready | TaskStatus::Queued))
+                .map(|(_, sp)| *sp),
         );
         let mut lost = Lost::default();
         for (st, span) in &spans {
@@ -704,6 +791,14 @@ fn build(
         est.actual_min = r2(est.actual_min);
     }
 
+    let board_end = ended.unwrap_or(now);
+    let forecast = forecast_check(&inp.events, wall_min);
+    let idle = idle_of(inp, board_end, &ready_spans, &paused);
+    let tokens = tokens_of(inp.sessions.iter());
+    let counterfactuals = counterfactuals(tasks, &reports, inp, &tokens);
+    let cache = cache_view(&inp.sessions);
+    let reds = red_gates(tasks, &inp.reds, inp.fold);
+
     BoardReport {
         board_id,
         status,
@@ -712,11 +807,972 @@ fn build(
         outcomes,
         at: inp.at.clone(),
         wall_min,
-        tokens: tokens_of(inp.sessions.iter()),
+        tokens,
         fix,
         lost: board_lost.finish(),
         estimate: est,
         tasks: reports,
+        forecast,
+        idle,
+        counterfactuals,
+        cache,
+        reds,
+        quarantine: inp.flaky.clone(),
+        gate_rules: inp.rules.clone(),
+        comparison: None,
+    }
+}
+
+// --- Forecast, idle capacity, counterfactuals, cache, reds, quarantine, gate rules, comparison.
+
+/// The plan-time forecast (`plan.forecast`, minutes) against the measured wall.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForecastCheck {
+    pub p50_min: f64,
+    pub p80_min: f64,
+    /// The board's `wallMin`.
+    pub measured_min: Option<f64>,
+    /// `(measured - p50) / p50` in percent: positive means slower than forecast.
+    pub error_pct: Option<f64>,
+    pub within_p80: Option<bool>,
+}
+
+/// Worker-minutes of runner capacity, and why the idle part was idle.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Idle {
+    /// Workers of the board's runs times their minutes.
+    pub capacity_min: f64,
+    /// Worker-minutes a headless session ran.
+    pub busy_min: f64,
+    pub idle_min: f64,
+    /// Idle with nothing ready: the dependency graph held the work back.
+    pub dag_bound: f64,
+    /// Idle while a task was ready: admission (memory, slots, limits) did not start it.
+    pub admission_bound: f64,
+    /// Idle while the board was paused.
+    pub paused: f64,
+}
+
+/// The simulator's makespan on the board's real durations, and what-ifs against it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Counterfactuals {
+    /// The workers of the board's runs (the most at once), 1 without runs.
+    pub workers: u32,
+    /// The simulated makespan of the board as it ran, minutes.
+    pub baseline_min: f64,
+    /// Spin-up per session used for the what-ifs (measured when the board has measured ones).
+    pub spinup_min: f64,
+    pub spinup_tokens: u64,
+    pub items: Vec<Counterfactual>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Counterfactual {
+    /// `fuse`, `split` or `workers`.
+    pub kind: String,
+    /// The tasks it changes (none for `workers`).
+    pub task_ids: Vec<String>,
+    /// The worker count it simulates.
+    pub workers: u32,
+    pub makespan_min: f64,
+    /// `makespan - baseline`: negative is faster.
+    pub delta_min: f64,
+    /// Spin-up tokens saved: positive for fewer sessions, negative for more.
+    pub tokens_saved: i64,
+}
+
+/// Cache-read rate by prompt prefix and by gap since the previous session.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheView {
+    pub by_prefix: Vec<CacheGroup>,
+    /// `first`, `under5m` and `over5m`.
+    pub by_gap: Vec<CacheGroup>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheGroup {
+    /// The prefix hash (`unrecorded` without one) or the gap bucket.
+    pub group: String,
+    pub sessions: usize,
+    /// Sessions with recorded cache reads; `input` and `cacheRead` sum over these.
+    pub measured: usize,
+    pub input: u64,
+    pub cache_read: u64,
+    pub rate: Option<f64>,
+}
+
+/// Red gate runs by class (see `docs/measurement.md`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RedGates {
+    pub runs: usize,
+    pub semantic: usize,
+    pub infra: usize,
+    pub format: usize,
+    pub outside_scope: usize,
+    pub own_test: usize,
+    /// A cached red, or one without output.
+    pub unknown: usize,
+    /// Oldest first.
+    pub list: Vec<RedRun>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RedRun {
+    pub task_id: String,
+    pub at: String,
+    pub class: RedClass,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RedClass {
+    Semantic,
+    Infra,
+    Format,
+    OutsideScope,
+    OwnTest,
+    Unknown,
+}
+
+impl RedClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RedClass::Semantic => "semantic",
+            RedClass::Infra => "infra",
+            RedClass::Format => "format",
+            RedClass::OutsideScope => "outside-scope",
+            RedClass::OwnTest => "own-test",
+            RedClass::Unknown => "unknown",
+        }
+    }
+}
+
+/// A test that failed and passed on the rerun of the same gate.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlakyTest {
+    /// Test output text: untrusted.
+    pub test_id: String,
+    /// The task of its latest flaky gate.
+    pub task_id: String,
+    /// Gates it flaked in.
+    pub gates: usize,
+}
+
+/// A learned gate rule in force (not revoked).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GateRule {
+    /// A command shape: untrusted.
+    pub shape: String,
+    pub verdict: String,
+    pub source: String,
+    /// `pinned` when a person set it, else `promoted` (learned from clean runs).
+    pub kind: String,
+    pub clean_runs: i64,
+    pub tasks: i64,
+    pub strikes: i64,
+}
+
+/// A paired comparison of this board against another, task by task.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Comparison {
+    pub other_board_id: String,
+    /// Tasks with the same key on both boards (fix tasks left out).
+    pub pairs: usize,
+    pub seed: u64,
+    pub resamples: usize,
+    pub metrics: Vec<PairedMetric>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairedMetric {
+    /// `landedFirstTry`, `costPerLanded` or `queueWaitMin`.
+    pub metric: String,
+    /// `higher` or `lower`.
+    pub better: String,
+    pub pairs: usize,
+    /// The median of this board's value minus the other's, per pair.
+    pub median_diff: Option<f64>,
+    pub ci_low: Option<f64>,
+    pub ci_high: Option<f64>,
+    /// `improved` or `worse` only when the 95% interval excludes zero, else `no difference`;
+    /// `too few pairs` under [`MIN_PAIRS`].
+    pub verdict: String,
+}
+
+/// Optional per-session prompt prefix hash column.
+const PREFIX_COL: &str = "prompt_prefix_hash";
+/// A task under this many work minutes is short enough to fuse.
+const SHORT_MIN: f64 = 15.0;
+/// A task at or over this many work minutes is L/XL.
+const LARGE_MIN: f64 = 45.0;
+/// The prompt cache's lifetime.
+const CACHE_TTL_MS: i64 = 5 * 60_000;
+/// Fixed, so a report is reproducible.
+pub const BOOTSTRAP_SEED: u64 = 0x7468_7275_7374;
+pub const BOOTSTRAP_RESAMPLES: usize = 2000;
+/// Fewer pairs than this give no verdict.
+pub const MIN_PAIRS: usize = 3;
+
+struct RunSpan {
+    start: i64,
+    /// `None` while the run is open (or its process died without closing it).
+    end: Option<i64>,
+    workers: u32,
+}
+
+struct RedRow {
+    task_id: String,
+    at: String,
+    output: Option<String>,
+}
+
+fn load_runs(c: &Conn, board_id: &str) -> Result<Vec<RunSpan>> {
+    let mut st = c.prepare("SELECT started_at, ended_at, workers FROM runs WHERE board_id = ?1")?;
+    let rows = st.query_map([board_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (start, end, workers) = row?;
+        let Some(start) = ms(&start) else { continue };
+        out.push(RunSpan {
+            start,
+            end: end.as_deref().and_then(ms),
+            workers: u32::try_from(workers.max(1)).unwrap_or(1),
+        });
+    }
+    Ok(out)
+}
+
+/// The board's red gate verify runs (not the base check of the target), oldest first.
+fn load_reds(c: &Conn, board_id: &str) -> Result<Vec<RedRow>> {
+    let mut st = c.prepare(
+        "SELECT e.task_id, e.data_json, e.at FROM evidence e JOIN tasks t ON t.id = e.task_id
+         WHERE t.board_id = ?1 AND e.kind = 'verify' AND e.ok = 0 ORDER BY e.id",
+    )?;
+    let rows = st.query_map([board_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (task_id, data, at) = row?;
+        let data: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
+        if data.get("gate").and_then(Value::as_bool) != Some(true)
+            || data.get("run").and_then(Value::as_u64) == Some(3)
+        {
+            continue;
+        }
+        let output = data
+            .get("output")
+            .and_then(Value::as_str)
+            .filter(|o| !o.trim().is_empty())
+            .map(str::to_owned);
+        out.push(RedRow {
+            task_id,
+            at,
+            output,
+        });
+    }
+    Ok(out)
+}
+
+/// Tests that failed and passed in the same gate (merge item and attempt), newest first.
+fn load_flaky(c: &Conn, board_id: &str) -> Result<Vec<FlakyTest>> {
+    let mut st = c.prepare(
+        "SELECT test_id, COUNT(*), MAX(at),
+                (SELECT f.task_id FROM test_results f JOIN merge_items fm ON fm.id = f.merge_item
+                 WHERE fm.board_id = ?1 AND f.test_id = g.test_id
+                 ORDER BY f.recorded_at DESC LIMIT 1)
+         FROM (SELECT t.test_id, MAX(t.recorded_at) AS at FROM test_results t
+               JOIN merge_items m ON m.id = t.merge_item
+               WHERE m.board_id = ?1
+               GROUP BY t.merge_item, t.attempt, t.test_id
+               HAVING SUM(t.outcome = 'fail') > 0 AND SUM(t.outcome = 'pass') > 0) g
+         GROUP BY test_id ORDER BY MAX(at) DESC, test_id",
+    )?;
+    let rows = st.query_map([board_id], |r| {
+        Ok(FlakyTest {
+            test_id: r.get(0)?,
+            gates: usize::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+            task_id: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+        })
+    })?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+/// Rules in force for the board's repo: keyed by its root, or by a repo key its tasks' judged
+/// calls used.
+fn load_rules(c: &Conn, board_id: &str) -> Result<Vec<GateRule>> {
+    let mut st = c.prepare(
+        "SELECT shape, verdict, source, clean_runs, tasks, strikes FROM gate_rules
+         WHERE revoked_at IS NULL
+           AND (repo_key = (SELECT repo_root FROM boards WHERE id = ?1)
+                OR repo_key IN (SELECT DISTINCT g.repo_key FROM gate_runs g
+                                JOIN tasks t ON t.id = g.task_id WHERE t.board_id = ?1))
+         ORDER BY created_at, id",
+    )?;
+    let rows = st.query_map([board_id], |r| {
+        let source: String = r.get(2)?;
+        Ok(GateRule {
+            shape: r.get(0)?,
+            verdict: r.get(1)?,
+            kind: if source.to_ascii_lowercase().contains("pin") {
+                "pinned".to_owned()
+            } else {
+                "promoted".to_owned()
+            },
+            source,
+            clean_runs: r.get(3)?,
+            tasks: r.get(4)?,
+            strikes: r.get(5)?,
+        })
+    })?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+/// The last `plan.forecast` event against the measured wall.
+fn forecast_check(events: &[Event], wall_min: Option<f64>) -> Option<ForecastCheck> {
+    let e = events.iter().rev().find(|e| e.kind == FORECAST_EVENT)?;
+    let f = |k: &str| e.data.get(k).and_then(Value::as_f64);
+    let (p50, p80) = (f("p50")?, f("p80")?);
+    let error_pct = match wall_min {
+        Some(w) if p50 > 0.0 => Some(r2((w - p50) / p50 * 100.0)),
+        _ => None,
+    };
+    Some(ForecastCheck {
+        p50_min: r2(p50),
+        p80_min: r2(p80),
+        measured_min: wall_min,
+        error_pct,
+        within_p80: wall_min.map(|w| w <= p80),
+    })
+}
+
+/// How many of `spans` cover all of `[a, b)`.
+fn active(spans: impl Iterator<Item = Span>, a: i64, b: i64) -> usize {
+    spans.filter(|s| s.0 <= a && s.1 >= b).count()
+}
+
+/// Idle runner capacity, each idle worker-minute split by what was ready then. A run counts
+/// until it ended, or until the board ended (else the report) when it never closed.
+fn idle_of(inp: &Inputs, board_end: i64, ready: &[Span], paused: &[Span]) -> Option<Idle> {
+    let runs: Vec<(Span, u32)> = inp
+        .runs
+        .iter()
+        .map(|r| {
+            let end = r.end.unwrap_or(board_end).min(board_end);
+            ((r.start, end.max(r.start)), r.workers)
+        })
+        .filter(|(s, _)| s.1 > s.0)
+        .collect();
+    if runs.is_empty() {
+        return None;
+    }
+    let mut points: Vec<i64> = runs.iter().flat_map(|(s, _)| [s.0, s.1]).collect();
+    let sessions: Vec<Span> = inp.sessions.iter().map(|s| s.span).collect();
+    for s in sessions.iter().chain(ready).chain(paused) {
+        points.extend([s.0, s.1]);
+    }
+    points.sort_unstable();
+    points.dedup();
+    let mut idle = Idle::default();
+    for w in points.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let cap: u32 = runs
+            .iter()
+            .filter(|(s, _)| s.0 <= a && s.1 >= b)
+            .map(|(_, n)| *n)
+            .sum();
+        if cap == 0 {
+            continue;
+        }
+        let cap = cap as usize;
+        let busy = active(sessions.iter().copied(), a, b).min(cap);
+        let free = cap - busy;
+        let len = minutes(b - a);
+        idle.capacity_min += cap as f64 * len;
+        idle.busy_min += busy as f64 * len;
+        if free == 0 {
+            continue;
+        }
+        if active(paused.iter().copied(), a, b) > 0 {
+            idle.paused += free as f64 * len;
+            continue;
+        }
+        let waiting = active(ready.iter().copied(), a, b).min(free);
+        idle.admission_bound += waiting as f64 * len;
+        idle.dag_bound += (free - waiting) as f64 * len;
+    }
+    idle.idle_min = idle.capacity_min - idle.busy_min;
+    for x in [
+        &mut idle.capacity_min,
+        &mut idle.busy_min,
+        &mut idle.idle_min,
+        &mut idle.dag_bound,
+        &mut idle.admission_bound,
+        &mut idle.paused,
+    ] {
+        *x = r2(*x);
+    }
+    Some(idle)
+}
+
+/// The board as the simulator sees it: one task per live task (keyed by id), its measured work
+/// minutes (else its estimate's mode, else 0) and its dependencies among live tasks.
+fn sim_board(tasks: &[Task], reports: &[TaskReport]) -> (Vec<SimTask>, BTreeMap<String, f64>) {
+    let live: BTreeSet<&str> = tasks
+        .iter()
+        .filter(|t| t.status != TaskStatus::Cancelled)
+        .map(|t| t.id.as_str())
+        .collect();
+    let mut sim = Vec::new();
+    let mut dur = BTreeMap::new();
+    for (t, r) in tasks.iter().zip(reports) {
+        if !live.contains(t.id.as_str()) {
+            continue;
+        }
+        let d = r.work_min.or(r.estimate_min).unwrap_or(0.0);
+        sim.push(SimTask {
+            key: t.id.clone(),
+            deps: t
+                .depends_on
+                .iter()
+                .filter(|d| live.contains(d.as_str()))
+                .cloned()
+                .collect(),
+            est: Estimate {
+                low: d,
+                mode: d,
+                high: d,
+            },
+            conflict_p: 0.0,
+        });
+        dur.insert(t.id.clone(), d);
+    }
+    (sim, dur)
+}
+
+/// Short tasks fused: one with a single dependency joins that dependency's task, short tasks
+/// without dependencies join each other in pairs. Returns the fused board and the ids fused away.
+fn fuse(
+    tasks: &[SimTask],
+    dur: &BTreeMap<String, f64>,
+) -> (Vec<SimTask>, BTreeMap<String, f64>, Vec<String>) {
+    let idx: BTreeMap<&str, usize> = tasks
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t.key.as_str(), i))
+        .collect();
+    let mut rep: Vec<usize> = (0..tasks.len()).collect();
+    fn find(rep: &mut [usize], mut i: usize) -> usize {
+        while rep[i] != i {
+            rep[i] = rep[rep[i]];
+            i = rep[i];
+        }
+        i
+    }
+    // Dependencies come before dependents, so a group is complete before anything joins it.
+    let order = topo(tasks, &idx);
+    let mut pending_root: Option<usize> = None;
+    let mut fused = Vec::new();
+    for &i in &order {
+        let t = &tasks[i];
+        if dur.get(&t.key).copied().unwrap_or(0.0) >= SHORT_MIN {
+            continue;
+        }
+        let groups: BTreeSet<usize> = t
+            .deps
+            .iter()
+            .filter_map(|d| idx.get(d.as_str()).copied())
+            .map(|d| find(&mut rep, d))
+            .collect();
+        let into = match groups.len() {
+            0 => match pending_root.take() {
+                Some(r) => Some(r),
+                None => {
+                    pending_root = Some(i);
+                    None
+                }
+            },
+            1 => groups.first().copied(),
+            _ => None,
+        };
+        if let Some(g) = into {
+            rep[i] = g;
+            fused.push(t.key.clone());
+        }
+    }
+    let mut out_dur: BTreeMap<String, f64> = BTreeMap::new();
+    let mut deps: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    for (i, t) in tasks.iter().enumerate() {
+        let g = find(&mut rep, i);
+        *out_dur.entry(tasks[g].key.clone()).or_default() +=
+            dur.get(&t.key).copied().unwrap_or(0.0);
+        let set = deps.entry(g).or_default();
+        for d in &t.deps {
+            if let Some(&j) = idx.get(d.as_str()) {
+                let h = find(&mut rep, j);
+                if h != g {
+                    set.insert(h);
+                }
+            }
+        }
+    }
+    let out = deps
+        .into_iter()
+        .map(|(g, ds)| {
+            let d = out_dur[&tasks[g].key];
+            SimTask {
+                key: tasks[g].key.clone(),
+                deps: ds.into_iter().map(|j| tasks[j].key.clone()).collect(),
+                est: Estimate {
+                    low: d,
+                    mode: d,
+                    high: d,
+                },
+                conflict_p: 0.0,
+            }
+        })
+        .collect();
+    (out, out_dur, fused)
+}
+
+/// Kahn's order, ties in input order; tasks on a cycle are left out.
+fn topo(tasks: &[SimTask], idx: &BTreeMap<&str, usize>) -> Vec<usize> {
+    let n = tasks.len();
+    let mut indeg = vec![0usize; n];
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, t) in tasks.iter().enumerate() {
+        for d in &t.deps {
+            if let Some(&j) = idx.get(d.as_str()) {
+                indeg[i] += 1;
+                children[j].push(i);
+            }
+        }
+    }
+    let mut ready: BTreeSet<usize> = (0..n).filter(|&i| indeg[i] == 0).collect();
+    let mut out = Vec::with_capacity(n);
+    while let Some(i) = ready.pop_first() {
+        out.push(i);
+        for &c in &children[i] {
+            indeg[c] -= 1;
+            if indeg[c] == 0 {
+                ready.insert(c);
+            }
+        }
+    }
+    out
+}
+
+/// The L/XL tasks of the critical path split in two parallel halves.
+fn split(
+    tasks: &[SimTask],
+    dur: &BTreeMap<String, f64>,
+    critical: &[String],
+) -> (Vec<SimTask>, BTreeMap<String, f64>, Vec<String>) {
+    let large: BTreeSet<&str> = critical
+        .iter()
+        .filter(|k| dur.get(*k).copied().unwrap_or(0.0) >= LARGE_MIN)
+        .map(String::as_str)
+        .collect();
+    let halves = |k: &str| [format!("{k}#1"), format!("{k}#2")];
+    let mut out = Vec::new();
+    let mut out_dur = BTreeMap::new();
+    for t in tasks {
+        let deps: Vec<String> = t
+            .deps
+            .iter()
+            .flat_map(|d| {
+                if large.contains(d.as_str()) {
+                    halves(d).to_vec()
+                } else {
+                    vec![d.clone()]
+                }
+            })
+            .collect();
+        let d = dur.get(&t.key).copied().unwrap_or(0.0);
+        let parts: Vec<(String, f64)> = if large.contains(t.key.as_str()) {
+            halves(&t.key).into_iter().map(|k| (k, d / 2.0)).collect()
+        } else {
+            vec![(t.key.clone(), d)]
+        };
+        for (k, d) in parts {
+            out_dur.insert(k.clone(), d);
+            out.push(SimTask {
+                key: k,
+                deps: deps.clone(),
+                est: Estimate {
+                    low: d,
+                    mode: d,
+                    high: d,
+                },
+                conflict_p: 0.0,
+            });
+        }
+    }
+    let ids = critical
+        .iter()
+        .filter(|k| large.contains(k.as_str()))
+        .cloned()
+        .collect();
+    (out, out_dur, ids)
+}
+
+fn counterfactuals(
+    tasks: &[Task],
+    reports: &[TaskReport],
+    inp: &Inputs,
+    tokens: &Tokens,
+) -> Option<Counterfactuals> {
+    let (sim, dur) = sim_board(tasks, reports);
+    if !dur.values().any(|d| *d > 0.0) {
+        return None;
+    }
+    let workers = inp.runs.iter().map(|r| r.workers).max().unwrap_or(1).max(1);
+    // Spin-up per session: the measured mean (time to first tool step, startup tokens) when the
+    // board has measured sessions, else the simulator's defaults.
+    let mut cost = CostModel::default();
+    let leads: Vec<i64> = inp
+        .sessions
+        .iter()
+        .filter(|s| startup_tokens(s).is_some())
+        .filter_map(|s| s.first_step.map(|f| f - s.span.0))
+        .collect();
+    if !leads.is_empty() {
+        cost.spinup_min = minutes(leads.iter().sum::<i64>()) / leads.len() as f64;
+    }
+    if tokens.startup_sessions > 0 {
+        cost.spinup_tokens = tokens.startup / tokens.startup_sessions as u64;
+    }
+    let makespan = |t: &[SimTask], d: &BTreeMap<String, f64>, w: u32| {
+        sim::list_schedule(t, d, w, &cost).ok().map(|s| s.makespan)
+    };
+    let baseline = makespan(&sim, &dur, workers)?;
+    let spin = i64::try_from(cost.spinup_tokens).unwrap_or(i64::MAX);
+    let n_of = |v: usize| i64::try_from(v).unwrap_or(i64::MAX);
+    let mut items = Vec::new();
+    let mut push = |kind: &str, ids: Vec<String>, w: u32, m: f64, saved: i64| {
+        items.push(Counterfactual {
+            kind: kind.to_owned(),
+            task_ids: ids,
+            workers: w,
+            makespan_min: r2(m),
+            delta_min: r2(m - baseline),
+            tokens_saved: saved,
+        });
+    };
+    let (ft, fd, fused) = fuse(&sim, &dur);
+    if !fused.is_empty()
+        && let Some(m) = makespan(&ft, &fd, workers)
+    {
+        let saved = spin.saturating_mul(n_of(fused.len()));
+        push("fuse", fused, workers, m, saved);
+    }
+    if let Ok((path, _)) = sim::critical_path(&sim, &dur) {
+        let (st, sd, ids) = split(&sim, &dur, &path);
+        if !ids.is_empty()
+            && let Some(m) = makespan(&st, &sd, workers)
+        {
+            let saved = spin.saturating_mul(n_of(ids.len())).saturating_neg();
+            push("split", ids, workers, m, saved);
+        }
+    }
+    for delta in [-2i64, -1, 1, 2] {
+        let w = i64::from(workers) + delta;
+        if w < 1 {
+            continue;
+        }
+        let w = u32::try_from(w).unwrap_or(workers);
+        if let Some(m) = makespan(&sim, &dur, w) {
+            push("workers", Vec::new(), w, m, 0);
+        }
+    }
+    Some(Counterfactuals {
+        workers,
+        baseline_min: r2(baseline),
+        spinup_min: r2(cost.spinup_min),
+        spinup_tokens: cost.spinup_tokens,
+        items,
+    })
+}
+
+fn group_of(name: String, sessions: &[&Session]) -> CacheGroup {
+    let mut g = CacheGroup {
+        group: name,
+        sessions: sessions.len(),
+        measured: 0,
+        input: 0,
+        cache_read: 0,
+        rate: None,
+    };
+    for s in sessions {
+        if let Some(r) = s.cache_read {
+            g.measured += 1;
+            g.input = g.input.saturating_add(s.tokens_in);
+            g.cache_read = g.cache_read.saturating_add(r);
+        }
+    }
+    g.rate = (g.input > 0).then(|| r2(g.cache_read as f64 / g.input as f64));
+    g
+}
+
+/// Cache reads per prompt prefix hash, and per gap since the latest end of an earlier session
+/// with the same prefix (any session when prefixes are not recorded): a session that starts
+/// while one is running has gap 0.
+fn cache_view(sessions: &[Session]) -> CacheView {
+    let mut prefixes: BTreeMap<String, Vec<&Session>> = BTreeMap::new();
+    for s in sessions {
+        let k = s.prefix.clone().unwrap_or_else(|| "unrecorded".to_owned());
+        prefixes.entry(k).or_default().push(s);
+    }
+    let mut gaps: [Vec<&Session>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for (i, s) in sessions.iter().enumerate() {
+        // The latest moment an earlier session with this prefix held the cache, up to s's start.
+        let last = sessions
+            .iter()
+            .enumerate()
+            .filter(|(j, o)| {
+                *j != i
+                    && o.prefix == s.prefix
+                    && (o.span.0 < s.span.0 || (o.span.0 == s.span.0 && *j < i))
+            })
+            .map(|(_, o)| {
+                if o.ended {
+                    o.span.1.min(s.span.0)
+                } else {
+                    s.span.0
+                }
+            })
+            .max();
+        let b = match last {
+            None => 0,
+            Some(l) if s.span.0 - l < CACHE_TTL_MS => 1,
+            Some(_) => 2,
+        };
+        gaps[b].push(s);
+    }
+    let [first, under, over] = gaps;
+    CacheView {
+        by_prefix: prefixes.into_iter().map(|(k, v)| group_of(k, &v)).collect(),
+        by_gap: vec![
+            group_of("first".to_owned(), &first),
+            group_of("under5m".to_owned(), &under),
+            group_of("over5m".to_owned(), &over),
+        ],
+    }
+}
+
+const INFRA_MARKS: &[&str] = &[
+    "os error",
+    "no such file or directory",
+    "cannot find the path",
+    "cannot find the file",
+    "being used by another process",
+    "blocking waiting for file lock",
+    "access is denied",
+    "permission denied",
+    "no space left on device",
+    "failed to remove file",
+    "could not find `cargo.toml`",
+    "couldn't read",
+    "connection refused",
+    "timed out",
+];
+
+const FORMAT_MARKS: &[&str] = &[
+    "diff in ",
+    "rustfmt",
+    "cargo fmt",
+    "prettier",
+    "would reformat",
+    "gofmt",
+    "black --check",
+];
+
+/// The files of `panicked at <file>:<line>` lines, `/`-separated.
+fn panic_files(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .filter_map(|l| l.split_once("panicked at ").map(|(_, r)| r))
+        .filter_map(|r| {
+            // `<file>:<line>:<col>`; a Windows path may carry a drive colon.
+            let r = r.trim().trim_end_matches(':');
+            let mut parts = r.rsplitn(3, ':');
+            let (_, _, file) = (parts.next()?, parts.next()?, parts.next()?);
+            Some(file.replace('\\', "/"))
+        })
+        .collect()
+}
+
+/// One red gate run's class, from its output: infra failures and format checks first, then a
+/// failing test inside or outside the task's write scope, else a semantic failure (a compile
+/// error, a lint, an assertion without a location).
+fn classify(output: Option<&str>, scope: Option<&Scope>) -> RedClass {
+    let Some(out) = output else {
+        return RedClass::Unknown;
+    };
+    let lower = out.to_ascii_lowercase();
+    if INFRA_MARKS.iter().any(|m| lower.contains(m)) {
+        return RedClass::Infra;
+    }
+    if FORMAT_MARKS.iter().any(|m| lower.contains(m)) {
+        return RedClass::Format;
+    }
+    let files = panic_files(out);
+    if files.is_empty() {
+        return RedClass::Semantic;
+    }
+    let inside = |f: &String| scope.is_some_and(|s| to_repo_path(f).is_ok_and(|p| s.matches(&p)));
+    if files.iter().all(inside) {
+        RedClass::OwnTest
+    } else {
+        RedClass::OutsideScope
+    }
+}
+
+fn red_gates(tasks: &[Task], reds: &[RedRow], fold: bool) -> RedGates {
+    let mut g = RedGates::default();
+    for r in reds {
+        let scope = tasks
+            .iter()
+            .find(|t| t.id == r.task_id)
+            .and_then(|t| Scope::parse(&t.write_scope, fold).ok());
+        let class = classify(r.output.as_deref(), scope.as_ref());
+        g.runs += 1;
+        match class {
+            RedClass::Semantic => g.semantic += 1,
+            RedClass::Infra => g.infra += 1,
+            RedClass::Format => g.format += 1,
+            RedClass::OutsideScope => g.outside_scope += 1,
+            RedClass::OwnTest => g.own_test += 1,
+            RedClass::Unknown => g.unknown += 1,
+        }
+        g.list.push(RedRun {
+            task_id: r.task_id.clone(),
+            at: r.at.clone(),
+            class,
+        });
+    }
+    g
+}
+
+/// The median of a non-empty slice.
+fn median(v: &mut [f64]) -> f64 {
+    v.sort_unstable_by(f64::total_cmp);
+    let n = v.len();
+    if n % 2 == 1 {
+        v[n / 2]
+    } else {
+        (v[n / 2 - 1] + v[n / 2]) / 2.0
+    }
+}
+
+/// The paired differences' median, its bootstrap 95% interval (percentile method, fixed seed)
+/// and the verdict.
+fn paired(metric: &str, higher_better: bool, mut diffs: Vec<f64>) -> PairedMetric {
+    let pairs = diffs.len();
+    let mut m = PairedMetric {
+        metric: metric.to_owned(),
+        better: if higher_better { "higher" } else { "lower" }.to_owned(),
+        pairs,
+        median_diff: None,
+        ci_low: None,
+        ci_high: None,
+        verdict: "too few pairs".to_owned(),
+    };
+    if pairs == 0 {
+        return m;
+    }
+    m.median_diff = Some(r2(median(&mut diffs)));
+    if pairs < MIN_PAIRS {
+        return m;
+    }
+    let mut rng = Rng::new(BOOTSTRAP_SEED);
+    let n = pairs as u64;
+    let mut medians = Vec::with_capacity(BOOTSTRAP_RESAMPLES);
+    let mut sample = vec![0.0; pairs];
+    for _ in 0..BOOTSTRAP_RESAMPLES {
+        for x in sample.iter_mut() {
+            *x = diffs[usize::try_from(rng.next_u64() % n).unwrap_or(0)];
+        }
+        medians.push(median(&mut sample));
+    }
+    medians.sort_unstable_by(f64::total_cmp);
+    let q = |p: f64| medians[((BOOTSTRAP_RESAMPLES - 1) as f64 * p).round() as usize];
+    let (lo, hi) = (q(0.025), q(0.975));
+    m.ci_low = Some(r2(lo));
+    m.ci_high = Some(r2(hi));
+    let up = lo > 0.0;
+    let down = hi < 0.0;
+    m.verdict = if (up && higher_better) || (down && !higher_better) {
+        "improved"
+    } else if up || down {
+        "worse"
+    } else {
+        "no difference"
+    }
+    .to_owned();
+    m
+}
+
+/// This board against `other`, task by task (same key, fix tasks left out).
+fn compare(this: &BoardReport, other: &BoardReport) -> Comparison {
+    let mut first_try = Vec::new();
+    let mut cost = Vec::new();
+    let mut queue = Vec::new();
+    let mut pairs = 0;
+    let landed_first = |t: &TaskReport| {
+        f64::from(u8::from(
+            t.outcome == Some(thrust_core::outcome::Outcome::Landed) && t.attempts == Some(1),
+        ))
+    };
+    for a in this.tasks.iter().filter(|t| !t.fix) {
+        let Some(b) = other.tasks.iter().find(|t| !t.fix && t.key == a.key) else {
+            continue;
+        };
+        pairs += 1;
+        queue.push(a.lost.queue - b.lost.queue);
+        if a.outcome.is_some() && b.outcome.is_some() {
+            first_try.push(landed_first(a) - landed_first(b));
+        }
+        let landed = |t: &TaskReport| t.outcome == Some(thrust_core::outcome::Outcome::Landed);
+        if landed(a)
+            && landed(b)
+            && let (Some(x), Some(y)) = (a.tokens.cost_usd, b.tokens.cost_usd)
+        {
+            cost.push(x - y);
+        }
+    }
+    Comparison {
+        other_board_id: other.board_id.clone(),
+        pairs,
+        seed: BOOTSTRAP_SEED,
+        resamples: BOOTSTRAP_RESAMPLES,
+        metrics: vec![
+            paired("landedFirstTry", true, first_try),
+            paired("costPerLanded", false, cost),
+            paired("queueWaitMin", false, queue),
+        ],
     }
 }
 
@@ -773,6 +1829,7 @@ mod tests {
             cost_usd: None,
             first_step: first,
             steps,
+            prefix: None,
         }
     }
 
@@ -797,5 +1854,139 @@ mod tests {
         let t = tokens_of([&a, &b].into_iter());
         assert_eq!((t.cache_read, t.cache_read_rate), (None, None));
         assert_eq!((t.input, t.sessions, t.startup_sessions), (1800, 2, 1));
+    }
+
+    fn st(key: &str, deps: &[&str]) -> SimTask {
+        SimTask {
+            key: key.into(),
+            deps: deps.iter().map(|d| d.to_string()).collect(),
+            est: Estimate {
+                low: 0.0,
+                mode: 0.0,
+                high: 0.0,
+            },
+            conflict_p: 0.0,
+        }
+    }
+
+    fn durs(v: &[(&str, f64)]) -> BTreeMap<String, f64> {
+        v.iter().map(|(k, d)| (k.to_string(), *d)).collect()
+    }
+
+    #[test]
+    fn short_tasks_fuse_into_their_only_dependency_or_pair_up() {
+        // r1, r2 short roots pair up; c (short, only dep big) joins big; d (two deps) stays.
+        let tasks = [
+            st("r1", &[]),
+            st("big", &[]),
+            st("r2", &[]),
+            st("c", &["big"]),
+            st("d", &["c", "r2"]),
+        ];
+        let dur = durs(&[
+            ("r1", 5.0),
+            ("big", 30.0),
+            ("r2", 6.0),
+            ("c", 10.0),
+            ("d", 4.0),
+        ]);
+        let (out, od, fused) = fuse(&tasks, &dur);
+        assert_eq!(fused, vec!["r2".to_owned(), "c".to_owned()]);
+        let keys: Vec<&str> = out.iter().map(|t| t.key.as_str()).collect();
+        assert_eq!(keys, vec!["r1", "big", "d"]);
+        assert_eq!((od["r1"], od["big"], od["d"]), (11.0, 40.0, 4.0));
+        let d = out.iter().find(|t| t.key == "d").unwrap();
+        assert_eq!(d.deps, vec!["r1".to_owned(), "big".to_owned()]);
+        // The fused board still simulates.
+        assert!(sim::list_schedule(&out, &od, 2, &CostModel::default()).is_ok());
+    }
+
+    #[test]
+    fn large_critical_tasks_split_into_parallel_halves() {
+        let tasks = [st("a", &[]), st("b", &["a"]), st("c", &[])];
+        let dur = durs(&[("a", 60.0), ("b", 10.0), ("c", 50.0)]);
+        let (path, _) = sim::critical_path(&tasks, &dur).unwrap();
+        let (out, od, ids) = split(&tasks, &dur, &path);
+        assert_eq!(ids, vec!["a".to_owned()], "c is L but not critical");
+        assert_eq!((od["a#1"], od["a#2"]), (30.0, 30.0));
+        let b = out.iter().find(|t| t.key == "b").unwrap();
+        assert_eq!(b.deps, vec!["a#1".to_owned(), "a#2".to_owned()]);
+    }
+
+    #[test]
+    fn bootstrap_says_improved_only_when_the_interval_excludes_zero() {
+        let m = paired("x", false, vec![-1.0, -2.0, -1.5, -1.2, -0.8]);
+        assert_eq!(m.verdict, "improved");
+        assert!(m.ci_high.unwrap() < 0.0);
+        let again = paired("x", false, vec![-1.0, -2.0, -1.5, -1.2, -0.8]);
+        assert_eq!(m, again, "a fixed seed gives the same interval");
+        assert_eq!(paired("x", true, vec![-1.0, -2.0, -1.5]).verdict, "worse");
+        let mixed = paired("x", true, vec![-1.0, 1.0, 0.0, 2.0, -2.0]);
+        assert_eq!(mixed.verdict, "no difference");
+        assert!(mixed.ci_low.unwrap() <= 0.0 && mixed.ci_high.unwrap() >= 0.0);
+        let few = paired("x", true, vec![3.0, 4.0]);
+        assert_eq!(
+            (few.verdict.as_str(), few.median_diff),
+            ("too few pairs", Some(3.5))
+        );
+        assert_eq!(paired("x", true, vec![]).median_diff, None);
+    }
+
+    #[test]
+    fn red_runs_are_classified_from_their_output() {
+        let scope = Scope::parse(&["crates/a/**"], false).unwrap();
+        let s = Some(&scope);
+        assert_eq!(classify(None, s), RedClass::Unknown);
+        assert_eq!(
+            classify(Some("error: failed to remove file x (os error 32)"), s),
+            RedClass::Infra
+        );
+        assert_eq!(
+            classify(Some("Diff in crates/a/src/x.rs at line 3"), s),
+            RedClass::Format
+        );
+        assert_eq!(
+            classify(Some("error[E0308]: mismatched types"), s),
+            RedClass::Semantic
+        );
+        let own = "thread 'x' panicked at crates/a/tests/t.rs:12:5:\nassertion failed";
+        assert_eq!(classify(Some(own), s), RedClass::OwnTest);
+        let other = "thread 'y' panicked at crates\\b\\tests\\t.rs:3:9:\nleft != right";
+        assert_eq!(classify(Some(other), s), RedClass::OutsideScope);
+        assert_eq!(panic_files(other), vec!["crates/b/tests/t.rs".to_owned()]);
+    }
+
+    #[test]
+    fn cache_gaps_count_from_the_latest_end_of_an_earlier_session() {
+        let m = 60_000;
+        let mk = |a: i64, b: i64, read: u64| {
+            let mut s = session(None, 0, true);
+            s.span = (a * m, b * m);
+            s.cache_read = Some(read);
+            s
+        };
+        // First at 0; 12 starts 2 min after 0-10 ended; 30 starts 18 min after; 31 overlaps 30.
+        let v = [
+            mk(0, 10, 0),
+            mk(12, 20, 900),
+            mk(38, 50, 90),
+            mk(39, 45, 450),
+        ];
+        let c = cache_view(&v);
+        let rates: Vec<(String, usize, Option<f64>)> = c
+            .by_gap
+            .iter()
+            .map(|g| (g.group.clone(), g.sessions, g.rate))
+            .collect();
+        assert_eq!(
+            rates,
+            vec![
+                ("first".to_owned(), 1, Some(0.0)),
+                ("under5m".to_owned(), 2, Some(0.75)),
+                ("over5m".to_owned(), 1, Some(0.1)),
+            ]
+        );
+        assert_eq!(c.by_prefix.len(), 1);
+        assert_eq!(c.by_prefix[0].group, "unrecorded");
     }
 }
