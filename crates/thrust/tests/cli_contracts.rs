@@ -212,15 +212,9 @@ fn doctor_and_db_check_report_schema_12() {
 fn the_contracts_2_commands_exit_not_implemented() {
     let repo = Repo::new();
     let (cwd, db) = (&repo.root, repo.dir.path().join("board.sqlite"));
-    for args in [&["plan", "scaffold", "plan.json"][..], &["stats", "export"]] {
-        let o = thrust(cwd, &db, args);
-        assert_eq!(o.status.code(), Some(1), "{args:?}: {}", stderr(&o));
-        assert!(
-            stderr(&o).contains("not implemented"),
-            "{args:?}: {}",
-            stderr(&o)
-        );
-    }
+    let o = thrust(cwd, &db, &["plan", "scaffold", "plan.json"]);
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    assert!(stderr(&o).contains("not implemented"), "{}", stderr(&o));
 }
 
 #[test]

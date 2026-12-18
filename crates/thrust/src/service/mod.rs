@@ -26,6 +26,7 @@ pub mod report;
 mod roles;
 pub mod scope;
 pub mod setup;
+pub mod stats;
 mod task;
 pub mod timings;
 mod unblock;
@@ -55,7 +56,6 @@ stub_modules! {
     scaffold => "plan scaffold",
     judge => "the judge",
     learned => "learned rules",
-    stats => "stats export",
 }
 
 use std::fmt;

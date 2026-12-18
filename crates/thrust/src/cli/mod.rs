@@ -19,6 +19,7 @@ mod scope;
 mod session_window;
 mod setup;
 mod skill;
+mod stats;
 mod ui;
 #[cfg(windows)]
 mod viewer;
@@ -125,7 +126,7 @@ pub const USAGE: &str = "usage: thrust <command> [--json] [--session <id>] [--bo
   plan scaffold <file>              (not implemented yet)
   board replay [<boardId>] [--policy workers=N,drop=compile|all,gate=batch|tiered] [--json]
                (the board's recorded run replayed in sim, recorded policy beside the variant)
-  stats export                      (not implemented yet)
+  stats export [--out <file>]       (anonymized outcomes as JSON: no titles, paths hashed; no network)
   doctor [--json]
   setup [--json] [--write] [--force] [--skills] [--no-intake]   (never opens the DB; no network)
         [--mode shared|worktree] [--approval auto|manual] [--workers auto|auto:N|N]  (intake)
@@ -674,10 +675,12 @@ impl Cx {
         if group == "gate" {
             return self.gate(&e, &cmd);
         }
+        if action_name == "stats.export" {
+            return self.stats_export(&e);
+        }
         // Contracts 2: parsed and dispatched, their work lands with their tasks.
         let stub = match action_name.as_str() {
             "plan.scaffold" => Some(crate::service::scaffold::run()),
-            "stats.export" => Some(crate::service::stats::run()),
             _ => None,
         };
         if let Some(r) = stub {

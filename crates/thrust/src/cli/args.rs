@@ -70,6 +70,8 @@ const VALUE_FLAGS: &[&str] = &[
     "compare",
     // plan backtest
     "threshold",
+    // stats export
+    "out",
 ];
 
 const BOOL_FLAGS: &[&str] = &[

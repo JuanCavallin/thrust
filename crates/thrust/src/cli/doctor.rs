@@ -2,6 +2,12 @@
 //! and its version (never its login), billing variables by name only, the board DB, which
 //! board plugins Claude Code has enabled, mod support and Windows long paths.
 //!
+//! On Windows it also says whether `.thrust/worktrees`, the cargo target dir and `CARGO_HOME`
+//! sit on a Dev Drive and whether Defender's performance mode is on. Those are recommendations
+//! only (`recommendations`): they never fail the doctor. A volume `fsutil devdrv query` will not
+//! answer for without admin rights is reported as unknown, or as not a Dev Drive when it is not
+//! ReFS (every Dev Drive is).
+//!
 //! Exit 1 on an error (git missing or too old, a DB this binary cannot use); warnings exit 0.
 //! The DB is opened read-only and never created or migrated.
 
@@ -38,6 +44,9 @@ pub struct Report {
     pub db: Db,
     pub plugins: Plugins,
     pub long_paths: LongPaths,
+    pub dev_drive: DevDrive,
+    /// Performance advice; never an error or a warning.
+    pub recommendations: Vec<String>,
     pub errors: Vec<String>,
     pub warnings: Vec<String>,
 }
@@ -105,6 +114,28 @@ pub struct Plugins {
 pub struct LongPaths {
     /// `LongPathsEnabled` on Windows; `null` elsewhere or when it cannot be read.
     pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevDrive {
+    /// Dev Drives are enabled on this machine; `null` off Windows or when unknown.
+    pub enabled: Option<bool>,
+    /// Defender's performance mode (asynchronous scans on Dev Drives); `null` when unknown.
+    pub defender_performance_mode: Option<bool>,
+    pub paths: Vec<DevDrivePath>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevDrivePath {
+    /// `worktrees`, `target` or `cargoHome`.
+    pub what: &'static str,
+    pub path: String,
+    /// The volume's file system (`NTFS`, `ReFS`).
+    pub filesystem: Option<String>,
+    /// `null` when it cannot be told without admin rights.
+    pub dev_drive: Option<bool>,
 }
 
 pub(super) fn cmd(e: &Emit, cwd: &Path, db: &Path) -> Out {
@@ -184,6 +215,9 @@ pub fn diagnose(cwd: &Path, db: &Path) -> Report {
         );
     }
 
+    let dev_drive = probe_dev_drive(cwd);
+    let recommendations = dev_drive_advice(&dev_drive);
+
     Report {
         ok: errors.is_empty(),
         version: env!("CARGO_PKG_VERSION"),
@@ -194,6 +228,8 @@ pub fn diagnose(cwd: &Path, db: &Path) -> Report {
         db,
         plugins,
         long_paths,
+        dev_drive,
+        recommendations,
         errors,
         warnings,
     }
@@ -269,6 +305,34 @@ impl Report {
         ));
         if let Some(on) = self.long_paths.enabled {
             lines.push(format!("windows long paths: {}", yes(on)));
+        }
+        let tri = |b: Option<bool>| match b {
+            Some(true) => "yes",
+            Some(false) => "no",
+            None => "unknown",
+        };
+        if self.dev_drive.enabled.is_some() || !self.dev_drive.paths.is_empty() {
+            lines.push(format!(
+                "dev drive: enabled {}, defender performance mode {}",
+                tri(self.dev_drive.enabled),
+                tri(self.dev_drive.defender_performance_mode)
+            ));
+            for p in &self.dev_drive.paths {
+                lines.push(format!(
+                    "  {} {}: {} ({})",
+                    p.what,
+                    super::output::clean(&p.path, 200),
+                    match p.dev_drive {
+                        Some(true) => "on a Dev Drive",
+                        Some(false) => "not on a Dev Drive",
+                        None => "Dev Drive unknown (fsutil devdrv query needs admin)",
+                    },
+                    p.filesystem.as_deref().unwrap_or("file system unknown")
+                ));
+            }
+        }
+        for r in &self.recommendations {
+            lines.push(format!("recommend: {r}"));
         }
         for e in &self.errors {
             lines.push(format!("error: {e}"));
@@ -523,9 +587,230 @@ fn probe_long_paths(_cwd: &Path) -> LongPaths {
     LongPaths { enabled: None }
 }
 
+/// `fsutil devdrv query` (no volume, no admin needed): (Dev Drives enabled, the antivirus
+/// filter attached to them).
+pub fn parse_devdrv_global(out: &str) -> (Option<bool>, Option<bool>) {
+    let l = out.to_ascii_lowercase();
+    let enabled = if l.contains("developer volumes are enabled") {
+        Some(true)
+    } else if l.contains("developer volumes are disabled") || l.contains("not enabled") {
+        Some(false)
+    } else {
+        None
+    };
+    let filter = if l.contains("not protected by antivirus") {
+        Some(false)
+    } else if l.contains("protected by antivirus") {
+        Some(true)
+    } else {
+        None
+    };
+    (enabled, filter)
+}
+
+/// `fsutil devdrv query X:`: whether the volume is a Dev Drive.
+pub fn parse_devdrv_volume(out: &str) -> Option<bool> {
+    let l = out.to_ascii_lowercase();
+    if l.contains("not a developer volume") || l.contains("not a dev drive") {
+        Some(false)
+    } else if l.contains("developer volume") || l.contains("dev drive") {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// `(Get-MpPreference).PerformanceModeStatus`: 0 (or `Enabled`) is on, 1 (`Disabled`) off.
+pub fn parse_performance_mode(out: &str) -> Option<bool> {
+    match out.trim().to_ascii_lowercase().as_str() {
+        "0" | "enabled" => Some(true),
+        "1" | "disabled" => Some(false),
+        _ => None,
+    }
+}
+
+fn dev_drive_advice(d: &DevDrive) -> Vec<String> {
+    let mut out = Vec::new();
+    let off: Vec<&str> = d
+        .paths
+        .iter()
+        .filter(|p| p.dev_drive == Some(false))
+        .map(|p| p.what)
+        .collect();
+    if !off.is_empty() {
+        out.push(format!(
+            "put {} on a Dev Drive (ReFS, Defender in performance mode): builds and worktree checkouts run faster; see docs/operations.md",
+            off.join(", ")
+        ));
+    }
+    if d.enabled == Some(true) && d.defender_performance_mode == Some(false) {
+        out.push(
+            "turn on Defender performance mode for Dev Drives (Set-MpPreference -PerformanceModeStatus Enabled, as admin)"
+                .to_owned(),
+        );
+    }
+    out
+}
+
+/// The nearest existing ancestor of `p` (itself when it exists).
+fn existing(p: &Path) -> Option<PathBuf> {
+    p.ancestors().find(|a| a.exists()).map(Path::to_path_buf)
+}
+
+/// The paths doctor checks: the repo's `.thrust/worktrees`, the cargo target dir
+/// (`CARGO_TARGET_DIR`, else `<repo>/target`) and `CARGO_HOME` (else `~/.cargo`).
+fn dev_drive_paths(cwd: &Path) -> Vec<(&'static str, PathBuf)> {
+    let root = thrust_git::repo_key(cwd)
+        .ok()
+        .flatten()
+        .map_or_else(|| cwd.to_path_buf(), |r| r.toplevel);
+    let env = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    let home = env("USERPROFILE").or_else(|| env("HOME"));
+    let mut out = vec![
+        ("worktrees", root.join(".thrust").join("worktrees")),
+        (
+            "target",
+            env("CARGO_TARGET_DIR").unwrap_or_else(|| root.join("target")),
+        ),
+    ];
+    if let Some(h) = env("CARGO_HOME").or_else(|| home.map(|h| h.join(".cargo"))) {
+        out.push(("cargoHome", h));
+    }
+    out
+}
+
+#[cfg(windows)]
+fn probe_dev_drive(cwd: &Path) -> DevDrive {
+    let args = |a: &[&str]| a.iter().map(OsString::from).collect::<Vec<_>>();
+    let (enabled, _) = probe(cwd, args(&["fsutil", "devdrv", "query"]))
+        .map_or((None, None), |o| parse_devdrv_global(&o));
+    let defender_performance_mode = probe(
+        cwd,
+        args(&[
+            "powershell",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "(Get-MpPreference).PerformanceModeStatus",
+        ]),
+    )
+    .and_then(|o| parse_performance_mode(&o));
+    let mut paths = Vec::new();
+    for (what, p) in dev_drive_paths(cwd) {
+        let (volume, filesystem) = existing(&p).map_or((None, None), |e| volume_info(&e));
+        let mut dev = volume.as_ref().and_then(|v| {
+            let mut a = args(&["fsutil", "devdrv", "query"]);
+            a.push(OsString::from(v.trim_end_matches('\\')));
+            probe(cwd, a).and_then(|o| parse_devdrv_volume(&o))
+        });
+        if dev.is_none() && filesystem.as_deref().is_some_and(|f| f != "ReFS") {
+            dev = Some(false);
+        }
+        paths.push(DevDrivePath {
+            what,
+            path: p.display().to_string(),
+            filesystem,
+            dev_drive: dev,
+        });
+    }
+    DevDrive {
+        enabled,
+        defender_performance_mode,
+        paths,
+    }
+}
+
+/// The volume root (`D:\`) and its file system name.
+#[cfg(windows)]
+fn volume_info(p: &Path) -> (Option<String>, Option<String>) {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
+    let wide: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut root = [0u16; 512];
+    // SAFETY: `wide` is NUL-terminated and `root` is a writable buffer of the length passed.
+    let ok = unsafe { GetVolumePathNameW(wide.as_ptr(), root.as_mut_ptr(), root.len() as u32) };
+    if ok == 0 {
+        return (None, None);
+    }
+    let len = root.iter().position(|c| *c == 0).unwrap_or(root.len());
+    let volume = OsString::from_wide(&root[..len])
+        .to_string_lossy()
+        .into_owned();
+    let mut fs = [0u16; 64];
+    // SAFETY: `root` is NUL-terminated; the optional outputs are null and `fs` is writable for
+    // the length passed.
+    let ok = unsafe {
+        GetVolumeInformationW(
+            root.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            fs.as_mut_ptr(),
+            fs.len() as u32,
+        )
+    };
+    let filesystem = (ok != 0).then(|| {
+        let n = fs.iter().position(|c| *c == 0).unwrap_or(fs.len());
+        String::from_utf16_lossy(&fs[..n])
+    });
+    (Some(volume), filesystem)
+}
+
+#[cfg(not(windows))]
+fn probe_dev_drive(_cwd: &Path) -> DevDrive {
+    DevDrive::default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dev_drive_outputs_parse() {
+        let g = "Developer volumes are enabled.\r\n\r\nDeveloper volumes are protected by antivirus filter.\r\n";
+        assert_eq!(parse_devdrv_global(g), (Some(true), Some(true)));
+        assert_eq!(
+            parse_devdrv_global("Error 5: Access is denied."),
+            (None, None)
+        );
+        assert_eq!(
+            parse_devdrv_volume("This is a trusted developer volume."),
+            Some(true)
+        );
+        assert_eq!(
+            parse_devdrv_volume("This is not a developer volume."),
+            Some(false)
+        );
+        assert_eq!(parse_devdrv_volume("Error 5: Access is denied."), None);
+        assert_eq!(parse_performance_mode("0\r\n"), Some(true));
+        assert_eq!(parse_performance_mode("Disabled"), Some(false));
+        assert_eq!(parse_performance_mode(""), None);
+    }
+
+    #[test]
+    fn dev_drive_advice_is_only_for_known_misses() {
+        let path = |what, dev| DevDrivePath {
+            what,
+            path: "p".into(),
+            filesystem: None,
+            dev_drive: dev,
+        };
+        let d = DevDrive {
+            enabled: Some(true),
+            defender_performance_mode: Some(false),
+            paths: vec![path("worktrees", Some(false)), path("target", None)],
+        };
+        let a = dev_drive_advice(&d);
+        assert_eq!(a.len(), 2, "{a:?}");
+        assert!(a[0].starts_with("put worktrees on a Dev Drive"), "{a:?}");
+        assert!(dev_drive_advice(&DevDrive::default()).is_empty());
+    }
 
     #[test]
     fn versions_parse_from_tool_output() {

@@ -129,3 +129,40 @@ fn doctor_never_prints_secret_values() {
     assert!(!out.contains(SECRET) && !err.contains(SECRET), "{out}{err}");
     assert!(out.contains("ANTHROPIC_API_KEY"), "{out}");
 }
+
+#[test]
+fn doctor_reports_dev_drive_as_recommendations_only() {
+    let home = tempfile::tempdir().unwrap();
+    let target = home.path().join("tgt");
+    let cargo_home = home.path().join("cargo-home");
+    let env = [
+        ("CARGO_TARGET_DIR", target.to_str().unwrap()),
+        ("CARGO_HOME", cargo_home.to_str().unwrap()),
+    ];
+    let (_, out, err) = doctor(home.path(), &env, &["--json"]);
+    let v = json(&out);
+    let d = &v["devDrive"];
+    assert!(v["recommendations"].is_array(), "{v} {err}");
+    // Recommendations never become warnings or errors.
+    let warnings = v["warnings"].to_string() + &v["errors"].to_string();
+    assert!(!warnings.contains("Dev Drive"), "{warnings}");
+    if cfg!(windows) {
+        let whats: Vec<&str> = d["paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["what"].as_str().unwrap())
+            .collect();
+        assert_eq!(whats, ["worktrees", "target", "cargoHome"], "{d}");
+        assert_eq!(d["paths"][1]["path"], target.to_str().unwrap());
+        assert_eq!(d["paths"][2]["path"], cargo_home.to_str().unwrap());
+        // The temp dir's volume is known even when it is not.
+        assert!(d["paths"][0]["filesystem"].is_string(), "{d}");
+        let (_, text, _) = doctor(home.path(), &env, &[]);
+        assert!(text.contains("dev drive: enabled"), "{text}");
+        assert!(text.contains("  target "), "{text}");
+    } else {
+        assert_eq!(d["paths"], serde_json::json!([]), "{d}");
+        assert_eq!(d["enabled"], Value::Null);
+    }
+}
