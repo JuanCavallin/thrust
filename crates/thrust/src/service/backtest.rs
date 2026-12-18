@@ -138,28 +138,7 @@ struct Tally {
 }
 
 fn code_name(c: &FindingCode) -> (String, bool) {
-    match c {
-        FindingCode::Lint(n) => (n.clone(), true),
-        other => {
-            let name = serde_json::to_value(other)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_owned))
-                .unwrap_or_default();
-            (screaming(&name), false)
-        }
-    }
-}
-
-/// `EstimateOverSession` as `ESTIMATE_OVER_SESSION`.
-fn screaming(s: &str) -> String {
-    let mut out = String::new();
-    for (i, ch) in s.chars().enumerate() {
-        if ch.is_ascii_uppercase() && i > 0 {
-            out.push('_');
-        }
-        out.push(ch.to_ascii_uppercase());
-    }
-    out
+    (c.name(), matches!(c, FindingCode::Lint(_)))
 }
 
 /// Average ranks (ties share their mean rank).
