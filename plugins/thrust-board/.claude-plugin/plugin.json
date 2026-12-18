@@ -1,7 +1,7 @@
 {
   "name": "thrust-board",
   "displayName": "Thrust Board",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "description": "Local task board for Claude Code sessions: claim tasks, track evidence from hooks, gate edits to a task's scope, verify before done. Runs the `thrust` binary; no server needed.",
   "author": {
     "name": "Juan Cavallin",
@@ -10,7 +10,14 @@
   "homepage": "https://github.com/JuanCavallin/thrust/blob/main/plugins/thrust-board/README.md",
   "repository": "https://github.com/JuanCavallin/thrust",
   "license": "MIT",
-  "keywords": ["task-board", "multi-session", "hooks", "verification", "sqlite", "local-first"],
+  "keywords": [
+    "task-board",
+    "multi-session",
+    "hooks",
+    "verification",
+    "sqlite",
+    "local-first"
+  ],
   "documentationUrl": "https://github.com/JuanCavallin/thrust/blob/main/plugins/thrust-board/README.md",
   "supportUrl": "https://github.com/JuanCavallin/thrust/issues",
   "privacyPolicyUrl": "https://github.com/JuanCavallin/thrust/blob/main/docs/PRIVACY.md",
