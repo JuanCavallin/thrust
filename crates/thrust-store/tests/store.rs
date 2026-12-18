@@ -397,7 +397,7 @@ fn event_row_shape() {
 #[test]
 fn event_type_names_match_node() {
     let names: Vec<&str> = EventType::ALL.iter().map(|e| e.as_str()).collect();
-    assert_eq!(names.len(), 37);
+    assert_eq!(names.len(), 39);
     assert_eq!(names[0], "board.created");
     assert_eq!(names[20], "related.shown");
     assert_eq!(
@@ -428,7 +428,9 @@ fn event_type_names_match_node() {
             "board.override",
             "plan.forecast",
             "session.restart",
-            "tune.changed"
+            "tune.changed",
+            "scaffold.landed",
+            "scaffold.failed"
         ]
     );
     for e in EventType::ALL {

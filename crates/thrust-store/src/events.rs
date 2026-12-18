@@ -78,6 +78,9 @@ event_types! {
     PlanForecast => "plan.forecast",
     SessionRestart => "session.restart",
     TuneChanged => "tune.changed",
+    // The plan scaffold (ADR 0002): landed on the target before start, or failed at a stage.
+    ScaffoldLanded => "scaffold.landed",
+    ScaffoldFailed => "scaffold.failed",
 }
 
 impl fmt::Display for EventType {
