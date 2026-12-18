@@ -71,7 +71,7 @@ fn command_for(svc: &Service<'_>, board_id: &str, root: &Path, kind: &str) -> Re
         return Ok(argv);
     }
     let verify = if kind == "test" {
-        svc.get_board(board_id)?.and_then(|b| b.verify_argv())
+        svc.get_board(board_id)?.and_then(|b| b.verify_run_argv())
     } else {
         None
     };

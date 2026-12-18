@@ -114,6 +114,7 @@ Every field is optional when read; a missing field takes its default. Unknown fi
 | `workers` | `"auto"` | `thrust run --workers`: `auto` (memory-aware admission), `auto:N` (at most N) or `N` (fixed). |
 | `mode` | `"worktree"` | Board mode: `worktree` (a worktree per task, merge queue) or `shared` (one checkout). |
 | `approval` | `"auto"` | Worktree boards: `auto` lands a verified task; `manual` waits for a person. |
+| `merge.batch` | `4` | The most queued items of a board the merge queue verifies together, in one run of the verify ([docs/operations.md](operations.md#batched-merge-verification)). `1` verifies each item alone. |
 | `rails.turnCap` | `null` | `thrust run --turn-cap` per session; `null` for no cap. |
 | `rails.timeout` | `"30m"` | `thrust run --timeout` per session (`30m`, `2h`). |
 | `rails.fixLimit` | `2` | Fix tasks the merge queue may add to one chain, 0 to 3 (`ui set --fix-limit`). |

@@ -332,12 +332,28 @@ pub struct GateSettings {
     pub contained: bool,
 }
 
+/// The most queued items one merge verification covers unless `merge.batch` says otherwise.
+pub const DEFAULT_MERGE_BATCH: u32 = 4;
+
 /// The merge queue's settings.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct MergeSettings {
     /// Close a task whose criteria a landed merge already satisfies.
     pub close_satisfied: bool,
+    /// The most queued items of a board that one verify covers: they are merged in order onto a
+    /// temporary integration branch, verified once, and landed together on green. `1` (or `0`)
+    /// verifies each item alone.
+    pub batch: u32,
+}
+
+impl Default for MergeSettings {
+    fn default() -> Self {
+        MergeSettings {
+            close_satisfied: false,
+            batch: DEFAULT_MERGE_BATCH,
+        }
+    }
 }
 
 /// Where task worktrees come from.
@@ -487,7 +503,7 @@ mod tests {
                           "maxDepth": 2, "maxChildren": 1, "maxDescendants": 16},
                 "tiers": {},
                 "gate": {"interactive": "ask", "contained": false},
-                "merge": {"closeSatisfied": false},
+                "merge": {"closeSatisfied": false, "batch": 4},
                 "worktrees": {"pool": false}
             })
         );
@@ -505,6 +521,20 @@ mod tests {
         assert!(!s.worktrees.pool, "the worktree pool is off unless set");
         let on: Settings = serde_json::from_value(json!({"worktrees": {"pool": true}})).unwrap();
         assert!(on.worktrees.pool);
+        assert_eq!(
+            s.merge.batch, DEFAULT_MERGE_BATCH,
+            "batching is on unless set"
+        );
+        assert!(!s.merge.close_satisfied);
+        let one: Settings = serde_json::from_value(json!({"merge": {"batch": 1}})).unwrap();
+        assert_eq!(one.merge.batch, 1);
+        assert!(
+            !one.merge.close_satisfied,
+            "another merge field keeps its default"
+        );
+        let sat: Settings =
+            serde_json::from_value(json!({"merge": {"closeSatisfied": true}})).unwrap();
+        assert_eq!(sat.merge.batch, DEFAULT_MERGE_BATCH);
     }
 
     #[test]

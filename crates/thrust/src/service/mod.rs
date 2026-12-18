@@ -217,6 +217,12 @@ impl Board {
         (!argv.is_empty()).then_some(argv)
     }
 
+    /// The verify argv as thrust runs it: [`Board::verify_argv`] with `--no-fail-fast` added to a
+    /// `cargo test`, so one red test binary does not hide the ones after it.
+    pub fn verify_run_argv(&self) -> Option<Vec<String>> {
+        self.verify_argv().map(verify::with_no_fail_fast)
+    }
+
     /// The server URL of a pushed and started board (TS `remoteOf(..)?.started`).
     pub fn managed_on(&self) -> Option<&str> {
         let r = self.remote.as_ref()?;
