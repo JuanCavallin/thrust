@@ -1,0 +1,99 @@
+{
+  "schema": 2,
+  "kind": "long",
+  "expectedRoute": "single",
+  "strata": {
+    "waveWidth": 1,
+    "criticalPathShare": 1.0,
+    "estTotalMin": 90,
+    "coupling": 0,
+    "files": 11,
+    "loc": 209,
+    "f2p": 43,
+    "p2p": 10
+  },
+  "hiddenCount": 53,
+  "own": [
+    "python",
+    "-m",
+    "pytest",
+    "-q",
+    "-p",
+    "no:cacheprovider"
+  ],
+  "hidden": [
+    "python",
+    "-m",
+    "pytest",
+    "-q",
+    "-p",
+    "no:cacheprovider",
+    "--continue-on-collection-errors",
+    "--junitxml=hidden-junit.xml",
+    "tests/hidden"
+  ],
+  "hiddenDest": "tests/hidden",
+  "parse": "junit",
+  "caps": {
+    "maxWallSec": 3600,
+    "maxCostUsd": 10
+  },
+  "expectedTurns": 120,
+  "criteria": [
+    {
+      "id": "c01",
+      "text": "v2 model: Task status, date due, tag list, int priority, dict board",
+      "hidden": "test_c01_"
+    },
+    {
+      "id": "c02",
+      "text": "version detection and the StoreError hierarchy",
+      "hidden": "test_c02_"
+    },
+    {
+      "id": "c03",
+      "text": "migration shape: tasks by id, status from done and archived, next_id, no mutation",
+      "hidden": "test_c03_"
+    },
+    {
+      "id": "c04",
+      "text": "migration fields: ISO dates, normalized tags, int priority, note lines",
+      "hidden": "test_c04_"
+    },
+    {
+      "id": "c05",
+      "text": "migration errors name the task",
+      "hidden": "test_c05_"
+    },
+    {
+      "id": "c06",
+      "text": "versioned reader loads v1 and v2 alike and save writes v2",
+      "hidden": "test_c06_"
+    },
+    {
+      "id": "c07",
+      "text": "upgrade_file: backup, atomic replace, idempotent, failure leaves the file",
+      "hidden": "test_c07_"
+    },
+    {
+      "id": "c08",
+      "text": "service operations on the v2 model",
+      "hidden": "test_c08_"
+    },
+    {
+      "id": "c09",
+      "text": "queries on the v2 model",
+      "hidden": "test_c09_"
+    },
+    {
+      "id": "c10",
+      "text": "report lines, summary and CSV export on the v2 model",
+      "hidden": "test_c10_"
+    },
+    {
+      "id": "c11",
+      "text": "CLI migrate command, writes upgrade the file, unsupported versions",
+      "hidden": "test_c11_"
+    }
+  ]
+}

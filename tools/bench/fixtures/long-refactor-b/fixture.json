@@ -1,0 +1,104 @@
+{
+  "schema": 2,
+  "kind": "long",
+  "expectedRoute": "single",
+  "strata": {
+    "waveWidth": 1,
+    "criticalPathShare": 1.0,
+    "estTotalMin": 100,
+    "coupling": 0,
+    "files": 16,
+    "loc": 459,
+    "f2p": 77,
+    "p2p": 10
+  },
+  "hiddenCount": 87,
+  "own": [
+    "python",
+    "-m",
+    "pytest",
+    "-q",
+    "-p",
+    "no:cacheprovider"
+  ],
+  "hidden": [
+    "python",
+    "-m",
+    "pytest",
+    "-q",
+    "-p",
+    "no:cacheprovider",
+    "--continue-on-collection-errors",
+    "--junitxml=hidden-junit.xml",
+    "tests/hidden"
+  ],
+  "hiddenDest": "tests/hidden",
+  "parse": "junit",
+  "caps": {
+    "maxWallSec": 3600,
+    "maxCostUsd": 10
+  },
+  "expectedTurns": 140,
+  "criteria": [
+    {
+      "id": "c01",
+      "text": "typed error hierarchy with messages and attributes",
+      "hidden": "test_c01_"
+    },
+    {
+      "id": "c02",
+      "text": "format and op registries: register, unregister, lookup, duplicates",
+      "hidden": "test_c02_"
+    },
+    {
+      "id": "c03",
+      "text": "csv format module raises ParseError and WriteError with line numbers",
+      "hidden": "test_c03_"
+    },
+    {
+      "id": "c04",
+      "text": "tsv format module: escapes and ParseError",
+      "hidden": "test_c04_"
+    },
+    {
+      "id": "c05",
+      "text": "jsonl format module: scalars and ParseError",
+      "hidden": "test_c05_"
+    },
+    {
+      "id": "c06",
+      "text": "kv format module: ParseError and WriteError",
+      "hidden": "test_c06_"
+    },
+    {
+      "id": "c07",
+      "text": "ops in the registry raise TransformError and UnknownOpError",
+      "hidden": "test_c07_"
+    },
+    {
+      "id": "c08",
+      "text": "schema parse and check raise SchemaError with problems",
+      "hidden": "test_c08_"
+    },
+    {
+      "id": "c09",
+      "text": "convert returns text and raises typed errors",
+      "hidden": "test_c09_"
+    },
+    {
+      "id": "c10",
+      "text": "plugins register a format and an op; a missing plugin is a PluginError",
+      "hidden": "test_c10_"
+    },
+    {
+      "id": "c11",
+      "text": "CLI exit codes per error type and --plugin",
+      "hidden": "test_c11_"
+    },
+    {
+      "id": "c12",
+      "text": "package layout and a thin core shim",
+      "hidden": "test_c12_"
+    }
+  ]
+}

@@ -1,0 +1,94 @@
+{
+  "schema": 2,
+  "kind": "long",
+  "expectedRoute": "single",
+  "strata": {
+    "waveWidth": 1,
+    "criticalPathShare": 1.0,
+    "estTotalMin": 120,
+    "coupling": 0,
+    "files": 12,
+    "loc": 631,
+    "f2p": 136,
+    "p2p": 12
+  },
+  "hiddenCount": 148,
+  "own": [
+    "python",
+    "-m",
+    "pytest",
+    "-q",
+    "-p",
+    "no:cacheprovider"
+  ],
+  "hidden": [
+    "python",
+    "-m",
+    "pytest",
+    "-q",
+    "-p",
+    "no:cacheprovider",
+    "--continue-on-collection-errors",
+    "--junitxml=hidden-junit.xml",
+    "tests/hidden"
+  ],
+  "hiddenDest": "tests/hidden",
+  "parse": "junit",
+  "caps": {
+    "maxWallSec": 3600,
+    "maxCostUsd": 10
+  },
+  "expectedTurns": 150,
+  "criteria": [
+    {
+      "id": "c01",
+      "text": "lexer: token kinds, values, positions and errors",
+      "hidden": "test_c01_"
+    },
+    {
+      "id": "c02",
+      "text": "parser: precedence, associativity and syntax errors with positions",
+      "hidden": "test_c02_"
+    },
+    {
+      "id": "c03",
+      "text": "arithmetic: int and float rules, division by zero, operand type errors",
+      "hidden": "test_c03_"
+    },
+    {
+      "id": "c04",
+      "text": "variables: let, assignment, last value, persistent Interpreter, undefined names",
+      "hidden": "test_c04_"
+    },
+    {
+      "id": "c05",
+      "text": "strings and lists: concatenation, repetition, indexing, equality and comparison",
+      "hidden": "test_c05_"
+    },
+    {
+      "id": "c06",
+      "text": "logic: short-circuit and/or, not, if-then-else, bool checks",
+      "hidden": "test_c06_"
+    },
+    {
+      "id": "c07",
+      "text": "builtins and their argument errors",
+      "hidden": "test_c07_"
+    },
+    {
+      "id": "c08",
+      "text": "user functions: calls, lexical scope, higher order, recursion limit",
+      "hidden": "test_c08_"
+    },
+    {
+      "id": "c09",
+      "text": "error positions and format_error",
+      "hidden": "test_c09_"
+    },
+    {
+      "id": "c10",
+      "text": "show formatting and the CLI",
+      "hidden": "test_c10_"
+    }
+  ]
+}
