@@ -1210,6 +1210,8 @@ pub const INTERFACES_CAP: usize = 16_000;
 const DEPS_CAP: usize = 8_000;
 /// The archmap slice's cap.
 const SLICE_CAP: usize = 6_000;
+/// The graph-neighbours section's cap.
+pub const PPR_CAP: usize = 3_000;
 /// The observations block's cap.
 const OBSERVATIONS_CAP: usize = 4_000;
 /// The longest signature line kept.
@@ -1226,7 +1228,7 @@ const MARKER_ROOM: usize = 120;
 /// The required part of the prompt (the task: acceptance, criteria, its interfaces, scope, note
 /// and the fixed instructions) is never cut; past this many characters no session starts.
 pub const REQUIRED_BUDGET: usize = 40_000;
-/// The variable naming optional sections to leave out, comma-separated: `archmap`,
+/// The variable naming optional sections to leave out, comma-separated: `archmap`, `ppr`,
 /// `interfaces`, `observations`, `memory`. For paired ablation runs; recorded in each session's
 /// context manifest and in the task's config fingerprint.
 pub const CTX_OFF_ENV: &str = "THRUST_CTX_OFF";
@@ -1239,6 +1241,8 @@ pub enum Section {
     ArchmapSlice,
     Observations,
     Memory,
+    /// Files outside the scope near it in the import and co-change graph (personalized rank).
+    Ppr,
     /// The task's scaffold stubs, placeholders and the stubs it codes against: never dropped.
     Scaffold,
 }
@@ -1255,22 +1259,25 @@ impl Section {
             Section::ArchmapSlice => "archmap",
             Section::Observations => "observations",
             Section::Memory => "memory",
+            Section::Ppr => "ppr",
             Section::Scaffold => "scaffold",
         }
     }
 }
 
 /// The sections [`CTX_OFF_ENV`] can switch off.
-pub const SWITCHABLE: [Section; 4] = [
+pub const SWITCHABLE: [Section; 5] = [
     Section::ArchmapSlice,
+    Section::Ppr,
     Section::Interfaces,
     Section::Observations,
     Section::Memory,
 ];
 
-/// The order sections are dropped in when the context is over budget: the map slice first (the
-/// worker can read the files), the observations last.
-pub const DROP_ORDER: [Section; 5] = [
+/// The order sections are dropped in when the context is over budget: the graph neighbours and
+/// the map slice first (the worker can read the files), the observations last.
+pub const DROP_ORDER: [Section; 6] = [
+    Section::Ppr,
     Section::ArchmapSlice,
     Section::Interfaces,
     Section::Memory,
@@ -1764,6 +1771,17 @@ fn slice_section(task: &Task, map: &thrust_core::archmap::ArchMap, fold_case: bo
     )
 }
 
+/// The graph-neighbours section: files outside the scope ranked by personalized rank from it
+/// ([`crate::service::archmap::ppr_slice`]), after the scope slice. Empty when nothing is near.
+pub fn ppr_section(task: &Task, map: &thrust_core::archmap::ArchMap, fold_case: bool) -> String {
+    const HEAD: &str = "## Near your scope\nFiles outside your write scope that import it, are \
+                        imported by it or change with it, most related first (read before \
+                        changing an interface):";
+    let room = PPR_CAP.saturating_sub(HEAD.chars().count() + untrusted("").chars().count() + 1);
+    let lines = crate::service::archmap::ppr_slice(map, &task.write_scope, fold_case, room);
+    capped_section(HEAD, &lines, PPR_CAP)
+}
+
 /// A stub another task implements that `task` codes against: its signature, file and
 /// implementer.
 pub struct ConsumedStub {
@@ -1880,13 +1898,17 @@ pub fn worker_sections(
         .ok()
         .flatten()
         .is_some_and(|r| r.fold_case);
-    let map = if on(Section::Interfaces) || on(Section::ArchmapSlice) {
+    let map = if on(Section::Interfaces) || on(Section::ArchmapSlice) || on(Section::Ppr) {
         match svc.arch_map_cached(worktree) {
             Ok(Some(m)) => Some(m),
             _ => svc.arch_map(worktree, false).ok(),
         }
     } else {
         None
+    };
+    let ppr = match &map {
+        Some(m) if on(Section::Ppr) => ppr_section(task, m, fold_case),
+        _ => String::new(),
     };
     let (interfaces, slice) = match &map {
         Some(m) => (
@@ -1926,6 +1948,7 @@ pub fn worker_sections(
         (Section::Dependencies, deps_section(&deps)),
         (Section::Interfaces, interfaces),
         (Section::ArchmapSlice, slice),
+        (Section::Ppr, ppr),
         (Section::Observations, observations),
     ]
 }
