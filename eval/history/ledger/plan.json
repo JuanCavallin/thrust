@@ -1,0 +1,56 @@
+{
+  "request": "Ledger: full config fingerprint, wasted turns, per-test timings and fmt/clippy/test split",
+  "verify": [
+    "cargo",
+    "test",
+    "--workspace"
+  ],
+  "tasks": [
+    {
+      "key": "ledger",
+      "title": "Ledger: full config fingerprint, wasted turns, per-test timings and fmt/clippy/test split",
+      "acceptance": "The outcome Fingerprint gains worker-profile hash and scaffold flag, and record() fills thrust version, skill hash, model, effort, tier and plan-rules version from the real config. activity.rs computes wasted turns from the parsed stream: re-reads of unchanged files, identical failing reruns, and calls after the last green test. OutcomeRecord carries the count. service/timings.rs record_gate_output() stores per-test outcomes and durations in test_results (from nextest lines when present, otherwise libtest names with no duration). For `cargo xtask ci` it also stores fmt, clippy and test as separate gate_steps rows, using step timing lines that xtask ci now prints.",
+      "writeScope": [
+        "crates/thrust-core/src/outcome.rs",
+        "crates/thrust/src/service/outcome.rs",
+        "crates/thrust/src/service/activity.rs",
+        "crates/thrust/src/service/timings.rs",
+        "xtask/src/main.rs",
+        "crates/thrust/tests/outcome.rs",
+        "crates/thrust/tests/ledger_timings.rs"
+      ],
+      "dependsOnKeys": [],
+      "workflowId": "default",
+      "criteria": [
+        {
+          "id": "C1",
+          "text": "THE SYSTEM SHALL record the full fingerprint and the wasted-turn count for a landed task from a recorded stream",
+          "test": "cargo test -p thrust-board --test outcome"
+        },
+        {
+          "id": "C2",
+          "text": "THE SYSTEM SHALL store per-test results with durations and separate fmt, clippy and test step rows from gate output",
+          "test": "cargo test -p thrust-board --test ledger_timings"
+        }
+      ],
+      "covers": [
+        "R14"
+      ],
+      "effort": "medium",
+      "estimate": {
+        "high": 40,
+        "low": 12,
+        "mode": 20
+      },
+      "interfaces": {
+        "consumes": [
+          "crates/thrust/src/service/timings.rs: pub fn record_gate_output(svc: &Service<'_>, merge_item: &str, step: &str, output: &str, duration_ms: u64, exit: i32) -> Result<()>"
+        ],
+        "produces": [
+          "OutcomeRecord { pub wasted_turns: u32 }; Fingerprint { pub profile_hash: Option<String>, pub scaffold: bool }"
+        ]
+      },
+      "tier": "standard"
+    }
+  ]
+}

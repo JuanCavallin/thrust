@@ -1,0 +1,26 @@
+{
+  "source": {
+    "boardTask": "ledger",
+    "commit": "feat(ledger): full config fingerprint, wasted turns, per-test timings and fmt/clippy/test step rows"
+  },
+  "base": "eb93ebf5e12274e53a05b4ad30adaccdd8803094",
+  "merge": "d29b612f5a6a177c3bf16bef44f1a23c61020e2c",
+  "hidden": [
+    "crates/thrust/tests/ledger_timings.rs",
+    "crates/thrust/tests/outcome.rs"
+  ],
+  "tests": [
+    [
+      "cargo",
+      "test",
+      "-p",
+      "thrust-board",
+      "--test",
+      "ledger_timings"
+    ]
+  ],
+  "caps": {
+    "maxWallSec": 3600,
+    "maxCostUsd": 10.0
+  }
+}

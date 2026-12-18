@@ -1,0 +1,25 @@
+{
+  "source": {
+    "boardTask": "test-reruns",
+    "commit": "feat(merge): per-test reruns, nextest when present, targeted base check"
+  },
+  "base": "ba95ace88e000dce8349aa66546f0561681a1a57",
+  "merge": "01cc1e4973e49ac38806423deea96c6d20503c28",
+  "hidden": [
+    "crates/thrust/tests/merge_reruns.rs"
+  ],
+  "tests": [
+    [
+      "cargo",
+      "test",
+      "-p",
+      "thrust-board",
+      "--test",
+      "merge_reruns"
+    ]
+  ],
+  "caps": {
+    "maxWallSec": 3600,
+    "maxCostUsd": 10.0
+  }
+}

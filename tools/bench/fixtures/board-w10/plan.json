@@ -1,0 +1,309 @@
+{
+  "request": "Implement the algokit package per tools/bench/fixtures/board-w10/request.md: ten independent modules, each with its own tests; done when python -m pytest -q passes.",
+  "verify": [
+    "python",
+    "-m",
+    "pytest",
+    "-q"
+  ],
+  "constraints": [
+    "Standard library only; Python 3.10+.",
+    "Every error is a ValueError."
+  ],
+  "tasks": [
+    {
+      "key": "primes",
+      "title": "primes_upto and is_prime in src/algokit/primes.py",
+      "acceptance": "`primes_upto(n: int) -> list[int]`: every prime `p <= n` in ascending order, `[]` for `n < 2` (`10 -> [2, 3, 5, 7]`). `is_prime(n: int) -> bool`: False for every `n < 2`. Never raises. Every error is a ValueError. Tests in tests/test_primes.py.",
+      "writeScope": [
+        "src/algokit/primes.py",
+        "tests/test_primes.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "primes-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "python -m pytest -q tests/test_primes.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "algokit.primes.primes_upto(n: int) -> list[int]",
+          "algokit.primes.is_prime(n: int) -> bool"
+        ]
+      },
+      "estimate": {
+        "low": 5,
+        "mode": 8,
+        "high": 15
+      }
+    },
+    {
+      "key": "divisors",
+      "title": "gcd_all and lcm_all in src/algokit/divisors.py",
+      "acceptance": "`gcd_all(nums: list[int]) -> int` and `lcm_all(nums: list[int]) -> int` over one or more integers; an empty list is an error. Results are never negative (`[-4, 6]` gives 2 and 12). `gcd_all([0, 0]) == 0`, `gcd_all([0, 5]) == 5`; `lcm_all` is 0 when any number is 0. Every error is a ValueError. Tests in tests/test_divisors.py.",
+      "writeScope": [
+        "src/algokit/divisors.py",
+        "tests/test_divisors.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "divisors-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "python -m pytest -q tests/test_divisors.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "algokit.divisors.gcd_all(nums: list[int]) -> int",
+          "algokit.divisors.lcm_all(nums: list[int]) -> int"
+        ]
+      },
+      "estimate": {
+        "low": 5,
+        "mode": 8,
+        "high": 15
+      }
+    },
+    {
+      "key": "ratio",
+      "title": "simplify in src/algokit/ratio.py",
+      "acceptance": "`simplify(num: int, den: int) -> str`: the fraction in lowest terms as `\"<num>/<den>\"` with a positive denominator and the sign, if any, on the numerator (`(3, -6) -> \"-1/2\"`, `(6, 8) -> \"3/4\"`); just `\"<num>\"` when the denominator reduces to 1 (`(4, 2) -> \"2\"`, `(0, -7) -> \"0\"`). A zero denominator is an error. Every error is a ValueError. Tests in tests/test_ratio.py.",
+      "writeScope": [
+        "src/algokit/ratio.py",
+        "tests/test_ratio.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "ratio-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "python -m pytest -q tests/test_ratio.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "algokit.ratio.simplify(num: int, den: int) -> str"
+        ]
+      },
+      "estimate": {
+        "low": 5,
+        "mode": 8,
+        "high": 15
+      }
+    },
+    {
+      "key": "rotsearch",
+      "title": "search_rotated in src/algokit/rotsearch.py",
+      "acceptance": "`search_rotated(a: list[int], x: int) -> int`: `a` is a list of distinct integers sorted ascending and then rotated by some amount (`[4, 5, 6, 7, 0, 1, 2]`); returns the index of `x` in `a`, or `-1` when absent (`x = 0 -> 4`, `x = 3 -> -1`, `[] -> -1`), in O(log n) comparisons (binary search). Never raises. Every error is a ValueError. Tests in tests/test_rotsearch.py.",
+      "writeScope": [
+        "src/algokit/rotsearch.py",
+        "tests/test_rotsearch.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "rotsearch-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "python -m pytest -q tests/test_rotsearch.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "algokit.rotsearch.search_rotated(a: list[int], x: int) -> int"
+        ]
+      },
+      "estimate": {
+        "low": 5,
+        "mode": 8,
+        "high": 15
+      }
+    },
+    {
+      "key": "editdist",
+      "title": "distance and closest in src/algokit/editdist.py",
+      "acceptance": "`distance(a: str, b: str) -> int`: the Levenshtein distance (single-character inserts, deletes and substitutions, each costing 1; `(\"kitten\", \"sitting\") -> 3`). `closest(word: str, candidates: list[str]) -> str | None`: the candidate at the smallest distance from `word`, the earliest in the list on a tie, `None` for no candidates. Every error is a ValueError. Tests in tests/test_editdist.py.",
+      "writeScope": [
+        "src/algokit/editdist.py",
+        "tests/test_editdist.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "editdist-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "python -m pytest -q tests/test_editdist.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "algokit.editdist.distance(a: str, b: str) -> int",
+          "algokit.editdist.closest(word: str, candidates: list[str]) -> str | None"
+        ]
+      },
+      "estimate": {
+        "low": 5,
+        "mode": 8,
+        "high": 15
+      }
+    },
+    {
+      "key": "flatten",
+      "title": "flatten and unflatten in src/algokit/flatten.py",
+      "acceptance": "`flatten(obj: dict) -> dict`: nested dicts become one dict whose keys are the key paths joined with `.` (`{\"a\": {\"b\": 1}, \"e\": 3} -> {\"a.b\": 1, \"e\": 3}`); any non-dict value, and an empty dict, is a leaf kept as is (`{\"a\": {}} -> {\"a\": {}}`). A key that is not a non-empty string without `.` is an error. `unflatten(flat: dict) -> dict` is the inverse (split keys on `.`); a key that is both a leaf and a prefix of another key (`{\"a\": 1, \"a.b\": 2}`, in either order) is an error. `unflatten(flatten(d)) == d`. Every error is a ValueError. Tests in tests/test_flatten.py.",
+      "writeScope": [
+        "src/algokit/flatten.py",
+        "tests/test_flatten.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "flatten-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "python -m pytest -q tests/test_flatten.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "algokit.flatten.flatten(obj: dict) -> dict",
+          "algokit.flatten.unflatten(flat: dict) -> dict"
+        ]
+      },
+      "estimate": {
+        "low": 5,
+        "mode": 8,
+        "high": 15
+      }
+    },
+    {
+      "key": "runs",
+      "title": "longest_run in src/algokit/runs.py",
+      "acceptance": "`longest_run(nums: list[int]) -> tuple[int, int]`: `(start, length)` of the longest contiguous strictly increasing run, the earliest on a tie (`[5, 1, 2, 2, 3, 4, 5] -> (3, 4)`, `[1, 2, 1, 2] -> (0, 2)`, `[3, 2, 1] -> (0, 1)`); `[] -> (0, 0)`. Never raises. Every error is a ValueError. Tests in tests/test_runs.py.",
+      "writeScope": [
+        "src/algokit/runs.py",
+        "tests/test_runs.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "runs-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "python -m pytest -q tests/test_runs.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "algokit.runs.longest_run(nums: list[int]) -> tuple[int, int]"
+        ]
+      },
+      "estimate": {
+        "low": 5,
+        "mode": 8,
+        "high": 15
+      }
+    },
+    {
+      "key": "spiral",
+      "title": "spiral in src/algokit/spiral.py",
+      "acceptance": "`spiral(m: list[list[int]]) -> list[int]`: the elements in clockwise spiral order from the top-left, going right first (`[[1, 2, 3], [4, 5, 6], [7, 8, 9]] -> [1, 2, 3, 6, 9, 8, 7, 4, 5]`); works for any rectangle, including one row or one column; `[] -> []`. Rows of unequal length are an error. Every error is a ValueError. Tests in tests/test_spiral.py.",
+      "writeScope": [
+        "src/algokit/spiral.py",
+        "tests/test_spiral.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "spiral-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "python -m pytest -q tests/test_spiral.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "algokit.spiral.spiral(m: list[list[int]]) -> list[int]"
+        ]
+      },
+      "estimate": {
+        "low": 5,
+        "mode": 8,
+        "high": 15
+      }
+    },
+    {
+      "key": "toposort",
+      "title": "toposort in src/algokit/toposort.py",
+      "acceptance": "`toposort(deps: dict[str, list[str]]) -> list[str]`: `deps[n]` lists the nodes that must come before `n`; nodes that only appear in those lists are nodes too. Returns every node once, each after all of its prerequisites; whenever several nodes are ready, the alphabetically smallest comes next (`{\"b\": [\"a\"], \"c\": [\"a\"], \"d\": [\"c\", \"b\"]} -> [\"a\", \"b\", \"c\", \"d\"]`, `{\"x\": [], \"a\": [\"z\"]} -> [\"x\", \"z\", \"a\"]`). A cycle (including a self-dependency) is an error. Every error is a ValueError. Tests in tests/test_toposort.py.",
+      "writeScope": [
+        "src/algokit/toposort.py",
+        "tests/test_toposort.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "toposort-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "python -m pytest -q tests/test_toposort.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "algokit.toposort.toposort(deps: dict[str, list[str]]) -> list[str]"
+        ]
+      },
+      "estimate": {
+        "low": 5,
+        "mode": 8,
+        "high": 15
+      }
+    },
+    {
+      "key": "numwords",
+      "title": "to_words in src/algokit/numwords.py",
+      "acceptance": "`to_words(n: int) -> str`: `n` from 0 to 999999 in lower-case English words separated by single spaces, without \"and\": `0 -> \"zero\"`, `21 -> \"twenty-one\"` (tens and units joined by a hyphen), `305 -> \"three hundred five\"`, `1000 -> \"one thousand\"`, `12345 -> \"twelve thousand three hundred forty-five\"`. Out of range is an error. Every error is a ValueError. Tests in tests/test_numwords.py.",
+      "writeScope": [
+        "src/algokit/numwords.py",
+        "tests/test_numwords.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "numwords-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "python -m pytest -q tests/test_numwords.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "algokit.numwords.to_words(n: int) -> str"
+        ]
+      },
+      "estimate": {
+        "low": 5,
+        "mode": 8,
+        "high": 15
+      }
+    }
+  ]
+}

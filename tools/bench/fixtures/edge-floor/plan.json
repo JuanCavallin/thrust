@@ -1,0 +1,187 @@
+{
+  "request": "Add six one-function helpers to the tiny Node package per request.md; done when node --test passes.",
+  "verify": [
+    "node",
+    "--test"
+  ],
+  "constraints": [
+    "ES modules, Node built-ins only.",
+    "Each helper is a named export of its own module under src/."
+  ],
+  "tasks": [
+    {
+      "key": "clamp",
+      "title": "clamp in src/clamp.mjs",
+      "acceptance": "`clamp(x, lo, hi)` returns `x` limited to `[lo, hi]`; throws `RangeError` when `lo > hi`. Tests in tests/clamp.test.mjs.",
+      "writeScope": [
+        "src/clamp.mjs",
+        "tests/clamp.test.mjs"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "clamp-1",
+          "text": "the documented behavior and errors",
+          "test": "node --test tests/clamp.test.mjs"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "src/clamp.mjs clamp(x, lo, hi) -> number"
+        ]
+      },
+      "estimate": {
+        "low": 1,
+        "mode": 1.5,
+        "high": 3
+      }
+    },
+    {
+      "key": "leap",
+      "title": "isLeap in src/leap.mjs",
+      "acceptance": "`isLeap(year)`: true when divisible by 4 and not by 100, or divisible by 400. Tests in tests/leap.test.mjs.",
+      "writeScope": [
+        "src/leap.mjs",
+        "tests/leap.test.mjs"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "leap-1",
+          "text": "the documented behavior and errors",
+          "test": "node --test tests/leap.test.mjs"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "src/leap.mjs isLeap(year) -> boolean"
+        ]
+      },
+      "estimate": {
+        "low": 1,
+        "mode": 1.5,
+        "high": 3
+      }
+    },
+    {
+      "key": "digits",
+      "title": "digitSum in src/digits.mjs",
+      "acceptance": "`digitSum(n)`: the sum of the decimal digits of `|n|`; throws `TypeError` when `n` is not an integer. Tests in tests/digits.test.mjs.",
+      "writeScope": [
+        "src/digits.mjs",
+        "tests/digits.test.mjs"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "digits-1",
+          "text": "the documented behavior and errors",
+          "test": "node --test tests/digits.test.mjs"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "src/digits.mjs digitSum(n) -> number"
+        ]
+      },
+      "estimate": {
+        "low": 1,
+        "mode": 1.5,
+        "high": 3
+      }
+    },
+    {
+      "key": "pad",
+      "title": "padLeft in src/pad.mjs",
+      "acceptance": "`padLeft(s, width, ch = \" \")`: `s` left-padded with `ch` to `width` characters, unchanged when already at least that long; throws `RangeError` when `ch` is not exactly one character. Tests in tests/pad.test.mjs.",
+      "writeScope": [
+        "src/pad.mjs",
+        "tests/pad.test.mjs"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "pad-1",
+          "text": "the documented behavior and errors",
+          "test": "node --test tests/pad.test.mjs"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "src/pad.mjs padLeft(s, width, ch) -> string"
+        ]
+      },
+      "estimate": {
+        "low": 1,
+        "mode": 1.5,
+        "high": 3
+      }
+    },
+    {
+      "key": "chunk",
+      "title": "chunk in src/chunk.mjs",
+      "acceptance": "`chunk(items, size)`: consecutive slices of `size` items, the last one possibly shorter, `[]` for an empty array; throws `RangeError` unless `size` is an integer of at least 1. Tests in tests/chunk.test.mjs.",
+      "writeScope": [
+        "src/chunk.mjs",
+        "tests/chunk.test.mjs"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "chunk-1",
+          "text": "the documented behavior and errors",
+          "test": "node --test tests/chunk.test.mjs"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "src/chunk.mjs chunk(items, size) -> array[]"
+        ]
+      },
+      "estimate": {
+        "low": 1,
+        "mode": 1.5,
+        "high": 3
+      }
+    },
+    {
+      "key": "initials",
+      "title": "initials in src/initials.mjs",
+      "acceptance": "`initials(name)`: the upper-cased first character of each whitespace-separated word, joined (`\"ada  lovelace\"` gives `\"AL\"`, `\"\"` gives `\"\"`). Tests in tests/initials.test.mjs.",
+      "writeScope": [
+        "src/initials.mjs",
+        "tests/initials.test.mjs"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "initials-1",
+          "text": "the documented behavior and errors",
+          "test": "node --test tests/initials.test.mjs"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "src/initials.mjs initials(name) -> string"
+        ]
+      },
+      "estimate": {
+        "low": 1,
+        "mode": 1.5,
+        "high": 3
+      }
+    }
+  ]
+}

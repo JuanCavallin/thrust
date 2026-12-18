@@ -1,0 +1,160 @@
+{
+  "request": "Implement the tinykit helpers per tools/bench/fixtures/single-tiny/request.md: five one-line functions; done when python -m pytest -q passes.",
+  "verify": [
+    "python",
+    "-m",
+    "pytest",
+    "-q"
+  ],
+  "constraints": [
+    "Standard library only; Python 3.10+.",
+    "Every error is a ValueError."
+  ],
+  "tasks": [
+    {
+      "key": "clamp",
+      "title": "clamp in src/tinykit/clamp.py",
+      "acceptance": "`clamp(x: float, lo: float, hi: float) -> float`: `x` limited to `[lo, hi]`; `lo > hi` is an error. Tests in tests/test_clamp.py.",
+      "writeScope": [
+        "src/tinykit/clamp.py",
+        "tests/test_clamp.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "clamp-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "python -m pytest -q tests/test_clamp.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "tinykit.clamp.clamp(x: float, lo: float, hi: float) -> float"
+        ]
+      },
+      "estimate": {
+        "low": 0.5,
+        "mode": 1,
+        "high": 2
+      }
+    },
+    {
+      "key": "palindrome",
+      "title": "is_palindrome in src/tinykit/palindrome.py",
+      "acceptance": "`is_palindrome(s: str) -> bool`: whether the alphanumeric characters of `s` (`str.isalnum`), lower-cased, read the same backwards; `\"\"` is a palindrome. Tests in tests/test_palindrome.py.",
+      "writeScope": [
+        "src/tinykit/palindrome.py",
+        "tests/test_palindrome.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "palindrome-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "python -m pytest -q tests/test_palindrome.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "tinykit.palindrome.is_palindrome(s: str) -> bool"
+        ]
+      },
+      "estimate": {
+        "low": 0.5,
+        "mode": 1,
+        "high": 2
+      }
+    },
+    {
+      "key": "vowels",
+      "title": "count_vowels in src/tinykit/vowels.py",
+      "acceptance": "`count_vowels(s: str) -> int`: how many characters of `s` are `a e i o u` in either case (`y` is not a vowel). Tests in tests/test_vowels.py.",
+      "writeScope": [
+        "src/tinykit/vowels.py",
+        "tests/test_vowels.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "vowels-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "python -m pytest -q tests/test_vowels.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "tinykit.vowels.count_vowels(s: str) -> int"
+        ]
+      },
+      "estimate": {
+        "low": 0.5,
+        "mode": 1,
+        "high": 2
+      }
+    },
+    {
+      "key": "chunk",
+      "title": "chunk in src/tinykit/chunk.py",
+      "acceptance": "`chunk(items: list, size: int) -> list[list]`: consecutive slices of `size` items, the last one possibly shorter (`[1, 2, 3, 4, 5], 2 -> [[1, 2], [3, 4], [5]]`, `[] -> []`); `size < 1` is an error. Tests in tests/test_chunk.py.",
+      "writeScope": [
+        "src/tinykit/chunk.py",
+        "tests/test_chunk.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "chunk-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "python -m pytest -q tests/test_chunk.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "tinykit.chunk.chunk(items: list, size: int) -> list[list]"
+        ]
+      },
+      "estimate": {
+        "low": 0.5,
+        "mode": 1,
+        "high": 2
+      }
+    },
+    {
+      "key": "initials",
+      "title": "initials in src/tinykit/initials.py",
+      "acceptance": "`initials(name: str) -> str`: the first character of each word of `name.split()`, upper-cased and joined (`\"ada lovelace\" -> \"AL\"`, `\"\" -> \"\"`). Tests in tests/test_initials.py.",
+      "writeScope": [
+        "src/tinykit/initials.py",
+        "tests/test_initials.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "initials-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "python -m pytest -q tests/test_initials.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "tinykit.initials.initials(name: str) -> str"
+        ]
+      },
+      "estimate": {
+        "low": 0.5,
+        "mode": 1,
+        "high": 2
+      }
+    }
+  ]
+}

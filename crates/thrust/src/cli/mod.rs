@@ -1406,6 +1406,9 @@ impl Cx {
     }
 
     fn memory_ls(&self, e: &Emit) -> Out {
+        if self.a.has("judge") {
+            return self.memory_judge(e);
+        }
         let status =
             match self.a.nonempty("status") {
                 Some(s) => Some(MemoryStatus::parse(s).ok_or_else(|| {
@@ -1442,6 +1445,39 @@ impl Cx {
                 .collect();
             lines.push(untrusted(&texts, Cap::ALL));
             lines.join("\n")
+        })
+    }
+
+    /// `memory ls --judge`: the shadow judge's memory dedupe answers and the rule's, scored
+    /// against what the planner later accepted or rejected (service/judge.rs).
+    fn memory_judge(&self, e: &Emit) -> Out {
+        let repo = self.need_repo()?.key.clone();
+        let s = self.svc()?.judge_memory_score(&repo)?;
+        e.ok(&s, || {
+            let pct = |n: usize, d: usize| {
+                if d == 0 {
+                    "-".to_owned()
+                } else {
+                    format!("{:.0}%", 100.0 * n as f64 / d as f64)
+                }
+            };
+            format!(
+                "judge shadow ({}): {} cases, {} decided, {} pending\n\
+                 rule right {}/{} ({}), judge right {}/{} ({}), agree {}/{}, judge failed {}",
+                s.subject,
+                s.cases,
+                s.decided,
+                s.pending,
+                s.rule_right,
+                s.decided,
+                pct(s.rule_right, s.decided),
+                s.judge_right,
+                s.judged,
+                pct(s.judge_right, s.judged),
+                s.agree,
+                s.judged,
+                s.judge_failed
+            )
         })
     }
 

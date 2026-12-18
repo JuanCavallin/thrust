@@ -1,0 +1,25 @@
+{
+  "source": {
+    "boardTask": "autonomy-core",
+    "commit": "feat(reeval): bounded autonomy policy and stall counter"
+  },
+  "base": "87adf36665aaf4186d52b885d20d1324e9a59ee8",
+  "merge": "663da7b1d7fd1dc50a03fadc9843d206f95975f8",
+  "hidden": [
+    "crates/thrust-core/tests/autonomy.rs"
+  ],
+  "tests": [
+    [
+      "cargo",
+      "test",
+      "-p",
+      "thrust-core",
+      "--test",
+      "autonomy"
+    ]
+  ],
+  "caps": {
+    "maxWallSec": 3600,
+    "maxCostUsd": 10.0
+  }
+}

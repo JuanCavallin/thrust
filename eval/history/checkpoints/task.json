@@ -1,0 +1,26 @@
+{
+  "source": {
+    "boardTask": "checkpoints",
+    "commit": "feat(runner): checkpoint WIP commits, previous-attempt handoff and opt-in publish"
+  },
+  "base": "92e68a22acdfda093ab5ecad3c78e092f38e6159",
+  "merge": "8283d16d932c10e2e074ae7786a68fb48853b1c3",
+  "hidden": [
+    "crates/thrust/tests/run.rs",
+    "crates/thrust/tests/run_checkpoint.rs"
+  ],
+  "tests": [
+    [
+      "cargo",
+      "test",
+      "-p",
+      "thrust-board",
+      "--test",
+      "run_checkpoint"
+    ]
+  ],
+  "caps": {
+    "maxWallSec": 3600,
+    "maxCostUsd": 10.0
+  }
+}

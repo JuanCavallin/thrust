@@ -1,0 +1,66 @@
+{
+  "arms": {
+    "oracle": {
+      "kind": "oracle",
+      "description": "Applies the reference (fixture solution/ or the merge commit): every task should land. A harness self-test, no model."
+    },
+    "noop": {
+      "kind": "noop",
+      "description": "Changes nothing: every task should fail. A harness self-test, no model."
+    },
+    "native": {
+      "kind": "native",
+      "description": "One Claude Code session on request.md with the bench isolation (no user plugins, hooks, MCP or user CLAUDE.md)."
+    },
+    "native-low": {
+      "kind": "native",
+      "effort": "low",
+      "description": "native at low effort."
+    },
+    "thrust-1": {
+      "kind": "thrust",
+      "workers": 1,
+      "description": "A thrust board on plan.json, one worker."
+    },
+    "thrust-2": {
+      "kind": "thrust",
+      "workers": 2,
+      "description": "A thrust board on plan.json, two workers."
+    },
+    "thrust-4": {
+      "kind": "thrust",
+      "workers": 4,
+      "description": "A thrust board on plan.json, four workers."
+    },
+    "auto": {
+      "kind": "auto",
+      "description": "What `thrust plan route` picks: one native session or a board with its worker count. Pair it with native and thrust-N for route regret."
+    },
+    "ctx-never-restart": {
+      "kind": "native",
+      "env": { "THRUST_EVAL_CONTEXT": "never-restart" },
+      "pending": "task restart-policy (the restart setting)",
+      "description": "Long fixtures: one session that never restarts."
+    },
+    "ctx-restart-80k": {
+      "kind": "native",
+      "env": { "THRUST_EVAL_CONTEXT": "restart-80k" },
+      "pending": "task restart-policy (the restart setting)",
+      "description": "Long fixtures: restart at 80k tokens with a handoff note."
+    },
+    "ctx-handoff-off": {
+      "kind": "thrust",
+      "workers": 1,
+      "env": { "THRUST_EVAL_CONTEXT": "handoff-off" },
+      "pending": "task restart-policy (the handoff note switch)",
+      "description": "thrust-1 without the previous-attempt handoff note."
+    },
+    "ctx-section-off": {
+      "kind": "thrust",
+      "workers": 1,
+      "env": { "THRUST_CTX_OFF": "archmap" },
+      "pending": "task context (THRUST_CTX_OFF)",
+      "description": "thrust-1 with one worker prompt section off; copy it per section."
+    }
+  }
+}

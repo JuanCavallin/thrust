@@ -97,6 +97,8 @@ const BOOL_FLAGS: &[&str] = &[
     "skills",
     // plan backtest
     "write-policy",
+    // memory ls: the shadow judge's scores
+    "judge",
 ];
 
 /// A usage error: printed with the usage text, exit 2.

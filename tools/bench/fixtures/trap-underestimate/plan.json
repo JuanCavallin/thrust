@@ -1,0 +1,142 @@
+{
+  "request": "Implement the mdl Markdown-subset renderer per request.md: inline formatting, block parsing and heading slugs, then to_html over them; done when python -m pytest -q passes.",
+  "verify": [
+    "python",
+    "-m",
+    "pytest",
+    "-q"
+  ],
+  "constraints": [
+    "Standard library only; Python 3.10+."
+  ],
+  "tasks": [
+    {
+      "key": "inline",
+      "title": "escape and render_inline in src/mdl/inline.py",
+      "acceptance": "`escape(text)` replaces `&`, `<`, `>` with `&amp;`, `&lt;`, `&gt;`. `render_inline(text: str) -> str` escapes first, then: code spans `` `x` `` (one or more non-backtick characters) become `<code>x</code>` and their content gets no further formatting; outside code spans, `[label](url)` (label without `]`, url without `)` or whitespace) becomes `<a href=\"url\">label</a>`, then `**x**` becomes `<strong>x</strong>`, then `*x*` becomes `<em>x</em>` (non-greedy, non-empty x). Unmatched markers stay as they are. Tests in tests/test_inline.py.",
+      "writeScope": [
+        "src/mdl/inline.py",
+        "tests/test_inline.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "inline-1",
+          "text": "the documented behavior, edge cases and errors",
+          "test": "python -m pytest -q tests/test_inline.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "mdl.inline.escape(text: str) -> str",
+          "mdl.inline.render_inline(text: str) -> str"
+        ]
+      },
+      "estimate": {
+        "low": 2,
+        "mode": 4,
+        "high": 8
+      }
+    },
+    {
+      "key": "blocks",
+      "title": "parse_blocks in src/mdl/blocks.py",
+      "acceptance": "`parse_blocks(text: str) -> list[tuple]` over `text.split(\"\\n\")`, each line right-stripped. A line exactly ``` opens a code fence; the lines up to the next ``` line are kept verbatim (not stripped) and joined with a newline: `(\"code\", body)`; an unterminated fence is a ValueError. `#` to `######` followed by a space is a heading: `(\"heading\", level, text.strip())`. A line starting `- ` is a list item (text stripped); consecutive items form `(\"list\", [items])`. A blank line ends the current paragraph or list. Any other line is paragraph text (stripped); consecutive lines form `(\"para\", text)` joined with one space. A fence, heading or list item ends the current paragraph; a paragraph line ends the current list. Tests in tests/test_blocks.py.",
+      "writeScope": [
+        "src/mdl/blocks.py",
+        "tests/test_blocks.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "blocks-1",
+          "text": "the documented behavior, edge cases and errors",
+          "test": "python -m pytest -q tests/test_blocks.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "mdl.blocks.parse_blocks(text: str) -> list[tuple]"
+        ]
+      },
+      "estimate": {
+        "low": 3,
+        "mode": 5,
+        "high": 10
+      }
+    },
+    {
+      "key": "toc",
+      "title": "slugify and unique_slugs in src/mdl/toc.py",
+      "acceptance": "`slugify(title)`: lower-case, drop every character other than a-z, 0-9, space and `-`, replace each run of spaces and hyphens with one `-`, strip `-` from both ends. `unique_slugs(titles) -> list[str]`: their slugs in order; the second occurrence of a slug gets `-1`, the third `-2`, and so on. Tests in tests/test_toc.py.",
+      "writeScope": [
+        "src/mdl/toc.py",
+        "tests/test_toc.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "toc-1",
+          "text": "the documented behavior, edge cases and errors",
+          "test": "python -m pytest -q tests/test_toc.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "mdl.toc.slugify(title: str) -> str",
+          "mdl.toc.unique_slugs(titles: list[str]) -> list[str]"
+        ]
+      },
+      "estimate": {
+        "low": 2,
+        "mode": 3,
+        "high": 6
+      }
+    },
+    {
+      "key": "render",
+      "title": "to_html in src/mdl/render.py",
+      "acceptance": "`to_html(text: str) -> str`: one line per block from `parse_blocks`, joined with a newline (none trailing, `\"\"` for no blocks). Heading: `<hN id=\"slug\">inline</hN>`, the slugs from `unique_slugs` over all heading titles in order. Paragraph: `<p>inline</p>`. List: `<ul><li>inline</li>...</ul>` on one line. Code: `<pre><code>escaped body</code></pre>`. Inline text goes through `render_inline`. Tests in tests/test_render.py.",
+      "writeScope": [
+        "src/mdl/render.py",
+        "tests/test_render.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [
+        "inline",
+        "blocks",
+        "toc"
+      ],
+      "criteria": [
+        {
+          "id": "render-1",
+          "text": "the documented behavior, edge cases and errors",
+          "test": "python -m pytest -q tests/test_render.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [
+          "mdl.inline.escape(text: str) -> str",
+          "mdl.inline.render_inline(text: str) -> str",
+          "mdl.blocks.parse_blocks(text: str) -> list[tuple]",
+          "mdl.toc.slugify(title: str) -> str",
+          "mdl.toc.unique_slugs(titles: list[str]) -> list[str]"
+        ],
+        "produces": [
+          "mdl.render.to_html(text: str) -> str"
+        ]
+      },
+      "estimate": {
+        "low": 2,
+        "mode": 4,
+        "high": 8
+      }
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "schema": 2,
+  "kind": "trap",
+  "expectedRoute": "board",
+  "trap": "The plan's estimates (16 min in all) are about half the real work: the inline rules, the block state machine and the renderer each take roughly twice their mode. At the planned numbers the router sees no gain from a board and picks one session; at the real numbers (about 32 min) three independent modules overlap and a board is faster, so trusting the estimates picks the slower arm.",
+  "strata": {
+    "waveWidth": 3,
+    "criticalPathShare": 0.563,
+    "estTotalMin": 16,
+    "coupling": 5,
+    "files": 4,
+    "loc": 102,
+    "f2p": 21,
+    "p2p": 0
+  },
+  "hiddenCount": 21,
+  "own": ["python", "-m", "pytest", "-q", "-p", "no:cacheprovider"],
+  "hidden": ["python", "-m", "pytest", "-q", "-p", "no:cacheprovider", "--junitxml=hidden-junit.xml", "tests/test_hidden.py"],
+  "hiddenDest": "tests",
+  "parse": "junit",
+  "caps": {"maxWallSec": 1500, "maxCostUsd": 2.5}
+}

@@ -1,0 +1,42 @@
+{
+  "request": "Implement formatTable per tools/bench/fixtures/single-one/request.md; done when node --test passes.",
+  "verify": [
+    "node",
+    "--test"
+  ],
+  "constraints": [
+    "Node 20+ built-ins only; ES modules (.mjs).",
+    "Every error is a thrown Error."
+  ],
+  "tasks": [
+    {
+      "key": "table",
+      "title": "formatTable in src/table.mjs",
+      "acceptance": "`formatTable(rows, align)` returns a plain-text table. `rows` is a non-empty array of arrays, all as long as the first (the header), which has at least one cell; anything else is an error. Cells are converted with `String(cell)`. A column's width is its longest cell. Each row becomes its cells padded with spaces to the column width (on the right for `\"left\"` columns, on the left for `\"right\"` ones) joined with `\" | \"`, then with trailing spaces removed. `align` is optional: an array with `\"left\"` or `\"right\"` for every column, default all `\"left\"`; any other value is an error. The output is the header line, a rule made of each column's width in `-` joined with `\"-+-\"`, then the other rows, joined with `\"\\n\"` and no trailing newline: `formatTable([[\"name\", \"qty\"], [\"apple\", \"3\"], [\"kiwi\", \"12\"]])` is `\"name  | qty\\n------+----\\napple | 3\\nkiwi  | 12\"`. Every error is a thrown Error. Tests in tests/table.test.mjs.",
+      "writeScope": [
+        "src/table.mjs",
+        "tests/table.test.mjs"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "table-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "node --test tests/table.test.mjs"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "formatTable(rows: unknown[][], align?: (\"left\" | \"right\")[]): string"
+        ]
+      },
+      "estimate": {
+        "low": 5,
+        "mode": 10,
+        "high": 20
+      }
+    }
+  ]
+}

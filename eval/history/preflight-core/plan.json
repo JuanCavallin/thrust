@@ -1,0 +1,60 @@
+{
+  "request": "Preflight verdict and findings (pure)",
+  "verify": [
+    "cargo",
+    "test",
+    "--workspace"
+  ],
+  "tasks": [
+    {
+      "key": "preflight-core",
+      "title": "Preflight verdict and findings (pure)",
+      "acceptance": "thrust-core gains preflight.rs: a pure preflight that folds lint results, the route and two new findings (a task whose estimate mode exceeds the session cap, and a plan with no fast check) into a verdict. Only lint codes named in the LintPolicy block; the default policy blocks nothing.",
+      "writeScope": [
+        "crates/thrust-core/src/preflight.rs",
+        "crates/thrust-core/src/lib.rs",
+        "crates/thrust-core/tests/preflight.rs"
+      ],
+      "dependsOnKeys": [],
+      "workflowId": "default",
+      "criteria": [
+        {
+          "id": "C1",
+          "text": "An empty policy never blocks, whatever the lints",
+          "test": "cargo test -p thrust-core --test preflight empty_policy_never_blocks"
+        },
+        {
+          "id": "C2",
+          "text": "A policy listing a code blocks exactly the plans that have an error lint of that code",
+          "test": "cargo test -p thrust-core --test preflight policy_blocks_listed_codes"
+        },
+        {
+          "id": "C3",
+          "text": "A task over the session cap and a plan without a check each give one finding, deterministically ordered",
+          "test": "cargo test -p thrust-core --test preflight new_findings_ordered"
+        }
+      ],
+      "covers": [
+        "R4",
+        "R5",
+        "R6"
+      ],
+      "estimate": {
+        "high": 60,
+        "low": 25,
+        "mode": 40
+      },
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "pub enum Verdict { Pass, Warn, Block }",
+          "pub enum FindingCode { Lint(String), EstimateOverSession, NoFastCheck }",
+          "pub struct Finding { pub code: FindingCode, pub blocking: bool, pub keys: Vec<String>, pub message: String }",
+          "pub struct LintPolicy { pub block: std::collections::BTreeSet<String> }",
+          "pub struct Preflight { pub verdict: Verdict, pub findings: Vec<Finding> }",
+          "pub fn preflight(plan: &crate::plan::PlanFile, lints: &[crate::planlint::Lint], policy: &LintPolicy, session_cap_min: Option<f64>) -> Preflight"
+        ]
+      }
+    }
+  ]
+}

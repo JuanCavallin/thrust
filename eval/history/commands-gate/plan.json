@@ -1,0 +1,55 @@
+{
+  "request": "commands.json related-test gating and setup in the merge gate",
+  "verify": [
+    "cargo",
+    "test",
+    "--workspace"
+  ],
+  "tasks": [
+    {
+      "key": "commands-gate",
+      "title": "commands.json related-test gating and setup in the merge gate",
+      "acceptance": "commands.rs gains a pure `select(c: &Commands, changed: &[String]) -> Selection` that returns Related(argv with {files} replaced by the changed files) when testRelated is set and no changed path matches fullSuitePaths (manifests, lockfiles, configs and contract files are always full), else Full. merge/gate.rs loads commands.json from the gate worktree, runs setup once per gate worktree before the first verify, and runs the related argv before the verify when selected. The board verify still runs when Full is selected. Without commands.json the gate is unchanged. Gate steps are recorded under their own names (setup, related) and go through the timings seam.",
+      "writeScope": [
+        "crates/thrust/src/service/merge/gate.rs",
+        "crates/thrust-core/src/commands.rs",
+        "crates/thrust/tests/merge_commands.rs",
+        "crates/thrust/tests/merge_gate_cache.rs"
+      ],
+      "dependsOnKeys": [],
+      "workflowId": "default",
+      "criteria": [
+        {
+          "id": "C1",
+          "text": "THE SYSTEM SHALL run the related tests for a change outside fullSuitePaths and the full verify for a change touching Cargo.toml",
+          "test": "cargo test -p thrust-board --test merge_commands"
+        },
+        {
+          "id": "C2",
+          "text": "THE SYSTEM SHALL gate exactly as before when the repo has no commands.json",
+          "test": "cargo test -p thrust-board --test merge_gate_cache"
+        }
+      ],
+      "covers": [
+        "R7"
+      ],
+      "effort": "medium",
+      "estimate": {
+        "high": 35,
+        "low": 12,
+        "mode": 18
+      },
+      "interfaces": {
+        "consumes": [
+          "pub struct thrust_core::commands::Commands { pub setup: Option<Vec<String>>, pub test: Option<Vec<String>>, pub build: Option<Vec<String>>, pub lint: Option<Vec<String>>, pub format: Option<Vec<String>>, pub test_related: Option<Vec<String>>, pub full_suite_paths: Vec<String> }",
+          "pub fn thrust_core::commands::load(repo_root: &std::path::Path) -> Result<Option<Commands>, String>",
+          "crates/thrust/src/service/timings.rs: pub fn record_gate_output(svc: &Service<'_>, merge_item: &str, step: &str, output: &str, duration_ms: u64, exit: i32) -> Result<()>"
+        ],
+        "produces": [
+          "pub fn thrust_core::commands::select(c: &Commands, changed: &[String]) -> Selection; pub enum Selection { Related(Vec<String>), Full }"
+        ]
+      },
+      "tier": "standard"
+    }
+  ]
+}

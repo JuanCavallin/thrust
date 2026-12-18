@@ -244,17 +244,61 @@ fn validate(m: &NewMemory) -> Result<Vec<String>> {
 
 impl Service<'_> {
     /// Records a quarantined memory item from `task_id`, or reinforces a strongly matching
-    /// non-rejected item of the same repo. Caps count every row, whatever its status.
+    /// non-rejected item of the same repo. Caps count every row, whatever its status. With
+    /// `THRUST_JUDGE=shadow`, a match in the weak band also goes to the judge (service/judge.rs).
     pub fn memory_propose(
         &self,
         task_id: &str,
         session: &str,
         m: &NewMemory,
     ) -> Result<ProposeOutcome> {
+        self.memory_propose_with(
+            task_id,
+            session,
+            m,
+            super::judge::Judge::from_env().as_ref(),
+        )
+    }
+
+    /// [`Service::memory_propose`] with an explicit judge (`None`: no judge). The rule decides;
+    /// when it created a new item beside a weak-band match, the judge labels the pair in shadow
+    /// after the proposal is committed, and its failures are recorded, never returned.
+    pub fn memory_propose_with(
+        &self,
+        task_id: &str,
+        session: &str,
+        m: &NewMemory,
+        judge: Option<&super::judge::Judge>,
+    ) -> Result<ProposeOutcome> {
+        let mut weak: Option<(String, f64)> = None;
+        let outcome = self.memory_propose_rule(task_id, session, m, &mut weak)?;
+        if let (Some(judge), Some((other, score)), ProposeOutcome::Created { item }) =
+            (judge, weak, &outcome)
+        {
+            let recorded = self
+                .memory_get(&other)
+                .and_then(|old| self.judge_memory_pair(judge, item, &old, score));
+            if let Err(e) = recorded {
+                crate::hooks::log_error(&crate::cli::db_path(), "judge", &e.to_string());
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// The rule: reinforce a strong match or create the item. `weak` gets the best weak-band
+    /// match (id, score) when there is no strong one.
+    fn memory_propose_rule(
+        &self,
+        task_id: &str,
+        session: &str,
+        m: &NewMemory,
+        weak: &mut Option<(String, f64)>,
+    ) -> Result<ProposeOutcome> {
         let paths = validate(m)?;
         thrust_core::memguard::check(&m.title, &m.body, &paths)
             .map_err(|why| BoardError::new(Code::Invalid, why))?;
         self.tx(|tx| {
+            *weak = None;
             let task = must_task(tx, task_id)?;
             if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
                 return err(
@@ -283,10 +327,11 @@ impl Service<'_> {
                 paths: paths.clone(),
                 ..Default::default()
             };
-            if let Some(hit) = find_related_with(&q, &existing, &[], 1, THRESHOLDS)
-                .into_iter()
-                .find(|h| h.strength == Strength::Strong)
-            {
+            let hits = find_related_with(&q, &existing, &[], 1, THRESHOLDS);
+            if let Some(hit) = hits.iter().find(|h| h.strength == Strength::Weak) {
+                *weak = Some((hit.task_id.clone(), hit.score));
+            }
+            if let Some(hit) = hits.into_iter().find(|h| h.strength == Strength::Strong) {
                 tx.execute(
                     "UPDATE memory_items SET reinforced = reinforced + 1, updated_at = ?2 WHERE id = ?1",
                     rusqlite::params![hit.task_id, at],

@@ -290,8 +290,11 @@ export function parseResults(parse, out, junitXml) {
 }
 
 // Copies repo/ (and solution/) into a fresh dir, runs own (optionally) and the hidden tests.
-async function trial(dir, fx, work, name, withSolution, env, timeoutSec) {
+// Each trial builds in its own target dir: copies keep the source files' mtimes, so a target
+// shared with the no-op would take the solution's older-stamped sources as already built.
+async function trial(dir, fx, work, name, withSolution, baseEnv, timeoutSec) {
   const cwd = join(work, name);
+  const env = { ...baseEnv, CARGO_TARGET_DIR: join(work, `target-${name}`) };
   cpSync(join(dir, "repo"), cwd, { recursive: true });
   if (withSolution) cpSync(join(dir, "solution"), cwd, { recursive: true });
   let own = null;
@@ -340,7 +343,6 @@ async function checkFixture(name, root, o) {
   try {
     const env = {
       ...process.env,
-      CARGO_TARGET_DIR: join(work, "target"),
       CARGO_TERM_COLOR: "never",
       PYTHONDONTWRITEBYTECODE: "1",
       NO_COLOR: "1",

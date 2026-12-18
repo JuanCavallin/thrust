@@ -12,6 +12,7 @@ mod board;
 pub mod calibrate;
 pub mod check;
 pub mod decision;
+pub mod judge;
 mod memory;
 pub mod merge;
 mod messages;
@@ -55,7 +56,6 @@ macro_rules! stub_modules {
 }
 
 stub_modules! {
-    judge => "the judge",
     learned => "learned rules",
 }
 

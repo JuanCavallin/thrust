@@ -1,0 +1,20 @@
+{
+  "schema": 2,
+  "kind": "clear-board",
+  "expectedRoute": "board",
+  "strata": {
+    "waveWidth": 10,
+    "criticalPathShare": 0.1,
+    "estTotalMin": 80,
+    "coupling": 0,
+    "files": 10,
+    "loc": 184,
+    "f2p": 67,
+    "p2p": 0
+  },
+  "hiddenCount": 67,
+  "own": ["python", "-m", "pytest", "-q", "-p", "no:cacheprovider"],
+  "hidden": ["python", "-m", "pytest", "-q", "-p", "no:cacheprovider", "--junitxml=hidden-junit.xml", "tests/test_hidden.py"],
+  "parse": "junit",
+  "caps": { "maxWallSec": 1800, "maxCostUsd": 3.0 }
+}

@@ -1,0 +1,152 @@
+{
+  "request": "Implement the ledger Book class per request.md: core operations, then transfer, history and report on it; done when python -m pytest -q passes.",
+  "verify": [
+    "python",
+    "-m",
+    "pytest",
+    "-q"
+  ],
+  "constraints": [
+    "Standard library only; Python 3.10+.",
+    "Every error is a ValueError.",
+    "All of Book lives in src/ledger/book.py."
+  ],
+  "tasks": [
+    {
+      "key": "core",
+      "title": "Book deposit, withdraw and balance",
+      "acceptance": "Methods of `Book` in src/ledger/book.py. Every error is a ValueError; accounts are strings created on first use; amounts are ints (not bool) and must be positive, else an error; a failed operation changes nothing. `deposit(account, amount)`, `withdraw(account, amount)` (an error when the balance is below `amount`) and `balance(account) -> int` (0 for an unknown account). Tests in tests/test_core.py.",
+      "writeScope": [
+        "src/ledger/book.py",
+        "tests/test_core.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "core-1",
+          "text": "the documented behavior and errors",
+          "test": "python -m pytest -q tests/test_core.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "ledger.book.Book.deposit(account: str, amount: int) -> None",
+          "ledger.book.Book.withdraw(account: str, amount: int) -> None",
+          "ledger.book.Book.balance(account: str) -> int"
+        ]
+      },
+      "estimate": {
+        "low": 4,
+        "mode": 6,
+        "high": 10
+      }
+    },
+    {
+      "key": "transfer",
+      "title": "Book.transfer",
+      "acceptance": "Methods of `Book` in src/ledger/book.py. Every error is a ValueError; accounts are strings created on first use; amounts are ints (not bool) and must be positive, else an error; a failed operation changes nothing. `transfer(src, dst, amount)`: moves `amount`; an error when `src == dst` or `src` has less than `amount`. Tests in tests/test_transfer.py.",
+      "writeScope": [
+        "src/ledger/book.py",
+        "tests/test_transfer.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [
+        "core"
+      ],
+      "criteria": [
+        {
+          "id": "transfer-1",
+          "text": "the documented behavior and errors",
+          "test": "python -m pytest -q tests/test_transfer.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [
+          "ledger.book.Book.deposit(account: str, amount: int) -> None",
+          "ledger.book.Book.withdraw(account: str, amount: int) -> None",
+          "ledger.book.Book.balance(account: str) -> int"
+        ],
+        "produces": [
+          "ledger.book.Book.transfer(src: str, dst: str, amount: int) -> None"
+        ]
+      },
+      "estimate": {
+        "low": 3,
+        "mode": 5,
+        "high": 9
+      }
+    },
+    {
+      "key": "history",
+      "title": "Book.history",
+      "acceptance": "Methods of `Book` in src/ledger/book.py. Every error is a ValueError; accounts are strings created on first use; amounts are ints (not bool) and must be positive, else an error; a failed operation changes nothing. `history(account) -> list[tuple[str, int]]`: the account's operations in order as `(kind, amount)`, kind one of `\"deposit\"`, `\"withdraw\"`, `\"transfer_out\"` (on src), `\"transfer_in\"` (on dst); `[]` for an unknown account. Returns a copy. Tests in tests/test_history.py.",
+      "writeScope": [
+        "src/ledger/book.py",
+        "tests/test_history.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [
+        "core"
+      ],
+      "criteria": [
+        {
+          "id": "history-1",
+          "text": "the documented behavior and errors",
+          "test": "python -m pytest -q tests/test_history.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [
+          "ledger.book.Book.deposit(account: str, amount: int) -> None",
+          "ledger.book.Book.withdraw(account: str, amount: int) -> None",
+          "ledger.book.Book.balance(account: str) -> int"
+        ],
+        "produces": [
+          "ledger.book.Book.history(account: str) -> list[tuple[str, int]]"
+        ]
+      },
+      "estimate": {
+        "low": 3,
+        "mode": 5,
+        "high": 9
+      }
+    },
+    {
+      "key": "report",
+      "title": "Book.report",
+      "acceptance": "Methods of `Book` in src/ledger/book.py. Every error is a ValueError; accounts are strings created on first use; amounts are ints (not bool) and must be positive, else an error; a failed operation changes nothing. `report() -> str`: one line `\"<account>: <balance>\"` per account that has any history, sorted by account name, joined with a newline (none trailing); `\"\"` when there are none. Tests in tests/test_report.py.",
+      "writeScope": [
+        "src/ledger/book.py",
+        "tests/test_report.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [
+        "core"
+      ],
+      "criteria": [
+        {
+          "id": "report-1",
+          "text": "the documented behavior and errors",
+          "test": "python -m pytest -q tests/test_report.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [
+          "ledger.book.Book.deposit(account: str, amount: int) -> None",
+          "ledger.book.Book.withdraw(account: str, amount: int) -> None",
+          "ledger.book.Book.balance(account: str) -> int"
+        ],
+        "produces": [
+          "ledger.book.Book.report() -> str"
+        ]
+      },
+      "estimate": {
+        "low": 2,
+        "mode": 4,
+        "high": 8
+      }
+    }
+  ]
+}

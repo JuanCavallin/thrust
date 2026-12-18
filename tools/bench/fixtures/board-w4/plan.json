@@ -1,0 +1,134 @@
+{
+  "request": "Implement the textops modules per tools/bench/fixtures/board-w4/request.md: four independent ES modules, each with its own tests; done when node --test passes.",
+  "verify": [
+    "node",
+    "--test"
+  ],
+  "constraints": [
+    "Node 20+ built-ins only; ES modules (.mjs).",
+    "Every error is a thrown Error."
+  ],
+  "tasks": [
+    {
+      "key": "case",
+      "title": "splitWords, toCamel and toSnake in src/case.mjs",
+      "acceptance": "`splitWords(s)`: split `s` on every run of characters other than `A-Za-z0-9`, drop empty pieces, then split each piece before an upper-case letter that directly follows a lower-case letter or a digit (`\"parseHTTPResponse2Fast\"` -> `[\"parse\", \"HTTPResponse2\", \"Fast\"]`). `toCamel(s)`: the words joined, the first lower-cased, every other one with its first character upper-cased and the rest lower-cased (`\"Hello_WORLD-again\"` -> `\"helloWorldAgain\"`). `toSnake(s)`: the words lower-cased and joined with `_` (`\"item2Count\"` -> `\"item2_count\"`). No words gives `[]` and `\"\"`. Every error is a thrown Error. Tests in tests/case.test.mjs.",
+      "writeScope": [
+        "src/case.mjs",
+        "tests/case.test.mjs"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "case-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "node --test tests/case.test.mjs"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "splitWords(s: string): string[]",
+          "toCamel(s: string): string",
+          "toSnake(s: string): string"
+        ]
+      },
+      "estimate": {
+        "low": 5,
+        "mode": 8,
+        "high": 15
+      }
+    },
+    {
+      "key": "luhn",
+      "title": "luhnValid and luhnCheckDigit in src/luhn.mjs",
+      "acceptance": "`luhnValid(s)`: `s` may hold only digits and spaces; spaces are ignored; at least two digits are needed; returns whether the Luhn mod-10 sum is a multiple of 10 (`\"79927398713\"` true, `\"059\"` true, `\"0\"` false, anything with another character false). Never throws for a string. `luhnCheckDigit(digits)`: the single digit (as a one-character string) that appended to `digits` makes it valid (`\"7992739871\"` -> `\"3\"`); `digits` must be one or more of `0-9` only, else an error. Every error is a thrown Error. Tests in tests/luhn.test.mjs.",
+      "writeScope": [
+        "src/luhn.mjs",
+        "tests/luhn.test.mjs"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "luhn-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "node --test tests/luhn.test.mjs"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "luhnValid(s: string): boolean",
+          "luhnCheckDigit(digits: string): string"
+        ]
+      },
+      "estimate": {
+        "low": 5,
+        "mode": 8,
+        "high": 15
+      }
+    },
+    {
+      "key": "rle",
+      "title": "run-length encode and decode in src/rle.mjs",
+      "acceptance": "`encode(s)`: every maximal run of one character becomes `<count><char>` with the decimal count, even for runs of one (`\"aaab\"` -> `\"3a1b\"`, `\"\"` -> `\"\"`); a digit anywhere in `s` is an error. `decode(s)`: the inverse; `s` is zero or more `<count><char>` pairs where the count is a decimal without leading zeros, at least 1, and the char is any non-digit; anything else is an error (`\"a\"`, `\"3\"`, `\"0a\"`, `\"2a3\"`). Every error is a thrown Error. Tests in tests/rle.test.mjs.",
+      "writeScope": [
+        "src/rle.mjs",
+        "tests/rle.test.mjs"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "rle-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "node --test tests/rle.test.mjs"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "encode(s: string): string",
+          "decode(s: string): string"
+        ]
+      },
+      "estimate": {
+        "low": 5,
+        "mode": 8,
+        "high": 15
+      }
+    },
+    {
+      "key": "ipv4",
+      "title": "parseIPv4 and formatIPv4 in src/ipv4.mjs",
+      "acceptance": "`parseIPv4(s)`: exactly four decimal octets joined by `.`, each 0-255 with no leading zeros (`\"0\"` is fine, `\"01\"` is not), no signs or spaces anywhere; returns the address as an unsigned integer (`\"192.168.1.1\"` -> `3232235777`), anything else is an error. `formatIPv4(n)`: the inverse for integers 0 to 4294967295; a non-integer or out-of-range `n` is an error. Every error is a thrown Error. Tests in tests/ipv4.test.mjs.",
+      "writeScope": [
+        "src/ipv4.mjs",
+        "tests/ipv4.test.mjs"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "ipv4-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "node --test tests/ipv4.test.mjs"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "parseIPv4(s: string): number",
+          "formatIPv4(n: number): string"
+        ]
+      },
+      "estimate": {
+        "low": 5,
+        "mode": 8,
+        "high": 15
+      }
+    }
+  ]
+}

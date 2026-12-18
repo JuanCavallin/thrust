@@ -1,0 +1,25 @@
+{
+  "source": {
+    "boardTask": "preflight-core",
+    "commit": "feat(core): pure preflight verdict and findings"
+  },
+  "base": "8283d16d932c10e2e074ae7786a68fb48853b1c3",
+  "merge": "b3cc85241908392a6b60f057b7a591d0c9576979",
+  "hidden": [
+    "crates/thrust-core/tests/preflight.rs"
+  ],
+  "tests": [
+    [
+      "cargo",
+      "test",
+      "-p",
+      "thrust-core",
+      "--test",
+      "preflight"
+    ]
+  ],
+  "caps": {
+    "maxWallSec": 3600,
+    "maxCostUsd": 10.0
+  }
+}

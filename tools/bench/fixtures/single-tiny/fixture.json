@@ -1,0 +1,20 @@
+{
+  "schema": 2,
+  "kind": "clear-single",
+  "expectedRoute": "single",
+  "strata": {
+    "waveWidth": 5,
+    "criticalPathShare": 0.2,
+    "estTotalMin": 5,
+    "coupling": 0,
+    "files": 5,
+    "loc": 13,
+    "f2p": 15,
+    "p2p": 0
+  },
+  "hiddenCount": 15,
+  "own": ["python", "-m", "pytest", "-q", "-p", "no:cacheprovider"],
+  "hidden": ["python", "-m", "pytest", "-q", "-p", "no:cacheprovider", "--junitxml=hidden-junit.xml", "tests/test_hidden.py"],
+  "parse": "junit",
+  "caps": { "maxWallSec": 600, "maxCostUsd": 1.0 }
+}

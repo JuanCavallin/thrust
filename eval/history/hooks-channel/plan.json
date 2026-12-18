@@ -1,0 +1,52 @@
+{
+  "request": "Unread board messages delivered through PostToolUse",
+  "verify": [
+    "cargo",
+    "test",
+    "--workspace"
+  ],
+  "tasks": [
+    {
+      "key": "hooks-channel",
+      "title": "Unread board messages delivered through PostToolUse",
+      "acceptance": "A new hooks/channel.rs reads the session's unread inbox messages with one indexed query per tool call. PostToolUse returns them as additionalContext inside <untrusted-board-content>, merged with any other context the hook already returns, and marks them read. With no unread messages the output is unchanged. Interactive sessions still exit 0 and the DB is never created. The planner's `msg send` to a running worker reaches it on its next tool call.",
+      "writeScope": [
+        "crates/thrust/src/hooks/mod.rs",
+        "crates/thrust/src/hooks/channel.rs",
+        "crates/thrust/src/hooks/context.rs",
+        "crates/thrust/src/service/messages.rs",
+        "crates/thrust/tests/hooks_channel.rs"
+      ],
+      "dependsOnKeys": [],
+      "workflowId": "default",
+      "criteria": [
+        {
+          "id": "C1",
+          "text": "THE SYSTEM SHALL return an unread message once as untrusted additionalContext on the next PostToolUse",
+          "test": "cargo test -p thrust-board --test hooks_channel"
+        },
+        {
+          "id": "C2",
+          "text": "THE SYSTEM SHALL leave PostToolUse output unchanged when nothing is unread",
+          "test": "cargo test -p thrust-board --test hooks_channel"
+        }
+      ],
+      "covers": [
+        "R19"
+      ],
+      "effort": "low",
+      "estimate": {
+        "high": 25,
+        "low": 8,
+        "mode": 12
+      },
+      "interfaces": {
+        "consumes": [
+          "GateCtx { pub declared: Vec<Vec<String>>, pub tiered: bool, pub contained: bool }"
+        ],
+        "produces": []
+      },
+      "tier": "standard"
+    }
+  ]
+}

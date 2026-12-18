@@ -1,0 +1,262 @@
+{
+  "request": "Implement the validate package per request.md: seven independent validators, then check over all of them; done when python -m pytest -q passes.",
+  "verify": [
+    "python",
+    "-m",
+    "pytest",
+    "-q"
+  ],
+  "constraints": [
+    "Standard library only; Python 3.10+."
+  ],
+  "tasks": [
+    {
+      "key": "email",
+      "title": "email validator in src/validate/email.py",
+      "acceptance": "`is_valid(s: str) -> bool` in src/validate/email.py, never raising for a str, matching the whole string: exactly one `@`; the local part is one or more of `A-Z a-z 0-9 . _ + -`; the domain is two or more labels separated by `.`, each label one or more of `A-Z a-z 0-9 -` not starting or ending with `-`; the last label is letters only and at least 2 long. Tests in tests/test_email.py.",
+      "writeScope": [
+        "src/validate/email.py",
+        "tests/test_email.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "email-1",
+          "text": "valid and invalid examples at each rule's edges",
+          "test": "python -m pytest -q tests/test_email.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "validate.email.is_valid(s: str) -> bool"
+        ]
+      },
+      "estimate": {
+        "low": 1,
+        "mode": 2,
+        "high": 4
+      }
+    },
+    {
+      "key": "ipv4",
+      "title": "ipv4 validator in src/validate/ipv4.py",
+      "acceptance": "`is_valid(s: str) -> bool` in src/validate/ipv4.py, never raising for a str, matching the whole string: four parts separated by `.`, each ASCII digits only, 0 to 255, no leading zero (except `0` itself). Tests in tests/test_ipv4.py.",
+      "writeScope": [
+        "src/validate/ipv4.py",
+        "tests/test_ipv4.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "ipv4-1",
+          "text": "valid and invalid examples at each rule's edges",
+          "test": "python -m pytest -q tests/test_ipv4.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "validate.ipv4.is_valid(s: str) -> bool"
+        ]
+      },
+      "estimate": {
+        "low": 1,
+        "mode": 2,
+        "high": 4
+      }
+    },
+    {
+      "key": "hexcolor",
+      "title": "hexcolor validator in src/validate/hexcolor.py",
+      "acceptance": "`is_valid(s: str) -> bool` in src/validate/hexcolor.py, never raising for a str, matching the whole string: `#` followed by exactly 3 or 6 hex digits, either case. Tests in tests/test_hexcolor.py.",
+      "writeScope": [
+        "src/validate/hexcolor.py",
+        "tests/test_hexcolor.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "hexcolor-1",
+          "text": "valid and invalid examples at each rule's edges",
+          "test": "python -m pytest -q tests/test_hexcolor.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "validate.hexcolor.is_valid(s: str) -> bool"
+        ]
+      },
+      "estimate": {
+        "low": 1,
+        "mode": 2,
+        "high": 4
+      }
+    },
+    {
+      "key": "isodate",
+      "title": "isodate validator in src/validate/isodate.py",
+      "acceptance": "`is_valid(s: str) -> bool` in src/validate/isodate.py, never raising for a str, matching the whole string: `YYYY-MM-DD` (4, 2 and 2 digits) naming a real calendar date. Tests in tests/test_isodate.py.",
+      "writeScope": [
+        "src/validate/isodate.py",
+        "tests/test_isodate.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "isodate-1",
+          "text": "valid and invalid examples at each rule's edges",
+          "test": "python -m pytest -q tests/test_isodate.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "validate.isodate.is_valid(s: str) -> bool"
+        ]
+      },
+      "estimate": {
+        "low": 1,
+        "mode": 2,
+        "high": 4
+      }
+    },
+    {
+      "key": "zipcode",
+      "title": "zipcode validator in src/validate/zipcode.py",
+      "acceptance": "`is_valid(s: str) -> bool` in src/validate/zipcode.py, never raising for a str, matching the whole string: 5 digits, optionally `-` and 4 more digits. Tests in tests/test_zipcode.py.",
+      "writeScope": [
+        "src/validate/zipcode.py",
+        "tests/test_zipcode.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "zipcode-1",
+          "text": "valid and invalid examples at each rule's edges",
+          "test": "python -m pytest -q tests/test_zipcode.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "validate.zipcode.is_valid(s: str) -> bool"
+        ]
+      },
+      "estimate": {
+        "low": 1,
+        "mode": 2,
+        "high": 4
+      }
+    },
+    {
+      "key": "phone",
+      "title": "phone validator in src/validate/phone.py",
+      "acceptance": "`is_valid(s: str) -> bool` in src/validate/phone.py, never raising for a str, matching the whole string: E.164: `+`, a digit 1-9, then 7 to 14 more digits. Tests in tests/test_phone.py.",
+      "writeScope": [
+        "src/validate/phone.py",
+        "tests/test_phone.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "phone-1",
+          "text": "valid and invalid examples at each rule's edges",
+          "test": "python -m pytest -q tests/test_phone.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "validate.phone.is_valid(s: str) -> bool"
+        ]
+      },
+      "estimate": {
+        "low": 1,
+        "mode": 2,
+        "high": 4
+      }
+    },
+    {
+      "key": "semver",
+      "title": "semver validator in src/validate/semver.py",
+      "acceptance": "`is_valid(s: str) -> bool` in src/validate/semver.py, never raising for a str, matching the whole string: `MAJOR.MINOR.PATCH`, each a non-negative integer without leading zeros. Tests in tests/test_semver.py.",
+      "writeScope": [
+        "src/validate/semver.py",
+        "tests/test_semver.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "semver-1",
+          "text": "valid and invalid examples at each rule's edges",
+          "test": "python -m pytest -q tests/test_semver.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "validate.semver.is_valid(s: str) -> bool"
+        ]
+      },
+      "estimate": {
+        "low": 1,
+        "mode": 2,
+        "high": 4
+      }
+    },
+    {
+      "key": "check",
+      "title": "check over every validator in src/validate/check.py",
+      "acceptance": "`check(record: dict[str, str], schema: dict[str, str]) -> dict[str, str]`. `schema` maps a field name to a validator name: `email`, `ipv4`, `hexcolor`, `date`, `zip`, `phone`, `semver` (the seven validator modules). Any other validator name in the schema raises ValueError (before checking anything). The result maps each failing field, in schema order, to `\"missing\"` (not in the record) or `\"invalid\"` (the validator says no); valid fields and fields not in the schema are left out. Tests in tests/test_check.py.",
+      "writeScope": [
+        "src/validate/check.py",
+        "tests/test_check.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [
+        "email",
+        "ipv4",
+        "hexcolor",
+        "isodate",
+        "zipcode",
+        "phone",
+        "semver"
+      ],
+      "criteria": [
+        {
+          "id": "check-1",
+          "text": "every validator reachable, missing and invalid fields in schema order, unknown validators rejected",
+          "test": "python -m pytest -q tests/test_check.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [
+          "validate.email.is_valid(s: str) -> bool",
+          "validate.ipv4.is_valid(s: str) -> bool",
+          "validate.hexcolor.is_valid(s: str) -> bool",
+          "validate.isodate.is_valid(s: str) -> bool",
+          "validate.zipcode.is_valid(s: str) -> bool",
+          "validate.phone.is_valid(s: str) -> bool",
+          "validate.semver.is_valid(s: str) -> bool"
+        ],
+        "produces": [
+          "validate.check.check(record: dict[str, str], schema: dict[str, str]) -> dict[str, str]"
+        ]
+      },
+      "estimate": {
+        "low": 4,
+        "mode": 6,
+        "high": 12
+      }
+    }
+  ]
+}

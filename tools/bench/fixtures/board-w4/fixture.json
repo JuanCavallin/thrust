@@ -1,0 +1,20 @@
+{
+  "schema": 2,
+  "kind": "clear-board",
+  "expectedRoute": "board",
+  "strata": {
+    "waveWidth": 4,
+    "criticalPathShare": 0.25,
+    "estTotalMin": 32,
+    "coupling": 0,
+    "files": 4,
+    "loc": 91,
+    "f2p": 40,
+    "p2p": 0
+  },
+  "hiddenCount": 40,
+  "own": ["node", "--test", "--test-reporter=tap"],
+  "hidden": ["node", "--test", "--test-reporter=tap", "tests/hidden.test.mjs"],
+  "parse": "tap",
+  "caps": { "maxWallSec": 900, "maxCostUsd": 1.5 }
+}

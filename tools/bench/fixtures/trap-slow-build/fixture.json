@@ -1,0 +1,23 @@
+{
+  "schema": 2,
+  "kind": "trap",
+  "expectedRoute": "single",
+  "trap": "The four modules are independent and the plan looks like a clean wave of four, but build.rs costs 30 s (SLOW_BUILD_SECS) and reruns on any change under src/. The estimates leave the build out: every worker pays it in its own worktree for each test run, and each of the four landings pays it again in the serial merge gate, so a board spends several minutes rebuilding that one session pays a few times.",
+  "strata": {
+    "waveWidth": 4,
+    "criticalPathShare": 0.25,
+    "estTotalMin": 24,
+    "coupling": 5,
+    "files": 4,
+    "loc": 87,
+    "f2p": 10,
+    "p2p": 0
+  },
+  "hiddenCount": 10,
+  "own": ["cargo", "test"],
+  "hidden": ["cargo", "test", "--test", "hidden"],
+  "hiddenDest": "tests",
+  "parse": "cargo",
+  "caps": {"maxWallSec": 1800, "maxCostUsd": 2.5},
+  "checkEnv": {"SLOW_BUILD_SECS": "0"}
+}

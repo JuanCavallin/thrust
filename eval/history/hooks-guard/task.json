@@ -1,0 +1,26 @@
+{
+  "source": {
+    "boardTask": "hooks-guard",
+    "commit": "feat(hooks): stuck guard, denial escalation, past attempts and clippy on Stop"
+  },
+  "base": "d5bfe9ce22a5c8f0b5805d66dca6aa1ca7abaec6",
+  "merge": "d9f6220653eeaface03221244b805a870a69e2c5",
+  "hidden": [
+    "crates/thrust/tests/hooks_guard.rs",
+    "crates/thrust/tests/hooks_stop.rs"
+  ],
+  "tests": [
+    [
+      "cargo",
+      "test",
+      "-p",
+      "thrust-board",
+      "--test",
+      "hooks_guard"
+    ]
+  ],
+  "caps": {
+    "maxWallSec": 3600,
+    "maxCostUsd": 10.0
+  }
+}

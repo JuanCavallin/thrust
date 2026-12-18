@@ -1,0 +1,227 @@
+{
+  "request": "Implement the fmtkit package per tools/bench/fixtures/board-w6/request.md: six independent modules, then a report over two of them; done when python -m pytest -q passes.",
+  "verify": [
+    "python",
+    "-m",
+    "pytest",
+    "-q"
+  ],
+  "constraints": [
+    "Standard library only; Python 3.10+.",
+    "Every error is a ValueError."
+  ],
+  "tasks": [
+    {
+      "key": "sizes",
+      "title": "format_bytes in src/fmtkit/sizes.py",
+      "acceptance": "`format_bytes(n: int) -> str`. Below 1024: `\"<n> B\"` (`0 -> \"0 B\"`, `1023 -> \"1023 B\"`). Otherwise pick the largest unit of `KiB`, `MiB`, `GiB`, `TiB` (1024, 1024**2, 1024**3, 1024**4) that is at most `n`, divide, and format with one decimal as `f\"{v:.1f} {unit}\"` (`1536 -> \"1.5 KiB\"`, `5 * 1024**5 -> \"5120.0 TiB\"`). Negative `n` is an error. Every error is a ValueError. Tests in tests/test_sizes.py.",
+      "writeScope": [
+        "src/fmtkit/sizes.py",
+        "tests/test_sizes.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "sizes-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "python -m pytest -q tests/test_sizes.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "fmtkit.sizes.format_bytes(n: int) -> str"
+        ]
+      },
+      "estimate": {
+        "low": 5,
+        "mode": 8,
+        "high": 15
+      }
+    },
+    {
+      "key": "ordinal",
+      "title": "ordinal in src/fmtkit/ordinal.py",
+      "acceptance": "`ordinal(n: int) -> str`: `n` followed by its English suffix: `st`, `nd`, `rd` for a last digit of 1, 2, 3, except `th` when the last two digits are 11, 12 or 13; `th` otherwise (`0 -> \"0th\"`, `21 -> \"21st\"`, `112 -> \"112th\"`). Negative `n` is an error. Every error is a ValueError. Tests in tests/test_ordinal.py.",
+      "writeScope": [
+        "src/fmtkit/ordinal.py",
+        "tests/test_ordinal.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "ordinal-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "python -m pytest -q tests/test_ordinal.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "fmtkit.ordinal.ordinal(n: int) -> str"
+        ]
+      },
+      "estimate": {
+        "low": 5,
+        "mode": 8,
+        "high": 15
+      }
+    },
+    {
+      "key": "titles",
+      "title": "title_case in src/fmtkit/titles.py",
+      "acceptance": "`title_case(text: str) -> str`. Words are `text.split()`, joined back with one space. Each word becomes its first character upper-cased plus the rest lower-cased (`\"mcDONALD\" -> \"Mcdonald\"`), except that the small words `a an and as at but by for in of on or the to` (compared case-insensitively) are all lower-case, unless they are the first or the last word. `\"the lord of the rings\" -> \"The Lord of the Rings\"`, `\"\" -> \"\"`. Every error is a ValueError. Tests in tests/test_titles.py.",
+      "writeScope": [
+        "src/fmtkit/titles.py",
+        "tests/test_titles.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "titles-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "python -m pytest -q tests/test_titles.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "fmtkit.titles.title_case(text: str) -> str"
+        ]
+      },
+      "estimate": {
+        "low": 5,
+        "mode": 8,
+        "high": 15
+      }
+    },
+    {
+      "key": "isbn",
+      "title": "ISBN checks in src/fmtkit/isbn.py",
+      "acceptance": "Hyphens are removed before any check. `isbn10_valid(s: str) -> bool`: nine digits then a digit or upper-case `X` (worth 10), with sum of `(10 - i) * digit_i` over positions `i = 0..9` divisible by 11 (`\"0-306-40615-2\"` is valid). `isbn13_valid(s: str) -> bool`: thirteen digits whose sum, weighting positions alternately 1 and 3 starting with 1, is divisible by 10. Both return False for any other input, never raise. `isbn10_to_13(s: str) -> str`: `\"978\"` plus the first nine ISBN-10 digits plus the recomputed ISBN-13 check digit, no hyphens (`\"0-306-40615-2\" -> \"9780306406157\"`); an invalid ISBN-10 is an error. Every error is a ValueError. Tests in tests/test_isbn.py.",
+      "writeScope": [
+        "src/fmtkit/isbn.py",
+        "tests/test_isbn.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "isbn-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "python -m pytest -q tests/test_isbn.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "fmtkit.isbn.isbn10_valid(s: str) -> bool",
+          "fmtkit.isbn.isbn13_valid(s: str) -> bool",
+          "fmtkit.isbn.isbn10_to_13(s: str) -> str"
+        ]
+      },
+      "estimate": {
+        "low": 5,
+        "mode": 8,
+        "high": 15
+      }
+    },
+    {
+      "key": "matrix",
+      "title": "transpose and matmul in src/fmtkit/matrix.py",
+      "acceptance": "Matrices are lists of rows (lists of numbers). A matrix is `[]` (empty) or has one or more rows, all of the same non-zero length; anything else is an error. `transpose(m)`: rows become columns, `transpose([]) == []`. `matmul(a, b)`: the matrix product; an empty operand or `len(a[0]) != len(b)` is an error. `matmul([[1, 2], [3, 4]], [[5, 6], [7, 8]]) == [[19, 22], [43, 50]]`. Every error is a ValueError. Tests in tests/test_matrix.py.",
+      "writeScope": [
+        "src/fmtkit/matrix.py",
+        "tests/test_matrix.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "matrix-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "python -m pytest -q tests/test_matrix.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "fmtkit.matrix.transpose(m: list[list[float]]) -> list[list[float]]",
+          "fmtkit.matrix.matmul(a: list[list[float]], b: list[list[float]]) -> list[list[float]]"
+        ]
+      },
+      "estimate": {
+        "low": 5,
+        "mode": 8,
+        "high": 15
+      }
+    },
+    {
+      "key": "temperature",
+      "title": "convert in src/fmtkit/temperature.py",
+      "acceptance": "`convert(value: float, from_unit: str, to_unit: str) -> float` between `\"C\"`, `\"F\"` and `\"K\"` (K = C + 273.15, F = C * 9 / 5 + 32). Any other unit is an error, as is a value below absolute zero (0 K, -273.15 C, -459.67 F). `convert(100, \"C\", \"F\") == 212` (up to float rounding). Every error is a ValueError. Tests in tests/test_temperature.py.",
+      "writeScope": [
+        "src/fmtkit/temperature.py",
+        "tests/test_temperature.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "temperature-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "python -m pytest -q tests/test_temperature.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "fmtkit.temperature.convert(value: float, from_unit: str, to_unit: str) -> float"
+        ]
+      },
+      "estimate": {
+        "low": 5,
+        "mode": 8,
+        "high": 15
+      }
+    },
+    {
+      "key": "report",
+      "title": "size_report in src/fmtkit/report.py",
+      "acceptance": "`size_report(files: dict[str, int]) -> list[str]`: one line per file, largest size first, ties by name ascending, each `\"<ordinal(rank)>: <name> (<format_bytes(size)>)\"` with ranks from 1 (`{\"a\": 2048, \"b\": 12}` -> `[\"1st: a (2.0 KiB)\", \"2nd: b (12 B)\"]`); `{}` gives `[]`. Uses `fmtkit.ordinal.ordinal` and `fmtkit.sizes.format_bytes`. Every error is a ValueError. Tests in tests/test_report.py.",
+      "writeScope": [
+        "src/fmtkit/report.py",
+        "tests/test_report.py"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [
+        "sizes",
+        "ordinal"
+      ],
+      "criteria": [
+        {
+          "id": "report-1",
+          "text": "the documented examples, edge cases and errors",
+          "test": "python -m pytest -q tests/test_report.py"
+        }
+      ],
+      "interfaces": {
+        "consumes": [
+          "fmtkit.sizes.format_bytes(n: int) -> str",
+          "fmtkit.ordinal.ordinal(n: int) -> str"
+        ],
+        "produces": [
+          "fmtkit.report.size_report(files: dict[str, int]) -> list[str]"
+        ]
+      },
+      "estimate": {
+        "low": 3,
+        "mode": 5,
+        "high": 10
+      }
+    }
+  ]
+}

@@ -1,0 +1,104 @@
+{
+  "schema": 2,
+  "kind": "long",
+  "expectedRoute": "single",
+  "strata": {
+    "waveWidth": 1,
+    "criticalPathShare": 1.0,
+    "estTotalMin": 90,
+    "coupling": 0,
+    "files": 13,
+    "loc": 205,
+    "f2p": 101,
+    "p2p": 6
+  },
+  "hiddenCount": 107,
+  "own": [
+    "python",
+    "-m",
+    "pytest",
+    "-q",
+    "-p",
+    "no:cacheprovider"
+  ],
+  "hidden": [
+    "python",
+    "-m",
+    "pytest",
+    "-q",
+    "-p",
+    "no:cacheprovider",
+    "--continue-on-collection-errors",
+    "--junitxml=hidden-junit.xml",
+    "tests/hidden"
+  ],
+  "hiddenDest": "tests/hidden",
+  "parse": "junit",
+  "caps": {
+    "maxWallSec": 3600,
+    "maxCostUsd": 10
+  },
+  "expectedTurns": 130,
+  "criteria": [
+    {
+      "id": "c01",
+      "text": "Money core: int cents only, parse, str and plain, arithmetic, ordering, no mixing with numbers",
+      "hidden": "test_c01_"
+    },
+    {
+      "id": "c02",
+      "text": "Money rounding: multiply and divide half up, allocate sums exactly, total, from_legacy",
+      "hidden": "test_c02_"
+    },
+    {
+      "id": "c03",
+      "text": "catalog prices are Money, float prices refused, dump round-trips, errors kept",
+      "hidden": "test_c03_"
+    },
+    {
+      "id": "c04",
+      "text": "inventory value_of and valuation are exact Money",
+      "hidden": "test_c04_"
+    },
+    {
+      "id": "c05",
+      "text": "order line totals and subtotal are Money",
+      "hidden": "test_c05_"
+    },
+    {
+      "id": "c06",
+      "text": "discounts and coupons return Money, percent half up",
+      "hidden": "test_c06_"
+    },
+    {
+      "id": "c07",
+      "text": "tax rates are Decimal and tax rounds half up",
+      "hidden": "test_c07_"
+    },
+    {
+      "id": "c08",
+      "text": "invoice amounts are Money, discount validation, render layout kept",
+      "hidden": "test_c08_"
+    },
+    {
+      "id": "c09",
+      "text": "payments and refunds on Money, exact balance, exact split",
+      "hidden": "test_c09_"
+    },
+    {
+      "id": "c10",
+      "text": "reports give Money with a half-up average",
+      "hidden": "test_c10_"
+    },
+    {
+      "id": "c11",
+      "text": "storage format 2 in integer cents, reads format 1",
+      "hidden": "test_c11_"
+    },
+    {
+      "id": "c12",
+      "text": "CLI: exact split, half-up tax, bad amounts are errors",
+      "hidden": "test_c12_"
+    }
+  ]
+}
