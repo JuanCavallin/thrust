@@ -1290,6 +1290,7 @@ fn planner_command_roles() {
     for a in [
         BoardAction::PlanRepair,
         BoardAction::PlanReeval,
+        BoardAction::PlanScaffold,
         BoardAction::DecisionAnswer,
         BoardAction::DecisionLs,
     ] {
@@ -1301,7 +1302,7 @@ fn planner_command_roles() {
 
 #[test]
 fn board_actions_round_trip() {
-    assert_eq!(BoardAction::ALL.len(), 59);
+    assert_eq!(BoardAction::ALL.len(), 60);
     for a in BoardAction::ALL {
         assert_eq!(a.as_str().parse::<BoardAction>().unwrap(), *a);
     }
