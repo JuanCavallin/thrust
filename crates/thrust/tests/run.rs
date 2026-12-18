@@ -116,20 +116,6 @@ impl Env {
 }
 
 impl Env {
-    fn session_times(&self, sid: &str) -> (jiff::Timestamp, jiff::Timestamp) {
-        let (a, b): (String, String) = self
-            .store
-            .read(|c| {
-                Ok(c.query_row(
-                    "SELECT started_at, ended_at FROM run_sessions WHERE id = ?1",
-                    [sid],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )?)
-            })
-            .unwrap();
-        (a.parse().unwrap(), b.parse().unwrap())
-    }
-
     /// Sessions of an in-process run: the fake with `script`, the built `thrust` for hooks.
     fn session_config(&self, script: &Path) -> SessionConfig {
         SessionConfig {
@@ -268,6 +254,13 @@ const GIB: u64 = 1 << 30;
 /// refuses a branch with no change against the target.
 const WORK: &str = "commit src\n";
 
+/// How long the fake's `await <dir> <n> <ms>` barrier waits for the other sessions of a test
+/// before it lets its own go on. The barrier returns the moment all of them are in, so a passing
+/// run never waits this long; the bound only has to outlast the slowest start of N sessions on a
+/// machine that is busy compiling (starved, the runner took over a minute to start the third).
+/// A runner that never starts them still fails the test, on the peak it reads afterwards.
+const BARRIER_MS: u64 = 120_000;
+
 /// A machine with 8 CPUs whose free memory is whatever `available` holds (16 GiB total).
 fn machine(available: Arc<AtomicU64>) -> Machine {
     Machine {
@@ -345,14 +338,63 @@ fn dead_pid() -> u32 {
 #[test]
 fn api_key_source_kills_session() {
     let env = Env::new(&[("a", "src/a/**")]);
-    let started = Instant::now();
-    let out = env.run("init ANTHROPIC_API_KEY\nhang\n", &["--timeout", "60s"]);
-    assert!(
-        started.elapsed() < Duration::from_secs(15),
-        "killed promptly, not by the timeout: {:?}",
-        started.elapsed()
+    // The kill is timed from the init line to the process being gone, both read off the
+    // clock by the fake and by this test, not from the spawn to the session row closing: a busy
+    // machine takes seconds to start a process and the runner does its git bookkeeping before it
+    // closes the row, and neither is the kill. `count` records the fake's pid, `stamp` the clock
+    // right before the init line the runner kills on.
+    let (stamps, pidfile) = (env.path("stamps.txt"), env.path("fake.pid"));
+    let script = format!(
+        "count {}\nstamp init\ninit ANTHROPIC_API_KEY\nhang\n",
+        slash(&pidfile)
     );
-    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    let (out_file, err_file) = (env.path("runner.out"), env.path("runner.err"));
+    let mut child = env
+        .command(&script, &["--timeout", "60s"])
+        .env("FAKE_CLAUDE_STAMPS", &stamps)
+        .stdout(std::fs::File::create(&out_file).unwrap())
+        .stderr(std::fs::File::create(&err_file).unwrap())
+        .spawn()
+        .unwrap();
+    let now_ms = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+    };
+    // Generous: starting the session is not what this test times.
+    let deadline = Instant::now() + Duration::from_secs(120);
+    wait_until(deadline, "the fake's init stamp", || {
+        std::fs::read_to_string(&stamps).is_ok_and(|s| s.ends_with('\n'))
+    });
+    let stamp = std::fs::read_to_string(&stamps).unwrap();
+    let init_ms: u128 = stamp
+        .split_whitespace()
+        .next()
+        .and_then(|ms| ms.parse().ok())
+        .unwrap_or_else(|| panic!("no init stamp in {stamp:?}"));
+    let pid: u32 = std::fs::read_to_string(&pidfile)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    wait_until(deadline, "the session process to die", || {
+        !thrust_board::proc::pid_alive(pid)
+    });
+    let killed_after = now_ms().saturating_sub(init_ms);
+    let status = wait_exit(&mut child, 120);
+    let diag = format!(
+        "exit {:?}\nstdout: {}\nstderr: {}",
+        status.code(),
+        std::fs::read_to_string(&out_file).unwrap_or_default(),
+        std::fs::read_to_string(&err_file).unwrap_or_default()
+    );
+    assert!(
+        killed_after <= 2000,
+        "killed {killed_after} ms after the init line\n{diag}"
+    );
+    assert_eq!(status.code(), Some(1), "{diag}");
+    // The abort did it, not the 60 s timeout, which would end the session as TIMEOUT.
     let t = env.task("a");
     assert_eq!(t.status, TaskStatus::Blocked);
     assert!(
@@ -365,14 +407,6 @@ fn api_key_source_kills_session() {
     let s = env.sessions();
     assert_eq!(s.len(), 1);
     assert_eq!(s[0].2.as_deref(), Some("API_KEY_BILLING"));
-    // Spawn to kill: the row is written right after the spawn and closed once the session is
-    // reaped.
-    let (started, ended) = env.session_times(&s[0].0);
-    let took = ended.duration_since(started);
-    assert!(
-        took <= jiff::SignedDuration::from_secs(2),
-        "killed {took:?} after spawn"
-    );
 }
 
 #[test]
@@ -830,7 +864,7 @@ fn workers_cap_respected() {
         // (a worktree) can take longer than any sleep when the machine is busy. The dwell keeps
         // the first one in the room until the second has seen it.
         &format!(
-            "init\nenter {dir}\nawait {dir} 2 8000\nsleep 300\nleave {dir}\n{WORK}done\nresult\n"
+            "init\nenter {dir}\nawait {dir} 2 {BARRIER_MS}\nsleep 300\nleave {dir}\n{WORK}done\nresult\n"
         ),
         &["--workers", "2"],
     );
@@ -1008,7 +1042,7 @@ fn auto_workers_wait_below_the_floor_and_claim_above_it() {
     let high = Env::new(&tasks);
     let dir = high.p("live");
     let script =
-        format!("init\nenter {dir}\nawait {dir} 3 8000\nleave {dir}\n{WORK}done\nresult\n");
+        format!("init\nenter {dir}\nawait {dir} 3 {BARRIER_MS}\nleave {dir}\n{WORK}done\nresult\n");
     let out = high
         .command(&script, &args)
         .env("THRUST_TEST_MEM", mem(12 * GIB))
@@ -1185,7 +1219,7 @@ fn dead_runs_do_not_count_against_admission() {
     let (_other_repo, _) = other_board(&env, dead_pid());
     let dir = env.p("live");
     let script =
-        format!("init\nenter {dir}\nawait {dir} 3 8000\nleave {dir}\n{WORK}done\nresult\n");
+        format!("init\nenter {dir}\nawait {dir} 3 {BARRIER_MS}\nleave {dir}\n{WORK}done\nresult\n");
     let out = env
         .command(&script, &["--workers", "auto:3"])
         .env("THRUST_TEST_MEM", share_mem())
