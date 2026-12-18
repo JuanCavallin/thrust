@@ -80,7 +80,6 @@ use fs4::fs_std::FileExt;
 use jiff::{SignedDuration, Timestamp};
 use thrust_core::sim::estimate::{self, Priors};
 use thrust_core::state::{BoardStatus, TaskStatus};
-use thrust_git::Git;
 use thrust_store::rusqlite::{OptionalExtension, params};
 use thrust_store::{OpenMode, Store};
 
@@ -1301,14 +1300,8 @@ impl Runner<'_> {
                     return Ok(());
                 }
             };
-        // A memory failure never blocks the run: the worker just starts without the block.
-        let memory = match crate::service::memory_for_task(&self.svc, &Git::new(&wt.path), &task) {
-            Ok(items) => crate::service::memory_block(&items),
-            Err(e) => {
-                crate::hooks::log_error(self.svc.store().path(), "memory", &e.to_string());
-                String::new()
-            }
-        };
+        // Repo memory is a worker-context section of the spawn (`spawn::worker_sections`), so
+        // `THRUST_CTX_OFF=memory` can switch it off and the manifest measures it.
         let verify = self.board().ok().and_then(|b| b.verify_argv());
         let files = spawn::files_line(&thrust_git::Git::new(&wt.path));
         // A read failure only leaves the section out.
@@ -1323,16 +1316,11 @@ impl Runner<'_> {
                 String::new()
             }
         };
-        let context = [
-            spawn::verify_line(verify.as_deref()),
-            files,
-            memory,
-            previous,
-        ]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
+        let context = [spawn::verify_line(verify.as_deref()), files, previous]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
         let budget = task_budget(self.opts.session.timeout, &task, &self.priors);
         let turn_cap = limits::turn_cap(
             calibrated_high(&task, &self.priors),
@@ -1396,6 +1384,9 @@ impl Runner<'_> {
             session.budget.wall_cap().as_secs(),
             turn_cap.map_or_else(String::new, |n| format!(", turn cap {n}"))
         ));
+        if let Some(m) = &session.manifest {
+            spawn::record_manifest(self.svc.store().path(), &task, &sid, m);
+        }
         for w in &session.warnings {
             log(&format!("{}: {w}", task.key));
         }
