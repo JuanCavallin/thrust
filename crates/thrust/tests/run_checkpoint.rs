@@ -275,7 +275,7 @@ fn the_previous_attempt_section_wraps_the_sessions_words() {
     )
     .unwrap()
     .unwrap();
-    let section = thrust_board::runner::spawn::previous_attempt(&c, 6_000);
+    let section = thrust_board::runner::spawn::previous_attempt(&c, 6_000, false);
     assert!(section.starts_with("## Previous attempt\n"), "{section}");
     assert!(
         section.contains(&c.sha) && section.contains(&c.ref_name),
@@ -289,6 +289,82 @@ fn the_previous_attempt_section_wraps_the_sessions_words() {
     let open = section.find("<untrusted-board-content>").unwrap();
     let close = section.find("</untrusted-board-content>").unwrap();
     assert!(open < words && words < close, "{section}");
+}
+
+#[test]
+fn resume_puts_the_checkpoint_back_once_and_the_brief_says_so() {
+    let env = Env::new();
+    let svc = env.svc();
+    let a = env.task();
+    let (t, wt) = svc.start_task(&a.id, "s1", None, &env.repo.root).unwrap();
+    assert_eq!(
+        recover::resume(&svc, &t, &wt.path).unwrap(),
+        None,
+        "none yet"
+    );
+    write(&wt.path, "src/a/a.txt", "edited\n");
+    write(&wt.path, "src/a/u.txt", "untracked\n");
+    let c = recover::checkpoint(&svc, &t, &wt.path, "s1", "stopped", None, true)
+        .unwrap()
+        .unwrap();
+    assert!(!wt.path.join("src/a/u.txt").exists(), "reset");
+
+    let r = recover::resume(&svc, &t, &wt.path).unwrap().unwrap();
+    assert_eq!((r.restored, r.warning), (true, None));
+    assert_eq!(r.checkpoint, c);
+    assert_eq!(read(&wt.path, "src/a/a.txt"), "edited\n");
+    assert_eq!(read(&wt.path, "src/a/u.txt"), "untracked\n");
+    let status = git(&wt.path, &["status", "--porcelain"]);
+    assert!(status.contains("M src/a/a.txt"), "{status}");
+    assert!(status.contains("?? src/a/u.txt"), "{status}");
+    assert_eq!(git(&wt.path, &["diff", "--cached", "--name-only"]), "");
+    let section = thrust_board::runner::spawn::previous_attempt(&r.checkpoint, 6_000, true);
+    assert!(section.contains("restored in this worktree"), "{section}");
+    assert!(!section.contains("git checkout"), "{section}");
+
+    // Handled once: the session that used it owns the worktree now.
+    git(&wt.path, &["checkout", "--", "src/a/a.txt"]);
+    let again = recover::resume(&svc, &t, &wt.path).unwrap().unwrap();
+    assert!(!again.restored, "{again:?}");
+    assert_eq!(read(&wt.path, "src/a/a.txt"), "a1\nshared line\na3\n");
+}
+
+#[test]
+fn resume_leaves_a_dirty_worktree_alone() {
+    let env = Env::new();
+    let svc = env.svc();
+    let a = env.task();
+    let (t, wt) = svc.start_task(&a.id, "s1", None, &env.repo.root).unwrap();
+    write(&wt.path, "src/a/u.txt", "saved\n");
+    // Not reset: the work stays where it is (a session that ended without `task done`).
+    recover::checkpoint(&svc, &t, &wt.path, "s1", "NOT_DONE", None, false)
+        .unwrap()
+        .unwrap();
+    write(&wt.path, "src/a/u.txt", "newer\n");
+    let r = recover::resume(&svc, &t, &wt.path).unwrap().unwrap();
+    assert!(!r.restored && r.warning.is_none(), "{r:?}");
+    assert_eq!(read(&wt.path, "src/a/u.txt"), "newer\n");
+}
+
+#[test]
+fn resume_reports_a_checkpoint_that_conflicts_and_leaves_the_worktree_clean() {
+    let env = Env::new();
+    let svc = env.svc();
+    let a = env.task();
+    let (t, wt) = svc.start_task(&a.id, "s1", None, &env.repo.root).unwrap();
+    write(&wt.path, "src/a/a.txt", "mine\n");
+    recover::checkpoint(&svc, &t, &wt.path, "s1", "stopped", None, true)
+        .unwrap()
+        .unwrap();
+    write(&wt.path, "src/a/a.txt", "theirs\n");
+    commit_all(&wt.path, "someone else's change");
+
+    let r = recover::resume(&svc, &t, &wt.path).unwrap().unwrap();
+    assert!(!r.restored, "{r:?}");
+    let w = r.warning.expect("a warning");
+    assert!(w.contains("could not restore checkpoint"), "{w}");
+    assert_eq!(git(&wt.path, &["status", "--porcelain"]), "");
+    assert_eq!(read(&wt.path, "src/a/a.txt"), "theirs\n");
 }
 
 // ---- the runner

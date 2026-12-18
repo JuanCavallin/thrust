@@ -722,6 +722,54 @@ fn restart_requeues_interrupted_without_attempt() {
     assert_eq!(env.task("a").status, TaskStatus::Done);
 }
 
+/// A task requeued after its session was stopped restarts from the latest checkpoint: the saved
+/// work is back in its worktree (uncommitted), its brief says so, and the work reaches the target
+/// through the normal merge. Nothing is ever pushed to the repo-wide stash.
+#[test]
+fn a_requeued_task_restarts_from_its_checkpoint() {
+    let env = Env::new(&[("a", "src/a/**")]);
+    let svc = env.svc();
+    let a = env.task("a");
+    let (_, wt) = svc
+        .start_task(&a.id, "crashed", None, &env.repo.root)
+        .unwrap();
+    write(&wt.path, "src/a/half.txt", "half done\n");
+    dead_run(&env, "crashed", &a, &wt.path, false, 0);
+    recover::on_start(&svc, &env.board).unwrap();
+    assert!(!wt.path.join("src/a/half.txt").exists(), "worktree reset");
+
+    let prompt = env.p("prompt.txt");
+    let out = env.run(&format!("init\nstdin {prompt}\n{WORK}done\nresult\n"), &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let brief = std::fs::read_to_string(env.path("prompt.txt")).unwrap();
+    assert!(brief.contains("## Previous attempt"), "{brief}");
+    assert!(brief.contains("restored in this worktree"), "{brief}");
+    assert!(
+        text(&out).contains("restored checkpoint refs/thrust/checkpoints/a/1"),
+        "{}",
+        text(&out)
+    );
+    assert_eq!(env.task("a").status, TaskStatus::Done);
+    // The restored file went through the merge queue with the new commit.
+    let landed = git(&env.repo.root, &["show", "main:src/a/half.txt"]);
+    assert_eq!(landed.trim(), "half done");
+    assert_eq!(git(&env.repo.root, &["stash", "list"]), "", "no stash");
+
+    // Handled once: another start of the same task would not restore it again.
+    let restored: Option<String> = env
+        .store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                [format!("checkpoint.restored:{}", a.id)],
+                |r| r.get(0),
+            )
+            .optional()?)
+        })
+        .unwrap();
+    assert_eq!(restored.as_deref(), Some("1"));
+}
+
 #[test]
 fn interrupted_4_times_blocks() {
     let env = Env::new(&[("a", "src/a/**")]);
@@ -866,7 +914,12 @@ fn stop_request_releases_sessions_and_ends_run() {
     let env = Env::new(&[("a", "src/a/**")]);
     let pidfile = env.p("grandchild.pid");
     let script = env.path("script.txt");
-    std::fs::write(&script, format!("init\nchild {pidfile}\nhang\n")).unwrap();
+    // The session leaves work in its worktree, then holds on.
+    std::fs::write(
+        &script,
+        format!("init\nstdin wip.txt\nchild {pidfile}\nhang\n"),
+    )
+    .unwrap();
     let opts = env.run_options(&script);
     let stop = opts.stop.clone();
     let flag = env.path("grandchild.pid");
@@ -889,6 +942,22 @@ fn stop_request_releases_sessions_and_ends_run() {
     let s = env.sessions();
     assert_eq!((s[0].2.as_deref(), s[0].3, s[0].4), (Some("stopped"), 0, 0));
     assert_eq!(env.open_runs(), 0, "the run is closed");
+    // The work it left is a checkpoint WIP commit, not a stash entry.
+    let wip = git(
+        &env.repo.root,
+        &["log", "-1", "--format=%s", "refs/thrust/checkpoints/a/1"],
+    );
+    assert!(
+        wip.starts_with("WIP: a attempt 1 (the runner stopped"),
+        "{wip}"
+    );
+    git(
+        &env.repo.root,
+        &["cat-file", "-e", "refs/thrust/checkpoints/a/1:wip.txt"],
+    );
+    assert_eq!(git(&env.repo.root, &["stash", "list"]), "", "no stash");
+    let wt = env.repo.root.join(".thrust").join("worktrees").join("a");
+    assert!(!wt.join("wip.txt").exists(), "worktree reset");
 }
 
 /// Final review M1: the merge thread watches `stop`, so every exit of the run sets it before
@@ -1262,6 +1331,7 @@ fn step_down_requeues_the_newest_without_an_attempt() {
         &["log", "-1", "--format=%s", "refs/thrust/checkpoints/b/1"],
     );
     assert!(msg.starts_with("WIP: b attempt 1 (low memory"), "{msg}");
+    assert_eq!(git(&env.repo.root, &["stash", "list"]), "", "no stash");
     #[cfg(any(windows, target_os = "linux"))]
     assert!(env.session_mem_meta().is_some(), "measured");
 }

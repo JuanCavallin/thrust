@@ -1319,10 +1319,20 @@ impl Runner<'_> {
         // Repo memory is a worker-context section of the spawn (`spawn::worker_sections`), so
         // `THRUST_CTX_OFF=memory` can switch it off and the manifest measures it.
         let verify = self.board().ok().and_then(|b| b.verify_argv());
-        let files = spawn::files_line(&thrust_git::Git::new(&wt.path));
-        // A read failure only leaves the section out.
-        let previous = match recover::last_checkpoint(self.store, &task.id) {
-            Ok(Some(c)) => spawn::previous_attempt(&c, HANDOFF_CHARS),
+        // The last checkpoint's work goes back into the clean worktree first, so the session
+        // carries on from it. A read failure only leaves the section out.
+        let previous = match recover::resume(&self.svc, &task, &wt.path) {
+            Ok(Some(r)) => {
+                if let Some(w) = &r.warning {
+                    log(&format!("{}: {w}", task.key));
+                } else if r.restored {
+                    log(&format!(
+                        "{}: restored checkpoint {} ({})",
+                        task.key, r.checkpoint.ref_name, r.checkpoint.sha
+                    ));
+                }
+                spawn::previous_attempt(&r.checkpoint, HANDOFF_CHARS, r.restored)
+            }
             Ok(None) => String::new(),
             Err(e) => {
                 log(&format!(
@@ -1332,6 +1342,7 @@ impl Runner<'_> {
                 String::new()
             }
         };
+        let files = spawn::files_line(&thrust_git::Git::new(&wt.path));
         let context = [spawn::verify_line(verify.as_deref()), files, previous]
             .into_iter()
             .filter(|s| !s.is_empty())
