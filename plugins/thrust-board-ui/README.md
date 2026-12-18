@@ -22,9 +22,13 @@ leaves the band.
 - **Recovery page**: a failed check's automatic fix, as five steps (identified, assigned,
   correcting, reverify, resume merge) with the attempt count. `Open worker`, `Intervene`, and
   `Stop recovery` (confirmed, against the revision shown).
-- **Map**: how the tasks connect, one chain per path (`✓ plan → ● w2 · fix → Merge`), the critical
-  path marked `▸`, shared inputs shown as `(+ key)` and `⤷ key` where a chain feeds another.
-  Every step opens its page.
+- **Map** draws branching cards in full view. Paths that exceed the width resume under
+  `From <parent>`. The sidebar, inline pane and windows under 54 columns use nested rows
+  with status, scope counts, forecasts and available run metrics. Select a task name for details.
+  Use `[-]` to collapse its children or `[+]` to reveal them. Individual folds survive a switch
+  between views on the same board. The header also lets you toggle all branches or hide titles.
+  The critical path uses `▸`. At a join, `+ key` names another prerequisite and `⤷ key` points
+  from that prerequisite to the shared task. Select any step to inspect it.
 - **Inbox**: Needs you (questions, proposals, merges waiting, failures with no fix), Recovering
   (with attempts), and Resolved. A decision shows its branch → target, test count and actions;
   each action needs a second press and is refused if the task changed since you looked.
@@ -32,12 +36,21 @@ leaves the band.
   that returns only a recommendation.
 - **New task**: Structured (title, acceptance, write scope, dependency checkboxes) or Quick. It
   checks related work first; a worker session submits a proposal instead.
-- **Options**: density, cost estimates, verified merges (automatic or manual approval), recovery
-  attempts, and the board switcher (switch, pause, resume, new board).
+- **Options** controls the opening view, overview, density, map titles, cost visibility and task
+  forecasts for this session. Planners can also change merge approval and recovery attempts.
 
-`/thrust-board map|inbox|boards|new|message|options` opens on that page, `/thrust-board pane`
-docks the board beside the chat instead of full window, and `/thrust-board text` prints the board
-as a box-drawn table for you alone (also the fallback where no pane can be shown).
+Use `/thrust-board map|inbox|boards|new|message|options` to jump to a page.
+The header’s **Pane** and **Full** buttons request a different layout without leaving the current
+page. Use `/thrust-board pane` or `/thrust-board full` to override the opening preference once.
+Claude Code can place the pane above chat when side docking is unavailable.
+`/thrust-board text` prints the board as a private table.
+
+**Task forecasts** show the planned duration in minutes or seconds. Thrust uses the plan and
+repository history, falling back to time per criterion. The dollar forecast multiplies duration
+by the median cost per minute from completed tasks with a priced run on this board. Without
+those runs it shows the planner’s estimated tokens, including startup. Set USD/hour in Options
+and press Enter to use your own rate, or submit a blank rate to restore automatic estimates.
+These are per-task forecasts and exclude time waiting on dependencies.
 
 Wall time and spend for headless `thrust run` workers come from the runner's record of each
 session (tokens as they arrive, dollars once the session reports them); session agents report

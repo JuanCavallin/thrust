@@ -579,12 +579,6 @@ fn row(c: &Conn, t: &Task, until: Option<&String>, attempt: u32) -> service::Res
     let m = merge::queue::latest_for_task(c, &t.id)?;
     let f = facts(c, t)?;
     let gate = m.as_ref().and_then(|x| x.reason.as_deref());
-    let scope: Vec<String> = t
-        .write_scope
-        .iter()
-        .take(6)
-        .map(|s| clip(Some(s)))
-        .collect();
     Ok(json!({
         "id": t.id,
         "owner": t.claimed_by,
@@ -602,7 +596,8 @@ fn row(c: &Conn, t: &Task, until: Option<&String>, attempt: u32) -> service::Res
         "gate": clip(gate),
         "fix": fix_key(t, m.as_ref()),
         "branch": t.review_branch,
-        "scope": scope,
+        "scope": t.write_scope,
+        "acceptance": t.acceptance,
         "run": f.run,
         "attempt": attempt,
     }))
@@ -631,7 +626,7 @@ fn snapshot(
         .map(|t| MapTask {
             id: t.id.clone(),
             key: t.key.clone(),
-            title: t.title.chars().take(160).collect(),
+            title: t.title.clone(),
             status: t.status,
             depends_on: t
                 .depends_on
@@ -644,10 +639,19 @@ fn snapshot(
     let props = svc.proposals(&b.id, Some(ProposalStatus::Proposed))?;
     out["proposals"] = json!({"open": props.len()});
     let conditions = svc.unblock_conditions(&b.id)?;
+    let priors = svc.calibrate_priors(repo)?;
+    let cost = priors.cost_model();
     let rows = v
         .tasks
         .iter()
-        .map(|t| row(c, t, conditions.get(&t.id), attempt_of(&v.tasks, &t.key)))
+        .map(|t| {
+            let mut data = row(c, t, conditions.get(&t.id), attempt_of(&v.tasks, &t.key))?;
+            let estimate = service::calibrate::task_estimate(&t.plan_or_fallback(), &priors);
+            data["estimate"] = json!(estimate);
+            data["estimate"]["tokens"] =
+                json!(cost.spinup_tokens as f64 + estimate.est.mode * cost.tokens_per_min as f64);
+            Ok(data)
+        })
         .collect::<service::Result<Vec<_>>>()?;
     // Task problems resolved at the revision they still have; a later change shows them again.
     let hidden = resolved(c, &b.id)?;

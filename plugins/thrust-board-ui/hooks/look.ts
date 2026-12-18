@@ -117,3 +117,39 @@ export function boxTable(head: string[], rows: string[][], max: number): string 
 export function waitsOn(edges: [string, string][], status: Map<string, TaskStatus>, key: string): string[] {
   return edges.filter(([from, to]) => to === key && status.get(from) !== 'done').map(([from]) => from)
 }
+
+/** Keep path components together where possible. The terminal wraps oversized filenames. */
+export function wrapPath(path: string, width: number) {
+  const lines: string[] = []
+  let line = ''
+  for (const part of path.split(/(?<=[/\\])/)) {
+    if (line && cells(line + part) > width) {
+      lines.push(line)
+      line = ''
+    }
+    line += part
+  }
+  return [...lines, line].join('\n')
+}
+
+/** Explicit terminal rows keep branch connectors aligned beside wrapped labels. */
+export function mapLines(text: string, width: number): string[] {
+  const lines: string[] = []
+  let line = ''
+  for (const word of text.split(/ +/)) {
+    if (line && cells(line) + 1 + cells(word) > width) {
+      lines.push(line)
+      line = ''
+    }
+    if (line) line += ' '
+    for (const ch of word) {
+      if (line && cells(line) + cells(ch) > width) {
+        lines.push(line)
+        line = ''
+      }
+      line += ch
+    }
+  }
+  if (line) lines.push(line)
+  return lines
+}

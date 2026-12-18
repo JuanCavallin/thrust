@@ -242,38 +242,85 @@ export async function sessionActivity(host: Host, id: string): Promise<Activity>
     note: '',
   }
 }
-/** A path through the dependency graph: `from` names what feeds its first task, `joins` the tasks its
- * last one feeds elsewhere, `also` the extra inputs of a task joined mid-chain. */
-export type Chain = { nodes: Task[]; from: string[]; also: Map<string, string[]>; joins: string[] }
-/** The board as chains, in dependency order: each task continues the chain of its most critical
- * input when that input ends a chain, otherwise starts a new one. Bounded to `max` chains. */
-export const chains = memo((m: Board): Chain[] => {
-  const rows = tasks(m)
-  const deps = (k: string) => m.edges.filter(e => e[1] === k).map(e => e[0])
-  const crit = new Set(m.critical)
-  const out: Chain[] = [],
-    of = new Map<string, Chain>()
-  for (const t of rows) {
-    const ds = deps(t.key).sort((a, b) => Number(crit.has(b)) - Number(crit.has(a)))
-    const parent = ds.find(d => of.get(d)?.nodes.at(-1)?.key === d)
-    let c: Chain
-    if (parent) {
-      c = of.get(parent)!
-      c.nodes.push(t)
-      const rest = ds.filter(d => d !== parent)
-      if (rest.length) c.also.set(t.key, rest)
-    } else {
-      c = { nodes: [t], from: ds, also: new Map(), joins: [] }
-      out.push(c)
-    }
-    of.set(t.key, c)
+/** One parent per task, preferring consecutive critical steps. Cross-links show other inputs. */
+type Branch = { depth: number; descendants: number; task: Task; also: string[]; joins: string[]; children: Branch[] }
+export const tree = memo((m: Board) => {
+  const nodes = new Map<string, Branch>()
+  const inputs = new Map<string, string[]>()
+  const previous = new Map(m.critical.map((k, i) => [k, m.critical[i - 1]]))
+  for (const [from, to] of m.edges) {
+    if (!inputs.has(to)) inputs.set(to, [])
+    inputs.get(to)!.push(from)
   }
-  for (const c of out) {
-    const last = c.nodes.at(-1)!.key
-    c.joins = m.edges.filter(e => e[0] === last).map(e => e[1])
+  const roots: Branch[] = []
+  let maxDepth = 1
+  for (const task of tasks(m)) {
+    const deps = inputs.get(task.key) ?? []
+    const parent =
+      deps.find(k => k === previous.get(task.key) && nodes.has(k)) ?? deps.find(k => nodes.has(k))
+    const also = deps.filter(k => k !== parent)
+    const depth = parent ? nodes.get(parent)!.depth + 1 : 1
+    maxDepth = Math.max(maxDepth, depth)
+    const node: Branch = { depth, descendants: 0, task, also, joins: [], children: [] }
+    for (const k of also) nodes.get(k)?.joins.push(task.key)
+    const siblings = parent ? nodes.get(parent)!.children : roots
+    siblings.push(node)
+    nodes.set(task.key, node)
   }
-  return out
+  // Child counts include hidden grandchildren, but never cross-links.
+  for (const node of [...nodes.values()].reverse())
+    node.descendants = node.children.reduce((sum, child) => sum + 1 + child.descendants, 0)
+  return { roots, maxDepth, branches: [...nodes.values()].filter(n => n.children.length) }
 })
+
+/** Preorder, with siblings sharing a vertical rail. Each first child continues its
+ * parent's card row. A path wider than the screen resumes in a labelled group. */
+export function mapRows(m: Board, folded: Set<string>, columns = Infinity) {
+  type Entry = { node: Branch; rails: boolean[]; first: boolean; from?: string }
+  const result: Entry[] = []
+  const groups: { nodes: Branch[]; from?: string }[] = [{ nodes: tree(m).roots }]
+  for (const { nodes, from } of groups) {
+    const stack: Entry[] = nodes.map(node => ({ node, rails: [], first: false, from })).reverse()
+    while (stack.length) {
+      const entry = stack.pop()!
+      result.push(entry)
+      const { node, rails } = entry
+      if (!node.children.length || folded.has(node.task.id)) continue
+      if (rails.length + 1 >= columns) {
+        groups.push({ nodes: node.children, from: node.task.key })
+        continue
+      }
+      for (let i = node.children.length - 1; i >= 0; i--)
+        stack.push({ node: node.children[i]!, rails: [...rails, i < node.children.length - 1], first: i === 0 })
+    }
+  }
+  return result
+}
+
+/** Median cost per minute of completed runs on this board. */
+export const rate = memo((m: Board) => {
+  const rates: number[] = []
+  for (const { status, run } of tasks(m)) {
+    if (status !== 'done' || !run?.ended || run.cost == null || run.cost <= 0) continue
+    const minutes = (Date.parse(run.ended) - Date.parse(run.started)) / 60000
+    if (minutes > 0) rates.push(run.cost / minutes)
+  }
+  rates.sort((a, b) => a - b)
+  const i = Math.floor(rates.length / 2)
+  return rates.length ? (rates[i]! + rates[Math.floor((rates.length - 1) / 2)]!) / 2 : undefined
+})
+
+export function forecast(t: Task, prices: boolean, usdPerMinute?: number) {
+  const e = t.estimate
+  if (!e) return ''
+  const time = (n: number) => (n < 1 ? Math.round(n * 60) + 's' : Math.round(n) + 'm')
+  const cost =
+    usdPerMinute === undefined
+      ? Math.ceil(e.tokens / 1000) + 'k tokens'
+      : '$' + (e.mode * usdPerMinute).toFixed(2)
+  return 'Plan ~' + time(e.mode) + (prices ? ' · ~' + cost : '')
+}
+
 /** The five steps of an automatic recovery, from the failed task and its fix. */
 export function recoverySteps(root: Task, fix: Task | undefined) {
   const fixed = !!fix && ['review', 'done'].includes(fix.status)
