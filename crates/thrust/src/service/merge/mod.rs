@@ -238,6 +238,24 @@ pub(crate) fn make_task_worktree(
     })
 }
 
+/// Whether a person paused the board (`board pause`), so no new merge gate starts on it: paused,
+/// and not by the runner waiting out a plan limit, which holds nothing back from merging.
+pub fn held_by_pause(c: &thrust_store::Conn, board: &super::Board) -> Result<bool> {
+    use rusqlite::OptionalExtension;
+    if board.status != thrust_core::state::BoardStatus::Paused {
+        return Ok(false);
+    }
+    let plan_limit = c
+        .query_row(
+            "SELECT 1 FROM meta WHERE key = ?1",
+            [crate::runner::pause_key(&board.id)],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    Ok(!plan_limit)
+}
+
 /// The `meta` key holding the target commit task `task_id`'s branch was made from: what the
 /// merge queue measures "changed on the target since" against ([`holds`]).
 pub(crate) fn base_key(task_id: &str) -> String {

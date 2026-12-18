@@ -1336,6 +1336,72 @@ fn step_down_requeues_the_newest_without_an_attempt() {
     assert!(env.session_mem_meta().is_some(), "measured");
 }
 
+/// A board a person pauses mid-run: the session already running finishes (and `task done` queues
+/// its merge), but no new session and no merge gate starts, and the run ends once it is idle.
+/// After `board resume` a later run lands the queued item and runs the rest.
+#[test]
+fn a_paused_board_starts_nothing_new_and_the_run_ends() {
+    let env = Env::new(&[("a", "src/a/**"), ("b", "src/b/**")]);
+    let started = env.path("started");
+    // Inside the git dir: a file in the checkout would make the merge target dirty.
+    let flag = env.repo.root.join(".git").join("go.flag");
+    let script = env.path("script.txt");
+    let (s, f) = (slash(&started), slash(&flag));
+    std::fs::write(
+        &script,
+        format!("init\nstdin {s}\nwaitfile {f} 30000\n{WORK}done\nresult\n"),
+    )
+    .unwrap();
+    let opts = env.run_options(&script);
+    let (db, fold, board) = (env.db.clone(), env.repo.id().fold_case, env.board.clone());
+    let helper = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        wait_until(deadline, "a session", || started.exists());
+        let store = Store::open(&db, OpenMode::ReadWrite).unwrap();
+        Service::new(&store, fold).pause(&board).unwrap();
+        // The running session may finish now.
+        std::fs::write(&flag, "").unwrap();
+    });
+    let mut lines = Vec::new();
+    let mut log = |l: &str| lines.push(l.to_owned());
+    let rep = run(&env.store, env.repo.id().fold_case, opts, &mut log).unwrap();
+    helper.join().unwrap();
+    let log = lines.join("\n");
+    assert_eq!(rep.sessions.len(), 1, "only the running session: {log}");
+    assert!(log.contains("board paused"), "{log}");
+    let tasks = [env.task("a"), env.task("b")];
+    let in_review: Vec<_> = tasks
+        .iter()
+        .filter(|t| t.status == TaskStatus::Review)
+        .collect();
+    assert_eq!(in_review.len(), 1, "it finished: {tasks:?}");
+    let other = tasks
+        .iter()
+        .find(|t| t.status != TaskStatus::Review)
+        .unwrap();
+    assert_eq!(other.status, TaskStatus::Ready, "nothing new started");
+    let queued: i64 = env
+        .store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM merge_items WHERE state = 'queued'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(queued, 1, "its merge waits: no gate started");
+    assert_eq!(env.open_runs(), 0, "the run ended once idle");
+
+    // Resumed: the queued item lands and the other task runs.
+    env.svc().resume(&env.board).unwrap();
+    let out = env.run(&format!("init\n{WORK}done\nresult\n"), &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    for k in ["a", "b"] {
+        assert_eq!(env.task(k).status, TaskStatus::Done, "{k}");
+    }
+}
+
 #[test]
 fn until_task_is_released_during_a_run() {
     let env = Env::new(&[("a", "src/a/**"), ("b", "src/b/**")]);

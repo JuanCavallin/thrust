@@ -187,6 +187,66 @@ fn stop_flag_ends_drain_between_items() {
     assert_eq!(item(&svc, &bt).state, ItemState::Queued, "the next waits");
 }
 
+/// While a person has the board paused no new merge gate starts: its queued items wait, the
+/// report says so, and `board resume` lets them land. A board the runner paused for a plan limit
+/// still merges (a gate takes none of the plan).
+#[test]
+fn a_paused_board_starts_no_merge_gate() {
+    let repo = Repo::new();
+    git(&repo.root, &["checkout", "-q", "--detach"]);
+    let f = setup();
+    let svc = f.svc();
+    let b = wboard(&svc, &repo, &[("a", "src/a/**")]);
+    let (a, _) = done(&svc, &repo, &b, "a", "s1", |wt| {
+        add_commit(wt, "src/a/new.txt", "new\n");
+    });
+    svc.pause(&b).unwrap();
+    let calls: Calls = Default::default();
+    let r = run(&svc, &f, opts(red_file_verify(&calls)));
+    assert_eq!(r.board_paused, [b.clone()], "{r:?}");
+    assert!(r.items.is_empty(), "{r:?}");
+    assert!(calls.borrow().is_empty(), "no gate ran");
+    assert_eq!(item(&svc, &a).state, ItemState::Queued);
+    assert!(!has_file(&repo, "main", "src/a/new.txt"));
+    let json = serde_json::to_string(&r).unwrap();
+    assert!(json.contains("\"boardPaused\""), "{json}");
+
+    // The runner's own plan-limit pause is not a person's: merging goes on.
+    f.store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, '2099-01-01T00:00:00.000Z')",
+                [format!("runner.pausedUntil:{b}")],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let r = run(&svc, &f, opts(red_file_verify(&calls)));
+    assert!(r.board_paused.is_empty(), "{r:?}");
+    assert_eq!(item(&svc, &a).state, ItemState::Landed, "{r:?}");
+    assert!(has_file(&repo, "main", "src/a/new.txt"));
+}
+
+#[test]
+fn a_resumed_board_merges_again() {
+    let repo = Repo::new();
+    git(&repo.root, &["checkout", "-q", "--detach"]);
+    let f = setup();
+    let svc = f.svc();
+    let b = wboard(&svc, &repo, &[("a", "src/a/**")]);
+    let (a, _) = done(&svc, &repo, &b, "a", "s1", |wt| {
+        add_commit(wt, "src/a/new.txt", "new\n");
+    });
+    svc.pause(&b).unwrap();
+    let calls: Calls = Default::default();
+    run(&svc, &f, opts(red_file_verify(&calls)));
+    assert_eq!(item(&svc, &a).state, ItemState::Queued);
+    svc.resume(&b).unwrap();
+    let r = run(&svc, &f, opts(red_file_verify(&calls)));
+    assert!(r.board_paused.is_empty(), "{r:?}");
+    assert_eq!(item(&svc, &a).state, ItemState::Landed, "{r:?}");
+}
+
 #[test]
 fn green_lands_pinned_sha() {
     let repo = Repo::new();

@@ -221,6 +221,9 @@ pub struct DrainReport {
     pub stopped: Option<String>,
     /// Boards whose merges are paused on a red base.
     pub paused: Vec<Paused>,
+    /// Boards a person paused: their queued items start no gate until `board resume`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub board_paused: Vec<String>,
 }
 
 /// Drains with the real executor.
@@ -260,6 +263,14 @@ pub fn drain_with(
         };
         let board = svc.read(|c| must_board(c, &it.board_id))?;
         if board.mode != BoardMode::Worktree || !board.status.is_open() {
+            skip.push(board.id.clone());
+            continue;
+        }
+        // A paused board starts no new gate: its items wait for `board resume`.
+        if svc.read(|c| super::held_by_pause(c, &board))? {
+            if !rep.board_paused.contains(&board.id) {
+                rep.board_paused.push(board.id.clone());
+            }
             skip.push(board.id.clone());
             continue;
         }

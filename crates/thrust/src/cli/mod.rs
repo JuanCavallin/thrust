@@ -474,7 +474,16 @@ fn merge_report_text(r: &crate::service::merge::runner::DrainReport) -> String {
             p.board_id, p.target_sha
         ));
     }
-    if r.items.is_empty() && r.recovered.is_empty() && r.paused.is_empty() {
+    for b in &r.board_paused {
+        lines.push(format!(
+            "board {b} is paused: its merges wait for board resume"
+        ));
+    }
+    if r.items.is_empty()
+        && r.recovered.is_empty()
+        && r.paused.is_empty()
+        && r.board_paused.is_empty()
+    {
         lines.push("merge queue: nothing queued".to_owned());
     }
     let reasons: Vec<String> = r
