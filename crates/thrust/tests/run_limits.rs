@@ -128,6 +128,8 @@ impl Env {
         };
         let mut o = RunOptions::new(self.board.clone(), cfg, self.repo.root.clone());
         o.workers = Workers::Fixed(1);
+        // The host's free disk is nobody's business here.
+        o.disk = thrust_board::proc::DiskGuard::off();
         o.machine = Machine {
             memory: Arc::new(|| {
                 Some(MemInfo {

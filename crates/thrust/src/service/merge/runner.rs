@@ -1,10 +1,12 @@
 //! `thrust merge run`: drains the queue one item at a time, FIFO, under the merge lock, following
 //! spec §5 steps 1-8 exactly. Limits: the compare-and-swap is retried 2 times (then `stale`), a
 //! chain gets 2 fix generations (then `held`), and base results are cached per target SHA.
-//! A red gate whose output shows build infrastructure (see [`super::classify`]), and a gate that
-//! could not run at all (timeout, missing program, signal), is retried once with the child's
-//! CARGO_TARGET_DIR moved off the shared dir; failing that way again holds the item, never a fix
-//! task. A fix that fails with the same signature as the failure it was made for ends its chain.
+//! A red gate whose output shows build infrastructure (see [`super::classify`]; a timeout is
+//! one), is retried up to [`INFRA_RETRIES`] times, each after a growing backoff, with the child's
+//! CARGO_TARGET_DIR moved off the shared dir; failing that way every time holds the item as
+//! `infra:`, never a fix task. A gate that could not start (missing program, signal) gets one
+//! retry. Under [`DrainOptions::disk`]'s free-disk threshold the drain starts no item. A fix that
+//! fails with the same signature as the failure it was made for ends its chain.
 //! A fix for an owned red gets the failing test files in its scope. The runner beats the lock's
 //! heartbeat around every verify, so a trigger can tell a stalled runner (see [`super::lock`]).
 
@@ -13,7 +15,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::json;
@@ -41,7 +43,10 @@ use super::{
     ensure_excluded, git_err, is_thrust_branch, main_worktree, paused_at, recorded_base, run_ident,
     set_paused, unmerged_paths,
 };
-use crate::proc::{EXIT_CANCELLED, EnvPolicy, RunResult, RunSpec, run_bounded_until};
+use crate::proc::{
+    DiskGuard, EXIT_CANCELLED, EXIT_TIMEOUT, EnvPolicy, RunResult, RunSpec, build_volume,
+    run_bounded_until,
+};
 use crate::service::{
     Board, BoardMode, DEFAULT_VERIFY_TIMEOUT, Result, Service, StatusOpts, Task, TaskPatch,
     VERIFY_OUTPUT_CAP, list_tasks, must_board, must_task, outcome,
@@ -55,6 +60,10 @@ pub const FIX_GENERATIONS: u32 = 2;
 pub const MAX_FIX_LIMIT: u32 = 3;
 /// A fix task's note, at most.
 pub const FIX_NOTE_CAP: usize = 2000;
+/// Retries of a gate that failed on build infrastructure, per item, before it is held.
+pub const INFRA_RETRIES: u32 = 2;
+/// The wait before the first infra retry; each later retry waits twice as long.
+pub const INFRA_BACKOFF: Duration = Duration::from_secs(15);
 /// The subject of thrust's conflict-staging commit; recovery recognizes it.
 pub const STAGE_SUBJECT: &str = "thrust: stage merge conflict";
 
@@ -88,6 +97,11 @@ pub struct DrainOptions<'a> {
     /// Verify the item queued behind the one merging ahead of time ([`super::prefetch`]). Off
     /// unless a caller turns it on: it runs the real verify, whatever `verify` stands in for.
     pub prefetch: bool,
+    /// The wait before the first infra retry, doubled for each later one ([`INFRA_BACKOFF`]).
+    pub infra_backoff: Duration,
+    /// Free disk on the build volume: under its threshold no item starts and the drain ends,
+    /// leaving the queue as it is (`THRUST_MIN_FREE_DISK_GB`).
+    pub disk: DiskGuard,
 }
 
 impl DrainOptions<'_> {
@@ -104,6 +118,8 @@ impl DrainOptions<'_> {
             poll: Duration::from_secs(3),
             stop: None,
             prefetch: false,
+            infra_backoff: INFRA_BACKOFF,
+            disk: DiskGuard::live(),
         }
     }
 }
@@ -293,6 +309,12 @@ pub fn drain_with(
             // The target moved: someone may have fixed the base.
             svc.tx(|tx| set_paused(tx, &board.id, None))?;
         }
+        // A full disk fails links and leaves hung compilers behind: no gate starts until space
+        // is freed. Nothing is recorded for the item, which stays queued.
+        if let Some(low) = o.disk.low(&build_volume(Path::new(&board.repo_root))) {
+            rep.stopped = Some(format!("waiting: {low}"));
+            break;
+        }
         // The prefetch made for this item lands in the cache before its gate; one made for
         // another item (the queue changed) is waited out and dropped.
         if let Some(p) = pending.take() {
@@ -422,8 +444,8 @@ enum End {
 enum Gate {
     /// A verdict; an environment failure here already had its retry.
     Ran(GateOutcome),
-    /// Infra again on the retry in a clean target dir.
-    Infra(Infra),
+    /// Infra on every try: the verdict of the last, and the retries spent.
+    Infra(Infra, u32),
     /// The drain was stopped during the retry.
     Stopped,
 }
@@ -467,20 +489,22 @@ impl Run<'_, '_, '_> {
     }
 
     /// Step 5 with the infra rule. A red gate whose deciding output (the task's second run, or
-    /// the base check behind a base red) is infra, or a gate that could not run (an environment
-    /// failure), runs the whole gate once more with CARGO_TARGET_DIR off the shared dir; from
-    /// then on this item's gates stay clean, and infra or an environment failure on a clean gate
-    /// is final. A cached base result is only ever a real one.
+    /// the base check behind a base red) is infra, or a check the runner killed at its timeout,
+    /// runs the whole gate again with CARGO_TARGET_DIR off the shared dir, after a backoff, up
+    /// to [`INFRA_RETRIES`] times (`retries` counts them over the item's life); from the first
+    /// retry on this item's gates stay clean, and infra after the last is final. A gate that
+    /// could not start (missing program, signal) gets one retry. A cached base result is only
+    /// ever a real one.
     fn verify(
         &mut self,
         it: &MergeItem,
         argv: &[String],
         wt: &Path,
         t0: &str,
-        clean: &mut bool,
+        retries: &mut u32,
     ) -> Result<Gate> {
         loop {
-            let is_clean = *clean;
+            let is_clean = *retries > 0;
             let main = if is_clean {
                 Some(main_worktree(&self.repo)?)
             } else {
@@ -539,6 +563,15 @@ impl Run<'_, '_, '_> {
                     }
                     v
                 }
+                // Killed at its timeout: cargo may have waited on a lock a hung build held.
+                GateOutcome::Env { exit } if *exit == EXIT_TIMEOUT => {
+                    let out = runs
+                        .iter()
+                        .rev()
+                        .find(|(_, r)| r.exit == EXIT_TIMEOUT)
+                        .map_or("", |(_, r)| r.output_tail.as_str());
+                    Some(timeout_infra(out))
+                }
                 _ => None,
             };
             let Some(infra) = infra else {
@@ -557,7 +590,7 @@ impl Run<'_, '_, '_> {
                         )?;
                         Ok(())
                     })?;
-                    *clean = true;
+                    *retries = 1;
                     continue;
                 }
                 return Ok(Gate::Ran(outcome));
@@ -573,14 +606,41 @@ impl Run<'_, '_, '_> {
                         "infra": infra.kind.as_str(),
                         "line": infra.line,
                         "cleanTargetDir": is_clean,
+                        "retries": *retries,
                     }),
                 )?;
                 Ok(())
             })?;
-            if is_clean {
-                return Ok(Gate::Infra(infra));
+            if *retries >= INFRA_RETRIES {
+                return Ok(Gate::Infra(infra, *retries));
             }
-            *clean = true;
+            if !self.backoff(*retries) {
+                return Ok(Gate::Stopped);
+            }
+            *retries += 1;
+        }
+    }
+
+    /// Waits before infra retry number `used + 1`: [`DrainOptions::infra_backoff`] doubled for
+    /// each retry already used, in short sleeps so the lock keeps beating and a stop ends it.
+    /// `false` when the drain was stopped meanwhile.
+    fn backoff(&self, used: u32) -> bool {
+        let wait = self.o.infra_backoff.saturating_mul(1u32 << used.min(16));
+        let end = Instant::now() + wait;
+        let mut beat = Instant::now();
+        loop {
+            if self.stopped() {
+                return false;
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return true;
+            }
+            if beat.elapsed() >= Duration::from_secs(5) {
+                self.lock.beat();
+                beat = Instant::now();
+            }
+            std::thread::sleep(left.min(Duration::from_millis(100)));
         }
     }
 
@@ -682,8 +742,8 @@ impl Run<'_, '_, '_> {
         // The branch head the next rebase works on: what was validated, or what was gated.
         let mut expect = commit_of(&wg, "HEAD")?;
         let mut retries = 0;
-        // Set once an infra verdict sent the gate to a clean target dir.
-        let mut clean = false;
+        // Infra retries used so far; from the first on the gates run in a clean target dir.
+        let mut infra_retries = 0u32;
         // Tool-resolved conflicts, formatter run and notes for the landing or the fixer.
         let mut tooled = 0;
         let mut formatted = false;
@@ -786,12 +846,13 @@ impl Run<'_, '_, '_> {
             }
 
             // 5. Verify.
-            let outcome = match self.verify(it, &argv, &wt, &t0, &mut clean)? {
+            let outcome = match self.verify(it, &argv, &wt, &t0, &mut infra_retries)? {
                 Gate::Ran(o) => o,
-                Gate::Infra(infra) => {
+                Gate::Infra(infra, used) => {
                     return Ok(End::Held(format!(
-                        "infra: verify failed on build infrastructure ({}), not on the task's code, again after a retry in a clean target dir; no fix task. Fix the environment, then thrust merge approve {}",
+                        "infra: verify failed on build infrastructure ({}), not on the task's code, again after {used} {} in a clean target dir; no fix task. Fix the environment, then thrust merge approve {}",
                         infra.kind.describe(),
+                        if used == 1 { "retry" } else { "retries" },
                         task.id
                     )));
                 }
@@ -867,7 +928,7 @@ impl Run<'_, '_, '_> {
                         note.push("flaky: verify was green only on the rerun".into());
                     }
                     note.append(&mut notes);
-                    if clean {
+                    if infra_retries > 0 {
                         note.push(
                             "infra: green on the retry in a clean target dir after a build-infrastructure or environment failure"
                                 .into(),
@@ -1421,6 +1482,14 @@ fn infra_of(output: &str, cwd: &Path) -> Option<Infra> {
         Verdict::Infra(_) => Some(infra),
         Verdict::Red => None,
     }
+}
+
+/// The infra verdict for a check killed at its timeout, from the output it left.
+fn timeout_infra(output: &str) -> Infra {
+    super::classify::timed_out(output).unwrap_or_else(|| Infra {
+        kind: super::classify::InfraKind::Timeout,
+        line: format!("verify exited {EXIT_TIMEOUT}"),
+    })
 }
 
 /// The infra retry's env for a verify in `cwd`. With CARGO_TARGET_DIR in the env, cargo's own

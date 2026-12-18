@@ -7,22 +7,19 @@ use std::process::Command;
 use serde_json::{Value, json};
 use thrust_store::rusqlite::{Connection, params};
 
+#[path = "common/machine.rs"]
+mod machine;
+
 fn thrust(cwd: &Path, db: &Path, args: &[&str]) -> (i32, String, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_thrust"))
-        .args(args)
-        .current_dir(cwd)
-        .env("THRUST_BOARD_DB", db)
-        .env_remove("THRUST_SESSION")
-        // `plan route` caps workers at the runner's memory admission; pin a roomy machine
-        // (64 GiB free, 16 CPUs) so the default stays at 4 workers on any host.
-        .env(
-            "THRUST_TEST_MEM",
-            format!("{},{}", 64u64 << 30, 64u64 << 30),
-        )
-        .env("THRUST_TEST_CPUS", "16")
-        .env_remove("THRUST_RUN_RESERVE")
-        .output()
-        .unwrap();
+    let out = machine::pin_machine(
+        Command::new(env!("CARGO_BIN_EXE_thrust"))
+            .args(args)
+            .current_dir(cwd)
+            .env("THRUST_BOARD_DB", db)
+            .env_remove("THRUST_SESSION"),
+    )
+    .output()
+    .unwrap();
     (
         out.status.code().unwrap_or(-1),
         String::from_utf8(out.stdout).unwrap(),

@@ -166,3 +166,95 @@ fn doctor_reports_dev_drive_as_recommendations_only() {
         assert_eq!(d["enabled"], Value::Null);
     }
 }
+
+const GIB: u64 = 1 << 30;
+
+#[test]
+fn doctor_warns_when_the_build_volume_is_low_on_disk() {
+    let home = tempfile::tempdir().unwrap();
+    let low = (3 * GIB).to_string();
+    let (code, out, err) = doctor(
+        home.path(),
+        &[("THRUST_TEST_DISK", low.as_str())],
+        &["--json"],
+    );
+    // A warning, not an error: the exit stays 0.
+    assert_eq!(code, 0, "{out} {err}");
+    let v = json(&out);
+    assert_eq!(v["disk"]["freeBytes"], 3 * GIB, "{v}");
+    assert_eq!(v["disk"]["minBytes"], 10 * GIB, "{v}");
+    assert_eq!(v["disk"]["low"], true, "{v}");
+    let warnings = v["warnings"].to_string();
+    assert!(warnings.contains("low disk: 3G free"), "{warnings}");
+    assert!(warnings.contains("THRUST_MIN_FREE_DISK_GB"), "{warnings}");
+    let (_, text, _) = doctor(home.path(), &[("THRUST_TEST_DISK", low.as_str())], &[]);
+    assert!(text.contains("disk: 3G free"), "{text}");
+    assert!(text.contains("warning: low disk"), "{text}");
+}
+
+#[test]
+fn doctor_stays_quiet_with_room_to_spare_or_with_the_check_off() {
+    let home = tempfile::tempdir().unwrap();
+    let roomy = (64 * GIB).to_string();
+    let (_, out, _) = doctor(
+        home.path(),
+        &[("THRUST_TEST_DISK", roomy.as_str())],
+        &["--json"],
+    );
+    let v = json(&out);
+    assert_eq!(v["disk"]["low"], false, "{v}");
+    assert!(!v["warnings"].to_string().contains("low disk"), "{v}");
+
+    // The threshold is the person's to move, or to switch off with 0.
+    let tight = GIB.to_string();
+    let (_, out, _) = doctor(
+        home.path(),
+        &[
+            ("THRUST_TEST_DISK", tight.as_str()),
+            ("THRUST_MIN_FREE_DISK_GB", "0"),
+        ],
+        &["--json"],
+    );
+    let v = json(&out);
+    assert_eq!(
+        (v["disk"]["low"].clone(), v["disk"]["minBytes"].clone()),
+        (false.into(), 0.into())
+    );
+    let (_, out, _) = doctor(
+        home.path(),
+        &[
+            ("THRUST_TEST_DISK", tight.as_str()),
+            ("THRUST_MIN_FREE_DISK_GB", "1"),
+        ],
+        &["--json"],
+    );
+    assert_eq!(
+        json(&out)["disk"]["low"],
+        false,
+        "1 GiB free meets a 1 GiB threshold"
+    );
+}
+
+#[test]
+fn doctor_reports_the_real_disk_when_nothing_is_faked() {
+    let home = tempfile::tempdir().unwrap();
+    // Debug builds read the fake when THRUST_TEST_MEM is set, so ask for neither.
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_thrust"));
+    let out = cmd
+        .args(["doctor", "--json"])
+        .current_dir(home.path())
+        .env("THRUST_CLAUDE_HOME", home.path().join(".claude"))
+        .env("THRUST_CLAUDE_BIN", home.path().join("no-claude-here"))
+        .env("THRUST_BOARD_DB", home.path().join("board.sqlite"))
+        .env("THRUST_MIN_FREE_DISK_GB", "0")
+        .env_remove("THRUST_TEST_MEM")
+        .env_remove("THRUST_TEST_DISK")
+        .output()
+        .unwrap();
+    let v = json(&String::from_utf8(out.stdout).unwrap());
+    assert!(
+        v["disk"]["freeBytes"].as_u64().is_some_and(|b| b > 0),
+        "{v}"
+    );
+    assert_eq!(v["disk"]["low"], false);
+}

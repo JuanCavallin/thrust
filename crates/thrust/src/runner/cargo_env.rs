@@ -19,13 +19,29 @@
 //! its own persistent `target/` from task to task, needs no `cargo clean -p`, and the merge gate's
 //! verify in the same slot reuses those artifacts.
 //!
-//! A `CARGO_TARGET_DIR` or `CARGO_BUILD_JOBS` the run already has is left alone.
+//! A `CARGO_TARGET_DIR`, `CARGO_BUILD_JOBS` or `CARGO_INCREMENTAL` the run already has is left
+//! alone.
+//!
+//! The cargo calls made here (`cargo clean`, `cargo metadata`) run bounded, in their own process
+//! tree: a hung rustc holding the build-dir lock (seen after a full disk) makes cargo print
+//! "Blocking waiting for file lock" and wait for ever, and the runner calls them before it
+//! starts a session. After [`PREP_TIMEOUT`] the tree is killed and the dir is not used.
 
 use std::ffi::OsString;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use serde_json::Value;
+
+use crate::proc::{EnvPolicy, RunSpec, run_bounded};
+
+/// The longest a cargo call made while readying a session's target dir may take: both are
+/// local and fast, so more than this means a lock a hung build holds.
+pub const PREP_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// What `cargo metadata` of a large workspace may print.
+const METADATA_CAP: usize = 16 * 1024 * 1024;
 
 /// Whose worktree a slot dir last built, inside the dir.
 const MARKER: &str = ".thrust-worktree";
@@ -90,46 +106,83 @@ fn clean_members(target: &Path, worktree: &Path) -> std::io::Result<()> {
     if names.is_empty() {
         return Ok(());
     }
-    let mut c = Command::new("cargo");
-    c.arg("clean").arg("--offline").arg("--locked");
+    let mut argv: Vec<OsString> = ["cargo", "clean", "--offline", "--locked"]
+        .map(OsString::from)
+        .into();
     for n in &names {
-        c.args(["-p", n]);
+        argv.extend([OsString::from("-p"), OsString::from(n)]);
     }
-    let status = c
-        .current_dir(worktree)
-        .env("CARGO_TARGET_DIR", target)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(std::io::Error::other(format!(
-            "cargo clean of the workspace packages failed in {}",
-            target.display()
-        )))
-    }
+    bounded(
+        argv,
+        worktree,
+        vec![("CARGO_TARGET_DIR".into(), target.as_os_str().to_owned())],
+        PREP_TIMEOUT,
+        64 * 1024,
+    )
+    .map(|_| ())
+    .map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "cargo clean of the workspace packages failed in {}: {e}",
+                target.display()
+            ),
+        )
+    })
 }
 
 /// The workspace's own package names (`cargo metadata --no-deps`).
-fn members(worktree: &Path) -> std::io::Result<Vec<String>> {
-    let out = Command::new("cargo")
-        .args([
-            "metadata",
-            "--no-deps",
-            "--offline",
-            "--format-version",
-            "1",
-        ])
-        .current_dir(worktree)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()?;
-    if !out.status.success() {
-        return Err(std::io::Error::other("cargo metadata failed"));
+fn members(worktree: &Path) -> io::Result<Vec<String>> {
+    let argv = [
+        "cargo",
+        "metadata",
+        "--no-deps",
+        "--offline",
+        "--format-version",
+        "1",
+    ]
+    .map(OsString::from)
+    .into();
+    let out = bounded(argv, worktree, Vec::new(), PREP_TIMEOUT, METADATA_CAP)
+        .map_err(|e| io::Error::new(e.kind(), format!("cargo metadata failed: {e}")))?;
+    // The JSON is the one line that starts with `{`; cargo's warnings share the stream.
+    let json = out.lines().find(|l| l.starts_with('{')).unwrap_or_default();
+    Ok(package_names(json.as_bytes()))
+}
+
+/// Runs `argv` in `cwd` with `set` on top of the environment, no shell, in its own process tree,
+/// killed (the whole tree) after `timeout`. Its combined output on success; an error carrying
+/// the output's tail on a failed exit, and `TimedOut` when the tree had to be killed.
+fn bounded(
+    argv: Vec<OsString>,
+    cwd: &Path,
+    set: Vec<(OsString, OsString)>,
+    timeout: Duration,
+    output_cap: usize,
+) -> io::Result<String> {
+    let r = run_bounded(RunSpec {
+        argv,
+        cwd: cwd.to_path_buf(),
+        env: EnvPolicy::Inherit.with_overrides(set, Vec::new()),
+        stdin: None,
+        timeout,
+        output_cap,
+    });
+    if r.timed_out {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "timed out after {}s and was killed (a hung build may hold cargo's build-dir lock)",
+                timeout.as_secs()
+            ),
+        ));
     }
-    Ok(package_names(&out.stdout))
+    if r.exit != 0 {
+        let tail: String = r.output_tail.trim().chars().rev().take(300).collect();
+        let tail: String = tail.chars().rev().collect();
+        return Err(io::Error::other(format!("exit {}: {tail}", r.exit)));
+    }
+    Ok(r.output_tail)
 }
 
 fn package_names(metadata: &[u8]) -> Vec<String> {
@@ -153,6 +206,58 @@ mod tests {
         assert_eq!(build_jobs(16, 5), 2);
         assert_eq!(build_jobs(16, 12), 2);
         assert_eq!(build_jobs(1, 0), 2);
+    }
+
+    #[test]
+    fn a_hung_cargo_call_is_killed_at_its_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        // Stands in for cargo blocked on a lock a hung rustc holds.
+        let hung: Vec<OsString> = if cfg!(windows) {
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep 60",
+            ]
+            .map(OsString::from)
+            .into()
+        } else {
+            ["sh", "-c", "sleep 60"].map(OsString::from).into()
+        };
+        let t = std::time::Instant::now();
+        let e = bounded(
+            hung,
+            dir.path(),
+            Vec::new(),
+            Duration::from_millis(400),
+            1024,
+        )
+        .expect_err("it never ends by itself");
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{e}");
+        assert!(e.to_string().contains("build-dir lock"), "{e}");
+        assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn a_failed_call_says_how_and_a_good_one_returns_its_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let echo: Vec<OsString> = if cfg!(windows) {
+            ["cmd", "/c", "echo", "hello"].map(OsString::from).into()
+        } else {
+            ["sh", "-c", "echo hello"].map(OsString::from).into()
+        };
+        let out = bounded(echo, dir.path(), Vec::new(), PREP_TIMEOUT, 1024).unwrap();
+        assert!(out.contains("hello"), "{out}");
+        let fail: Vec<OsString> = if cfg!(windows) {
+            ["cmd", "/c", "exit", "3"].map(OsString::from).into()
+        } else {
+            ["sh", "-c", "exit 3"].map(OsString::from).into()
+        };
+        let e = bounded(fail, dir.path(), Vec::new(), PREP_TIMEOUT, 1024).unwrap_err();
+        assert!(e.to_string().contains("exit 3"), "{e}");
+        let missing: Vec<OsString> = vec!["thrust-no-such-program".into()];
+        assert!(bounded(missing, dir.path(), Vec::new(), PREP_TIMEOUT, 1024).is_err());
     }
 
     #[test]

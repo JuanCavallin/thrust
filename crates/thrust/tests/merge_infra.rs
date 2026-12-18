@@ -1,6 +1,7 @@
 //! The merge gate's infra rule: build-infrastructure failures (a target dir shared across
-//! checkouts) are retried once in a clean target dir and then held, never turned into fix tasks
-//! or a base-red pause. Classifier fixtures are real gate outputs from Windows runs.
+//! checkouts, a linker or disk out of resources, a timeout) are retried twice, after a backoff,
+//! in a clean target dir and then held, never turned into fix tasks or a base-red pause.
+//! Classifier fixtures are real gate outputs from Windows runs.
 
 mod common;
 mod gitrepo;
@@ -15,6 +16,7 @@ use std::time::Duration;
 use common::*;
 use gitrepo::*;
 use thrust_board::proc::RunResult;
+use thrust_board::proc::{DiskGuard, EXIT_TIMEOUT};
 use thrust_board::service::merge::classify::{
     InfraKind, Verdict, classify, failing_test_files, signature,
 };
@@ -171,6 +173,46 @@ Caused by:
   process didn't exit successfully: `rustc --crate-name thrust_board` (signal: 9, SIGKILL: kill)
 ";
 
+/// link.exe out of resources on a loaded box (real gate outputs, task notes of the 2026-12-17
+/// tuning board): the build script could not be written, then the PDB hit a limit.
+const LNK1108: &str = "  = note: C:\\Users\\juanc\\Local Development\\thrust\\.thrust\\worktrees\\.target-m9fa5972f20e\\debug\\build\\anyhow\\9f059d796ade87c0\\out\\build_script_build.exe : fatal error LNK1108: cannot write file at 0x30000
+error: could not compile `anyhow` (build script) due to 1 previous error
+";
+
+const LNK1318: &str = "  = note: LINK : fatal error LNK1318: Unexpected PDB error; LIMIT (12) 'C:\\Users\\juanc\\Local Development\\thrust\\.thrust\\worktrees\\preflight-core\\target\\debug\\build\\anyhow\\9f059d796ade87c0\\out\\build_script_build.pdb'
+error: could not compile `anyhow` (build script) due to 1 previous error
+";
+
+/// link.exe messages as Microsoft documents them (no real run of ours kept these two).
+const LNK1140: &str = "  = note: LINK : fatal error LNK1140: too many modules for program database; link with /PDB:NONE
+";
+const LNK1180: &str =
+    "  = note: LINK : fatal error LNK1180: insufficient disk space to complete link
+";
+
+/// Git Bash after the runner removed the temp dir its /tmp mount was pinned to: the plugin shim
+/// test sees a warning on stderr (real, from the gate run of rust-codegen).
+const STALE_TMP: &str = "---- shim_is_silent_in_headless_sessions stdout ----
+
+thread 'shim_is_silent_in_headless_sessions' (7204) panicked at crates\\thrust\\tests\\plugin_shim.rs:88:5:
+the shim wrote to stderr: \"bash.exe: warning: could not find /tmp, please create!\\n\"
+
+failures:
+    shim_is_silent_in_headless_sessions
+
+error: test failed, to rerun pass `-p thrust-board --test plugin_shim`
+";
+
+/// A hung rustc held the build-dir lock; the next check waited for it until the runner killed it.
+const LOCK_TIMEOUT: &str = "    Blocking waiting for file lock on build directory
+    Blocking waiting for file lock on build directory
+timed out after 1200000ms";
+
+/// A test that hangs: the same ending without a lock.
+const HUNG_TEST: &str = "running 1 test
+test never_ends ... 
+timed out after 1200000ms";
+
 const DISK_FULL: &str = "error: failed to write `target/debug/deps/x.rmeta`
 
 Caused by:
@@ -241,6 +283,47 @@ fn classify_memory_and_disk_exhaustion_are_infra() {
     for out in [DISK_FULL, DISK_FULL_WINDOWS] {
         assert_eq!(kind(out, GATE_WT), Some(InfraKind::DiskFull), "{out}");
     }
+}
+
+#[test]
+fn classify_linker_resource_failures_are_infra() {
+    for out in [LNK1108, LNK1318, LNK1140] {
+        assert_eq!(
+            kind(out, GATE_WT),
+            Some(InfraKind::LinkerResources),
+            "{out}"
+        );
+    }
+    assert_eq!(kind(LNK1180, GATE_WT), Some(InfraKind::DiskFull));
+    assert_eq!(kind(LNK1104, GATE_WT), Some(InfraKind::LinkerLocked));
+}
+
+#[test]
+fn classify_stale_tmp_mount_is_infra() {
+    assert_eq!(kind(STALE_TMP, GATE_WT), Some(InfraKind::StaleTmp));
+}
+
+#[test]
+fn classify_rustc_killed_on_windows_is_out_of_memory() {
+    let out = "error: could not compile `thrust-board` (lib)\n\nCaused by:\n  process didn't exit successfully: `rustc --crate-name thrust_board` (exit code: 0xc000012d)\n";
+    assert_eq!(kind(out, GATE_WT), Some(InfraKind::OutOfMemory));
+}
+
+#[test]
+fn classify_a_timeout_is_infra_only_as_the_last_line() {
+    assert_eq!(kind(LOCK_TIMEOUT, GATE_WT), Some(InfraKind::BuildLock));
+    assert_eq!(kind(HUNG_TEST, GATE_WT), Some(InfraKind::Timeout));
+    let Verdict::Infra(i) = classify(HUNG_TEST, Path::new(GATE_WT)) else {
+        panic!("not infra");
+    };
+    assert_eq!(i.line, "timed out after 1200000ms");
+    // The words in the middle of a test's own output are no timeout.
+    let said = "test says: timed out after 5ms\nthread 'x' panicked at crates\\a\\tests\\t.rs:1:1:\nassertion failed\n";
+    assert_eq!(kind(said, GATE_WT), None);
+    // Cargo waiting for a lock, then a real failure, is a real failure.
+    let waited = format!("    Blocking waiting for file lock on build directory\n{REAL_COMPILE}");
+    assert_eq!(kind(&waited, GATE_WT), None);
+    assert_eq!(kind("timed out after soon", GATE_WT), None);
 }
 
 #[test]
@@ -394,6 +477,10 @@ fn opts<'a>(verify: VerifyFn<'a>, verify_env: EnvVerifyFn<'a>) -> DrainOptions<'
     DrainOptions {
         verify,
         verify_env,
+        // No waiting between retries here (the backoff has its own tests), and the host's free
+        // disk is nobody's business.
+        infra_backoff: Duration::ZERO,
+        disk: DiskGuard::off(),
         ..DrainOptions::new(true)
     }
 }
@@ -523,11 +610,19 @@ fn retry_then_hold_second_infra_holds_without_fix_or_pause() {
             .iter()
             .any(|m| m.body.contains("held: infra"))
     );
-    // The base check ran clean too, in its own target dir.
+    assert!(
+        reason.contains("2 retries"),
+        "the reason says how many tries it took: {reason}"
+    );
+    // Two clean retries, each a whole gate: the task run twice and the base check.
     let env_calls = env_calls.borrow();
-    assert_eq!(env_calls.len(), 3, "{env_calls:?}");
-    assert!(is_base(&env_calls[2].0));
-    assert_ne!(env_calls[0].1, env_calls[2].1);
+    assert_eq!(env_calls.len(), 6, "{env_calls:?}");
+    assert!(is_base(&env_calls[2].0) && is_base(&env_calls[5].0));
+    assert_ne!(env_calls[0].1, env_calls[2].1, "the base has its own dir");
+    assert_eq!(
+        env_calls[0].1, env_calls[3].1,
+        "the retries share the item's dirs"
+    );
     for (cwd, dir) in env_calls.iter() {
         assert_clean_dir(cwd, dir, &repo.root);
     }
@@ -565,8 +660,9 @@ fn retry_then_hold_owned_infra_twice_holds() {
     assert_eq!(it.state, ItemState::Held);
     assert!(it.reason.unwrap().starts_with("infra:"));
     assert!(no_fix_tasks(&svc, &b));
-    // The base was green and stays cached: the clean gate ran only in the task's worktree.
-    assert_eq!(env_calls.borrow().len(), 2);
+    // The base was green and stays cached: the clean gates ran only in the task's worktree,
+    // twice (one retry each, the task run and its rerun).
+    assert_eq!(env_calls.borrow().len(), 4);
     assert!(env_calls.borrow().iter().all(|(c, _)| !is_base(c)));
 }
 
@@ -652,8 +748,8 @@ fn env_failure_retries_clean_then_lands() {
         svc.list_evidence(&a)
             .unwrap()
             .iter()
-            .any(|e| e.data["environment"] == serde_json::json!(124)),
-        "the retry is recorded"
+            .any(|e| e.data["infra"] == serde_json::json!("timeout")),
+        "the retry is recorded as infra"
     );
 }
 
@@ -746,4 +842,252 @@ fn real_verify_env_sets_the_variable_on_the_child() {
         &AtomicBool::new(true),
     );
     assert_eq!(r.exit, thrust_board::proc::EXIT_CANCELLED);
+}
+
+// ---- retries, backoff, timeouts, disk -----------------------------------------------------------
+
+/// A clean-retry executor that is infra for the first `bad` runs in the task's worktree and green
+/// after, and green at the base.
+fn infra_then_green(
+    bad: usize,
+    out: &'static str,
+    seen: &Rc<RefCell<usize>>,
+) -> EnvVerifyFn<'static> {
+    let seen = seen.clone();
+    Box::new(move |_, cwd, _, _| {
+        if is_base(cwd) {
+            return ran(0, "ok");
+        }
+        *seen.borrow_mut() += 1;
+        if *seen.borrow() <= bad {
+            ran(101, out)
+        } else {
+            ran(0, "ok")
+        }
+    })
+}
+
+#[test]
+fn a_second_retry_lands_when_the_first_is_still_infra() {
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let (b, a, _) = one_task(&svc, &repo);
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let seen = Rc::new(RefCell::new(0));
+    // First try and the first retry are infra (the task run and its rerun each), the second
+    // retry is green.
+    let r = run(
+        &svc,
+        &f,
+        opts(
+            plain(&calls, ran(101, LNK1108), ran(0, "ok")),
+            infra_then_green(2, LNK1318, &seen),
+        ),
+    );
+    let it = item(&svc, &a);
+    assert_eq!(it.state, ItemState::Landed, "{r:?}");
+    assert!(no_fix_tasks(&svc, &b));
+    assert_eq!(
+        *seen.borrow(),
+        3,
+        "two infra runs in the first retry, one green in the second"
+    );
+    let recorded: Vec<_> = svc
+        .list_evidence(&a)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.data["infra"] == serde_json::json!("linker_resources"))
+        .map(|e| e.data["retries"].clone())
+        .collect();
+    assert_eq!(
+        recorded,
+        vec![serde_json::json!(0), serde_json::json!(1)],
+        "each failed try is recorded with the retries used before it"
+    );
+}
+
+#[test]
+fn infra_is_retried_at_most_twice() {
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let (b, a, _) = one_task(&svc, &repo);
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let seen = Rc::new(RefCell::new(0));
+    run(
+        &svc,
+        &f,
+        opts(
+            plain(&calls, ran(101, STALE_TMP), ran(0, "ok")),
+            infra_then_green(usize::MAX, STALE_TMP, &seen),
+        ),
+    );
+    let it = item(&svc, &a);
+    assert_eq!(it.state, ItemState::Held);
+    let reason = it.reason.unwrap();
+    assert!(reason.starts_with("infra:"), "{reason}");
+    assert!(reason.contains("2 retries"), "{reason}");
+    assert!(reason.contains("/tmp"), "{reason}");
+    assert!(no_fix_tasks(&svc, &b));
+    assert_eq!(
+        *seen.borrow(),
+        4,
+        "the task run and its rerun, in each of two retries"
+    );
+}
+
+#[test]
+fn retries_wait_with_a_doubling_backoff() {
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let (_, a, _) = one_task(&svc, &repo);
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let seen = Rc::new(RefCell::new(0));
+    let mut o = opts(
+        plain(&calls, ran(101, LNK1104), ran(0, "ok")),
+        infra_then_green(usize::MAX, LNK1104, &seen),
+    );
+    o.infra_backoff = Duration::from_millis(200);
+    let t = std::time::Instant::now();
+    run(&svc, &f, o);
+    // 200 ms before the first retry, 400 ms before the second.
+    assert!(
+        t.elapsed() >= Duration::from_millis(600),
+        "{:?}",
+        t.elapsed()
+    );
+    assert_eq!(item(&svc, &a).state, ItemState::Held);
+}
+
+#[test]
+fn a_stop_ends_the_backoff_and_leaves_the_item_for_the_next_drain() {
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let (_, a, _) = one_task(&svc, &repo);
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let seen = Rc::new(RefCell::new(0));
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let mut o = opts(
+        plain(&calls, ran(101, LNK1104), ran(0, "ok")),
+        infra_then_green(usize::MAX, LNK1104, &seen),
+    );
+    o.infra_backoff = Duration::from_secs(60);
+    o.stop = Some(stop.clone());
+    let flag = stop.clone();
+    let h = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    let t = std::time::Instant::now();
+    let r = run(&svc, &f, o);
+    h.join().unwrap();
+    assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
+    assert_eq!(r.stopped.as_deref(), Some("stopped"), "{r:?}");
+    assert_eq!(*seen.borrow(), 0, "no retry ran");
+    // Left running: the next drain recovers it.
+    assert_eq!(item(&svc, &a).state, ItemState::Running);
+}
+
+#[test]
+fn a_timeout_with_a_held_build_lock_is_retried_then_held_as_infra() {
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let (b, a, _) = one_task(&svc, &repo);
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let env_calls: EnvCalls = Default::default();
+    let r = run(
+        &svc,
+        &f,
+        opts(
+            plain(&calls, ran(EXIT_TIMEOUT, LOCK_TIMEOUT), ran(0, "ok")),
+            with_env(&env_calls, ran(EXIT_TIMEOUT, LOCK_TIMEOUT), ran(0, "ok")),
+        ),
+    );
+    let it = item(&svc, &a);
+    assert_eq!(it.state, ItemState::Held, "{r:?}");
+    let reason = it.reason.unwrap();
+    assert!(reason.starts_with("infra:"), "{reason}");
+    assert!(reason.contains("build-dir lock"), "{reason}");
+    assert!(no_fix_tasks(&svc, &b));
+    assert!(r.paused.is_empty());
+    assert_eq!(calls.borrow().len(), 1, "a timeout is not rerun as a red");
+    assert_eq!(env_calls.borrow().len(), 2, "two retries");
+    assert!(
+        svc.list_evidence(&a)
+            .unwrap()
+            .iter()
+            .any(|e| e.data["infra"] == serde_json::json!("build_lock")),
+    );
+}
+
+#[test]
+fn a_hung_check_is_killed_at_its_timeout_and_reads_as_infra() {
+    let dir = tempfile::tempdir().unwrap();
+    let argv: Vec<String> = if cfg!(windows) {
+        [
+            "powershell",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Start-Sleep 60",
+        ]
+    } else {
+        ["sh", "-c", "sleep 60", "", ""]
+    }
+    .iter()
+    .filter(|s| !s.is_empty())
+    .map(|s| s.to_string())
+    .collect();
+    let t = std::time::Instant::now();
+    let r = thrust_board::service::merge::runner::real_verify(
+        &argv,
+        dir.path(),
+        Duration::from_millis(500),
+    );
+    assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
+    assert!(r.timed_out, "{r:?}");
+    assert_eq!(r.exit, EXIT_TIMEOUT);
+    assert!(
+        matches!(
+            classify(&r.output_tail, dir.path()),
+            Verdict::Infra(i) if i.kind == InfraKind::Timeout
+        ),
+        "{}",
+        r.output_tail
+    );
+}
+
+#[test]
+fn low_disk_starts_no_gate_and_leaves_the_queue_alone() {
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let (b, a, _) = one_task(&svc, &repo);
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let gib = 1u64 << 30;
+    let mut o = opts(
+        plain(&calls, ran(0, "ok"), ran(0, "ok")),
+        with_env(&EnvCalls::default(), ran(0, "ok"), ran(0, "ok")),
+    );
+    o.disk = DiskGuard::with_probe(10 * gib, std::sync::Arc::new(move |_| Some(gib)));
+    let r = run(&svc, &f, o);
+    let why = r.stopped.clone().expect("the drain says why it stopped");
+    assert!(why.starts_with("waiting: low disk"), "{why}");
+    assert!(r.items.is_empty(), "{r:?}");
+    assert!(calls.borrow().is_empty(), "no verify ran");
+    assert_eq!(item(&svc, &a).state, ItemState::Queued);
+    assert!(no_fix_tasks(&svc, &b));
+
+    // Space freed: the same item goes through.
+    let mut o = opts(
+        plain(&calls, ran(0, "ok"), ran(0, "ok")),
+        with_env(&EnvCalls::default(), ran(0, "ok"), ran(0, "ok")),
+    );
+    o.disk = DiskGuard::with_probe(10 * gib, std::sync::Arc::new(move |_| Some(64 * gib)));
+    run(&svc, &f, o);
+    assert_eq!(item(&svc, &a).state, ItemState::Landed);
 }
