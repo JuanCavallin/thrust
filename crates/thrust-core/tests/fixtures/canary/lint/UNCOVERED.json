@@ -1,0 +1,47 @@
+{
+  "why": "a requirement no task covers",
+  "plan": {
+    "verify": [
+      "cargo",
+      "test"
+    ],
+    "tasks": [
+      {
+        "key": "a",
+        "title": "Task a",
+        "acceptance": "do a",
+        "writeScope": [
+          "src/a/**"
+        ],
+        "dependsOnKeys": [],
+        "workflowId": "default",
+        "tier": "cheap",
+        "criteria": [
+          {
+            "id": "c1",
+            "text": "works",
+            "test": "cargo test a"
+          }
+        ],
+        "estimate": {
+          "low": 10,
+          "mode": 20,
+          "high": 30
+        },
+        "covers": [
+          "R1"
+        ]
+      }
+    ],
+    "requirements": [
+      {
+        "id": "R1",
+        "text": "one"
+      },
+      {
+        "id": "R2",
+        "text": "two"
+      }
+    ]
+  }
+}

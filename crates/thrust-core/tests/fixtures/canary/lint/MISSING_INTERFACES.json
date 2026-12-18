@@ -1,0 +1,59 @@
+{
+  "why": "dependent tasks that declare no interfaces",
+  "plan": {
+    "verify": [
+      "cargo",
+      "test"
+    ],
+    "tasks": [
+      {
+        "key": "h",
+        "title": "Task h",
+        "acceptance": "do h",
+        "writeScope": [
+          "src/h/**"
+        ],
+        "dependsOnKeys": [],
+        "workflowId": "default",
+        "tier": "cheap",
+        "criteria": [
+          {
+            "id": "c1",
+            "text": "works",
+            "test": "cargo test h"
+          }
+        ],
+        "estimate": {
+          "low": 10,
+          "mode": 20,
+          "high": 30
+        }
+      },
+      {
+        "key": "a",
+        "title": "Task a",
+        "acceptance": "do a",
+        "writeScope": [
+          "src/a/**"
+        ],
+        "dependsOnKeys": [
+          "h"
+        ],
+        "workflowId": "default",
+        "tier": "cheap",
+        "criteria": [
+          {
+            "id": "c1",
+            "text": "works",
+            "test": "cargo test a"
+          }
+        ],
+        "estimate": {
+          "low": 10,
+          "mode": 20,
+          "high": 30
+        }
+      }
+    ]
+  }
+}

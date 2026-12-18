@@ -1,0 +1,27 @@
+{
+  "why": "a task with no criteria",
+  "plan": {
+    "verify": [
+      "cargo",
+      "test"
+    ],
+    "tasks": [
+      {
+        "key": "a",
+        "title": "Task a",
+        "acceptance": "do a",
+        "writeScope": [
+          "src/a/**"
+        ],
+        "dependsOnKeys": [],
+        "workflowId": "default",
+        "tier": "cheap",
+        "estimate": {
+          "low": 10,
+          "mode": 20,
+          "high": 30
+        }
+      }
+    ]
+  }
+}

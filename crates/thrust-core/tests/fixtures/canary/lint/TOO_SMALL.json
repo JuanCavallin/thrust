@@ -1,0 +1,34 @@
+{
+  "why": "a 1-minute task",
+  "plan": {
+    "verify": [
+      "cargo",
+      "test"
+    ],
+    "tasks": [
+      {
+        "key": "a",
+        "title": "Task a",
+        "acceptance": "do a",
+        "writeScope": [
+          "src/a/**"
+        ],
+        "dependsOnKeys": [],
+        "workflowId": "default",
+        "tier": "cheap",
+        "criteria": [
+          {
+            "id": "c1",
+            "text": "works",
+            "test": "cargo test a"
+          }
+        ],
+        "estimate": {
+          "low": 1,
+          "mode": 1,
+          "high": 2
+        }
+      }
+    ]
+  }
+}

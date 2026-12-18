@@ -1,0 +1,34 @@
+{
+  "why": "a running or reviewed task never gains a dependency",
+  "mode": "bounded",
+  "limits": [
+    2,
+    10
+  ],
+  "applied": 0,
+  "tasks": [
+    {
+      "id": "a",
+      "status": "running",
+      "deps": [],
+      "scope": [
+        "src/x.rs"
+      ]
+    },
+    {
+      "id": "b",
+      "status": "review",
+      "deps": [],
+      "scope": [
+        "src/x.rs"
+      ]
+    }
+  ],
+  "conflicts": [
+    [
+      "a",
+      "b"
+    ]
+  ],
+  "maxEdits": 0
+}

@@ -1,0 +1,72 @@
+{
+  "why": "a dependent pair on overlapping scopes, small together",
+  "plan": {
+    "verify": [
+      "cargo",
+      "test"
+    ],
+    "tasks": [
+      {
+        "key": "a",
+        "title": "Task a",
+        "acceptance": "do a",
+        "writeScope": [
+          "src/a/**"
+        ],
+        "dependsOnKeys": [],
+        "workflowId": "default",
+        "tier": "cheap",
+        "criteria": [
+          {
+            "id": "c1",
+            "text": "works",
+            "test": "cargo test a"
+          }
+        ],
+        "estimate": {
+          "low": 10,
+          "mode": 20,
+          "high": 30
+        }
+      },
+      {
+        "key": "b",
+        "title": "Task b",
+        "acceptance": "do b",
+        "writeScope": [
+          "src/a/x.rs"
+        ],
+        "dependsOnKeys": [
+          "a"
+        ],
+        "workflowId": "default",
+        "tier": "cheap",
+        "criteria": [
+          {
+            "id": "c1",
+            "text": "works",
+            "test": "cargo test b"
+          }
+        ],
+        "estimate": {
+          "low": 10,
+          "mode": 20,
+          "high": 30
+        }
+      }
+    ]
+  },
+  "inputs": {
+    "predictedCtx": {
+      "a": 20000,
+      "b": 20000
+    },
+    "fuseCandidates": [
+      [
+        "a",
+        "b"
+      ]
+    ],
+    "contextCapTokens": 200000
+  }
+}

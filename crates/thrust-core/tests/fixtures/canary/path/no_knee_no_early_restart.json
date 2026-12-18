@@ -1,0 +1,9 @@
+{
+  "why": "without a knee a long warm context must resume",
+  "facts": {
+    "contextTokens": 5000000,
+    "kneeTokens": null,
+    "minutesSinceLastTurn": 1
+  },
+  "forbid": "restart"
+}
