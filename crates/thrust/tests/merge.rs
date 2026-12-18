@@ -233,6 +233,91 @@ fn a_paused_board_starts_no_merge_gate() {
     assert!(has_file(&repo, "main", "src/a/new.txt"));
 }
 
+/// `merge run --force` is a person's call: it gates the items of a board they paused, so the
+/// queue can be drained by hand without resuming the board's workers. The automatic drains never
+/// set it, and the board stays paused afterwards.
+#[test]
+fn a_forced_drain_gates_a_paused_board_and_leaves_it_paused() {
+    let repo = Repo::new();
+    git(&repo.root, &["checkout", "-q", "--detach"]);
+    let f = setup();
+    let svc = f.svc();
+    let b = wboard(&svc, &repo, &[("a", "src/a/**")]);
+    let (a, _) = done(&svc, &repo, &b, "a", "s1", |wt| {
+        add_commit(wt, "src/a/new.txt", "new\n");
+    });
+    svc.pause(&b).unwrap();
+    let calls: Calls = Default::default();
+
+    // The default (what the hook trigger and `thrust run` use) still waits.
+    assert!(!DrainOptions::new(true).force);
+    let r = run(&svc, &f, opts(red_file_verify(&calls)));
+    assert_eq!(r.board_paused, std::slice::from_ref(&b), "{r:?}");
+    assert_eq!(item(&svc, &a).state, ItemState::Queued);
+
+    let forced = DrainOptions {
+        force: true,
+        ..opts(red_file_verify(&calls))
+    };
+    let r = run(&svc, &f, forced);
+    assert!(r.board_paused.is_empty(), "{r:?}");
+    assert_eq!(item(&svc, &a).state, ItemState::Landed, "{r:?}");
+    assert!(has_file(&repo, "main", "src/a/new.txt"));
+    assert_eq!(
+        svc.get_board(&b).unwrap().unwrap().status,
+        thrust_core::state::BoardStatus::Paused,
+        "forcing the queue does not resume the board"
+    );
+}
+
+/// The flag on the command line: without it `merge run` says the board is paused and lands
+/// nothing; with it the item lands.
+#[test]
+fn merge_run_force_drains_a_paused_board_by_hand() {
+    let repo = Repo::new();
+    git(&repo.root, &["checkout", "-q", "--detach"]);
+    let f = setup();
+    let svc = f.svc();
+    let b = board(
+        &svc,
+        &repo,
+        BoardMode::Worktree,
+        Some("main"),
+        &[("a", "src/a/**")],
+        Some(&["git", "--version"]),
+    );
+    let (a, _) = done(&svc, &repo, &b, "a", "s1", |wt| {
+        add_commit(wt, "src/a/new.txt", "new\n");
+    });
+    svc.pause(&b).unwrap();
+    let merge_run = |extra: &[&str]| {
+        let out = assert_cmd::Command::cargo_bin("thrust")
+            .unwrap()
+            .args(["merge", "run", "--once", "--board", &b])
+            .args(extra)
+            .current_dir(&repo.root)
+            .env("THRUST_BOARD_DB", f.path())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{text} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        text
+    };
+    let text = merge_run(&[]);
+    assert!(text.contains("is paused"), "{text}");
+    assert_eq!(item(&svc, &a).state, ItemState::Queued);
+
+    let text = merge_run(&["--force"]);
+    assert!(!text.contains("is paused"), "{text}");
+    assert_eq!(item(&svc, &a).state, ItemState::Landed, "{text}");
+    assert!(has_file(&repo, "main", "src/a/new.txt"));
+}
+
 #[test]
 fn a_resumed_board_merges_again() {
     let repo = Repo::new();

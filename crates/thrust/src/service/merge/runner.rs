@@ -113,6 +113,10 @@ pub struct DrainOptions<'a> {
     /// The most items one verify covers; `None` reads `merge.batch` of the repo's
     /// `.thrust/settings.json`. `Some(1)` gates every item alone.
     pub batch: Option<usize>,
+    /// Gates the items of a board a person paused too (`merge run --force`). Only a person at
+    /// the terminal sets it: the automatic drains (the hook trigger, `thrust run`) leave a paused
+    /// board's items queued until `board resume`.
+    pub force: bool,
 }
 
 impl DrainOptions<'_> {
@@ -132,6 +136,7 @@ impl DrainOptions<'_> {
             infra_backoff: INFRA_BACKOFF,
             disk: DiskGuard::live(),
             batch: None,
+            force: false,
         }
     }
 }
@@ -297,8 +302,9 @@ pub fn drain_with(
             skip.push(board.id.clone());
             continue;
         }
-        // A paused board starts no new gate: its items wait for `board resume`.
-        if svc.read(|c| super::held_by_pause(c, &board))? {
+        // A paused board starts no new gate: its items wait for `board resume` (or a person's
+        // `merge run --force`).
+        if !o.force && svc.read(|c| super::held_by_pause(c, &board))? {
             if !rep.board_paused.contains(&board.id) {
                 rep.board_paused.push(board.id.clone());
             }

@@ -1502,7 +1502,8 @@ impl Cx {
     }
 
     /// `merge run`: takes the merge lock (a held lock names its holder and exits 0) and drains
-    /// the queue: one board with `--board`, else every board in the DB.
+    /// the queue: one board with `--board`, else every board in the DB. `--force` also gates the
+    /// items of a board a person paused, which the automatic drains leave queued.
     fn merge_run(&self, e: &Emit) -> Out {
         use crate::service::merge::lock::{Acquire, MergeLock};
         let db = db_path();
@@ -1527,6 +1528,7 @@ impl Cx {
         let mut o = crate::service::merge::runner::DrainOptions::new(self.a.has("once"));
         o.board = board;
         o.prefetch = true;
+        o.force = self.a.has("force");
         let r = crate::service::merge::runner::drain_with(&svc, &lock, o)?;
         e.ok(&r, || merge_report_text(&r))
     }
