@@ -69,16 +69,29 @@ fn refuse_spelling(raw: &str) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// Agent config names a test may hold as fixtures under `tests/fixtures/` (any crate): a
+/// worker writing them there configures no agent. `.git` and `.thrust` stay protected.
+pub const FIXTURE_NAMES: [&str; 5] = [".claude", ".codex", ".agents", "AGENTS.md", "CLAUDE.md"];
+
 /// The protected name in a repo path, if any: a protected directory at any depth, or a
-/// protected file name as its last segment.
+/// protected file name as its last segment. Below a `tests/fixtures/` directory the agent
+/// config names ([`FIXTURE_NAMES`]) are fixtures, not protected.
 pub fn protected_segment(rel: &str, fold_case: bool) -> Option<String> {
     let fold = fold_case || cfg!(any(windows, target_os = "macos"));
     let segs: Vec<&str> = rel.split('/').collect();
+    let fixtures = segs
+        .windows(2)
+        .position(|w| same(w[0], "tests", fold) && same(w[1], "fixtures", fold))
+        .map(|i| i + 2);
     for (i, seg) in segs.iter().enumerate() {
         if PROTECTED_DIRS.iter().any(|d| same(d, seg, fold))
             || (i + 1 == segs.len() && PROTECTED_FILES.iter().any(|f| same(f, seg, fold)))
         {
-            return Some((*seg).to_owned());
+            let fixture = fixtures.is_some_and(|f| i >= f)
+                && FIXTURE_NAMES.iter().any(|n| same(n, seg, fold));
+            if !fixture {
+                return Some((*seg).to_owned());
+            }
         }
     }
     None
@@ -258,4 +271,33 @@ fn parts(p: &Path) -> Vec<String> {
         .filter(|c| !matches!(c, Component::RootDir))
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_config_names_are_fixtures_only_under_tests_fixtures() {
+        for p in [
+            "tests/fixtures/repo/.claude/settings.json",
+            "crates/thrust/tests/fixtures/setup/CLAUDE.md",
+            "crates/x/tests/fixtures/a/b/AGENTS.md",
+            "tests/fixtures/.codex/config.toml",
+        ] {
+            assert_eq!(protected_segment(p, false), None, "{p}");
+        }
+        for (p, seg) in [
+            (".claude/settings.json", ".claude"),
+            ("CLAUDE.md", "CLAUDE.md"),
+            ("crates/thrust/CLAUDE.md", "CLAUDE.md"),
+            ("tests/CLAUDE.md", "CLAUDE.md"),
+            ("fixtures/tests/CLAUDE.md", "CLAUDE.md"),
+            ("tests/fixtures/repo/.git/config", ".git"),
+            ("tests/fixtures/.thrust/settings.json", ".thrust"),
+            (".claude/tests/fixtures/x", ".claude"),
+        ] {
+            assert_eq!(protected_segment(p, false).as_deref(), Some(seg), "{p}");
+        }
+    }
 }

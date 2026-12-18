@@ -117,13 +117,14 @@ pub const GATED_TOOLS: [&str; 6] = [
 ];
 
 /// What a call touches: the paths it writes, the paths that must stay inside the worktree
-/// (a runner's operands, a formatter's files, a `cd`'s directory), and the directories `mkdir`
-/// makes.
+/// (a runner's operands, a formatter's files, a `cd`'s directory), the directories `mkdir`
+/// makes and the paths `git add` stages.
 #[derive(Default)]
 struct Touched {
     writes: Vec<String>,
     within: Vec<String>,
     mkdirs: Vec<String>,
+    staged: Vec<String>,
 }
 
 /// What a call touches; `Err` when the gate cannot tell, with the T3 ways forward. The held
@@ -182,6 +183,7 @@ fn targets(input: &PreToolUse<'_>, ctx: &GateCtx, bound: Option<&str>) -> Result
                             Target::Path(p) => out.writes.push(p),
                             Target::Within(p) => out.within.push(p),
                             Target::MkDir(p) => out.mkdirs.push(p),
+                            Target::Staged(p) => out.staged.push(p),
                             Target::Into { dest, names } => {
                                 out.writes.extend(into_targets(input.cwd, &dest, &names)?)
                             }
@@ -565,7 +567,11 @@ pub fn decide(input: &PreToolUse<'_>, ctx: &GateCtx) -> Decision {
             }
         }
     };
-    if touched.writes.is_empty() && touched.within.is_empty() && touched.mkdirs.is_empty() {
+    if touched.writes.is_empty()
+        && touched.within.is_empty()
+        && touched.mkdirs.is_empty()
+        && touched.staged.is_empty()
+    {
         return pass(if tier_task.is_some() {
             "a board command on the bound task"
         } else {
@@ -665,16 +671,17 @@ pub fn decide(input: &PreToolUse<'_>, ctx: &GateCtx) -> Decision {
             Err(contain::Refusal::Error(why)) => return Decision::Unsure(why),
         }
     }
-    if targets.is_empty() {
+    if targets.is_empty() && touched.staged.is_empty() {
         return pass(if tier_task.is_some() {
             "a declared command or runner profile run inside the worktree"
         } else {
             "a command that writes no file"
         });
     }
-    for raw in &targets {
+    let staged = touched.staged.iter().map(|r| (r, true));
+    for (raw, stage) in targets.iter().map(|r| (r, false)).chain(staged) {
         match contain::check(&root, input.cwd, raw, ctx.fold_case) {
-            Ok(p) => paths.push((raw.as_str(), p)),
+            Ok(p) => paths.push((raw.as_str(), p, stage)),
             Err(contain::Refusal::Deny(why)) => {
                 let hint = if why.contains("outside the worktree") {
                     ". Write only inside the worktree; to see command output pipe it (`| tail -n 50`, `| grep ...`) instead of redirecting it to a file there"
@@ -712,11 +719,16 @@ pub fn decide(input: &PreToolUse<'_>, ctx: &GateCtx) -> Decision {
     if ctx.headless && input.agent_id.is_some() && ctx.agent_task.is_none() {
         return unbound_subagent(task);
     }
-    for (raw, p) in &paths {
+    for (raw, p, stage) in &paths {
         // A shell command on a directory (`rm -rf docs`, `mv src x`) touches every file in
-        // it: judge each one.
+        // it: judge each one. `git add <dir>` stages only what changed under it.
         let dir = root.join(p.as_str());
-        let files = if shell && dir.is_dir() {
+        let files = if *stage && dir.is_dir() {
+            match changed_files(&root, p) {
+                Ok(f) => f,
+                Err(why) => return Decision::Unsure(format!("{raw}: {why}")),
+            }
+        } else if shell && dir.is_dir() {
             match dir_files(&dir, p) {
                 Ok(f) => f,
                 Err(why) => return Decision::Unsure(format!("{raw}: {why}")),
@@ -730,9 +742,14 @@ pub fn decide(input: &PreToolUse<'_>, ctx: &GateCtx) -> Decision {
                     "thrust gate: {raw} holds {f}, which is protected ({seg}): no worker may write it"
                 ));
             }
+            // Command output under a scratch directory (`target/`, `tmp/`, ...) never lands
+            // unless staged; a staged file is judged like any other.
+            if shell && !*stage && tiers::is_scratch(f.as_str()) {
+                continue;
+            }
             if !scope.matches(f) {
                 return Decision::Deny(format!(
-                    "thrust gate: {raw} is outside the writeScope of task {id} ({shown}). To change it, ask for the scope: `thrust task propose --update {id} --scope \"<paths>\" --reason \"<why>\"`; to keep command output, pipe it (`| tail -n 50`) instead of writing a file",
+                    "thrust gate: {raw} is outside the writeScope of task {id} ({shown}). To write it, ask for it: `thrust task scope-request {id} --path {f} --kind mechanical|additive|modifying|breaking --why \"<why>\"` (code grants, defers or routes it to the planner); to keep command output, pipe it (`| tail -n 50`) or redirect it under a scratch directory (`target/`, `tmp/`)",
                     id = task.task.id
                 ));
             }
@@ -748,7 +765,7 @@ pub fn decide(input: &PreToolUse<'_>, ctx: &GateCtx) -> Decision {
                 let exists = root.join(f.as_str()).exists();
                 if !hot::granted(&scope, f, exists) {
                     return Decision::Deny(format!(
-                        "thrust gate: {raw} is a shared manifest or lockfile; only a task whose writeScope names it literally may change it (task {id} has {shown}). Ask for it: `thrust task propose --update {id} --scope \"<path>\" --reason \"<why>\"`",
+                        "thrust gate: {raw} is a shared manifest or lockfile; only a task whose writeScope names it literally may change it (task {id} has {shown}). Ask for it: `thrust task scope-request {id} --path {f} --kind mechanical|additive|modifying|breaking --why \"<why>\"`",
                         id = task.task.id
                     ));
                 }
@@ -762,6 +779,32 @@ pub fn decide(input: &PreToolUse<'_>, ctx: &GateCtx) -> Decision {
 const DIR_WALK_MAX: usize = 2000;
 
 /// Every file and directory under `dir` (repo path `base`), without following links.
+/// The changed files (tracked changes and untracked files, not ignored ones) under the
+/// directory `dir` of the worktree at `root`: what `git add <dir>` stages. Spawns git, so only
+/// a `git add` of a directory pays for it.
+fn changed_files(root: &Path, dir: &RepoPath) -> Result<Vec<RepoPath>, String> {
+    let out = thrust_git::Git::new(root)
+        .run(&[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--no-renames",
+            "--",
+            dir.as_str(),
+        ])
+        .map_err(|e| format!("cannot list its changes: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let mut files = Vec::new();
+    for entry in text.split('\0').filter(|e| e.len() > 3) {
+        files.push(to_repo_path(&entry[3..]).map_err(|e| e.to_string())?);
+        if files.len() > DIR_WALK_MAX {
+            return Err(format!("more than {DIR_WALK_MAX} changed files under it"));
+        }
+    }
+    Ok(files)
+}
+
 fn dir_files(dir: &Path, base: &RepoPath) -> Result<Vec<RepoPath>, String> {
     let mut out = Vec::new();
     let mut stack = vec![(dir.to_path_buf(), base.as_str().to_owned())];

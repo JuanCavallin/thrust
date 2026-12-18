@@ -170,6 +170,43 @@ impl Env {
             .to_owned();
         (d, reason)
     }
+
+    /// The headless hook's decision on session `w1` writing `rel` with the Write tool.
+    fn write(&self, rel: &str) -> (String, String) {
+        let payload = json!({
+            "session_id": "w1", "cwd": self.repo.display().to_string(),
+            "hook_event_name": "PreToolUse", "tool_name": "Write",
+            "tool_input": { "file_path": self.repo.join(rel).display().to_string(), "content": "x" },
+        });
+        let mut child = Command::new(env!("CARGO_BIN_EXE_thrust"))
+            .args(["hook", "PreToolUse"])
+            .current_dir(&self.repo)
+            .env("THRUST_BOARD_DB", &self.db)
+            .env("THRUST_HEADLESS", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write;
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(payload.to_string().as_bytes()).unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+        let o = &v["hookSpecificOutput"];
+        (
+            o["permissionDecision"]
+                .as_str()
+                .unwrap_or("none")
+                .to_owned(),
+            o["permissionDecisionReason"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned(),
+        )
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -314,4 +351,85 @@ fn tiered_corpus_resolves_declared_commands_without_false_allows() {
         bad.join("\n")
     );
     assert!(silent.is_empty(), "{}", silent.join("\n"));
+}
+
+/// Gate friction (headless, default gate): a Python or shell heredoc writing literal in-scope
+/// paths, output redirected under a scratch directory of the worktree, `git add` of a directory
+/// whose changed files are all in scope, and agent config names as test fixtures are allowed;
+/// the same shapes outside the scope or the worktree still deny, and a scope denial names
+/// `thrust task scope-request`.
+#[test]
+fn friction_shapes_allow_in_scope_and_still_deny_the_rest() {
+    let env = Env::new(
+        &[
+            ("a", &["src/a.rs", "src/n/**", "tests/**"]),
+            ("b", &["other/**"]),
+        ],
+        false,
+    );
+    std::fs::write(env.repo.join("src/b.rs"), "fn b() {}\n").unwrap();
+    git(&["add", "-A"], &env.repo);
+    git(&["commit", "-q", "-m", "b"], &env.repo);
+    let py = |body: &str| format!("python - <<'EOF'\n{body}\nEOF");
+    let a = env.id("a");
+    let cases: Vec<(String, &str)> = vec![
+        (
+            py("p = 'src/a.rs'\ns = open(p).read()\nopen(p, 'w').write(s + '\\n')"),
+            "allow",
+        ),
+        (
+            py("from pathlib import Path\nPath('src/n/x.rs').write_text('x')"),
+            "allow",
+        ),
+        ("bash <<'EOF'\necho x > src/n/y.rs\nEOF".to_owned(), "allow"),
+        (py("open('src/b.rs', 'w').write('x')"), "deny"),
+        (py("open('../x.rs', 'w').write('x')"), "deny"),
+        ("bash <<'EOF'\necho x > README.md\nEOF".to_owned(), "deny"),
+        (py("import os\nos.remove('src/a.rs')"), "deny"),
+        ("ls -la > target/ls.txt 2>&1".to_owned(), "allow"),
+        ("git status > tmp/status.txt".to_owned(), "allow"),
+        ("ls > notes.txt".to_owned(), "deny"),
+        ("ls > ../notes.txt".to_owned(), "deny"),
+    ];
+    for (cmd, want) in &cases {
+        let (d, why) = env.decide("Bash", cmd);
+        assert_eq!(&d, want, "{cmd}: {why}");
+    }
+    let (_, why) = env.decide("Bash", "ls > notes.txt");
+    assert!(
+        why.contains(&format!("thrust task scope-request {a} --path notes.txt")),
+        "{why}"
+    );
+
+    // `git add <dir>` stages what changed under it: in scope passes, an out-of-scope change
+    // (here a new file) does not, an unchanged out-of-scope file is no reason to refuse.
+    std::fs::write(env.repo.join("src/a.rs"), "fn a() { }\n").unwrap();
+    std::fs::create_dir_all(env.repo.join("src/n")).unwrap();
+    std::fs::write(env.repo.join("src/n/z.rs"), "z\n").unwrap();
+    assert_eq!(env.decide("Bash", "git add src").0, "allow");
+    assert_eq!(env.decide("Bash", "git add src/").0, "allow");
+    std::fs::write(env.repo.join("src/c.rs"), "c\n").unwrap();
+    let (d, why) = env.decide("Bash", "git add src");
+    assert_eq!(d, "deny", "{why}");
+    assert!(
+        why.contains("src/c.rs") && why.contains("scope-request"),
+        "{why}"
+    );
+    // A scratch file is never staged past the scope.
+    std::fs::create_dir_all(env.repo.join("target")).unwrap();
+    std::fs::write(env.repo.join("target/x.log"), "x\n").unwrap();
+    assert_eq!(env.decide("Bash", "git add target/x.log").0, "deny");
+
+    // Agent config names are fixtures under tests/fixtures/ only.
+    for (rel, want) in [
+        ("tests/fixtures/setup/CLAUDE.md", "allow"),
+        ("tests/fixtures/setup/.claude/settings.json", "allow"),
+        ("tests/CLAUDE.md", "deny"),
+        ("tests/fixtures/setup/.git/config", "deny"),
+        ("CLAUDE.md", "deny"),
+        (".claude/settings.json", "deny"),
+    ] {
+        let (d, why) = env.write(rel);
+        assert_eq!(d, want, "{rel}: {why}");
+    }
 }
