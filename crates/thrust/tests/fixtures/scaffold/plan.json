@@ -1,0 +1,35 @@
+{
+  "request": "parse words and count them two ways",
+  "verify": ["git", "--version"],
+  "tasks": [
+    {
+      "key": "core", "title": "Core parser", "acceptance": "parse counts the bytes of a word",
+      "writeScope": ["src/core.rs"], "dependsOnKeys": [], "workflowId": "default",
+      "interfaces": {
+        "produces": ["pub fn parse(s: &str) -> u32"],
+        "spec": [{"kind": "fn", "name": "parse", "at": "src/core.rs",
+                  "sig": "pub fn parse(s: &str) -> u32", "implementer": "core"}]
+      }
+    },
+    {
+      "key": "alpha", "title": "Alpha counter", "acceptance": "alpha counts through parse",
+      "writeScope": ["src/alpha.rs"], "dependsOnKeys": ["core"], "workflowId": "default",
+      "interfaces": {
+        "consumes": ["pub fn parse(s: &str) -> u32"],
+        "produces": ["pub fn alpha(s: &str) -> u32"],
+        "spec": [{"kind": "fn", "name": "alpha", "at": "src/alpha.rs",
+                  "sig": "pub fn alpha(s: &str) -> u32", "implementer": "alpha"}]
+      }
+    },
+    {
+      "key": "beta", "title": "Beta counter", "acceptance": "beta counts through parse",
+      "writeScope": ["src/beta.rs"], "dependsOnKeys": ["core"], "workflowId": "default",
+      "interfaces": {
+        "consumes": ["pub fn parse(s: &str) -> u32"],
+        "produces": ["pub fn beta(s: &str) -> u32"],
+        "spec": [{"kind": "fn", "name": "beta", "at": "src/beta.rs",
+                  "sig": "pub fn beta(s: &str) -> u32", "implementer": "beta"}]
+      }
+    }
+  ]
+}

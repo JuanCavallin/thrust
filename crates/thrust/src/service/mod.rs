@@ -13,6 +13,7 @@ pub mod calibrate;
 pub mod check;
 pub mod decision;
 pub mod judge;
+pub mod learned;
 mod memory;
 pub mod merge;
 mod messages;
@@ -55,9 +56,7 @@ macro_rules! stub_modules {
     )*};
 }
 
-stub_modules! {
-    learned => "learned rules",
-}
+stub_modules! {}
 
 use std::fmt;
 

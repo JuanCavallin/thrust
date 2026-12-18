@@ -618,6 +618,8 @@ pub struct RepoFacts {
     pub files: Vec<String>,
     /// The map's source -> test links (`LintContext::tests_for`).
     pub tests_for: BTreeMap<String, Vec<String>>,
+    /// The repo's learned needed pairs (`LintContext::learned`).
+    pub learned: Option<thrust_core::learned::Learned>,
 }
 
 impl RepoFacts {
@@ -660,6 +662,7 @@ impl RepoFacts {
                 f
             },
             tests_for: m.tests_for.clone(),
+            learned: None,
         }
     }
 }
@@ -692,6 +695,7 @@ pub fn lint_out(plan: &PlanFile, repo: &RepoFacts, priors: &Priors) -> LintOut {
         max_tasks: 0,
         files: repo.map.then_some(&repo.files[..]),
         tests_for: repo.map.then_some(&repo.tests_for),
+        learned: repo.learned.as_ref(),
     };
     let lints = planlint::lint_plan(plan, &ctx);
     let errors = lints

@@ -306,3 +306,41 @@ Metrics that compare well across arms: `wallMin`, `tokens.input + tokens.output`
 
 The hook-latency A/B in [BENCHMARKS.md](BENCHMARKS.md) used the same pairing for a smaller
 question: alternating builds on a busy machine.
+
+## The plan scaffold: is it worth keeping
+
+The plan scaffold (ADR 0002, off by default) lands a checked `chore(scaffold)` commit of stubs,
+module wiring and placeholder tests before a board starts, so a consumer that only needs a
+producer's signature to compile needs no dependency edge. Each outcome record's fingerprint
+carries `planScaffold` (true when the board's scaffold landed, from the `scaffolds` table), so
+boards with it on and off can be told apart and paired.
+
+Metrics, per board, scaffold on against off:
+
+- **critical path**: `board replay <board> --policy drop=compile`. The `recorded` report keeps
+  every edge, the `variant` drops the compile-only ones (a consume whose every signature needs
+  only `compile`); `criticalPathMin` is the longest chain by work plus gate, `criticalPath` its
+  task keys. On a scaffold board the planner leaves those edges out, so its own recorded critical
+  path is the "on" number.
+- **red rate**: red gate verifies per landed task (`reds` and `totals` in the report), and the
+  fix share. A stub that compiles but panics shows up here.
+- **wiring conflicts**: merge conflicts on module, manifest and registration files (`lost`
+  causes, red classes).
+- **wall**: `wallMin`, paired as above.
+
+Kill criterion: keep the scaffold only if the critical path drops by 20% or more and the red rate
+does not rise; otherwise turn it off and remove it.
+
+The replay over stored boards (2026-12-17, `drop=none` against `drop=compile`, recorded worker
+count, serial gate):
+
+| Board | Tasks | Edges | Compile-only | Critical path (min) | Makespan (min) |
+|---|---|---|---|---|---|
+| Planner core | 27 | 32 | 0 | 306.2 -> 306.2 | 340.6 -> 340.6 |
+| Tuning board 1 | 21 | 17 | 6 | 128.9 -> 107.5 (-17%) | 247.6 -> 246.3 |
+
+Planner core's plan had no `interfaces`, so no edge is compile-only and the scaffold could not
+have helped it; dropping every edge (the upper bound) gives 179.2 minutes (-41%). Tuning board 1
+just misses the 20% bar on edges alone, and its makespan barely moves because three workers, not
+the chain, bounded it. `tests/scaffold_e2e.rs` runs the scaffold end to end on a 3-task fixture:
+two consumers run in parallel and all three land with no wiring conflict.

@@ -1,0 +1,14 @@
+# The fake worker of scaffold_e2e: each task replaces its own stub, nothing else.
+init
+when core sleep 1500
+when core edit src/core.rs pub fn parse(s: &str) -> u32 { s.len() as u32 }
+when alpha enter {peak}
+when alpha sleep 1500
+when alpha edit src/alpha.rs pub fn alpha(s: &str) -> u32 { crate::core::parse(s) + 1 }
+when alpha leave {peak}
+when beta enter {peak}
+when beta sleep 1500
+when beta edit src/beta.rs pub fn beta(s: &str) -> u32 { crate::core::parse(s) * 2 }
+when beta leave {peak}
+done
+result

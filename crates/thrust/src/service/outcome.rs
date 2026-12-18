@@ -165,8 +165,19 @@ fn config(c: &Conn, task: &Task) -> Config {
         plan_rules_version: PLAN_RULES_VERSION,
         profile_hash,
         scaffold: !skills.is_empty(),
+        plan_scaffold: plan_scaffold(c, &task.board_id),
         ctx_off: ctx_off(c, &task.id),
     }
+}
+
+/// Whether the board's plan scaffold landed (a `scaffolds` row with status `landed`).
+fn plan_scaffold(c: &Conn, board_id: &str) -> bool {
+    c.query_row(
+        "SELECT 1 FROM scaffolds WHERE board_id = ?1 AND status = 'landed' LIMIT 1",
+        [board_id],
+        |_| Ok(()),
+    )
+    .is_ok()
 }
 
 /// The switched-off context sections of the task's latest session with a context manifest

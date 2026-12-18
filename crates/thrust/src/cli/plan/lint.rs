@@ -1,5 +1,7 @@
-//! `thrust plan lint`: the planner lints of spec 4 (exit 1 on any error lint), with the cached
-//! architecture map for contracts, hot files and churn when there is one.
+//! `thrust plan lint [--write]`: the planner lints of spec 4 (exit 1 on any error lint), with the
+//! cached architecture map for contracts, hot files and churn when there is one, and the repo's
+//! learned needed pairs (`.thrust/learned.json` merged with the misses its boards recorded).
+//! `--write` updates `.thrust/learned.json` first, for the person to commit.
 //!
 //! Lint never builds a map (that is `map arch`'s job) and never creates the DB: without a DB
 //! or outside a repository it lints with no map and no history. Lint messages name task keys
@@ -18,6 +20,13 @@ impl Cx {
     pub(in crate::cli) fn plan_lint(&self, e: &Emit) -> Out {
         let file = resolve(&self.cwd, self.a.need(2, "plan file")?);
         let plan = load_plan(&file)?;
+        // `--write` first records what the repo learned into `.thrust/learned.json`.
+        if self.a.has("write")
+            && db_path().exists()
+            && let Some(r) = self.repo()?.cloned()
+        {
+            self.svc()?.refresh_learned(&r)?;
+        }
         let (repo, priors) = self.plan_context(false)?;
         let mut r = lint_out(&plan, &repo, &priors);
         r.tier_suggestions = self.plan_tier_advice(&plan)?;
@@ -66,7 +75,12 @@ impl Cx {
             return Ok((RepoFacts::default(), Priors::default()));
         };
         if !build && !db_path().exists() {
-            return Ok((RepoFacts::default(), Priors::default()));
+            // No history, but the committed learned pairs still count.
+            let facts = RepoFacts {
+                learned: crate::service::learned::load(&repo.toplevel),
+                ..RepoFacts::default()
+            };
+            return Ok((facts, Priors::default()));
         }
         let svc = self.svc()?;
         let map = if build {
@@ -75,7 +89,9 @@ impl Cx {
             svc.arch_map_cached(&repo.toplevel)?
         };
         let priors = svc.calibrate_priors(&repo.key)?;
-        Ok((RepoFacts::from_map(map.as_ref()), priors))
+        let mut facts = RepoFacts::from_map(map.as_ref());
+        facts.learned = Some(svc.learned_pairs(&repo)?);
+        Ok((facts, priors))
     }
 
     /// The tier router's suggestions for `plan` from this repo's outcomes; none without a
