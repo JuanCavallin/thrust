@@ -32,14 +32,13 @@ impl Cx {
             return Err(usage("missing text"));
         }
         let repo = self.repo_key()?.unwrap_or_default();
+        // The request's kind unless --kind names one: a fix is recalled against fixes.
+        let kind = self
+            .a
+            .nonempty("kind")
+            .unwrap_or_else(|| thrust_core::recall::kind_of("", &text));
         let cards = if db_path().exists() {
-            recall::recall(
-                &self.svc()?,
-                &repo,
-                &text,
-                self.a.nonempty("kind"),
-                recall::MAX_CARDS,
-            )?
+            recall::recall(&self.svc()?, &repo, &text, Some(kind), recall::MAX_CARDS)?
         } else {
             Vec::new()
         };
@@ -83,6 +82,28 @@ pub(in crate::cli) fn card_line(c: &RecallCard) -> String {
         s.push_str(&format!("; known failures hit: {}", c.known_failures.len()));
     }
     s
+}
+
+/// Characters of one card in the plan brief: three cards stay under 600 tokens.
+pub(in crate::cli) const BRIEF_CARD_CHARS: usize = 600;
+
+/// The plan brief's "Similar past work" block; empty without cards.
+pub(in crate::cli) fn recall_brief(cards: &[RecallCard]) -> String {
+    if cards.is_empty() {
+        return String::new();
+    }
+    let items: Vec<String> = cards.iter().map(card_line).collect();
+    format!(
+        "## Similar past work\nRecord only (what was planned, how long it took, how it ended); \
+         weigh it, do not copy it:\n{}",
+        untrusted(
+            &items,
+            Cap {
+                max_items: crate::service::recall::MAX_CARDS,
+                item: BRIEF_CARD_CHARS
+            }
+        )
+    )
 }
 
 fn recall_text(cards: &[RecallCard]) -> String {
