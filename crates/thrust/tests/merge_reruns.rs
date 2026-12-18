@@ -396,6 +396,76 @@ fn owned_red_checks_only_the_failing_tests_at_the_base_cached_per_tip() {
     );
 }
 
+/// A task that adds a failing test: the candidate reruns it red, the targeted base run finds no
+/// such test and ran nothing. Nothing ran is no green: the whole base check answers instead,
+/// and the empty run is neither kept as the base's verdict nor counted as one.
+fn missing_at_base(whole_base: RunResult) -> (ItemState, Calls, Vec<String>) {
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let b = vboard(&svc, &repo, &[("a", "src/a/**")], &["cargo", "test"]);
+    let a = done(&svc, &repo, &b, "a", |wt| {
+        write(wt, "RED", "x\n");
+        commit_all(wt, "a");
+    });
+    let calls: Calls = Default::default();
+    let none_ran = if nextest_on_path() {
+        "     Summary [   0.001s] 0 tests run: 0 passed, 3 skipped\n"
+    } else {
+        "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out\n"
+    };
+    let v = recording(&calls, move |argv, cwd, _| {
+        let base = cwd.to_string_lossy().contains(".base-");
+        match (is_targeted(argv), base) {
+            (false, false) => ran(101, WHOLE_RED),
+            (true, false) if argv.iter().any(|a| a == "nextest") => ran(100, NEXTEST_RED),
+            (true, false) => ran(101, ONE_RED),
+            (true, true) => ran(0, none_ran),
+            (false, true) => RunResult {
+                exit: whole_base.exit,
+                output_tail: whole_base.output_tail.clone(),
+                timed_out: false,
+            },
+        }
+    });
+    run(&svc, &f, v);
+    let state = item(&svc, &a).state;
+    let steps = {
+        let c = rusqlite::Connection::open(f.path()).unwrap();
+        let mut st = c
+            .prepare("SELECT detail FROM gate_steps WHERE step = 'base' ORDER BY id")
+            .unwrap();
+        st.query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    (state, calls, steps)
+}
+
+#[test]
+fn a_failing_test_missing_at_the_base_leaves_the_base_to_the_whole_check() {
+    // Base green: the task's own red, found after one targeted and one whole base run.
+    let (state, calls, steps) = missing_at_base(ran(0, "ok"));
+    assert_eq!(state, ItemState::Red);
+    let calls = calls.borrow();
+    let at_base: Vec<_> = calls
+        .iter()
+        .filter(|(_, cwd)| cwd.to_string_lossy().contains(".base-"))
+        .map(|(argv, _)| is_targeted(argv))
+        .collect();
+    assert_eq!(at_base, [true, false], "{calls:?}");
+    // The empty targeted run is on record as missing, never as a green verdict.
+    assert!(steps[0].contains("\"missing\":true"), "{steps:?}");
+    assert_eq!(steps.len(), 2, "{steps:?}");
+}
+
+#[test]
+fn a_base_red_elsewhere_still_pauses_when_the_failing_test_is_missing_at_the_base() {
+    let (state, _, _) = missing_at_base(ran(101, WHOLE_RED));
+    assert_eq!(state, ItemState::Held);
+}
+
 #[test]
 fn red_failing_tests_at_the_base_is_base_red() {
     let repo = Repo::new();

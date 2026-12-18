@@ -9,6 +9,9 @@
 //! per tip. A green rerun is flaky; when the verify stops at the first failing target (no
 //! `--no-fail-fast`), one whole run first says the targets it never reached are green. Output
 //! without test ids (a build error, a doctest, a non-cargo verify) takes the whole-verify path.
+//! A failing test that does not exist at the base (the task added it) is not run there and
+//! counts for neither verdict: it is rerun in the task's worktree only; when no failing test is
+//! at the base, the whole base check answers.
 //!
 //! Speed: a verify result is kept in `verify_cache` under the tree it ran on and a key of the
 //! argv plus the hashes of `rust-toolchain.toml` and `Cargo.lock` as they are on disk (either may
@@ -263,7 +266,8 @@ pub fn rerun_argv(t: &RerunTarget, nextest: bool, at_base: bool) -> Vec<String> 
     if nextest {
         argv.extend(["nextest".into(), "run".into(), "--no-fail-fast".into()]);
         if at_base {
-            // A test the task added is not at the base: none to run is no base red.
+            // A test the task added is not at the base: none to run passes the command, and
+            // `targeted_in` then reads that as no evidence about the base, not as green.
             argv.push("--no-tests=pass".into());
         } else {
             argv.push(format!("--retries={}", TEST_RERUNS - 1));
@@ -310,9 +314,12 @@ fn targeted_in(
         TEST_RERUNS
     };
     let mut all_green = true;
+    // Targets that gave a verdict; at the base, one whose tests are not there gives none.
+    let mut decided = 0;
     for t in targets {
         let argv = rerun_argv(t, nextest, at == Where::Base);
         let mut green = false;
+        let mut missing = false;
         for attempt in 1..=tries {
             let s = slotted(cx, &argv, cwd);
             let step = if at == Where::Base {
@@ -322,6 +329,7 @@ fn targeted_in(
             };
             let counts = run_counts(&s.r.output_tail);
             let ok = s.r.exit == 0;
+            let none_ran = counts.is_none_or(|(run, _)| run == 0);
             cx.svc.tx(|tx| {
                 super::record_gate_step(
                     tx,
@@ -335,6 +343,7 @@ fn targeted_in(
                             "exit": s.r.exit,
                             "sha": sha,
                             "targeted": true,
+                            "missing": at == Where::Base && ok && none_ran,
                             "argv": argv,
                             "tests": t.tests,
                             "attempt": attempt,
@@ -371,10 +380,17 @@ fn targeted_in(
                 return Ok(Targeted::Unusable);
             }
             if ok {
+                // A base run that ran nothing: the tests are not at the base, so it says
+                // nothing about the base (they are rerun in the task's worktree only).
+                missing = at == Where::Base && none_ran;
                 green = true;
                 break;
             }
         }
+        if missing {
+            continue;
+        }
+        decided += 1;
         if !green {
             all_green = false;
             if at == Where::Task {
@@ -382,6 +398,10 @@ fn targeted_in(
                 break;
             }
         }
+    }
+    if decided == 0 && at == Where::Base {
+        // Nothing at the base to judge: the whole base check decides.
+        return Ok(Targeted::Unusable);
     }
     Ok(if all_green {
         Targeted::Green

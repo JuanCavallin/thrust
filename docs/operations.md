@@ -108,7 +108,9 @@ builds in a fresh scratch worktree.
 `cargo test` (or `cargo nextest run`) and does not name `--fail-fast` itself, and `cargo xtask ci`
 runs its tests that way, so one red test binary does not hide the red ones after it. The
 test-reruns path still confirms a green rerun with one whole verify when the verify is some other
-command that may stop at its first failure.
+command that may stop at its first failure. A failing test the task added is not at the target's
+tip: the targeted base run then runs nothing, which counts as no verdict (it is rerun in the task's
+worktree only), and the whole base check, cached per tip, says whether the base itself is red.
 
 ## Dev Drive setup (Windows)
 
