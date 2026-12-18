@@ -64,6 +64,9 @@ pub struct Fingerprint {
     pub profile_hash: Option<String>,
     /// The repo's worker scaffold (the setup skills) was in place.
     pub scaffold: bool,
+    /// The board's plan scaffold (ADR 0002: the checked `chore(scaffold)` commit) landed on its
+    /// target before the task ran: the on/off switch `docs/measurement.md` compares.
+    pub plan_scaffold: bool,
     /// Worker-context sections switched off (`THRUST_CTX_OFF`) in the task's latest session,
     /// sorted; empty (and not written) when every section was on.
     #[serde(skip_serializing_if = "Vec::is_empty")]
