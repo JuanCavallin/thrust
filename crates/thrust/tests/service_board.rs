@@ -521,6 +521,55 @@ fn update_depends_on_rewires_and_re_pends_a_ready_task() {
 }
 
 #[test]
+fn update_depends_on_accepts_plan_keys_like_add() {
+    let (f, id) = started(&[("a", &[]), ("b", &[]), ("c", &[])]);
+    let svc = f.svc();
+    let a = task_by_key(&svc, &id, "a");
+    let b = task_by_key(&svc, &id, "b");
+    let c = task_by_key(&svc, &id, "c");
+    // A key and an id in the same list both resolve to ids.
+    let v = svc
+        .edit(
+            &id,
+            &[EditOp::Update(Update {
+                depends_on: Some(vec!["a".into(), b.id.clone()]),
+                ..update(&c.id)
+            })],
+        )
+        .unwrap();
+    let nc = v.tasks.iter().find(|t| t.key == "c").unwrap();
+    assert_eq!(nc.depends_on, vec![a.id.clone(), b.id.clone()]);
+    assert_eq!(nc.status, TaskStatus::Pending);
+    assert_eq!(
+        nc.plan.as_ref().unwrap().depends_on_keys,
+        vec!["a".to_string(), "b".to_string()]
+    );
+    // An unknown key is still refused, by the name it was given.
+    let e = expect_err(
+        svc.edit(
+            &id,
+            &[EditOp::Update(Update {
+                depends_on: Some(vec!["nope".into()]),
+                ..update(&b.id)
+            })],
+        ),
+        Code::Invalid,
+    );
+    assert_eq!(e.message, "unknown dependency nope");
+    // Its own key is a self-dependency.
+    expect_err(
+        svc.edit(
+            &id,
+            &[EditOp::Update(Update {
+                depends_on: Some(vec!["b".into()]),
+                ..update(&b.id)
+            })],
+        ),
+        Code::Invalid,
+    );
+}
+
+#[test]
 fn new_acceptance_drops_criteria_same_acceptance_or_title_keeps_them() {
     let f = setup();
     let svc = f.svc();

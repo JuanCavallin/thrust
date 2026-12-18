@@ -403,9 +403,17 @@ mod tests {
         };
         // A pre-bound (dispatched) worker makes or reprints the worktree of its own task.
         assert!(authorize(&worker, BoardAction::TaskStart, Some("t_1")).is_ok());
-        assert!(authorize(&worker, BoardAction::TaskStart, Some("t_2")).is_err());
-        assert!(authorize(&worker, BoardAction::TaskStart, None).is_err());
-        assert!(authorize(&worker, BoardAction::TaskClaim, Some("t_1")).is_err());
+        // Any other start or claim by a holder is Forbidden, with or without a task id.
+        for (action, id) in [
+            (BoardAction::TaskStart, Some("t_2")),
+            (BoardAction::TaskStart, None),
+            (BoardAction::TaskClaim, Some("t_2")),
+            (BoardAction::TaskClaim, Some("t_1")),
+            (BoardAction::TaskClaim, None),
+        ] {
+            let e = authorize(&worker, action, id).unwrap_err();
+            assert_eq!(e.code, Code::Forbidden, "{action:?} {id:?}");
+        }
         let fresh = SessionRole {
             own_tasks: vec![],
             ..worker

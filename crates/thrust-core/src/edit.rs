@@ -469,7 +469,19 @@ pub fn apply_edits(
             EditOp::Update(u) => {
                 let t = must(&u.task_id)?;
                 assert_editable(&t.id, t.status, false)?;
-                apply_shared_update(&mut draft_of(&mut drafts, t).0, u, |d| by_id(d).is_some())?;
+                // `dependsOn` may name a task by plan key, as `add` does; the board stores ids.
+                // An unknown name stays as written so the error names it.
+                let mut u = u.clone();
+                if let Some(deps) = &mut u.depends_on {
+                    for d in deps.iter_mut() {
+                        if by_id(d).is_none()
+                            && let Some(k) = tasks.iter().find(|t| t.key.as_deref() == Some(d))
+                        {
+                            *d = k.id.clone();
+                        }
+                    }
+                }
+                apply_shared_update(&mut draft_of(&mut drafts, t).0, &u, |d| by_id(d).is_some())?;
                 if u.depends_on.is_some() && !deps_changed.contains(&t.id) {
                     deps_changed.push(t.id.clone());
                 }
