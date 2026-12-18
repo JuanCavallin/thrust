@@ -4,16 +4,22 @@
 //! Input conventions shared by every entry point: a duplicate key keeps its first task; a
 //! duration missing from `dur` falls back to `est.mode`; negative or non-finite durations and
 //! cost terms count as 0; `workers == 0` and `runs == 0` count as 1.
+//!
+//! `route` also takes its decision thresholds ([`RouteThresholds`]) and, optionally, a context
+//! failure curve ([`rot::RotCurve`], see [`RouteRot`]) as input; the defaults are today's
+//! constants and no curve, which leave every number as it was.
 
 pub mod estimate;
 pub mod replay;
 pub mod rng;
+pub mod rot;
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
 use rng::Rng;
+use rot::RotCurve;
 
 /// A three-point estimate in minutes.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -88,10 +94,31 @@ pub struct Schedule {
 pub const COUPLING_SINGLE: u32 = 60;
 
 /// Route picks `Single` when the critical path carries more than this share of the work.
-const CP_SHARE_SINGLE: f64 = 0.7;
+pub const CP_SHARE_SINGLE: f64 = 0.7;
 
 /// The best board must beat one session's P50 by at least this share, after the token penalty.
-const MIN_GAIN: f64 = 0.15;
+pub const MIN_GAIN: f64 = 0.15;
+
+/// The thresholds `route` decides by (the tuning registry's `route.*` parameters).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RouteThresholds {
+    /// One session when the critical path carries more than this share of the work.
+    pub cp_share_single: f64,
+    /// The best board must beat one session's P50 by at least this share.
+    pub min_gain: f64,
+    /// One session when the highest scope coupling is at or above this.
+    pub coupling_single: u32,
+}
+
+impl Default for RouteThresholds {
+    fn default() -> Self {
+        RouteThresholds {
+            cp_share_single: CP_SHARE_SINGLE,
+            min_gain: MIN_GAIN,
+            coupling_single: COUPLING_SINGLE,
+        }
+    }
+}
 
 /// `x` when it is a positive finite number, else 0.
 fn nonneg(x: f64) -> f64 {
@@ -124,7 +151,9 @@ struct Graph {
     /// Topological order; among ready tasks the earliest in input order goes first.
     order: Vec<usize>,
     est: Vec<Estimate>,
-    conflict: Vec<f64>,
+    /// Expected failed attempts per task, each adding rework: the conflict probability, plus the
+    /// context-rot probability when `route` was given a curve.
+    rework_p: Vec<f64>,
     /// FNV-1a of each key, the identity of its random stream.
     key_hash: Vec<u64>,
 }
@@ -184,7 +213,7 @@ impl Graph {
             children,
             order,
             est: picked.iter().map(|t| t.est).collect(),
-            conflict: picked
+            rework_p: picked
                 .iter()
                 .map(|t| nonneg(t.conflict_p).min(1.0))
                 .collect(),
@@ -246,9 +275,10 @@ struct Run {
     busy: f64,
 }
 
-/// Worker time of a task: spin-up, the work and its expected conflict rework.
-fn work(d: f64, conflict: f64, cost: &Cost) -> f64 {
-    cost.spinup + d + d * conflict * cost.rework_frac
+/// Worker time of a task: spin-up, the work and its expected rework (`rework_p` failed attempts
+/// each redoing `rework_frac` of the work).
+fn work(d: f64, rework_p: f64, cost: &Cost) -> f64 {
+    cost.spinup + d + d * rework_p * cost.rework_frac
 }
 
 /// Event-driven list scheduling. A free worker takes the ready task with the highest upward
@@ -256,7 +286,7 @@ fn work(d: f64, conflict: f64, cost: &Cost) -> f64 {
 /// FIFO by finish time (ties: rank); dependents become ready when the merge completes.
 fn simulate(g: &Graph, d: &[f64], workers: u32, cost: &Cost) -> Run {
     let n = g.len();
-    let w: Vec<f64> = (0..n).map(|v| work(d[v], g.conflict[v], cost)).collect();
+    let w: Vec<f64> = (0..n).map(|v| work(d[v], g.rework_p[v], cost)).collect();
     let mut rank = vec![0.0; n];
     for &v in g.order.iter().rev() {
         let tail = g.children[v].iter().map(|&c| rank[c]).fold(0.0, f64::max);
@@ -471,9 +501,9 @@ fn board_forecast(g: &Graph, workers: u32, model: &CostModel, runs: u32, seed: u
         capacity += f64::from(workers) * run.makespan;
         let mut weight = Vec::with_capacity(g.len());
         for (v, &dv) in d.iter().enumerate() {
-            let rework = dv * g.conflict[v] * cost.rework_frac;
+            let rework = dv * g.rework_p[v] * cost.rework_frac;
             tokens += model.spinup_tokens as f64 + tokens_for(dv + rework, model);
-            weight.push(work(dv, g.conflict[v], &cost) + cost.gate);
+            weight.push(work(dv, g.rework_p[v], &cost) + cost.gate);
         }
         for v in g.longest(&weight).0 {
             on_path[v] += 1;
@@ -495,9 +525,10 @@ fn board_forecast(g: &Graph, workers: u32, model: &CostModel, runs: u32, seed: u
     }
 }
 
-/// One session doing everything: one spin-up, the durations summed with no rework, one final
-/// merge. Every task is on its one chain.
-fn single_forecast(g: &Graph, model: &CostModel, runs: u32, seed: u64) -> Forecast {
+/// One session doing everything: one spin-up, the durations summed with no conflict rework, one
+/// final merge. Every task is on its one chain. `rot_p` is the chance the whole session fails an
+/// attempt on its context (0 without a curve), each failure redoing `rework_frac` of the work.
+fn single_forecast(g: &Graph, model: &CostModel, runs: u32, seed: u64, rot_p: f64) -> Forecast {
     let runs = runs.max(1);
     let cost = Cost::new(model);
     let mut spans = Vec::with_capacity(runs as usize);
@@ -510,11 +541,16 @@ fn single_forecast(g: &Graph, model: &CostModel, runs: u32, seed: u64) -> Foreca
             spans.push(0.0);
             continue;
         }
-        let span = cost.spinup + total + cost.gate;
+        let rework = if rot_p > 0.0 {
+            total * rot_p * cost.rework_frac
+        } else {
+            0.0
+        };
+        let span = cost.spinup + total + rework + cost.gate;
         spans.push(span);
-        busy += cost.spinup + total;
+        busy += cost.spinup + total + rework;
         capacity += span;
-        tokens += model.spinup_tokens as f64 + tokens_for(total, model);
+        tokens += model.spinup_tokens as f64 + tokens_for(total + rework, model);
     }
     spans.sort_by(f64::total_cmp);
     Forecast {
@@ -558,10 +594,33 @@ pub struct RouteReport {
     pub critical_path: Vec<String>,
     pub speedup: f64,
     pub reasons: Vec<String>,
+    /// What the failure curve did; absent without a curve.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_rot: Option<RotReport>,
+}
+
+/// A context failure curve and the estimated context of the plan's tasks (peak context tokens by
+/// key). A task without an estimate does not rot.
+#[derive(Clone, Copy, Debug)]
+pub struct RouteRot<'a> {
+    pub curve: RotCurve,
+    pub ctx_tokens: &'a BTreeMap<String, u64>,
+}
+
+/// What a [`RouteRot`] did to a route.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RotReport {
+    pub curve: RotCurve,
+    /// The failure probability of each task past the knee, by key.
+    pub tasks: BTreeMap<String, f64>,
+    /// The context one session doing every task would reach: one spin-up plus each task's
+    /// growth over it (an upper bound; 0 when no task had an estimate).
+    pub single_ctx_tokens: u64,
+    pub single_p_fail: f64,
 }
 
 /// `max_coupling` is the highest observed pairwise scope coupling between the plan's tasks
-/// (`crate::coupling::scope_coupling`), compared with `COUPLING_SINGLE`.
+/// (`crate::coupling::scope_coupling`), compared with `thresholds.coupling_single`.
 pub struct RouteInput<'a> {
     pub tasks: &'a [SimTask],
     pub deferred: &'a [String],
@@ -570,6 +629,43 @@ pub struct RouteInput<'a> {
     pub cost: CostModel,
     pub runs: u32,
     pub seed: u64,
+    /// The decision thresholds; `RouteThresholds::default()` is today's.
+    pub thresholds: RouteThresholds,
+    /// The context failure curve; `None` leaves every forecast as it was.
+    pub rot: Option<RouteRot<'a>>,
+}
+
+/// Adds each task's context-rot probability to its rework and returns what the curve did.
+fn apply_rot(g: &mut Graph, rot: &RouteRot<'_>, spinup_tokens: u64) -> RotReport {
+    let mut tasks = BTreeMap::new();
+    let (mut known, mut growth) = (false, 0u64);
+    for (v, key) in g.keys.iter().enumerate() {
+        let Some(&ctx) = rot.ctx_tokens.get(key) else {
+            continue;
+        };
+        known = true;
+        growth = growth.saturating_add(ctx.saturating_sub(spinup_tokens));
+        let p = rot.curve.p_fail(ctx);
+        if p > 0.0 {
+            g.rework_p[v] += p;
+            tasks.insert(key.clone(), p);
+        }
+    }
+    let single_ctx_tokens = if known {
+        spinup_tokens.saturating_add(growth)
+    } else {
+        0
+    };
+    RotReport {
+        curve: rot.curve,
+        tasks,
+        single_ctx_tokens,
+        single_p_fail: if known {
+            rot.curve.p_fail(single_ctx_tokens)
+        } else {
+            0.0
+        },
+    }
 }
 
 /// Evaluates N = 1..=max_workers and picks Single, Board or Skeleton (spec 3); each decision
@@ -577,9 +673,15 @@ pub struct RouteInput<'a> {
 /// from the Monte Carlo. `speedup` is single P50 / best board P50. Reasons carry numbers only,
 /// never task keys.
 pub fn route(input: &RouteInput<'_>) -> Result<RouteReport, SimError> {
-    let g = Graph::new(input.tasks)?;
+    let mut g = Graph::new(input.tasks)?;
     let cost = &input.cost;
-    let single = single_forecast(&g, cost, input.runs, input.seed);
+    let th = &input.thresholds;
+    let context_rot = input
+        .rot
+        .as_ref()
+        .map(|r| apply_rot(&mut g, r, cost.spinup_tokens));
+    let single_p = context_rot.as_ref().map_or(0.0, |r| r.single_p_fail);
+    let single = single_forecast(&g, cost, input.runs, input.seed, single_p);
     let boards: Vec<Forecast> = (1..=input.max_workers.max(1))
         .map(|n| board_forecast(&g, n, cost, input.runs, input.seed))
         .collect();
@@ -610,18 +712,18 @@ pub fn route(input: &RouteInput<'_>) -> Result<RouteReport, SimError> {
     } else {
         let total: f64 = modes.iter().sum();
         let share = if total > 0.0 { cp_len / total } else { 1.0 };
-        if share > CP_SHARE_SINGLE {
+        if share > th.cp_share_single {
             single_wins = true;
             reasons.push(format!(
                 "The critical path carries {:.0}% of the work, above {:.0}%: workers would mostly wait on one chain.",
                 share * 100.0,
-                CP_SHARE_SINGLE * 100.0
+                th.cp_share_single * 100.0
             ));
         } else {
             reasons.push(format!(
                 "The critical path carries {:.0}% of the work, at most {:.0}%: there is work to overlap.",
                 share * 100.0,
-                CP_SHARE_SINGLE * 100.0
+                th.cp_share_single * 100.0
             ));
         }
         let spinup = nonneg(cost.spinup_min);
@@ -636,16 +738,31 @@ pub fn route(input: &RouteInput<'_>) -> Result<RouteReport, SimError> {
                 "Total work is {total:.0} min, at least 3 x {spinup:.1} min spin-up x {n} tasks = {floor:.0} min."
             ));
         }
-        if input.max_coupling >= COUPLING_SINGLE {
+        let coupling = th.coupling_single;
+        if input.max_coupling >= coupling {
             single_wins = true;
             reasons.push(format!(
-                "The highest scope coupling between tasks is {}, at or above {COUPLING_SINGLE}: concurrent tasks would collide.",
+                "The highest scope coupling between tasks is {}, at or above {coupling}: concurrent tasks would collide.",
                 input.max_coupling
             ));
         } else {
             reasons.push(format!(
-                "The highest scope coupling between tasks is {}, below {COUPLING_SINGLE}.",
+                "The highest scope coupling between tasks is {}, below {coupling}.",
                 input.max_coupling
+            ));
+        }
+        if let Some(r) = context_rot
+            .as_ref()
+            .filter(|r| !r.tasks.is_empty() || r.single_p_fail > 0.0)
+        {
+            reasons.push(format!(
+                "Past {} context tokens the chance an attempt fails rises {:.1} points per 10k tokens, up to {:.0}%: {} of {n} tasks are past that, and one session doing every task would reach about {} tokens ({:.0}% chance of a failed attempt).",
+                r.curve.knee_tokens,
+                r.curve.per_10k * 100.0,
+                r.curve.cap * 100.0,
+                r.tasks.len(),
+                r.single_ctx_tokens,
+                r.single_p_fail * 100.0
             ));
         }
         let extra_mtok = best.tokens.saturating_sub(single.tokens) as f64 / 1e6;
@@ -655,7 +772,7 @@ pub fn route(input: &RouteInput<'_>) -> Result<RouteReport, SimError> {
         } else {
             0.0
         };
-        let verdict = if gain >= MIN_GAIN {
+        let verdict = if gain >= th.min_gain {
             "enough"
         } else {
             single_wins = true;
@@ -669,7 +786,7 @@ pub fn route(input: &RouteInput<'_>) -> Result<RouteReport, SimError> {
             extra_mtok,
             single.p50,
             gain * 100.0,
-            MIN_GAIN * 100.0
+            th.min_gain * 100.0
         ));
     }
 
@@ -710,6 +827,7 @@ pub fn route(input: &RouteInput<'_>) -> Result<RouteReport, SimError> {
         critical_path,
         speedup,
         reasons,
+        context_rot,
     })
 }
 

@@ -863,7 +863,24 @@ impl Hook<'_> {
         let argv = stopcheck::check_argv(&argv, &dir, target.as_deref());
         let r = stopcheck::run_check(&argv, &dir, stopcheck::CHECK_TIMEOUT);
         match stopcheck::judge(&r) {
-            stopcheck::Verdict::Pass => Ok(Outcome::default()),
+            stopcheck::Verdict::Pass => {
+                // Recorded so `board report` can tell a task green on its own from one never
+                // checked; a failed write only loses that.
+                let recorded = svc.tx(|tx| {
+                    Service::event(
+                        tx,
+                        &task.board_id,
+                        EventType::Observed,
+                        json!({ "action": stopcheck::STOP_CHECK_PASS_ACTION }),
+                        Some(&task.id),
+                        Some(session),
+                    )
+                });
+                if let Err(e) = recorded {
+                    self.log(&format!("stop check: pass not recorded: {e}"));
+                }
+                Ok(Outcome::default())
+            }
             stopcheck::Verdict::End(why) => {
                 self.log(&format!("stop check: {why}"));
                 Ok(Outcome::default())

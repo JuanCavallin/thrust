@@ -33,7 +33,7 @@ use super::tools;
 use crate::cli::output::{INTRO, json_line};
 use crate::cli::{CliError, db_path};
 use crate::service::calibrate::{
-    MAX_RUNS, MAX_WORKERS, RepoFacts, RouteOpts, lint_out, repair_out, route_out,
+    MAX_RUNS, MAX_WORKERS, RepoFacts, RouteOpts, RouteTuning, lint_out, repair_out, route_out,
 };
 use crate::service::nest::{Nesting, SubplanOutcome};
 use crate::service::{BoardAction, BoardError, BoardView, Code, Counts, Service, Task, authorize};
@@ -295,7 +295,14 @@ impl<'a> Cx<'a> {
         }
         let plan = plan_arg(args)?;
         let (repo, priors) = self.plan_context(true)?;
-        let r = route_out(&plan, &repo, &priors, opts, self.fold_case())?;
+        let tuning = match self.repo()?.cloned() {
+            Some(r) if db_path().exists() => {
+                self.svc()?.route_tuning(&r.toplevel, &r.key, &plan)?
+            }
+            Some(r) => RouteTuning::from_registry(&r.toplevel),
+            None => RouteTuning::default(),
+        };
+        let r = route_out(&plan, &repo, &priors, opts, &tuning, self.fold_case())?;
         Ok(tools::result(&json_line(&r), false))
     }
 

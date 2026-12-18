@@ -32,9 +32,34 @@
       "workers": 4,
       "description": "A thrust board on plan.json, four workers."
     },
+    "thrust-sprint": {
+      "kind": "thrust",
+      "mode": "sprint",
+      "description": "A thrust board run with `thrust run --mode sprint`: today's two workers, continuation off. Pair it with thrust-2 as a null check."
+    },
+    "thrust-overnight": {
+      "kind": "thrust",
+      "mode": "overnight",
+      "description": "A thrust board run with `thrust run --mode overnight`: one worker, continuation on."
+    },
+    "thrust-verifier": {
+      "kind": "thrust",
+      "workers": 2,
+      "env": { "THRUST_VERIFIER": "shadow" },
+      "description": "thrust-2 with the shadow verifier on: a fresh read-only session reviews each gated task's diff against its criteria and changes nothing. Pair it with thrust-2 as a null check; the verdicts are in each cell's report.json and the sessions' cost is added to the arm's."
+    },
     "auto": {
       "kind": "auto",
       "description": "What `thrust plan route` picks: one native session or a board with its worker count. Pair it with native and thrust-N for route regret."
+    },
+    "planner": {
+      "kind": "planner",
+      "description": "Planning only: one read-only Claude session answers `thrust plan prompt` for request.md at the base commit; the repaired plan's write scopes are scored against the merge commit's diff (docs/eval.md, Planner replay). Landed means a clean replay."
+    },
+    "planner-low": {
+      "kind": "planner",
+      "effort": "low",
+      "description": "planner at low effort."
     },
     "ctx-never-restart": {
       "kind": "native",

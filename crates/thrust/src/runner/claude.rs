@@ -862,7 +862,7 @@ pub const DISALLOWED_TOOLS: &[&str] = &["WebFetch", "WebSearch"];
 pub const TIER_ORDER: [&str; 4] = ["local", "cheap", "standard", "frontier"];
 
 /// Chars allowed in a model id from the settings.
-pub const MODEL_MAX: usize = 128;
+pub const MODEL_MAX: usize = thrust_core::tuning::MODEL_ID_MAX;
 
 /// The read-only searcher subagent a worker may dispatch, as the plugin ships it.
 pub const SEARCHER_MD: &str = include_str!("../../../../plugins/thrust-board/agents/searcher.md");
@@ -900,11 +900,7 @@ impl Launch {
 /// A model id safe to pass as one argv element: 1..=[`MODEL_MAX`] chars of
 /// `[A-Za-z0-9._:/@\[\]-]`, starting with a letter or digit.
 pub fn safe_model(s: &str) -> bool {
-    s.len() <= MODEL_MAX
-        && s.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
-        && s.chars().all(|c| {
-            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-' | '/' | '@' | '[' | ']')
-        })
+    thrust_core::tuning::model_id_ok(s)
 }
 
 /// The tier's model and its fallback, one tier up (the first higher tier whose model differs),
@@ -928,7 +924,7 @@ pub fn tier_models(settings: &Settings, tier: &str) -> (Option<String>, Option<S
 }
 
 /// The `--agents` JSON that defines the searcher from [`SEARCHER_MD`]'s frontmatter (`name`,
-/// `description`, `tools`, `model`) and body (its prompt).
+/// `description`, `tools`, `model`, `effort`, `maxTurns`) and body (its prompt).
 pub fn searcher_agents() -> String {
     let (front, body) = split_frontmatter(SEARCHER_MD);
     let field = |k: &str| {
@@ -953,6 +949,12 @@ pub fn searcher_agents() -> String {
     def.insert("tools".into(), serde_json::json!(tools));
     if let Some(m) = field("model") {
         def.insert("model".into(), Value::String(m));
+    }
+    if let Some(e) = field("effort") {
+        def.insert("effort".into(), Value::String(e));
+    }
+    if let Some(n) = field("maxTurns").and_then(|n| n.parse::<u64>().ok()) {
+        def.insert("maxTurns".into(), Value::from(n));
     }
     let mut agents = serde_json::Map::new();
     agents.insert(name, Value::Object(def));
@@ -1700,6 +1702,8 @@ Options:
         let v: Value = serde_json::from_str(&searcher_agents()).unwrap();
         let s = &v["searcher"];
         assert_eq!(s["model"], "haiku");
+        assert_eq!(s["effort"], "low");
+        assert_eq!(s["maxTurns"], 12);
         assert_eq!(s["tools"], json!(["Read", "Grep", "Glob"]));
         assert!(!s["description"].as_str().unwrap().is_empty());
         let prompt = s["prompt"].as_str().unwrap();

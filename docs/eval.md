@@ -34,10 +34,20 @@ A task id is `history/<key>` or `fixtures/<name>`.
 
 `eval/arms.json` names the arms. `kind` is `native` (one `claude -p` session on request.md, with
 the bench isolation), `thrust` (a board on plan.json with `workers`), `auto` (what
-`thrust plan route` picks), `oracle` (the reference: fixture `solution/` or the merge commit) or
-`noop` (nothing). `effort`, `model`, `thrust` (a binary) and `env` complete the config. An arm's
+`thrust plan route` picks), `oracle` (the reference: fixture `solution/` or the merge commit),
+`noop` (nothing) or `planner` (plans a history task instead of doing it; see
+[Planner replay](#planner-replay-tier-1)). `effort`, `model`, `thrust` (a binary) and `env` complete the config.
+A `thrust` arm may name a `mode` (`sprint` or `overnight`): its board runs with `thrust run --mode`
+([operations.md](operations.md#execution-modes)), and the mode's preset sets the worker count unless
+the arm names `workers` too. `thrust-sprint` is today's defaults under that name, so a pair with
+`thrust-2` should show no difference; `thrust-overnight` is one worker with continuation on. An arm's
 fingerprint is a hash of its config without the description; `--fingerprint` takes arm names (or
-fingerprint prefixes).
+fingerprint prefixes). `thrust-verifier` is `thrust-2` with `THRUST_VERIFIER=shadow` in its `env`:
+a fresh read-only session reviews each gated task's diff against its criteria
+([operations.md](operations.md#fresh-read-only-verifier-shadow)) and changes nothing, so the pair
+should land the same tasks. Each cell's `report.json` has the verdicts and how they line up with the
+gate (`verifier`, [measurement.md](measurement.md#shadow-verifier)), and the sessions' cost is added
+to the arm's cost.
 
 Compare arms that differ in one setting. When two arms differ in more than one, the report
 prints `UNLIKE` and the keys: a difference cannot be pinned on one of them. Arms marked
@@ -116,11 +126,72 @@ accuracy at 95% confidence (`0.05^(1/16)`); the report prints the bound for its 
 - `node tools/bench/check.mjs` validates the fixtures (hidden tests pass on the reference
   solution and fail on the untouched repo); without node this step is skipped and says so;
 - with a thrust binary (`--thrust`, else `target/release/thrust`), `thrust plan route` runs on
-  each fixture's plan and is compared with its expected route (informational).
+  each fixture's plan and is compared with its expected route (informational);
+- with a `planner` arm named in `--fingerprint`, each history task's own `plan.json` stands in
+  for the model and goes through the rest of the replay (brief, repair, lint, score against the
+  merge diff) and its measures print. A plan that is not valid, or a thrust step that fails, is
+  a problem with the set; the numbers are informational. It runs no model and spends nothing.
 
 `--screen` also builds each history task at its base (hidden tests copied in) and merge commits:
 the tests must fail at the base and pass at the merge `--stability` times (default 3). It builds
 the workspace at each commit, so give it a `CARGO_TARGET_DIR` of its own.
+
+## Planner replay (Tier 1)
+
+A plan is judged without running its tasks: its write scopes against the files a real landing
+changed. The scorer is pure (`thrust-core::planscore`) and has its own command:
+
+```
+thrust plan score --plan <plan.json> --diff-files <file|-> [--json]
+```
+
+`--diff-files` is `git diff --name-only --no-renames <base> <merge>` (one path per line, or
+`-z`; `-` reads stdin). Run it in a checkout of the landing's base commit: the architecture map
+there gives the contract files, the hot files and the tree. Outside a repository it scores
+scopes alone. The plan must pass `plan check`; the file is never changed.
+
+| Measure | Meaning |
+|---|---|
+| recall, spillover | changed files some task's scope covers, over changed files; the rest is spillover (changed files in no scope) |
+| precision | the share of the files the scopes declare that were changed: over the base tree's files and the changed ones when there is a map (`precisionBasis` `files`), else over scope entries that matched a changed file (`entries`) |
+| collisions | changed files covered by two or more tasks with no dependency path between them: tasks that can run in the same wave |
+| barriers | changed hub files the plan leaves unordered: a contract (`CONTRACTS_NOT_FIRST`: its writer is not in wave 0 or does not precede a reader) or a hot file (`HOT_FILE`: two concurrent writers). A contract an `interfaces.spec` entry stubs (`at`) is skipped: the scaffold lands first |
+
+`clean` means something changed and nothing spilled, collided or lacked a barrier. Read the
+rates, not one landing: a landing is one sample of what the work needed, and every changed file
+counts (lockfiles and docs included), so a plan that is right can still show spillover. A scope
+broader than the landing costs precision and risks a collision; a narrower one costs recall.
+
+### The `planner` arm
+
+`kind: planner` (arms `planner`, `planner-low`) replays each history task as a planning
+exercise, on the history corpus only and against other planner arms only (a plan has no hidden
+tests to pass). Per cell, with `--thrust` (or `target/release/thrust`):
+
+1. A clone of the repo at the base commit, with its history up to there, builds the brief
+   (`thrust plan prompt --request <request.md>`): the architecture map's hot files and
+   couplings need the history. The model never sees this clone.
+2. One `claude -p` session, with the arm's `effort` and `model`, the billing variables
+   stripped and only Read, Glob and Grep, runs in the usual fresh repo (no history past the
+   base). It gets the brief and answers with the plan file as one JSON object. A reply that
+   holds no plan is a measurement (`valid: false`), not an infra fault.
+3. `thrust plan repair --write` fixes the plan mechanically; a plan that still fails `plan
+   check` is `valid: false`. `plan lint` counts are recorded (informational).
+4. `thrust plan score` scores the plan against `git diff --name-only --no-renames <base>
+   <merge>`, in the clone.
+
+The cell is `landed` when the replay is clean (valid, no spillover, no collision, no missing
+barrier), so the report's pass rate and paired intervals read as "plans that would not have
+spilled or collided". The `planner` object of each cell, and the report's per-arm line, carry
+the rates: valid plans, and over the valid ones the mean recall, precision, spillover rate,
+collisions and barriers. Cost is the planning session's. Everything but step 2 is plain
+thrust, so a plan can be scored by hand from the files kept in the cell
+(`<out>/cells/<task>/<run>-<arm>/planner/`: `brief.md`, `plan.json`, `diff.txt`, `score.json`,
+`planner.stream.jsonl`).
+
+Not covered: the replay scores scopes and order, not whether the tasks would pass; one landing
+is one sample of what the work needed; and a hot file needs the repo's history to be known, so
+a repo clone without it scores no hot-file barriers.
 
 ## Sources
 

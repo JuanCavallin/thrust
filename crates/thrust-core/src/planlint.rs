@@ -198,8 +198,8 @@ impl Out {
     }
 }
 
-/// The plan's dependency graph and parsed scopes.
-struct Analysis<'p> {
+/// The plan's dependency graph and parsed scopes (also read by `planscore`).
+pub(crate) struct Analysis<'p> {
     tasks: &'p [PlannedTask],
     /// Transitive predecessors of each task (indices), excluding itself unless on a cycle.
     anc: Vec<BTreeSet<usize>>,
@@ -207,7 +207,7 @@ struct Analysis<'p> {
 }
 
 impl<'p> Analysis<'p> {
-    fn new(plan: &'p PlanFile) -> Self {
+    pub(crate) fn new(plan: &'p PlanFile) -> Self {
         let tasks = &plan.tasks[..];
         let mut first: BTreeMap<&str, usize> = BTreeMap::new();
         for (i, t) in tasks.iter().enumerate() {
@@ -242,11 +242,11 @@ impl<'p> Analysis<'p> {
         self.tasks[i].key.clone()
     }
 
-    fn concurrent(&self, i: usize, j: usize) -> bool {
+    pub(crate) fn concurrent(&self, i: usize, j: usize) -> bool {
         i != j && !self.anc[i].contains(&j) && !self.anc[j].contains(&i)
     }
 
-    fn writes(&self, i: usize, path: &RepoPath) -> bool {
+    pub(crate) fn writes(&self, i: usize, path: &RepoPath) -> bool {
         self.scopes[i].as_ref().is_some_and(|s| s.matches(path))
     }
 }

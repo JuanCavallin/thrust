@@ -153,6 +153,13 @@ const COMMANDS: &[Cmd] = &[
         ..Cmd::NONE
     },
     Cmd {
+        usage: &[
+            "plan score --plan <plan.json> --diff-files <file|->   (a plan's scopes against the files a landing changed)",
+        ],
+        values: &["plan", "diff-files"],
+        ..Cmd::NONE
+    },
+    Cmd {
         usage: &["map arch [--write] [--budget N] [--refresh]"],
         bools: &["refresh"],
         ..Cmd::NONE
@@ -369,8 +376,9 @@ const COMMANDS: &[Cmd] = &[
     Cmd {
         usage: &[
             "run --board <id> [--workers N|auto|auto:N] [--reserve <size>] [--session-mem <size>]",
-            "    [--turn-cap N] [--timeout 30m]",
-            "    [--json]   (headless claude sessions)",
+            "    [--turn-cap N] [--timeout 30m] [--mode sprint|overnight]",
+            "    [--json]   (headless claude sessions; a mode presets workers and continuation,",
+            "                flags and settings win; docs/operations.md)",
         ],
         own: &["reserve", "turn-cap"],
         ..Cmd::NONE
@@ -572,7 +580,7 @@ mod tests {
         "ui", "gate", "tune", "setup", "skill", "db", "doctor", "stats", "failures", "run", "mcp",
         "help",
     ];
-    const UNGATED: &[&str] = &["board.map", "board.replay", "plan.recall"];
+    const UNGATED: &[&str] = &["board.map", "board.replay", "plan.recall", "plan.score"];
 
     fn every_entry() -> impl Iterator<Item = &'static Cmd> {
         std::iter::once(&HEADER).chain(COMMANDS)

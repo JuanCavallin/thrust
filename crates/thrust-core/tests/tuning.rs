@@ -54,8 +54,15 @@ fn v1_lists_every_parameter_with_its_default() {
         assert!(names.contains(&n), "{n}");
     }
     assert_eq!(r.params["restart.knee_tokens"].effective(), &Value::Null);
-    for n in ["route.min_gain", "cost.spinup_tokens", "lint.block"] {
-        assert!(r.params[n].read_only, "{n}");
+    assert!(r.params["lint.block"].read_only);
+    for n in [
+        "route.cp_share_single",
+        "route.min_gain",
+        "route.coupling_single",
+        "cost.spinup_tokens",
+        "cost.merge_gate_min",
+    ] {
+        assert!(!r.params[n].read_only, "{n} is an input of sim now");
     }
     assert!(!r.any_active());
 }
@@ -98,7 +105,7 @@ fn promotion_needs_six_pairs_an_interval_above_zero_no_loss_and_the_manifest() {
         check_promotion(&p, &forged, &m),
         Err(Refusal::ManifestMismatch)
     );
-    let ro = registry_v1().params["route.min_gain"].clone();
+    let ro = registry_v1().params["lint.block"].clone();
     assert_eq!(
         check_promotion(&ro, &evidence(better(8)), &m),
         Err(Refusal::ReadOnly)
@@ -108,6 +115,48 @@ fn promotion_needs_six_pairs_an_interval_above_zero_no_loss_and_the_manifest() {
         s.interval.0 > 0.0 && s.p_value.unwrap() <= 1.0 / 128.0,
         "{s:?}"
     );
+}
+
+#[test]
+fn the_sim_thresholds_promote_only_values_sim_takes() {
+    let m = manifest();
+    let with = |name: &str, value: Value| {
+        let mut ev = evidence(better(8));
+        ev.value = value;
+        check_promotion(&registry_v1().params[name], &ev, &m).map(|_| ())
+    };
+    for (name, ok, bad) in [
+        (
+            "route.cp_share_single",
+            json!(0.8),
+            vec![json!(0), json!(1.5), json!("a")],
+        ),
+        (
+            "route.min_gain",
+            json!(0.25),
+            vec![json!(-0.1), json!(2), json!(null)],
+        ),
+        (
+            "route.coupling_single",
+            json!(40),
+            vec![json!(0), json!(0.5), json!(-3)],
+        ),
+        (
+            "cost.spinup_tokens",
+            json!(12_000),
+            vec![json!(-1), json!(1.5)],
+        ),
+        (
+            "cost.merge_gate_min",
+            json!(0.5),
+            vec![json!(-1.0), json!("x")],
+        ),
+    ] {
+        assert_eq!(with(name, ok), Ok(()), "{name}");
+        for v in bad {
+            assert_eq!(with(name, v.clone()), Err(Refusal::BadValue), "{name} {v}");
+        }
+    }
 }
 
 #[test]
@@ -145,6 +194,64 @@ fn overlay_keeps_code_defaults_and_rechecks_active() {
     assert_eq!(q.default, json!(400.0 / 3.0));
     assert!(!q.active);
     assert_eq!(q.effective(), &json!(400.0 / 3.0));
+}
+
+#[test]
+fn per_model_knees_register_when_stored_and_take_only_a_positive_count() {
+    // Not in v1; a model id makes a parameter that can be shown and promoted before it exists.
+    assert!(!registry_v1().params.contains_key("restart.knee_tokens.m-a"));
+    let r = Registry::default();
+    let p = r.param("restart.knee_tokens.claude-x[1m]").unwrap();
+    assert_eq!(
+        (p.min_samples, p.read_only, p.effective()),
+        (30, false, &Value::Null)
+    );
+    assert_eq!(r.param("restart.knee_tokens.has space"), None);
+    assert_eq!(r.param("restart.knee_tokens."), None);
+    assert_eq!(r.param("restart.nope"), None);
+    assert!(registry_v1().param("route.min_gain").is_some());
+
+    let m = manifest();
+    let with = |value: Value| {
+        let mut ev = evidence(better(30));
+        ev.value = value;
+        check_promotion(&p, &ev, &m).map(|_| ())
+    };
+    assert_eq!(with(json!(60_000)), Ok(()));
+    for bad in [json!(0), json!(-5), json!(1.5), json!("big"), json!(null)] {
+        assert_eq!(with(bad.clone()), Err(Refusal::BadValue), "{bad}");
+    }
+
+    // Stored, it shows up in the overlay and is in force only while active; the global knee and
+    // an invalid name are untouched or dropped.
+    let ev = evidence(better(30));
+    let on = promoted(&p, &ev, &paired_stats(&ev.pairs));
+    assert!(on.active);
+    let few = evidence(better(8));
+    let off = promoted(
+        &r.param("restart.knee_tokens.m-b").unwrap(),
+        &few,
+        &paired_stats(&few.pairs),
+    );
+    assert!(!off.active);
+    let mut stored = Registry::default();
+    for q in [on.clone(), off] {
+        stored.params.insert(q.name.clone(), q);
+    }
+    let mut bad = on.clone();
+    bad.name = "restart.knee_tokens.no good".into();
+    stored.params.insert(bad.name.clone(), bad);
+    let r = Registry::overlay(&stored);
+    assert!(r.params.contains_key("restart.knee_tokens.m-b"));
+    assert!(!r.params.contains_key("restart.knee_tokens.no good"));
+    assert_eq!(
+        r.knees_by_model(),
+        std::collections::BTreeMap::from([("claude-x[1m]".to_owned(), 80_000)]),
+        "m-b is inactive: no knee of its own"
+    );
+    assert_eq!(r.params["restart.knee_tokens"].effective(), &Value::Null);
+    assert_eq!(Registry::overlay(&Registry::default()), registry_v1());
+    assert_ne!(r.fingerprint(), registry_v1().fingerprint());
 }
 
 #[test]

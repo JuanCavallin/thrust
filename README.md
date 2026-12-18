@@ -52,7 +52,7 @@ cargo build --release
   - `thrust merge status` lists items. With `--approval manual`, a green item waits for
     `thrust merge approve <taskId>` (or `thrust merge reject <taskId> <reason>`).
   - `task verify` does not apply: the merge queue's verify is the gate.
-- **`thrust run --board <id> [--workers N|auto|auto:N] [--reserve <size>] [--turn-cap N] [--timeout 30m]`** works a worktree-mode
+- **`thrust run --board <id> [--workers N|auto|auto:N] [--reserve <size>] [--turn-cap N] [--timeout 30m] [--mode sprint|overnight]`** works a worktree-mode
   board unattended: it starts headless `claude -p` sessions (default 2 workers, 30 minutes
   each), one task worktree per session, and drains the merge queue as tasks finish. It spends
   your own Claude plan through your `claude` login and never uses an API key: a session that

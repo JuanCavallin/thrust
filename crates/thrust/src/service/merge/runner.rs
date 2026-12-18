@@ -51,6 +51,8 @@ use crate::proc::{
     DiskGuard, EXIT_CANCELLED, EXIT_TIMEOUT, EnvPolicy, RunResult, RunSpec, build_volume,
     run_bounded_until,
 };
+use crate::service::scope::main_checkout;
+use crate::service::verifier::{self, Verifier};
 use crate::service::{
     Board, BoardMode, DEFAULT_VERIFY_TIMEOUT, Result, Service, StatusOpts, Task, TaskPatch,
     VERIFY_OUTPUT_CAP, list_tasks, must_board, must_task, outcome,
@@ -74,6 +76,8 @@ pub const INFRA_BACKOFF: Duration = Duration::from_secs(15);
 const INFRA_GREEN_NOTE: &str = "infra: green on the retry in a clean target dir after a build-infrastructure or environment failure";
 /// The subject of thrust's conflict-staging commit; recovery recognizes it.
 pub const STAGE_SUBJECT: &str = "thrust: stage merge conflict";
+/// How often an idle drain looks at the queue while a shadow verifier is still running.
+const VERIFIER_POLL: Duration = Duration::from_millis(250);
 
 pub type VerifyFn<'a> = Box<dyn FnMut(&[String], &Path) -> RunResult + 'a>;
 /// One verify with these variables set on top of the env, ended once the flag is set.
@@ -117,6 +121,10 @@ pub struct DrainOptions<'a> {
     /// the terminal sets it: the automatic drains (the hook trigger, `thrust run`) leave a paused
     /// board's items queued until `board resume`.
     pub force: bool,
+    /// The shadow verifier ([`crate::service::verifier`]) to run for each gated item whatever the
+    /// environment and settings say (tests); `None` reads `THRUST_VERIFIER` and the repo's
+    /// `verifier.mode`, and runs nothing when they are not set.
+    pub verifier: Option<Verifier>,
 }
 
 impl DrainOptions<'_> {
@@ -137,6 +145,7 @@ impl DrainOptions<'_> {
             disk: DiskGuard::live(),
             batch: None,
             force: false,
+            verifier: None,
         }
     }
 }
@@ -283,13 +292,22 @@ pub fn drain_with(
     // Batching ends for the rest of the drain when a batch could not land (the target moved, git
     // refused): every item then takes the gate alone, with its own retries.
     let mut batching = true;
+    // Shadow verifier sessions in flight: collected between items, never waited for by a gate.
+    let mut verifying: Vec<verifier::Pending> = Vec::new();
     'drain: loop {
         lock.beat();
         if o.stop.as_ref().is_some_and(|s| s.load(Ordering::SeqCst)) {
             rep.stopped = Some("stopped".into());
             break;
         }
+        verifier::reap(svc, &mut verifying, false);
         let Some(it) = queue::next_skipping(svc, o.board.as_deref(), &skip)? else {
+            // A verifier still running keeps this runner alive to record it, polling the queue
+            // as before so an item queued meanwhile is not left waiting.
+            if !verifying.is_empty() {
+                std::thread::sleep(o.poll.min(VERIFIER_POLL));
+                continue;
+            }
             if o.once || !any_open_worktree_board(svc, o.board.as_deref())? {
                 break;
             }
@@ -363,6 +381,7 @@ pub fn drain_with(
             base_cache: &mut base_cache,
             fresh: Vec::new(),
             prepare_only: false,
+            verifying: &mut verifying,
         };
         let done = if group.len() == 1 {
             batch::Batched::one(run.item(&it)?)
@@ -398,6 +417,8 @@ pub fn drain_with(
     if let Some(p) = pending.take() {
         prefetch::abandon(p);
     }
+    // Only a stopped drain gets here with verifiers running: a stop is not waited out.
+    verifier::reap(svc, &mut verifying, false);
     Ok(rep)
 }
 
@@ -516,6 +537,8 @@ struct Run<'r, 'a, 's> {
     fresh: Vec<PathBuf>,
     /// Steps 2-4 only: [`Run::steps`] ends with [`End::Ready`] once the item has passed its holds.
     prepare_only: bool,
+    /// Shadow verifier runs in flight (see [`drain_with`]).
+    verifying: &'r mut Vec<verifier::Pending>,
 }
 
 impl Run<'_, '_, '_> {
@@ -713,6 +736,45 @@ impl Run<'_, '_, '_> {
 
     /// Step 2's claim check, re-read from the DB: run before the first rebase, before every
     /// re-run and immediately before the target moves (spec §10.2: stale work never lands).
+    /// Starts the shadow verifier ([`crate::service::verifier`]) on this item's branch head, on a
+    /// thread, unless it is off, one is running for this head or one was recorded for it. It reads
+    /// the task and the diff; it changes nothing, and what goes wrong here is logged and ignored.
+    fn shadow_verify(&mut self, it: &MergeItem, task: &Task, target: &str) {
+        // The board's repo root names `<dir>/.git`; git is asked only when it does not.
+        let main =
+            || main_checkout(&self.board.repo_root).or_else(|| main_worktree(&self.repo).ok());
+        let v = match &self.o.verifier {
+            Some(v) => Some(v.clone()),
+            None => Verifier::resolve(|| main().and_then(|m| verifier::read_settings(&m))),
+        };
+        let Some(v) = v else { return };
+        let Some(cwd) = main() else { return };
+        if self.verifying.iter().any(|p| p.is(&task.id, &it.head_sha)) {
+            return;
+        }
+        match self.svc.verifier_seen(&task.id, &it.head_sha) {
+            Ok(false) => {}
+            Ok(true) => return,
+            Err(e) => {
+                crate::hooks::log_error(self.svc.store().path(), "verifier", &e.to_string());
+                return;
+            }
+        }
+        let req = verifier::Request {
+            meta: verifier::Meta {
+                board_id: self.board.id.clone(),
+                task_id: task.id.clone(),
+                item_id: it.id.clone(),
+                head: it.head_sha.clone(),
+            },
+            target: target.to_owned(),
+            repo: self.repo.clone(),
+            cwd,
+            brief: verifier::Brief::of(task),
+        };
+        self.verifying.push(verifier::start(&v, req));
+    }
+
     fn claim_check(&self, it: &MergeItem) -> Result<Option<String>> {
         let t = self.svc.read(|c| must_task(c, &it.task_id))?;
         if t.status != TaskStatus::Review {
@@ -787,6 +849,7 @@ impl Run<'_, '_, '_> {
         if let Some(why) = self.target_blocked(&target)? {
             return Ok(waiting(why));
         }
+        self.shadow_verify(it, task, &target);
 
         // 3. Commit leftovers, build output excluded first.
         self.leftovers(&wg, &wt, &task.key)?;

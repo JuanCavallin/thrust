@@ -622,6 +622,10 @@ impl Cx {
         if action_name == "plan.recall" {
             return self.plan_recall(&e);
         }
+        // A read of a plan file and a file list; the DB only caches the architecture map.
+        if action_name == "plan.score" {
+            return self.plan_score(&e);
+        }
         // Before the role gate: neither opens the board DB, even with --session.
         if group == "setup" {
             return self.setup(&e);

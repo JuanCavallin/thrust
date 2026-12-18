@@ -48,7 +48,7 @@ fn relative(path: &str, base: &str) -> Option<String> {
 
 /// A refused path made repo-relative: against the task's worktree, else the repo's checkout,
 /// else past a `.thrust/worktrees/<name>/` segment. `None` for anything else.
-fn refused_path(input: &str, worktree: Option<&str>, toplevel: &Path) -> Option<String> {
+pub(super) fn refused_path(input: &str, worktree: Option<&str>, toplevel: &Path) -> Option<String> {
     if let Some(r) = worktree.and_then(|w| relative(input, w)) {
         return Some(r);
     }
@@ -62,7 +62,7 @@ fn refused_path(input: &str, worktree: Option<&str>, toplevel: &Path) -> Option<
 }
 
 /// The task id an out-of-scope deny names: `... outside the writeScope of task <id> (...`.
-fn refused_task(reason: &str) -> Option<&str> {
+pub(super) fn refused_task(reason: &str) -> Option<&str> {
     let rest = reason.split_once("outside the writeScope of task ")?.1;
     rest.split_whitespace().next()
 }

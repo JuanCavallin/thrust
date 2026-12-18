@@ -4,7 +4,9 @@
 //! count and crate count, bucketed) and suggests the cheapest tier and effort that landed first
 //! try (one gate attempt, no fix task) at least [`FIRST_TRY_RATE`] of the time over at least
 //! [`MIN_SIMILAR`] similar tasks of that tier and effort. Below that it suggests nothing and the
-//! plan's tier stands: the router is inactive until the repo has the data.
+//! plan's tier stands: the router is inactive until the repo has the data. A tier is a name the
+//! settings map to a model, so where one tier has run on several recorded models the rates are
+//! kept apart per model ([`suggest`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -85,6 +87,8 @@ pub struct PastTask {
     pub shape: Shape,
     pub tier: Option<String>,
     pub effort: Option<String>,
+    /// The model its last session ran on, when one was recorded (`activity.model:`).
+    pub model: Option<String>,
     /// Landed on its first gate attempt with no fix task.
     pub first_try: bool,
 }
@@ -94,6 +98,10 @@ pub struct PastTask {
 pub struct TierSuggestion {
     pub tier: String,
     pub effort: Option<String>,
+    /// The model the samples ran on, when they recorded one. A tier name is a setting that can
+    /// change models; this is the model the first-try rate was measured on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     /// First-try landings / samples of this tier and effort among the similar tasks.
     pub first_try_rate: f64,
     pub samples: usize,
@@ -101,8 +109,24 @@ pub struct TierSuggestion {
     pub similar: usize,
 }
 
-/// (tier, effort, samples, first-try landings) of one tier and effort.
-type Group = (String, Option<String>, usize, usize);
+/// One tier, effort and model's samples and first-try landings.
+struct Group {
+    tier: String,
+    effort: Option<String>,
+    model: Option<String>,
+    samples: usize,
+    first_try: usize,
+}
+
+impl Group {
+    fn rate(&self) -> f64 {
+        self.first_try as f64 / self.samples as f64
+    }
+
+    fn qualifies(&self) -> bool {
+        self.samples >= MIN_SIMILAR && self.rate() >= FIRST_TRY_RATE
+    }
+}
 
 fn rank(list: &[&str], v: Option<&str>, none: usize) -> Option<usize> {
     match v {
@@ -114,39 +138,72 @@ fn rank(list: &[&str], v: Option<&str>, none: usize) -> Option<usize> {
 /// The cheapest tier and effort that landed first try at least [`FIRST_TRY_RATE`] of the time
 /// over [`MIN_SIMILAR`] or more tasks of `shape`; `None` below the threshold. A task without an
 /// effort ranks as `medium`; unknown tiers and tasks without a tier are not candidates.
+///
+/// A tier name does not fix a model: `.thrust/settings.json` `tiers` can be pointed at another
+/// one. Where one tier and effort has run on more than one recorded model, each model is judged
+/// on its own tasks (the best qualifying rate wins, then the most samples, then the name) and
+/// tasks with no recorded model, which could belong to any of them, count for none. With one
+/// model or none recorded the tasks pool, as they always did.
 pub fn suggest(shape: &Shape, history: &[PastTask]) -> Option<TierSuggestion> {
     let similar: Vec<&PastTask> = history.iter().filter(|p| &p.shape == shape).collect();
     if similar.len() < MIN_SIMILAR {
         return None;
     }
-    let mut groups: BTreeMap<(usize, usize), Group> = BTreeMap::new();
+    let mut buckets: BTreeMap<(usize, usize), Vec<&PastTask>> = BTreeMap::new();
     for p in &similar {
-        let Some(tier) = p.tier.as_deref() else {
-            continue;
-        };
         let (Some(t), Some(e)) = (
-            rank(&TIERS, Some(tier), 0),
+            p.tier.as_deref().and_then(|t| rank(&TIERS, Some(t), 0)),
             rank(&EFFORTS, p.effort.as_deref(), 1),
         ) else {
             continue;
         };
-        let g = groups
-            .entry((t, e))
-            .or_insert_with(|| (tier.to_owned(), p.effort.clone(), 0, 0));
-        g.2 += 1;
-        if p.first_try {
-            g.3 += 1;
-        }
+        buckets.entry((t, e)).or_default().push(p);
     }
-    groups.into_values().find_map(|(tier, effort, n, ok)| {
-        let rate = ok as f64 / n as f64;
-        (n >= MIN_SIMILAR && rate >= FIRST_TRY_RATE).then_some(TierSuggestion {
-            tier,
-            effort,
-            first_try_rate: rate,
-            samples: n,
-            similar: similar.len(),
-        })
+    buckets.into_values().find_map(|bucket| {
+        let models: BTreeSet<&str> = bucket.iter().filter_map(|p| p.model.as_deref()).collect();
+        let split = models.len() > 1;
+        let mut groups: BTreeMap<Option<&str>, Group> = BTreeMap::new();
+        for p in &bucket {
+            let model = p.model.as_deref();
+            if split && model.is_none() {
+                continue;
+            }
+            // Pooled (at most one model named): the group's model is that one, if any task
+            // named it.
+            let key = if split {
+                model
+            } else {
+                models.first().copied()
+            };
+            let g = groups.entry(key).or_insert_with(|| Group {
+                tier: p.tier.clone().unwrap_or_default(),
+                effort: p.effort.clone(),
+                model: key.map(str::to_owned),
+                samples: 0,
+                first_try: 0,
+            });
+            g.samples += 1;
+            if p.first_try {
+                g.first_try += 1;
+            }
+        }
+        groups
+            .into_values()
+            .filter(Group::qualifies)
+            .max_by(|a, b| {
+                a.rate()
+                    .total_cmp(&b.rate())
+                    .then(a.samples.cmp(&b.samples))
+                    .then(b.model.cmp(&a.model))
+            })
+            .map(|g| TierSuggestion {
+                first_try_rate: g.rate(),
+                tier: g.tier,
+                effort: g.effort,
+                model: g.model,
+                samples: g.samples,
+                similar: similar.len(),
+            })
     })
 }
 
@@ -177,8 +234,14 @@ mod tests {
             shape: Shape::of(&["crates/a/src/x.rs".into()], 2),
             tier: Some(tier.into()),
             effort: effort.map(Into::into),
+            model: None,
             first_try,
         }
+    }
+
+    fn on(model: Option<&str>, mut p: PastTask) -> PastTask {
+        p.model = model.map(Into::into);
+        p
     }
 
     #[test]
@@ -214,6 +277,87 @@ mod tests {
         );
         assert_eq!((s.samples, s.similar), (5, 14));
         assert!((s.first_try_rate - 0.8).abs() < 1e-9);
+    }
+
+    #[test]
+    fn one_model_or_none_pools_as_before() {
+        // 4 of 5 first try, some on a recorded model and some from before models were recorded:
+        // one model is no split, so the five pool and the suggestion names it.
+        let mut h: Vec<PastTask> = (0..3)
+            .map(|_| on(Some("m-a"), past("cheap", None, true)))
+            .collect();
+        h.extend((0..2).map(|i| past("cheap", None, i == 0)));
+        let s = suggest(&h[0].shape, &h).unwrap();
+        assert_eq!(s.model.as_deref(), Some("m-a"));
+        assert_eq!((s.tier.as_str(), s.samples), ("cheap", 5));
+        // None recorded: the suggestion has no model and does not serialize one.
+        let plain: Vec<PastTask> = h.iter().cloned().map(|p| on(None, p)).collect();
+        let s = suggest(&plain[0].shape, &plain).unwrap();
+        assert_eq!(s.model, None);
+        assert!(serde_json::to_value(&s).unwrap().get("model").is_none());
+    }
+
+    #[test]
+    fn models_behind_one_tier_name_are_judged_apart() {
+        // `cheap` was pointed at another model halfway: the old model failed first try, the
+        // new one lands. Pooled, the six of ten would not qualify.
+        let mut h: Vec<PastTask> = (0..5)
+            .map(|_| on(Some("m-old"), past("cheap", None, false)))
+            .collect();
+        h.extend((0..5).map(|_| on(Some("m-new"), past("cheap", None, true))));
+        let s = suggest(&h[0].shape, &h).unwrap();
+        assert_eq!(
+            (s.tier.as_str(), s.model.as_deref(), s.samples, s.similar),
+            ("cheap", Some("m-new"), 5, 10)
+        );
+        assert!((s.first_try_rate - 1.0).abs() < 1e-9);
+
+        // A task from before models were recorded belongs to neither: left out of both.
+        h.push(past("cheap", None, false));
+        let s = suggest(&h[0].shape, &h).unwrap();
+        assert_eq!(
+            (s.model.as_deref(), s.samples, s.similar),
+            (Some("m-new"), 5, 11)
+        );
+
+        // Five tasks each qualify on their own; the unattributed eleventh joins neither.
+        let thin: Vec<PastTask> = (0..10)
+            .map(|i| {
+                on(
+                    Some(if i % 2 == 0 { "m-a" } else { "m-b" }),
+                    past("cheap", None, true),
+                )
+            })
+            .chain(std::iter::once(past("cheap", None, true)))
+            .collect();
+        assert_eq!(suggest(&thin[0].shape, &thin).map(|s| s.samples), Some(5));
+        // Four each is under the sample floor on its own: nothing, though eight tasks ran.
+        let thinner: Vec<PastTask> = (0..8)
+            .map(|i| on(Some(["m-a", "m-b"][i % 2]), past("cheap", None, true)))
+            .collect();
+        assert_eq!(suggest(&thinner[0].shape, &thinner), None);
+
+        // Between two models that both qualify, the better rate wins, then the name.
+        let mut both: Vec<PastTask> = (0..5)
+            .map(|i| on(Some("m-a"), past("cheap", None, i != 0)))
+            .collect();
+        both.extend((0..5).map(|_| on(Some("m-b"), past("cheap", None, true))));
+        assert_eq!(
+            suggest(&both[0].shape, &both).unwrap().model.as_deref(),
+            Some("m-b")
+        );
+        let tie: Vec<PastTask> = (0..10)
+            .map(|i| on(Some(["m-b", "m-a"][i % 2]), past("cheap", None, true)))
+            .collect();
+        assert_eq!(
+            suggest(&tie[0].shape, &tie).unwrap().model.as_deref(),
+            Some("m-a")
+        );
+
+        // A cheaper tier still wins over a dearer one whatever the model.
+        let mut tiers = both.clone();
+        tiers.extend((0..5).map(|_| on(Some("m-top"), past("frontier", None, true))));
+        assert_eq!(suggest(&tiers[0].shape, &tiers).unwrap().tier, "cheap");
     }
 
     #[test]

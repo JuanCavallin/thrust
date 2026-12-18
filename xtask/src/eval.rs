@@ -19,6 +19,9 @@
 //! with `node tools/bench/check.mjs`, and (with a thrust binary) each fixture's route against
 //! its expected route; `--screen` also checks that each history task's tests fail at the base
 //! and pass at the merge commit 3 of 3 times.
+//!
+//! A `planner` arm (`eval/planner.rs`) does not implement a history task: it plans it, and the
+//! plan's write scopes are scored against the files the merge commit changed (docs/eval.md).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
@@ -28,6 +31,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use serde_json::{Map, Value, json};
+
+mod planner;
 
 const USAGE: &str = "usage: cargo xtask eval --fingerprint A,B[,C...] [--runs N] [--budget USD] \
 [--corpus history|fixtures|all] [--task <id>]... [--out <dir>] [--thrust <exe>] \
@@ -70,7 +75,10 @@ const STRIPPED_ENV: &[&str] = &[
     "PORT",
 ];
 
-const ARM_KINDS: &[&str] = &["thrust", "native", "auto", "oracle", "noop"];
+const ARM_KINDS: &[&str] = &["thrust", "native", "auto", "oracle", "noop", "planner"];
+/// The execution modes `thrust run --mode` takes (`thrust_core::execmode`); a `thrust` arm names
+/// one in `mode`.
+const ARM_MODES: &[&str] = &["sprint", "overnight"];
 
 // ---------------------------------------------------------------------------------------------
 // Options
@@ -202,6 +210,17 @@ pub fn run(root: &Path, args: &[String]) -> anyhow::Result<()> {
     if tasks.is_empty() {
         bail!("no tasks selected");
     }
+    let planners = chosen.iter().filter(|a| a.kind == "planner").count();
+    if planners > 0 && planners < chosen.len() {
+        bail!("planner arms are compared with planner arms: a plan has no hidden tests to pass");
+    }
+    if planners > 0
+        && tasks
+            .iter()
+            .any(|t| !matches!(t.source, Source::History(_)))
+    {
+        bail!("planner arms replay history tasks: use --corpus history");
+    }
     run_eval(root, &o, &chosen, &tasks)
 }
 
@@ -215,6 +234,9 @@ struct Arm {
     config: Map<String, Value>,
     fingerprint: String,
     workers: u32,
+    /// `thrust run --mode` for a `thrust` arm. Its preset sets the worker count unless the arm
+    /// names `workers` too.
+    mode: Option<String>,
     env: BTreeMap<String, String>,
     pending: Option<String>,
 }
@@ -253,6 +275,21 @@ fn parse_arm(name: &str, v: &Value) -> anyhow::Result<Arm> {
                 .with_context(|| format!("arm {name}: workers must be 1..16"))? as u32
         }
     };
+    let mode = match config.get("mode") {
+        None => None,
+        Some(m) => {
+            let m = m
+                .as_str()
+                .filter(|m| ARM_MODES.contains(m))
+                .with_context(|| {
+                    format!("arm {name}: mode must be one of {}", ARM_MODES.join("|"))
+                })?;
+            if kind != "thrust" {
+                bail!("arm {name}: mode only applies to a thrust arm, not {kind}");
+            }
+            Some(m.to_owned())
+        }
+    };
     let mut env = BTreeMap::new();
     if let Some(e) = config.get("env") {
         for (k, v) in e
@@ -283,6 +320,7 @@ fn parse_arm(name: &str, v: &Value) -> anyhow::Result<Arm> {
         config,
         fingerprint,
         workers,
+        mode,
         env,
         pending,
     })
@@ -665,13 +703,11 @@ fn init_repo(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A fresh repo in `dir` holding `rev`'s tree of `root` and no history: the agent cannot see
-/// the merge commit. Through a throwaway shared clone, so `root`'s index and worktrees are
-/// untouched.
-fn export_rev(root: &Path, rev: &str, dir: &Path) -> anyhow::Result<()> {
-    let tmp = dir.with_extension("clone");
-    let _ = std::fs::remove_dir_all(&tmp);
-    let parent = dir.parent().context("export dir has no parent")?;
+/// A shared clone of `root` in `dir`, detached at `rev`: `rev`'s tree and the history before it
+/// (and, through the clone's remote refs, whatever `root` has after it), so `root`'s index and
+/// worktrees are untouched.
+fn clone_at(root: &Path, rev: &str, dir: &Path) -> anyhow::Result<()> {
+    let parent = dir.parent().context("clone dir has no parent")?;
     std::fs::create_dir_all(parent)?;
     git(
         parent,
@@ -681,11 +717,11 @@ fn export_rev(root: &Path, rev: &str, dir: &Path) -> anyhow::Result<()> {
             "--shared",
             "--no-checkout",
             &root.to_string_lossy(),
-            &tmp.to_string_lossy(),
+            &dir.to_string_lossy(),
         ],
     )?;
     git(
-        &tmp,
+        dir,
         &[
             "-c",
             "core.autocrlf=false",
@@ -694,7 +730,16 @@ fn export_rev(root: &Path, rev: &str, dir: &Path) -> anyhow::Result<()> {
             "--detach",
             rev,
         ],
-    )?;
+    )
+    .map(|_| ())
+}
+
+/// A fresh repo in `dir` holding `rev`'s tree of `root` and no history: the agent cannot see
+/// the merge commit.
+fn export_rev(root: &Path, rev: &str, dir: &Path) -> anyhow::Result<()> {
+    let tmp = dir.with_extension("clone");
+    let _ = std::fs::remove_dir_all(&tmp);
+    clone_at(root, rev, &tmp)?;
     std::fs::remove_dir_all(tmp.join(".git"))?;
     std::fs::rename(&tmp, dir)?;
     Ok(())
@@ -994,9 +1039,21 @@ fn native(task: &Task, arm: &Arm, repo: &Path, cell: &Path) -> anyhow::Result<Ar
         score_dir: Some(repo.to_path_buf()),
         ..ArmRun::default()
     };
-    let markers = leak_markers(task);
+    let (result, leak) = read_stream(&r.out, &leak_markers(task));
+    run.leak = leak;
+    apply_result(&mut run, &result);
+    if result["is_error"] == true || r.code != Some(0) {
+        run.infra = infra_fault(&r.out).map(str::to_owned);
+    }
+    Ok(run)
+}
+
+/// The `result` line of a `claude -p` stream-json run, and whether any tool call's input names
+/// one of `markers` (a hidden-test path, or the merge commit).
+fn read_stream(out: &str, markers: &[String]) -> (Value, bool) {
     let mut result = Value::Null;
-    for line in r.out.lines() {
+    let mut leak = false;
+    for line in out.lines() {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
         };
@@ -1009,11 +1066,16 @@ fn native(task: &Task, arm: &Arm, repo: &Path, cell: &Path) -> anyhow::Result<Ar
             for b in blocks.iter().filter(|b| b["type"] == "tool_use") {
                 let input = b["input"].to_string().replace("\\\\", "/");
                 if markers.iter().any(|m| input.contains(m.as_str())) {
-                    run.leak = true;
+                    leak = true;
                 }
             }
         }
     }
+    (result, leak)
+}
+
+/// Tokens, turns and cost from a stream-json `result` line.
+fn apply_result(run: &mut ArmRun, result: &Value) {
     let u = &result["usage"];
     let n = |k: &str| u[k].as_u64().unwrap_or(0);
     run.tokens_in =
@@ -1022,10 +1084,6 @@ fn native(task: &Task, arm: &Arm, repo: &Path, cell: &Path) -> anyhow::Result<Ar
     run.tokens_out = n("output_tokens");
     run.turns = result["num_turns"].as_u64().unwrap_or(0);
     run.cost = result["total_cost_usd"].as_f64().unwrap_or(0.0);
-    if result["is_error"] == true || r.code != Some(0) {
-        run.infra = infra_fault(&r.out).map(str::to_owned);
-    }
-    Ok(run)
 }
 
 fn thrust_exe(root: &Path, o: &Opts, arm: &Arm) -> PathBuf {
@@ -1040,11 +1098,30 @@ fn thrust_exe(root: &Path, o: &Opts, arm: &Arm) -> PathBuf {
         .join(format!("thrust{}", std::env::consts::EXE_SUFFIX))
 }
 
+/// The `thrust run` arguments after the program: the board, then the worker count unless a mode
+/// is to set it, then the mode.
+fn run_args(board: &str, workers: Option<u32>, mode: Option<&str>) -> Vec<String> {
+    let mut a = sv(&["run", "--board", board]);
+    if let Some(w) = workers {
+        a.extend(sv(&["--workers", &w.to_string()]));
+    }
+    if let Some(m) = mode {
+        a.extend(sv(&["--mode", m]));
+    }
+    a
+}
+
+/// The worker count a `thrust` arm passes: its own, unless it names a `mode` and no `workers`
+/// (then the mode's preset decides).
+fn arm_workers(arm: &Arm) -> Option<u32> {
+    (arm.mode.is_none() || arm.config.contains_key("workers")).then_some(arm.workers)
+}
+
 fn board(
     task: &Task,
     arm: &Arm,
     exe: &Path,
-    workers: u32,
+    workers: Option<u32>,
     repo: &Path,
     cell: &Path,
 ) -> anyhow::Result<ArmRun> {
@@ -1101,13 +1178,7 @@ fn board(
         });
     }
     let mut a = vec![exe_s.clone()];
-    a.extend(sv(&[
-        "run",
-        "--board",
-        &id,
-        "--workers",
-        &workers.to_string(),
-    ]));
+    a.extend(run_args(&id, workers, arm.mode.as_deref()));
     let r = exec(&a, repo, &env, None, task.max_wall)?;
     std::fs::write(cell.join("run.txt"), &r.out)?;
     let mut run = ArmRun {
@@ -1123,6 +1194,8 @@ fn board(
         run.cache_write = tk["cacheCreation"].as_u64().unwrap_or(0);
         run.tokens_out = tk["output"].as_u64().unwrap_or(0);
         run.cost = tk["costUsd"].as_f64().unwrap_or(0.0);
+        // The shadow verifier's sessions are not worker sessions but they are the arm's cost.
+        run.cost += v["verifier"]["costUsd"].as_f64().unwrap_or(0.0);
     }
     if r.code != Some(0) && !r.timed_out {
         run.infra = infra_fault(&r.out).map(str::to_owned);
@@ -1158,6 +1231,9 @@ fn run_cell(root: &Path, o: &Opts, task: &Task, arm: &Arm, cell: &Path) -> anyho
             init_repo(&repo)?;
         }
     }
+    if arm.kind == "planner" {
+        return planner::cell(root, o, task, arm, &repo, &cell.join("planner"));
+    }
     let run = match arm.kind.as_str() {
         "noop" => ArmRun {
             score_dir: Some(repo.clone()),
@@ -1183,7 +1259,7 @@ fn run_cell(root: &Path, o: &Opts, task: &Task, arm: &Arm, cell: &Path) -> anyho
             task,
             arm,
             &thrust_exe(root, o, arm),
-            arm.workers,
+            arm_workers(arm),
             &repo,
             cell,
         )?,
@@ -1193,7 +1269,7 @@ fn run_cell(root: &Path, o: &Opts, task: &Task, arm: &Arm, cell: &Path) -> anyho
             let mut run = if route == "single" {
                 native(task, arm, &repo, cell)?
             } else {
-                board(task, arm, &exe, workers.max(1), &repo, cell)?
+                board(task, arm, &exe, Some(workers.max(1)), &repo, cell)?
             };
             run.route = Some(route);
             run
@@ -1409,11 +1485,14 @@ fn run_eval(root: &Path, o: &Opts, arms: &[Arm], tasks: &[Task]) -> anyhow::Resu
                     m.insert("fingerprint".into(), json!(arm.fingerprint));
                     m.insert("attempt".into(), json!(attempt));
                     m.insert("at".into(), json!(now_ms() as u64));
+                    let result = if rec.get("planner").is_some() {
+                        planner::summary(&rec["planner"])
+                    } else {
+                        format!("hidden {}/{}", rec["hiddenPassed"], rec["hiddenTotal"])
+                    };
                     eprintln!(
-                        "eval:   {} hidden {}/{} wall {:.0}s cost ${:.2}",
+                        "eval:   {} {result} wall {:.0}s cost ${:.2}",
                         rec["status"].as_str().unwrap_or("?"),
-                        rec["hiddenPassed"],
-                        rec["hiddenTotal"],
                         rec["wallSec"].as_f64().unwrap_or(0.0),
                         rec["costUsd"].as_f64().unwrap_or(0.0)
                     );
@@ -1718,13 +1797,19 @@ fn report(arms: &[Arm], tasks: &[Task], cells: &[Value], runs: u32) -> (Value, S
             timeouts,
             leaks
         ));
-        j["arms"].as_array_mut().expect("array").push(json!({
+        let mut arm_json = json!({
             "arm": a.name, "kind": a.kind, "fingerprint": a.fingerprint, "cells": mine.len(),
             "landed": landed, "passRate": pass, "meanWallSec": mean(&walls), "costUsd": cost,
             "costPerLanded": (landed > 0).then(|| cost / landed as f64),
             "costPerTestPass": (tests > 0).then(|| cost / tests as f64),
             "infra": infra, "timeouts": timeouts, "leaks": leaks,
-        }));
+        });
+        if a.kind == "planner" {
+            let s = planner::stats(&counted);
+            text.push(planner::stats_line(&s));
+            arm_json["planner"] = s;
+        }
+        j["arms"].as_array_mut().expect("array").push(arm_json);
     }
     // Pairs: every (task, run) where both arms have a non-infra final cell.
     let cell = |t: &str, r: u64, a: &str| {
@@ -1891,6 +1976,10 @@ fn dry_run(root: &Path, o: &Opts, arms: &[Arm], tasks: &[Task]) -> anyhow::Resul
     if !fixtures.is_empty() {
         problems.extend(check_fixtures(root, o, &fixtures)?);
         routes(root, o, &fixtures)?;
+    }
+    let planner_arm = |name: &String| arms.iter().any(|a| &a.name == name && a.kind == "planner");
+    if o.arms.iter().any(planner_arm) {
+        problems.extend(planner::dry_run(root, o, &history)?);
     }
     if o.screen {
         for t in &history {
@@ -2256,6 +2345,50 @@ mod tests {
     }
 
     #[test]
+    fn a_mode_arm_runs_the_board_under_the_preset_unless_it_names_workers() {
+        let sprint = arm(
+            "s",
+            json!({"kind": "thrust", "mode": "sprint", "description": "x"}),
+        );
+        assert_eq!(arm_workers(&sprint), None);
+        assert_eq!(
+            run_args("b1", arm_workers(&sprint), sprint.mode.as_deref()),
+            ["run", "--board", "b1", "--mode", "sprint"]
+        );
+        let wide = arm(
+            "w",
+            json!({"kind": "thrust", "mode": "overnight", "workers": 3}),
+        );
+        assert_eq!(
+            run_args("b1", arm_workers(&wide), wide.mode.as_deref()),
+            [
+                "run",
+                "--board",
+                "b1",
+                "--workers",
+                "3",
+                "--mode",
+                "overnight"
+            ]
+        );
+        // Without a mode the arguments are what they were.
+        let plain = arm("p", json!({"kind": "thrust", "workers": 4}));
+        assert_eq!(
+            run_args("b1", arm_workers(&plain), plain.mode.as_deref()),
+            ["run", "--board", "b1", "--workers", "4"]
+        );
+        let two = arm("t", json!({"kind": "thrust"}));
+        assert_eq!(arm_workers(&two), Some(2));
+        // The mode is config: it changes the fingerprint and shows as the one difference.
+        assert_ne!(sprint.fingerprint, two.fingerprint);
+        assert_eq!(arm_differences(&sprint, &two), vec!["mode".to_owned()]);
+        // Only a thrust arm, and only a mode `thrust run` knows.
+        assert!(parse_arm("n", &json!({"kind": "native", "mode": "sprint"})).is_err());
+        assert!(parse_arm("x", &json!({"kind": "thrust", "mode": "fast"})).is_err());
+        assert!(parse_arm("x", &json!({"kind": "thrust", "mode": 1})).is_err());
+    }
+
+    #[test]
     fn lock_drift_names_what_changed() {
         let old = json!({"arms": {"a": "1"}, "runs": 3, "tasks": {"t": "h1"}});
         assert!(lock_drift(&old, &old).is_empty());
@@ -2308,6 +2441,23 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let arms = load_arms(&root.join("eval/arms.json")).unwrap();
         assert!(arms.iter().any(|a| a.name == "oracle") && arms.iter().any(|a| a.name == "noop"));
+        for (name, mode) in [
+            ("thrust-sprint", "sprint"),
+            ("thrust-overnight", "overnight"),
+        ] {
+            let a = arms.iter().find(|a| a.name == name).unwrap();
+            assert_eq!((a.kind.as_str(), a.mode.as_deref()), ("thrust", Some(mode)));
+            assert_eq!(arm_workers(a), None, "{name}: the preset sets the workers");
+        }
+        // The verifier arm is thrust-2 plus one env variable: the one difference.
+        let two = arms.iter().find(|a| a.name == "thrust-2").unwrap();
+        let ver = arms.iter().find(|a| a.name == "thrust-verifier").unwrap();
+        assert_eq!(
+            ver.env.get("THRUST_VERIFIER").map(String::as_str),
+            Some("shadow")
+        );
+        assert_eq!((ver.kind.as_str(), arm_workers(ver)), ("thrust", Some(2)));
+        assert_eq!(arm_differences(ver, two), vec!["env".to_owned()]);
         let o = parse_opts(root, &sv(&["--dry-run", "--corpus", "history"])).unwrap();
         let tasks = load_tasks(root, &o).unwrap();
         let history = tasks

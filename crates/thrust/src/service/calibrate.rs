@@ -19,6 +19,10 @@
 //! comes the same way from the repo's landed merges (`Priors::with_merge_gate`). Once the repo
 //! has `MIN_BLEND_SAMPLES` history samples a planner's own estimate is blended toward the
 //! calibrated prior, and lint compares the two.
+//!
+//! `plan route` also reads the tuning registry's `route.*` and `cost.*` parameters and, from the
+//! repo's recorded context bins, a context failure curve ([`RouteTuning`], docs/tuning.md,
+//! docs/continuation.md). With neither the route is what it always was.
 
 pub mod tuning;
 
@@ -31,12 +35,16 @@ use thrust_core::coupling::{ChurnStats, scope_coupling};
 use thrust_core::optimize::{self, Suggestion};
 use thrust_core::plan::{PlanFile, PlanReport, PlannedTask, check_plan, check_scope};
 use thrust_core::planlint::{self, Lint, LintContext, Severity};
+use thrust_core::reeval::knee::CtxBin;
 use thrust_core::repair::{self, Fix};
 use thrust_core::router::{self, PastTask, Shape, TierAdvice};
 use thrust_core::sim::estimate::{self, Priors, SessionSample, TaskFacts};
-use thrust_core::sim::{self, Estimate, Route, RouteInput, RouteReport, SimTask};
+use thrust_core::sim::rot::RotCurve;
+use thrust_core::sim::{self, Estimate, Route, RouteInput, RouteReport, RouteRot, SimTask};
 use thrust_store::rusqlite;
 
+pub use self::tuning::RouteTuning;
+use super::activity::CTX_BINS_KEY;
 use super::{BoardError, Code, Result, Service};
 use crate::clock;
 
@@ -328,28 +336,35 @@ fn calibrate_tokens(rows: Vec<SpendRow>) -> TokenCalibration {
 
 impl Service<'_> {
     /// The repo's finished non-fix tasks with an outcome, as the tier router reads them: shape,
-    /// planned tier and effort, and whether they landed on the first gate attempt with no fix
-    /// task.
+    /// planned tier and effort, the model of the task's last session that recorded one, and
+    /// whether they landed on the first gate attempt with no fix task.
     pub fn tier_history(&self, repo_key: &str) -> Result<Vec<PastTask>> {
         self.read(|c| {
             let mut st = c.prepare_cached(
                 "SELECT t.plan_json, t.write_scope_json,
                         o.outcome = 'landed' AND o.attempts <= 1 AND NOT EXISTS (
-                          SELECT 1 FROM merge_items m WHERE m.fix_of = t.id AND m.task_id <> t.id)
+                          SELECT 1 FROM merge_items m WHERE m.fix_of = t.id AND m.task_id <> t.id),
+                        (SELECT v.value FROM run_sessions rs JOIN meta v ON v.key = ?2 || rs.id
+                          WHERE rs.task_id = t.id
+                          ORDER BY rs.started_at DESC, rs.rowid DESC LIMIT 1)
                  FROM task_outcomes o JOIN tasks t ON t.id = o.task_id
                  JOIN boards b ON b.id = o.board_id
                  WHERE b.repo_root = ?1 AND o.fix_of IS NULL ORDER BY o.at, o.rowid",
             )?;
-            let rows = st.query_map(rusqlite::params![repo_key], |r| {
-                Ok((
-                    r.get::<_, Option<String>>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, bool>(2)?,
-                ))
-            })?;
+            let rows = st.query_map(
+                rusqlite::params![repo_key, super::activity::MODEL_KEY],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, bool>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                    ))
+                },
+            )?;
             let mut out = Vec::new();
             for row in rows {
-                let (plan_json, scope_json, first_try) = row?;
+                let (plan_json, scope_json, first_try, model) = row?;
                 let plan: Option<Value> = plan_json.and_then(|p| serde_json::from_str(&p).ok());
                 let s = |k: &str| {
                     plan.as_ref()
@@ -361,6 +376,7 @@ impl Service<'_> {
                     shape: stored_shape(plan.as_ref(), &scope_json),
                     tier: s("tier"),
                     effort: s("effort"),
+                    model,
                     first_try,
                 });
             }
@@ -425,6 +441,45 @@ impl Service<'_> {
             Ok(out)
         })?;
         Ok(calibrate_tokens(rows))
+    }
+
+    /// The context failure curve of the repo's recorded sessions (their `activity.ctxbins`):
+    /// `None` until 30 sessions give a knee and a positive slope past it.
+    pub fn rot_curve(&self, repo_key: &str) -> Result<Option<RotCurve>> {
+        let sessions: Vec<Vec<CtxBin>> = self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT m.value FROM run_sessions rs
+                 JOIN runs r ON r.id = rs.run_id JOIN boards b ON b.id = r.board_id
+                 JOIN meta m ON m.key = ?2 || rs.id
+                 WHERE b.repo_root = ?1 ORDER BY rs.id",
+            )?;
+            let rows = st.query_map(rusqlite::params![repo_key, CTX_BINS_KEY], |r| {
+                r.get::<_, String>(0)
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.extend(serde_json::from_str(&row?).ok());
+            }
+            Ok(out)
+        })?;
+        Ok(RotCurve::fit(&sessions))
+    }
+
+    /// What `plan route` takes from the registry at `root` and the repo's history: the active
+    /// `route.*` and `cost.*` parameters, and (once the sessions give a curve) the curve with
+    /// each task's predicted peak context from the token calibration.
+    pub fn route_tuning(
+        &self,
+        root: &std::path::Path,
+        repo_key: &str,
+        plan: &PlanFile,
+    ) -> Result<RouteTuning> {
+        let mut t = RouteTuning::from_registry(root);
+        t.rot = self.rot_curve(repo_key)?;
+        if t.rot.is_some() {
+            t.ctx_tokens = self.token_calibration(repo_key)?.predicted_ctx(plan);
+        }
+        Ok(t)
     }
 }
 
@@ -770,6 +825,9 @@ pub struct RouteOut {
     pub arch_map: bool,
     pub priors: Priors,
     pub estimates: BTreeMap<String, TaskEstimate>,
+    /// The active tuning parameters the route used, by name (absent when none).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub tuned: BTreeMap<String, Value>,
     /// The largest worker count the route considered.
     pub workers_cap: u32,
     /// Where `workers_cap` came from.
@@ -831,6 +889,7 @@ pub fn route_out(
     repo: &RepoFacts,
     priors: &Priors,
     opts: RouteOpts,
+    tuning: &RouteTuning,
     fold_case: bool,
 ) -> Result<RouteOut> {
     let check = check_plan(&plan.tasks, fold_case);
@@ -869,7 +928,8 @@ pub fn route_out(
         .filter(|t| t.deferred())
         .map(|t| t.key.clone())
         .collect();
-    let cost = priors.cost_model();
+    let mut cost = priors.cost_model();
+    tuning.apply_cost(&mut cost);
     let (cap, source) = if opts.max_workers == WORKERS_FROM_ADMISSION {
         (admission_workers(), WorkersCapSource::Admission)
     } else {
@@ -883,6 +943,11 @@ pub fn route_out(
         cost,
         runs: opts.runs,
         seed: opts.seed,
+        thresholds: tuning.thresholds,
+        rot: tuning.rot.map(|curve| RouteRot {
+            curve,
+            ctx_tokens: &tuning.ctx_tokens,
+        }),
     })
     .map_err(|e| BoardError::new(Code::Invalid, format!("cannot simulate the plan: {e}")))?;
     let workers = match &report.route {
@@ -910,6 +975,7 @@ pub fn route_out(
         arch_map: repo.map,
         priors: priors.clone(),
         estimates,
+        tuned: tuning.tuned.clone(),
         workers_cap: cap,
         workers_cap_source: source,
         tier_suggestions: Vec::new(),
@@ -1068,14 +1134,30 @@ mod tests {
             runs: 10,
             ..RouteOpts::default()
         };
-        let base = route_out(&p, &RepoFacts::default(), &Priors::default(), opts, false).unwrap();
+        let base = route_out(
+            &p,
+            &RepoFacts::default(),
+            &Priors::default(),
+            opts,
+            &RouteTuning::default(),
+            false,
+        )
+        .unwrap();
         let slow = Priors {
             spinup_min: 9.0,
             spinup_tokens: 1,
             spinup_samples: 3,
             ..Priors::default()
         };
-        let out = route_out(&p, &RepoFacts::default(), &slow, opts, false).unwrap();
+        let out = route_out(
+            &p,
+            &RepoFacts::default(),
+            &slow,
+            opts,
+            &RouteTuning::default(),
+            false,
+        )
+        .unwrap();
         // One task, one worker: P50 = spin-up + 10 + merge gate.
         let c = thrust_core::sim::CostModel::default();
         assert_eq!(
@@ -1119,7 +1201,15 @@ mod tests {
             churn,
             ..RepoFacts::default()
         };
-        let out = route_out(&p, &repo, &Priors::default(), RouteOpts::default(), false).unwrap();
+        let out = route_out(
+            &p,
+            &repo,
+            &Priors::default(),
+            RouteOpts::default(),
+            &RouteTuning::default(),
+            false,
+        )
+        .unwrap();
         assert_eq!(out.max_coupling, 70);
         assert_eq!(out.report.route, Route::Single);
     }

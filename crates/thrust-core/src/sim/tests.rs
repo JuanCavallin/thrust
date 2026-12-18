@@ -93,6 +93,8 @@ fn cycles_and_unknown_deps_are_errors() {
         cost: CostModel::default(),
         runs: 10,
         seed: 1,
+        thresholds: RouteThresholds::default(),
+        rot: None,
     };
     assert!(route(&input).is_err());
 }
@@ -259,6 +261,8 @@ fn route_of(tasks: &[SimTask], deferred: &[String], coupling: u32) -> RouteRepor
         cost: CostModel::default(),
         runs: 200,
         seed: 11,
+        thresholds: RouteThresholds::default(),
+        rot: None,
     })
     .unwrap()
 }
@@ -333,6 +337,185 @@ fn route_with_heavy_coupling_is_single() {
     assert!(r.reasons.iter().any(|s| s.contains("at or above 60")));
 }
 
+fn route_with(
+    tasks: &[SimTask],
+    coupling: u32,
+    thresholds: RouteThresholds,
+    rot: Option<RouteRot<'_>>,
+) -> RouteReport {
+    route(&RouteInput {
+        tasks,
+        deferred: &[],
+        max_workers: 4,
+        max_coupling: coupling,
+        cost: CostModel::default(),
+        runs: 200,
+        seed: 11,
+        thresholds,
+        rot,
+    })
+    .unwrap()
+}
+
+#[test]
+fn route_thresholds_default_to_the_constants_and_decide_when_given() {
+    let t = independent(6);
+    let d = RouteThresholds::default();
+    assert_eq!(
+        (d.cp_share_single, d.min_gain, d.coupling_single),
+        (0.7, 0.15, 60)
+    );
+    let base = route_of(&t, &[], 20);
+    assert_eq!(route_with(&t, 20, d, None), base);
+    assert!(matches!(base.route, Route::Board { .. }));
+
+    // Each threshold alone moves the decision, and the reasons print the number in force.
+    let share = RouteThresholds {
+        cp_share_single: 0.1,
+        ..d
+    };
+    let r = route_with(&t, 20, share, None);
+    assert_eq!(r.route, Route::Single);
+    assert!(
+        r.reasons.iter().any(|s| s.contains("above 10%")),
+        "{:?}",
+        r.reasons
+    );
+    let gain = RouteThresholds {
+        min_gain: 0.99,
+        ..d
+    };
+    let r = route_with(&t, 20, gain, None);
+    assert_eq!(r.route, Route::Single);
+    assert!(
+        r.reasons.iter().any(|s| s.contains("needs 99%")),
+        "{:?}",
+        r.reasons
+    );
+    let coupling = RouteThresholds {
+        coupling_single: 10,
+        ..d
+    };
+    let r = route_with(&t, 20, coupling, None);
+    assert_eq!(r.route, Route::Single);
+    assert!(
+        r.reasons.iter().any(|s| s.contains("at or above 10")),
+        "{:?}",
+        r.reasons
+    );
+    // Looser thresholds keep the board where the defaults would pick one session.
+    let r = route_with(
+        &t,
+        75,
+        RouteThresholds {
+            coupling_single: 90,
+            ..d
+        },
+        None,
+    );
+    assert!(matches!(r.route, Route::Board { .. }), "{:?}", r.reasons);
+}
+
+fn curve() -> RotCurve {
+    RotCurve {
+        knee_tokens: 40_000,
+        per_10k: 0.2,
+        cap: 0.5,
+    }
+}
+
+fn ctx_of(tasks: &[SimTask], tokens: u64) -> BTreeMap<String, u64> {
+    tasks.iter().map(|t| (t.key.clone(), tokens)).collect()
+}
+
+#[test]
+fn a_curve_nothing_reaches_changes_no_number() {
+    let t = independent(6);
+    let base = route_of(&t, &[], 0);
+    assert_eq!(base.context_rot, None);
+    // Every estimate under the knee, one session's sum under it too; and no estimates at all.
+    let low = ctx_of(&t, 22_000);
+    let none = BTreeMap::new();
+    for ctx in [&low, &none] {
+        let rot = RouteRot {
+            curve: curve(),
+            ctx_tokens: ctx,
+        };
+        let r = route_with(&t, 0, RouteThresholds::default(), Some(rot));
+        let rep = r.context_rot.clone().expect("a supplied curve is reported");
+        assert!(rep.tasks.is_empty());
+        assert_eq!(rep.single_p_fail, 0.0);
+        assert_eq!(
+            RouteReport {
+                context_rot: None,
+                ..r
+            },
+            base
+        );
+    }
+}
+
+#[test]
+fn context_rot_adds_rework_to_tasks_past_the_knee_and_to_one_long_session() {
+    let t = independent(6);
+    let base = route_of(&t, &[], 0);
+    let big = ctx_of(&t, 100_000);
+    let rot = RouteRot {
+        curve: curve(),
+        ctx_tokens: &big,
+    };
+    let r = route_with(&t, 0, RouteThresholds::default(), Some(rot));
+    let rep = r.context_rot.clone().unwrap();
+    assert_eq!(rep.tasks.len(), 6);
+    assert!(rep.tasks.values().all(|&p| p == 0.5), "{rep:?}");
+    // One spin-up, then each task's growth over it.
+    assert_eq!(rep.single_ctx_tokens, 20_000 + 6 * 80_000);
+    assert_eq!(rep.single_p_fail, 0.5);
+    for (a, b) in r.boards.iter().zip(&base.boards) {
+        assert!(a.p50 > b.p50 && a.tokens > b.tokens, "{a:?} vs {b:?}");
+    }
+    assert!(r.single.p50 > base.single.p50 && r.single.tokens > base.single.tokens);
+    assert!(
+        r.reasons
+            .iter()
+            .any(|s| s.starts_with("Past 40000 context tokens"))
+    );
+    assert!(r.reasons.iter().all(|s| !s.contains("t0")), "numbers only");
+}
+
+#[test]
+fn only_the_one_long_session_rots_when_each_task_is_small() {
+    let t = independent(6);
+    let base = route_of(&t, &[], 0);
+    // 30k each is under the 40k knee; one session doing all six reaches 80k.
+    let small = ctx_of(&t, 30_000);
+    let rot = RouteRot {
+        curve: curve(),
+        ctx_tokens: &small,
+    };
+    let r = route_with(&t, 0, RouteThresholds::default(), Some(rot));
+    assert_eq!(r.boards, base.boards);
+    assert!(r.single.p50 > base.single.p50);
+    assert!(r.speedup > base.speedup);
+    let rep = r.context_rot.unwrap();
+    assert!(rep.tasks.is_empty());
+    assert_eq!(rep.single_ctx_tokens, 80_000);
+}
+
+#[test]
+fn a_task_with_no_estimate_does_not_rot() {
+    let t = independent(3);
+    let one = BTreeMap::from([("t1".to_string(), 100_000u64)]);
+    let rot = RouteRot {
+        curve: curve(),
+        ctx_tokens: &one,
+    };
+    let rep = route_with(&t, 0, RouteThresholds::default(), Some(rot))
+        .context_rot
+        .unwrap();
+    assert_eq!(rep.tasks.keys().collect::<Vec<_>>(), ["t1"]);
+}
+
 #[test]
 fn route_tiny_work_and_empty_plans_are_single() {
     // 4 min of work, under 3 x 0.5 min spin-up x 4 tasks.
@@ -363,6 +546,8 @@ fn route_startup_floor_follows_the_calibrated_spinup() {
             cost,
             runs: 50,
             seed: 3,
+            thresholds: RouteThresholds::default(),
+            rot: None,
         })
         .unwrap();
         r.reasons
@@ -540,6 +725,8 @@ proptest! {
             cost: CostModel::default(),
             runs: 20,
             seed: 5,
+            thresholds: RouteThresholds::default(),
+            rot: None,
         })
         .unwrap();
         prop_assert!(!r.reasons.is_empty());

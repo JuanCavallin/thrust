@@ -2,14 +2,17 @@
 //! repo, frozen manifests recomputed from the board events and outcomes, and `tune.changed`
 //! events. The rules are `thrust_core::tuning`'s.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::Serialize;
 use serde_json::{Value, json};
 use thrust_core::outcome::hash_hex;
+use thrust_core::sim::rot::RotCurve;
+use thrust_core::sim::{CostModel, RouteThresholds};
 use thrust_core::tuning::{
-    EvidenceFile, FrozenRef, Manifest, PairedStats, Param, Registry, check_promotion, promoted,
-    reverted,
+    EvidenceFile, FrozenRef, Manifest, PairedStats, Param, Registry, accepts, check_promotion,
+    knee_model, promoted, reverted,
 };
 use thrust_store::{Conn, EventType, rusqlite};
 
@@ -63,7 +66,78 @@ pub fn save(root: &Path, r: &Registry) -> Result<()> {
 /// an unknown name or an unreadable registry (consumers then keep their own default).
 pub fn effective(root: &Path, name: &str) -> Option<Value> {
     let r = load(root).ok()?;
-    Some(r.params.get(name)?.effective().clone())
+    Some(r.param(name)?.effective().clone())
+}
+
+/// The per-model knees in force in `root`'s registry (`restart.knee_tokens.<model>`, active ones
+/// only); empty for an unreadable registry, so every model keeps the global knee.
+pub fn knees_by_model(root: &Path) -> BTreeMap<String, u64> {
+    load(root).map(|r| r.knees_by_model()).unwrap_or_default()
+}
+
+/// What `plan route` takes from the tuning registry and the repo's recorded sessions besides the
+/// priors. The default changes nothing: today's thresholds, the history-calibrated cost model
+/// and no failure curve.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RouteTuning {
+    /// The `route.*` parameters.
+    pub thresholds: RouteThresholds,
+    /// `cost.spinup_tokens`, replacing the calibrated spin-up tokens.
+    pub spinup_tokens: Option<u64>,
+    /// `cost.merge_gate_min`, replacing the calibrated merge gate.
+    pub merge_gate_min: Option<f64>,
+    /// The context failure curve of the repo's recorded sessions.
+    pub rot: Option<RotCurve>,
+    /// Predicted peak context tokens by plan key, for the curve.
+    pub ctx_tokens: BTreeMap<String, u64>,
+    /// The active registry parameters applied, by name.
+    pub tuned: BTreeMap<String, Value>,
+}
+
+impl RouteTuning {
+    /// The `route.*` and `cost.*` parameters of `root`'s registry that are active. A parameter
+    /// that is not active (promoted on too few pairs, or never) leaves today's value. An
+    /// unreadable registry or a value its consumer does not take changes nothing (`tune ls`
+    /// reports the file).
+    pub fn from_registry(root: &Path) -> RouteTuning {
+        let mut t = RouteTuning::default();
+        let Ok(r) = load(root) else {
+            return t;
+        };
+        let mut tuned = BTreeMap::new();
+        let mut take = |name: &str| {
+            let p = r.params.get(name)?;
+            if !(p.active && accepts(name, &p.value)) {
+                return None;
+            }
+            tuned.insert(name.to_owned(), p.value.clone());
+            Some(p.value.clone())
+        };
+        if let Some(x) = take("route.cp_share_single").and_then(|v| v.as_f64()) {
+            t.thresholds.cp_share_single = x;
+        }
+        if let Some(x) = take("route.min_gain").and_then(|v| v.as_f64()) {
+            t.thresholds.min_gain = x;
+        }
+        if let Some(x) = take("route.coupling_single").and_then(|v| u32::try_from(v.as_u64()?).ok())
+        {
+            t.thresholds.coupling_single = x;
+        }
+        t.spinup_tokens = take("cost.spinup_tokens").and_then(|v| v.as_u64());
+        t.merge_gate_min = take("cost.merge_gate_min").and_then(|v| v.as_f64());
+        t.tuned = tuned;
+        t
+    }
+
+    /// `cost` with the active `cost.*` parameters laid over it.
+    pub fn apply_cost(&self, cost: &mut CostModel) {
+        if let Some(n) = self.spinup_tokens {
+            cost.spinup_tokens = n;
+        }
+        if let Some(m) = self.merge_gate_min {
+            cost.merge_gate_min = m;
+        }
+    }
 }
 
 /// The registry's part of the config fingerprint: `None` while no parameter is active, so a
@@ -129,7 +203,7 @@ fn outcome_source_hash(c: &Conn, boards: &[FrozenRef]) -> Result<String> {
 /// before, fingerprint after)`. A read-only parameter is refused.
 pub fn revert_param(root: &Path, name: &str) -> Result<(Param, Param, String, String)> {
     let mut registry = load(root)?;
-    let Some(param) = registry.params.get(name).cloned() else {
+    let Some(param) = registry.param(name) else {
         return Err(BoardError::new(
             Code::NotFound,
             format!("no tuning parameter {name}"),
@@ -147,7 +221,12 @@ pub fn revert_param(root: &Path, name: &str) -> Result<(Param, Param, String, St
     }
     let before = registry.fingerprint();
     let next = reverted(&param);
-    registry.params.insert(name.to_owned(), next.clone());
+    if knee_model(name).is_some() {
+        // A per-model knee at its default is not stored at all.
+        registry.params.remove(name);
+    } else {
+        registry.params.insert(name.to_owned(), next.clone());
+    }
     let after = registry.fingerprint();
     save(root, &registry)?;
     Ok((param, next, before, after))
@@ -201,7 +280,7 @@ impl Service<'_> {
     /// records a `tune.changed` event on the manifest's first board.
     pub fn tune_promote(&self, root: &Path, name: &str, ev: &EvidenceFile) -> Result<Promotion> {
         let mut registry = load(root)?;
-        let Some(param) = registry.params.get(name).cloned() else {
+        let Some(param) = registry.param(name) else {
             return Err(BoardError::new(
                 Code::NotFound,
                 format!("no tuning parameter {name}"),
@@ -271,5 +350,92 @@ impl Service<'_> {
             )
         })?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use thrust_core::tuning::{Evidence, Source, registry_v1};
+
+    fn write_registry(root: &Path, set: &[(&str, Value, bool)]) {
+        let mut r = registry_v1();
+        for (name, value, active) in set {
+            let p = r.params[*name].clone();
+            r.params.insert(
+                (*name).to_owned(),
+                Param {
+                    value: value.clone(),
+                    source: Source::Measured,
+                    evidence: Some(Evidence {
+                        kind: "paired".into(),
+                        n: p.min_samples,
+                        interval: (0.1, 0.2),
+                        manifest_hash: "h".into(),
+                    }),
+                    active: *active,
+                    ..p
+                },
+            );
+        }
+        save(root, &r).unwrap();
+    }
+
+    #[test]
+    fn nothing_active_is_todays_route() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(RouteTuning::from_registry(d.path()), RouteTuning::default());
+        // Promoted but not active, or active with a value the route cannot take: ignored.
+        write_registry(
+            d.path(),
+            &[
+                ("route.min_gain", json!(0.4), false),
+                ("route.coupling_single", json!(0), true),
+                ("cost.merge_gate_min", json!("slow"), true),
+            ],
+        );
+        assert_eq!(RouteTuning::from_registry(d.path()), RouteTuning::default());
+        // An unreadable registry changes nothing either.
+        std::fs::write(d.path().join(TUNING_FILE), "{ not json").unwrap();
+        assert_eq!(RouteTuning::from_registry(d.path()), RouteTuning::default());
+    }
+
+    #[test]
+    fn active_parameters_replace_the_defaults_and_the_calibrated_cost() {
+        let d = tempfile::tempdir().unwrap();
+        write_registry(
+            d.path(),
+            &[
+                ("route.cp_share_single", json!(0.5), true),
+                ("route.min_gain", json!(0.3), true),
+                ("route.coupling_single", json!(40), true),
+                ("cost.spinup_tokens", json!(9_000), true),
+                ("cost.merge_gate_min", json!(1.5), true),
+            ],
+        );
+        let t = RouteTuning::from_registry(d.path());
+        assert_eq!(
+            (
+                t.thresholds.cp_share_single,
+                t.thresholds.min_gain,
+                t.thresholds.coupling_single
+            ),
+            (0.5, 0.3, 40)
+        );
+        assert_eq!(t.tuned.len(), 5);
+        // The history-calibrated spin-up minutes stay; the two cost parameters replace theirs.
+        let mut cost = CostModel {
+            spinup_min: 2.0,
+            merge_gate_min: 0.04,
+            ..CostModel::default()
+        };
+        t.apply_cost(&mut cost);
+        assert_eq!(
+            (cost.spinup_min, cost.spinup_tokens, cost.merge_gate_min),
+            (2.0, 9_000, 1.5)
+        );
+        let mut same = CostModel::default();
+        RouteTuning::default().apply_cost(&mut same);
+        assert_eq!(same, CostModel::default());
     }
 }

@@ -112,6 +112,107 @@ command that may stop at its first failure. A failing test the task added is not
 tip: the targeted base run then runs nothing, which counts as no verdict (it is rerun in the task's
 worktree only), and the whole base check, cached per tip, says whether the base itself is red.
 
+## Execution modes
+
+`thrust run --mode sprint|overnight`, or `run.mode` in `.thrust/settings.json`, is a preset over
+knobs `thrust run` already has. It fills only what you did not set. With no mode `thrust run`
+is exactly what it was.
+
+| Knob | `sprint` | `overnight` |
+| --- | --- | --- |
+| Sessions at once (`--workers`) | 2, today's default | 1 |
+| Continuation decisions (`THRUST_CONTINUATION`, [continuation.md](continuation.md)) | off | on |
+| Per-task checks (stop check, `thrust check`) | on | on |
+| Merge gate | the board's full verify | the board's full verify |
+
+The last two rows are on in every run, so a mode has nothing to set for them. `sprint` is
+today's defaults under a name; `overnight` is one session at a time with the continuation
+decisions on ([continuation.md](continuation.md)): each stop gets a recorded choice (resume,
+fork or fresh, with its reason), and with a context knee measured (`restart.knee_tokens`) a
+session that reaches it is wound down and restarted fresh with its handoff. Without a knee
+nothing restarts early. Every task already gets its own session, and a requeued one starts
+fresh with the last checkpoint in its prompt, in either mode.
+
+What you set wins, strongest first:
+
+1. `--workers` on the command line. `--mode` itself beats `run.mode` in settings.
+2. `workers` in `.thrust/settings.json`, read by `thrust run` only when a mode is set. The
+   `auto` that `thrust setup` writes counts as unset (setup writes every key), so ask for it
+   with `--workers auto`.
+3. `THRUST_CONTINUATION`, when set to anything but blank: `1` is on, any other value is off.
+4. The preset.
+
+The run's log prints one line, `mode overnight: workers 1 (preset), continuation on (preset)`,
+naming each value and who decided it. An unknown mode or an unreadable `workers` in the settings
+refuses the run (exit 1); `--mode fast` is a usage error (exit 2). Settings example:
+
+```json
+{ "run": { "mode": "overnight" } }
+```
+
+`overnight` was meant to use the strictest restart and stall caps, but those are constants, not
+knobs: `ESCALATE_AFTER_RESTARTS` (2), `MAX_NOT_DONE_RESPAWNS` (1), `MAX_INTERRUPTIONS` (3),
+`MAX_LAUNCH_RELAUNCHES` (2), `MAX_PLAN_LIMIT_REQUEUES` (5) and the stall step and replan count.
+The session token and tool-call caps exist only as a field of the runner. The fix-chain limit is
+per board (`thrust ui set --fix-limit`, `rails.fixLimit` is not read by the run), and it is
+persistent, so a run's mode does not touch it. A mode sets none of these; make one a flag or a
+registry parameter first. To compare the modes on the same plans, use the `thrust-sprint` and
+`thrust-overnight` arms of [eval.md](eval.md) (`thrust-2` is the null pair of `thrust-sprint`).
+
+## Fresh read-only verifier (shadow)
+
+A task's own checks passing says its tests are green, not that its diff does what its acceptance
+criteria ask. With the verifier on, a fresh `claude -p` that never saw the task reads the branch's
+diff against those criteria and answers `pass`, `fail` or `unsure`. In shadow mode (the only mode)
+the answer is recorded and shown by `board report`, and changes nothing: no task state, no merge,
+no hold. Off by default: with nothing set the merge runner is exactly what it was.
+
+Turn it on with `THRUST_VERIFIER=shadow`, or in `.thrust/settings.json`:
+
+```json
+{ "verifier": { "mode": "shadow", "model": "sonnet" } }
+```
+
+The environment wins when it is set to anything but blank, and only `shadow` turns the verifier on:
+`off`, `block` or any other value is off, over a settings file that says `shadow`.
+`THRUST_VERIFIER_MODEL` (over `verifier.model`) names the model, `sonnet` by default; a name with
+characters outside letters, digits and `._:[]-` is ignored. `thrust setup --write` keeps the key.
+Nothing runs when the `claude` CLI is not found (`THRUST_CLAUDE_BIN` or PATH).
+
+When the merge runner takes a queued item (the task is in review, its own checks green), it starts
+one session on a thread, beside the gate, and records finished sessions between items:
+
+- **Fresh and read-only**: not the implementer's session, no `--resume`. Tools are `Read`, `Glob`
+  and `Grep` only (`--tools` and `--allowedTools`), no MCP servers, no user settings (the repo's own
+  load, as they do for a worker), no saved transcript, 12 turns, a 300 s timeout, the environment
+  without billing keys, the prompt on stdin, the answer in a strict JSON shape (`verdict`,
+  `reason`, `unmet`). It is the shadow judge's machinery (`THRUST_CLAUDE_BIN` picks the CLI).
+- **What it reads**: the repo's main checkout, whatever is checked out there (usually the target
+  branch, without the change; the task's worktree is deleted at landing, and a session in it would
+  block that), and the prompt: the
+  task's title, acceptance and criteria and the diff from the merge base to the branch head, cut at
+  60 KB, each inside `<untrusted-board-content>` with `<` as `&lt;`.
+- **Recorded**: one `judge_shadow` row, subject `verifier.task`: `judged` is the verdict or `error`,
+  `actual` is `pass` (the pipeline's answer then: its own checks were green) and `detail` has the
+  branch head, reason, unmet criteria ids, model, time and cost. A failure, a timeout or an answer
+  outside the schema is recorded as `error` and changes nothing. A branch head is asked about once.
+- **The gate never waits for it.** The runner records a finished session between items and, with
+  the queue empty, stays up polling it until sessions in flight are recorded (300 s at most), so a
+  late item is not left waiting. A stop (`thrust run` ending) does not wait for them.
+
+It is one more `claude` process beside a gate that may be building: count it on a small machine
+(see [Workers and memory](#workers-and-memory-on-a-16-gb-machine)), and it spends plan usage on
+every gated item.
+
+Read the result in `thrust board report` ([measurement.md](measurement.md#shadow-verifier)):
+verdicts by kind, and each task's first verdict against whether its gate went red. To measure it,
+pair the `thrust-verifier` arm with `thrust-2` ([eval.md](eval.md)).
+
+A `block` mode, which would hold the merge on a `fail`, is not built. It would put the session on
+the gate's critical path (the gate would wait, and a slow or failed session would have to
+decide whether to hold) and need a hold reason the person can approve past. Decide it from
+shadow data first: a `fail` that the gate lets through often is the case for it.
+
 ## Dev Drive setup (Windows)
 
 A Dev Drive is a ReFS volume that Defender scans asynchronously (performance mode), which makes
@@ -142,6 +243,9 @@ One run is mostly noise. Compare a change with paired runs as
   `thrust board report --compare <board>`.
 - Before tuning a lint or the planner against a score, run `thrust plan backtest`: it scores
   each rule against recorded outcomes and says when there are too few boards to judge.
+- To judge a plan without running it, score its write scopes against what a real landing
+  changed with `thrust plan score` ([docs/eval.md](eval.md)): recall, spillover, collisions
+  and missing barriers.
 - To pool results across machines or repos, use `thrust stats export --out <file>`: outcomes
   with no titles and hashed paths, repo-specific rows apart from the general rates. It never
   uses the network; sharing the file is up to you.

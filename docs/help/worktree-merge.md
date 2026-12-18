@@ -24,6 +24,10 @@ runs (their sessions count against the cap). `--reserve <size>` (env THRUST_RUN_
 default 2G) is memory kept free: no session starts below it, and when memory gets critically low
 the newest session stops and its task is requeued without counting an attempt.
 
+`--mode sprint|overnight` (or `run.mode` in `.thrust/settings.json`) presets workers and the
+continuation decisions: overnight is one worker with continuation on. `--workers` and a
+`workers` setting win over it; see docs/operations.md.
+
 To free memory, `thrust board pause` (running sessions finish, no new ones start) or fewer
 workers. Never kill `thrust run` or its sessions; an interrupted run recovers its tasks on
 restart, which happens only when the user agrees.

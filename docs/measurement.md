@@ -2,8 +2,9 @@
 
 `thrust board report [--board <id>] [--compare <board>] [--json]` is the automated retrospective
 of one board. It
-reads the board's store and nothing else: no git, no transcripts, no network. Any session may run
-it, and it works on a running board, where open intervals end at the time of the report (`at`).
+reads the board's store and, for scope spillover, the gate refusal record beside it: no git, no
+transcripts, no network. Any session may run it, and it works on a running board, where open
+intervals end at the time of the report (`at`).
 
 This page defines each number in the report, says where it comes from, lists what the store does
 not record yet, and describes the paired method for comparing two ways of doing the same work.
@@ -21,6 +22,9 @@ not record yet, and describes the paired method for comparing two ways of doing 
 | `events` of type `plan.forecast` (`p50`, `p80` in minutes) | forecast against measured wall |
 | `runs` (`workers`, start and end) | idle capacity, the workers of the what-ifs |
 | `evidence` of kind `verify` with `gate: true`, red | red gate classes |
+| `evidence` of kind `test`, `verify` (not `gate`) and `merge` with `flaky`; `gate_steps` of step `base`; `observed` events `stop-check`, `stop-check-pass` | integration drift |
+| `events` of type `board.edited` (`widened`); `task_proposals` of held tasks; `gate-refusals.jsonl` beside the DB (the one file) | scope spillover |
+| `judge_shadow` rows of subject `verifier.task` | the shadow verifier section (absent without rows) |
 | `test_results` of the board's merge items | the flaky quarantine list |
 | `gate_rules` not revoked | gate rules in force |
 
@@ -36,9 +40,9 @@ not record yet, and describes the paired method for comparing two ways of doing 
 - **estimate**: estimate error over done tasks that have an estimate (see
   [Estimate error](#estimate-error)).
 - **tasks**: one entry per task, in board order.
-- **forecast**, **idle**, **counterfactuals**, **cache**, **reds**, **quarantine**,
-  **gateRules**, **context**: see the sections below. **comparison** is set only with
-  `--compare`.
+- **forecast**, **idle**, **counterfactuals**, **cache**, **reds**, **drift**, **spillover**,
+  **quarantine**, **gateRules**, **context**: see the sections below. **verifier** is present
+  only when the shadow verifier ran (see below). **comparison** is set only with `--compare`.
 
 ## Task numbers
 
@@ -229,6 +233,102 @@ the formatter; many `infra` reds point at shared target dirs or stale paths; man
 `outsideScope` reds ask for wider scopes. The classes read text and can be wrong: the list
 (**reds.list**, oldest first, with task id and time) lets a person check them.
 
+## Integration drift
+
+**drift** counts tasks that were fine alone and red once joined: their own checks were green
+before the merge gate, and the gate's verify on the joined tree (the branch rebased on the
+target) went red. It says how much a plan's tasks break each other, apart from tasks that were
+never green.
+
+For each task that is not a fix task and has a gate verify run (**gated**):
+
+- **own check**: the task's last own check before its first gate run: a `test` evidence (a test
+  command the worker ran), a `verify` evidence that is not the gate's (`task verify`), or the
+  headless Stop-hook check (`stop-check` blocked it, `stop-check-pass` passed it). It is green
+  when the last of these passed. A task with none, or whose last one failed, is not drift.
+  **ownGreen** counts the green ones.
+- **red gate**: a red gate verify run is a red gate unless the same tree (`sha`) went green on a
+  rerun (flaky), or the target's base check that followed it was red too (the target is broken;
+  **baseRed** counts the own-green tasks with only such reds). Everything else is **drifted**.
+
+**rate** is `drifted / gated`. Each drifted task gets the [red gate class](#red-gate-classes) of
+the run that decided its gate (its last red run on that tree), so the split shows what kind of
+drift it was: `semantic` and `ownTest` are code that does not fit together, `outsideScope` a
+test that pins behavior another task changed, while `infra`, `format` and `unknown` (a cached
+red) are not semantic drift and are listed apart. **byClass** has the counts, **list** each
+drifted task (`taskId`, `key`, `at` of its first red run, `class`, and the `ownCheck` kind that
+was green). Each task of the report carries **drifted**: `true`, `false`, or `null` before the
+gate (and for fix tasks). A format red that the formatter then fixed still counts, as `format`.
+
+The text report prints one line, with the task ids and classes below it; keys stay in the
+untrusted block. `--compare` adds the `integrationDrift` metric (below).
+
+## Scope spillover
+
+**spillover** says how often work went outside the write scope a task was given, so a planner
+can tell scopes that were drawn too narrow. It counts three signals, one event each:
+
+- **refusals**: the PreToolUse gate denied a write "outside the writeScope of task `<id>`". They
+  come from the gate refusal record (`gate-refusals.jsonl` beside the DB, what `thrust gate
+  refusals` groups), the one source that is not in the store. Only denials that name a task of
+  the board count; an undecided call, a protected path or a shared manifest does not. A worker
+  that retries a refused write is refused each time, and each time counts.
+- **proposals**: a task proposal (`task propose`) from a task the worker holds whose scope cites
+  entries the task's own scope does not cover: a follow-up task (`add`), or an update of the
+  task's own scope. An entry is outside when the task's scope does not list it and, for a plain
+  path, does not match it; a glob that is not listed counts as outside. A proposal counts once,
+  however many entries it cites. An accepted update is not counted (it is a widening, below), nor
+  is a proposal about another task.
+- **widenings**: a running task's scope grew (`widened` in `board.edited` events: `task update
+  --scope`, `board edit`, a granted scope request). `task amend` adds a note and is not one. A
+  scope request that was granted is a widening, and one that was not follows the refusal of the
+  write it asked for, so requests have no signal of their own.
+
+**tasks** is the denominator: the tasks that started (were `running` at some point), plus any
+task with an event. Fix tasks count like the others. **total** is the three summed, **affected**
+the tasks with at least one, and **rate** is `total / tasks`, events per started task. **topPaths**
+are the most cited paths (up to 10) with how many times and by how many tasks (**count**,
+**tasks**): a refusal cites its file made relative to the task's worktree or the repo's checkout
+(for a shell command, the `--path` hint in the denial's reason; with neither it counts but cites
+nothing), a widening or proposal the glob or path it named. A path many tasks cite is a file no
+scope covers. Paths are repo-relative with `/` and not hashed.
+
+Each task of the report carries **spillover**: its **refusals**, **proposals**, **widenings**,
+**total** and its most cited **paths** (up to 5), or `null` for a task that never started and
+has no event. The text report prints one line, `spill <n>` on a task with events, and the paths
+inside the untrusted block. `--compare` adds the `scopeSpillover` metric (below).
+
+## Shadow verifier
+
+**verifier** is present only when the opt-in shadow verifier recorded a run
+([operations.md](operations.md#fresh-read-only-verifier-shadow)); without one the report is what it
+was, in text and in `--json`. It says what a fresh read-only session thought of each gated task's
+diff, beside what the gate decided. It changes nothing on the board.
+
+- **runs**: runs recorded, each a verdict or an error. **pass**, **fail** and **unsure** count the
+  verdicts; **errors** the runs with none (the CLI failed or timed out, or answered outside the
+  schema). **meanS** is the mean wall time of a run in seconds; **costUsd** the sum of the cost
+  the CLI reported, over the runs that reported one (`null` if none did).
+- **score**: over tasks (fix tasks left out) with a verdict, each task's **first** verdict against
+  its first gate. A task is *red* when its outcome is `failed` or it needed more than one gate
+  attempt, *green* when it landed on the first; `fail` is *flagged*, `pass` and `unsure` are
+  *clear*. **flaggedRed** and **clearGreen** are the two agreements; **flaggedGreen** is a task the
+  verifier flagged and the gate let through (a false alarm, or a defect the gate cannot see) and
+  **clearRed** one it cleared and the gate did not (a miss, though a red may be infra and not the
+  task's fault: read it with the red classes). **decided** counts the tasks scored, **pending**
+  those with a verdict and no outcome yet.
+- **list**: every run in the order it was recorded: the task, the time, the **verdict** (`pass`,
+  `fail`, `unsure` or `error`), the model's one-sentence **reason**, the **unmet** criteria ids it
+  named, the **error** of a run with no verdict, and the **model**, **ms** and whether the diff
+  was **cut** to fit the prompt. A task of the report carries **verifier**, its latest run's
+  verdict, when it has one.
+
+A task is asked about once per branch head: a requeue of the same head does not run a second
+session, a fix commit does. The text report prints one line, a second one for the score, and
+`verifier <verdict>` on a task; the reasons, being the model's words, go in the untrusted block.
+A handful of verdicts says little: judge it over many boards, with the `thrust-verifier` arm of
+[eval.md](eval.md) paired against `thrust-2`.
+
 ## Quarantine and gate rules
 
 - **quarantine**: tests that failed and passed in the same gate (same merge item and attempt),
@@ -254,6 +354,8 @@ out), so run the same plan twice. Per pair, the difference is B minus A of:
 | `landedFirstTry` | 1 when it landed with 1 gate attempt, else 0; pairs where both have an outcome | higher |
 | `costPerLanded` | its sessions' cost in USD; pairs where both landed and both costs are known | lower |
 | `queueWaitMin` | its lost `queue` minutes | lower |
+| `integrationDrift` | 1 when the task drifted (see [Integration drift](#integration-drift)), else 0; pairs where both reached the gate's verify | lower |
+| `scopeSpillover` | its spillover events (see [Scope spillover](#scope-spillover)); pairs where both started | lower |
 
 Each metric reports the **medianDiff** of the pairs and a **bootstrap 95% confidence interval**:
 2000 resamples of the pairs with replacement, the median of each, and the 2.5th and 97.5th

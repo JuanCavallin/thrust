@@ -19,12 +19,14 @@ use thrust_board::proc::MemInfo;
 use thrust_board::runner::admit::Workers;
 use thrust_board::runner::spawn::SessionConfig;
 use thrust_board::runner::{Machine, RESTARTED, RUN_SENDER, RunOptions, run};
+use thrust_board::service::calibrate::tuning::save;
 use thrust_board::service::reeval::regulate::set_knee_tokens;
 use thrust_board::service::{BoardMode, Service, Task};
 use thrust_core::continuation::reason;
 use thrust_core::plan::{Criterion, PlanFile};
 use thrust_core::reeval::path::{ESCALATE_UNMET, Path as Way};
 use thrust_core::state::TaskStatus;
+use thrust_core::tuning::{Evidence, Registry, Source, registry_v1};
 use thrust_store::rusqlite::params;
 use thrust_store::{EventType, OpenMode, Store};
 
@@ -241,6 +243,186 @@ fn the_knee_winds_the_session_down_and_restarts_it_from_its_handoff() {
     let prompt = std::fs::read_to_string(env.path("prompt2.txt")).unwrap();
     assert!(prompt.contains("Previous attempt"), "{prompt}");
     assert!(prompt.contains(RESTARTED), "{prompt}");
+}
+
+/// Writes `.thrust/tuning.json` in the repo with the given active knees: the global
+/// `restart.knee_tokens` and per-model `restart.knee_tokens.<model>` ones (`active` false: promoted
+/// on too few pairs, so not in force).
+fn registry(env: &Env, global: Option<u64>, models: &[(&str, u64, bool)]) {
+    let mut r = Registry::default();
+    let mut put = |name: String, value: u64, active: bool| {
+        let mut p = registry_v1().param(&name).unwrap();
+        p.value = json!(value);
+        p.source = Source::Measured;
+        p.evidence = Some(Evidence {
+            kind: "paired".into(),
+            n: if active { p.min_samples } else { 1 },
+            interval: (0.1, 0.2),
+            manifest_hash: "h".into(),
+        });
+        p.active = active;
+        r.params.insert(name, p);
+    };
+    if let Some(g) = global {
+        put("restart.knee_tokens".into(), g, true);
+    }
+    for (m, k, active) in models {
+        put(format!("restart.knee_tokens.{m}"), *k, *active);
+    }
+    save(&env.repo.root, &r).unwrap();
+    // The runner merges into a clean checkout: the registry is committed, as a repo's would be.
+    commit_all(&env.repo.root, "tuning registry");
+}
+
+/// The `session.restart` events' `(kneeTokens, model)` after a run on `long_then_short`, whose
+/// first session reports the model `fake-model` and reaches 60k tokens of context.
+fn knees_after_run(env: &Env) -> (Vec<String>, Vec<(Value, Value)>) {
+    let log = env.run(&long_then_short(env), true).join("\n");
+    assert_eq!(env.task().status, TaskStatus::Done, "{log}");
+    let ev = env
+        .restarts()
+        .into_iter()
+        .map(|e| (e["kneeTokens"].clone(), e["model"].clone()))
+        .collect();
+    (env.outcomes(), ev)
+}
+
+#[test]
+fn a_models_own_knee_restarts_its_session() {
+    let env = Env::new(false);
+    registry(&env, None, &[("fake-model", 50_000, true)]);
+    let (outcomes, ev) = knees_after_run(&env);
+    assert_eq!(outcomes, [RESTARTED, "done"]);
+    assert_eq!(ev, [(json!(50_000), json!("fake-model"))]);
+}
+
+#[test]
+fn a_models_knee_wins_over_the_global_one_and_other_models_fall_back_to_it() {
+    // The global knee alone would restart at 40k; this model's own is 80k: the session at 60k
+    // is not wound down. (It ends without landing its task, which is decided and recorded, at
+    // the knee in force: the model's.)
+    let env = Env::new(false);
+    registry(&env, Some(40_000), &[("fake-model", 80_000, true)]);
+    let (outcomes, ev) = knees_after_run(&env);
+    assert_eq!(outcomes, ["NOT_DONE", "done"]);
+    assert_eq!(ev, [(json!(80_000), json!("fake-model"))]);
+
+    // Another model's knee does not apply to this one: it keeps the global knee.
+    let env = Env::new(false);
+    registry(&env, Some(40_000), &[("other-model", 80_000, true)]);
+    let (outcomes, ev) = knees_after_run(&env);
+    assert_eq!(outcomes, [RESTARTED, "done"]);
+    assert_eq!(ev, [(json!(40_000), json!("fake-model"))]);
+}
+
+#[test]
+fn another_models_knee_or_an_inactive_one_restarts_nothing() {
+    // Only some other model has a knee, and there is no global one.
+    let env = Env::new(false);
+    registry(&env, None, &[("other-model", 50_000, true)]);
+    let (outcomes, ev) = knees_after_run(&env);
+    assert_eq!(outcomes, ["NOT_DONE", "done"]);
+    assert!(ev.is_empty(), "{ev:?}");
+
+    // This model's knee was promoted on too few pairs: not in force.
+    let env = Env::new(false);
+    registry(&env, None, &[("fake-model", 50_000, false)]);
+    let (outcomes, ev) = knees_after_run(&env);
+    assert_eq!(outcomes, ["NOT_DONE", "done"]);
+    assert!(ev.is_empty(), "{ev:?}");
+}
+
+/// A running task with a session `s3` at 90k tokens of context on `model` (none: unrecorded).
+fn staged<'a>(env: &'a Env, model: Option<&str>) -> Service<'a> {
+    let svc = env.svc();
+    let a = env.task();
+    let (_, wt) = svc.start_task(&a.id, "s3", None, &env.repo.root).unwrap();
+    env.store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO runs (id, board_id, pid, started_at, workers)
+                 VALUES ('r1', ?1, 0, '2026-01-01T00:00:00.000Z', 1)",
+                [&env.board],
+            )?;
+            tx.execute(
+                "INSERT INTO run_sessions (id, run_id, task_id, pid, worktree, started_at,
+                   ctx_series_json)
+                 VALUES ('s3', 'r1', ?1, 0, ?2, ?3, '[1000,90000]')",
+                params![
+                    a.id,
+                    wt.path.display().to_string(),
+                    clock::iso(jiff::Timestamp::now())
+                ],
+            )?;
+            if let Some(m) = model {
+                tx.execute(
+                    "INSERT INTO meta (key, value) VALUES ('activity.model:s3', ?1)",
+                    [m],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    svc
+}
+
+fn knee_of(svc: &Service<'_>, env: &Env) -> Option<Value> {
+    let out = svc.restart_tick(&env.board, true).unwrap();
+    assert!(out.len() <= 1, "{out:?}");
+    let ev = env.restarts();
+    out.first().map(|_| ev[0].clone())
+}
+
+#[test]
+fn the_tick_picks_each_sessions_knee_by_its_recorded_model() {
+    // Its model's knee (80k) is under the 90k context: decided, with the model on the event.
+    let env = Env::new(false);
+    let svc = staged(&env, Some("m-a"));
+    registry(
+        &env,
+        Some(100_000),
+        &[("m-a", 80_000, true), ("m-b", 10_000, true)],
+    );
+    let ev = knee_of(&svc, &env).expect("m-a's own knee is reached");
+    assert_eq!(
+        (ev["kneeTokens"].clone(), ev["model"].clone()),
+        (json!(80_000), json!("m-a"))
+    );
+
+    // The global knee (100k) is not reached and this model has none: left alone, and not
+    // marked decided, so a later knee still applies.
+    let env = Env::new(false);
+    let svc = staged(&env, Some("m-c"));
+    registry(&env, Some(100_000), &[("m-a", 80_000, true)]);
+    assert_eq!(knee_of(&svc, &env), None);
+    registry(&env, Some(70_000), &[("m-a", 80_000, true)]);
+    let ev = knee_of(&svc, &env).expect("the global knee, now reached");
+    assert_eq!(
+        (ev["kneeTokens"].clone(), ev["model"].clone()),
+        (json!(70_000), json!("m-c"))
+    );
+
+    // A session with no recorded model gets the global knee only: no model on the event.
+    let env = Env::new(false);
+    let svc = staged(&env, None);
+    registry(&env, None, &[("m-a", 10_000, true)]);
+    assert_eq!(
+        knee_of(&svc, &env),
+        None,
+        "per-model knees alone never match it"
+    );
+    registry(&env, Some(80_000), &[("m-a", 10_000, true)]);
+    let ev = knee_of(&svc, &env).unwrap();
+    assert_eq!(ev["kneeTokens"], 80_000);
+    assert!(ev.get("model").is_none(), "{ev}");
+
+    // The `meta` knee is an explicit pin and wins over every registry value.
+    let env = Env::new(false);
+    let svc = staged(&env, Some("m-a"));
+    registry(&env, Some(100_000), &[("m-a", 100_000, true)]);
+    env.knee(Some(60_000));
+    let ev = knee_of(&svc, &env).unwrap();
+    assert_eq!(ev["kneeTokens"], 60_000);
 }
 
 #[test]

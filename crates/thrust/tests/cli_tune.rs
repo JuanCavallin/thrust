@@ -5,6 +5,8 @@
 //! puts it back.
 
 mod gitrepo;
+#[path = "common/machine.rs"]
+mod machine;
 
 use std::path::Path;
 use std::process::{Command, Output};
@@ -16,12 +18,9 @@ use thrust_board::service::{BoardMode, Service};
 use thrust_store::{OpenMode, Store};
 
 fn thrust(cwd: &Path, db: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_thrust"))
-        .args(args)
-        .current_dir(cwd)
-        .env("THRUST_BOARD_DB", db)
-        .output()
-        .unwrap()
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_thrust"));
+    cmd.args(args).current_dir(cwd).env("THRUST_BOARD_DB", db);
+    machine::pin_machine(&mut cmd).output().unwrap()
 }
 
 fn json_of(o: &Output) -> Value {
@@ -136,10 +135,29 @@ fn ls_lists_the_v1_parameters_at_their_defaults() {
         (Value::Null, json!("research"))
     );
     let text = String::from_utf8_lossy(&env.run(&["tune", "ls"]).stdout).into_owned();
+    let line = |name: &str| {
+        text.lines()
+            .find(|l| l.starts_with(&format!("{name}: ")))
+            .unwrap_or_else(|| panic!("{name} in {text}"))
+            .to_owned()
+    };
     assert!(
-        text.contains("route.min_gain: 0.15") && text.contains("read-only"),
+        line("route.min_gain").starts_with("route.min_gain: 0.15"),
         "{text}"
     );
+    for n in [
+        "route.cp_share_single",
+        "route.min_gain",
+        "route.coupling_single",
+        "cost.spinup_tokens",
+        "cost.merge_gate_min",
+    ] {
+        assert!(
+            !line(n).contains("read-only"),
+            "{n} takes input now: {text}"
+        );
+    }
+    assert!(line("lint.block").contains("read-only"), "{text}");
     assert!(
         !env.repo.root.join(".thrust/tuning.json").exists(),
         "ls writes nothing"
@@ -169,9 +187,9 @@ fn promote_takes_good_evidence_and_refuses_the_rest() {
     let e = err_of(&env.run(&[
         "tune",
         "promote",
-        "route.min_gain",
+        "lint.block",
         "--evidence",
-        &env.evidence(json!(0.2), 10, (3, 3)),
+        &env.evidence(json!(["SCOPE_OVERLAP"]), 10, (3, 3)),
     ]));
     assert!(e.contains("read-only"), "{e}");
     let e = err_of(&env.run(&[
@@ -256,6 +274,84 @@ fn promote_takes_good_evidence_and_refuses_the_rest() {
 }
 
 #[test]
+fn a_per_model_knee_is_a_parameter_by_name_once_promoted() {
+    let env = Env::new();
+    let name = "restart.knee_tokens.claude-x[1m]";
+    let count = || {
+        json_of(&env.run(&["tune", "ls", "--json"]))["params"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    // Not listed, but it can be shown at its default (the global knee's: none).
+    assert_eq!(count(), 9);
+    let p = env.param(name);
+    assert_eq!(
+        (
+            p["default"].clone(),
+            p["active"].clone(),
+            p["minSamples"].clone()
+        ),
+        (Value::Null, json!(false), json!(30))
+    );
+
+    // Names that are no model id, and values that are no token count, are refused.
+    let e = err_of(&env.run(&[
+        "tune",
+        "promote",
+        "restart.knee_tokens.has space",
+        "--evidence",
+        &env.evidence(json!(60_000), 30, (3, 3)),
+    ]));
+    assert!(e.contains("no tuning parameter"), "{e}");
+    let e = err_of(&env.run(&[
+        "tune",
+        "promote",
+        name,
+        "--evidence",
+        &env.evidence(json!(0), 30, (3, 3)),
+    ]));
+    assert!(e.contains("not one this parameter takes"), "{e}");
+    assert_eq!(count(), 9);
+
+    let global = env.param("restart.knee_tokens");
+    let p = json_of(&env.run(&[
+        "tune",
+        "promote",
+        name,
+        "--evidence",
+        &env.evidence(json!(60_000), 30, (3, 3)),
+        "--json",
+    ]));
+    assert_eq!(p["param"]["active"], true);
+    assert_ne!(p["fingerprintBefore"], p["fingerprintAfter"]);
+    assert_eq!(count(), 10);
+    let shown = env.param(name);
+    assert_eq!(
+        (shown["value"].clone(), shown["source"].clone()),
+        (json!(60_000), json!("measured"))
+    );
+    assert_eq!(
+        env.param("restart.knee_tokens"),
+        global,
+        "the global knee is untouched"
+    );
+    let ev = env.tune_events();
+    assert_eq!((ev.len(), ev[0]["param"].as_str()), (1, Some(name)));
+
+    // Reverting removes it from the registry file altogether.
+    let r = json_of(&env.run(&["tune", "revert", name, "--board", &env.board, "--json"]));
+    assert_eq!(r["active"], false);
+    assert_eq!(count(), 9);
+    let file: Value = serde_json::from_str(
+        &std::fs::read_to_string(env.repo.root.join(".thrust/tuning.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(file["params"].get(name).is_none(), "{file}");
+    assert_eq!(env.tune_events().len(), 2);
+}
+
+#[test]
 fn lint_block_reads_the_lint_policy() {
     let env = Env::new();
     write(
@@ -266,4 +362,76 @@ fn lint_block_reads_the_lint_policy() {
     let p = env.param("lint.block");
     assert_eq!(p["value"], json!(["SCOPE_OVERLAP"]));
     assert_eq!(p["active"], true);
+}
+
+#[test]
+fn a_promoted_route_threshold_decides_plan_route() {
+    let env = Env::new();
+    let plan = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/plans/route/independent-6x40.json");
+    let plan = plan.to_str().unwrap();
+    let route = || {
+        json_of(&env.run(&[
+            "plan",
+            "route",
+            plan,
+            "--workers-max",
+            "4",
+            "--runs",
+            "200",
+            "--seed",
+            "7",
+            "--json",
+        ]))
+    };
+    let before = route();
+    assert_eq!(before["route"]["kind"], "board", "{before}");
+    assert!(before.get("tuned").is_none(), "{before}");
+
+    // A value the route cannot take is refused up front, not ignored later.
+    let e = err_of(&env.run(&[
+        "tune",
+        "promote",
+        "route.min_gain",
+        "--evidence",
+        &env.evidence(json!(7), 10, (3, 3)),
+    ]));
+    assert!(e.contains("not one this parameter takes"), "{e}");
+
+    // Below its 10 pairs the promoted value stays inactive: the route is as before.
+    let few = env.evidence(json!(0.99), 8, (3, 3));
+    let p = json_of(&env.run(&[
+        "tune",
+        "promote",
+        "route.min_gain",
+        "--evidence",
+        &few,
+        "--json",
+    ]));
+    assert_eq!(p["param"]["active"], false);
+    assert_eq!(route(), before);
+
+    let ten = env.evidence(json!(0.99), 10, (3, 3));
+    let p = json_of(&env.run(&[
+        "tune",
+        "promote",
+        "route.min_gain",
+        "--evidence",
+        &ten,
+        "--json",
+    ]));
+    assert_eq!(p["param"]["active"], true);
+    let after = route();
+    assert_eq!(after["route"], json!({"kind": "single"}), "{after}");
+    assert_eq!(after["tuned"], json!({"route.min_gain": 0.99}));
+    let reasons = after["reasons"].to_string();
+    assert!(reasons.contains("needs 99%"), "{reasons}");
+    let text = env.run(&["plan", "route", plan, "--workers-max", "4", "--seed", "7"]);
+    let text = String::from_utf8_lossy(&text.stdout).into_owned();
+    assert!(text.contains("\ntuning: route.min_gain = 0.99\n"), "{text}");
+
+    // Reverting puts today's route back, with no trace of the parameter.
+    let r = json_of(&env.run(&["tune", "revert", "route.min_gain", "--json"]));
+    assert_eq!(r["active"], false);
+    assert_eq!(route(), before);
 }

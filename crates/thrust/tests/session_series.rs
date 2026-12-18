@@ -1,7 +1,7 @@
 //! Each headless session's cache split, peak context, turns and context series (schema v13):
 //! written from the stream's per-message usage, downsampled to at most 64 points that keep the
 //! first, the last and the maximum, and NULL when the stream has no usage. The outcome ledger
-//! reads them back.
+//! reads them back. The model the `init` line names is kept in `meta` beside the context bins.
 
 #[path = "common/fake_claude.rs"]
 mod fake_claude;
@@ -76,6 +76,27 @@ impl Env {
             .unwrap()
     }
 
+    /// The `(key, model)` rows of `activity.model:`.
+    fn models(&self) -> Vec<(String, String)> {
+        self.store
+            .read(|c| {
+                let mut st = c.prepare(
+                    "SELECT key, value FROM meta WHERE key LIKE 'activity.model:%' ORDER BY key",
+                )?;
+                let rows = st
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<_, _>>()?;
+                Ok(rows)
+            })
+            .unwrap()
+    }
+
+    fn session_id(&self) -> String {
+        self.store
+            .read(|c| Ok(c.query_row("SELECT id FROM run_sessions", [], |r| r.get(0))?))
+            .unwrap()
+    }
+
     fn cols(&self) -> Cols {
         self.store
             .read(|c| {
@@ -146,6 +167,24 @@ fn a_long_session_keeps_at_most_64_points_with_first_last_and_max() {
     assert_eq!(pts.first(), Some(&1000));
     assert_eq!(pts.last(), Some(&1149));
     assert!(pts.contains(&999_999));
+}
+
+#[test]
+fn a_session_records_the_model_its_init_line_named() {
+    let env = Env::new();
+    ok(&env.run(&format!(
+        "init\n{}commit src\ndone\nresult\n",
+        msg("m1", 10, 1000, 200)
+    )));
+    // The fake claude's init line names `fake-model`; it is stored under the run session's id,
+    // as the context bins are.
+    assert_eq!(
+        env.models(),
+        [(
+            format!("activity.model:{}", env.session_id()),
+            "fake-model".to_owned()
+        )]
+    );
 }
 
 #[test]

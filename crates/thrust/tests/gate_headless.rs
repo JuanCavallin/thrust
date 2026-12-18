@@ -390,6 +390,10 @@ fn commits_help_loops_and_reads_the_denied_run_needed() {
         "sqlite3 -readonly \"DBPATH\" \"SELECT id FROM tasks LIMIT 3\"",
         "cargo xtask ci",
         "cargo run -q -p xtask -- ci",
+        "cargo xtask ci --brief",
+        "cargo xtask brief",
+        "cargo xtask brief --max-lines 50 -- test -p thrust-core plan::",
+        "cargo run -q -p xtask -- brief -- test --workspace",
         "cargo clippy --manifest-path src/Cargo.toml --all-targets -- -D warnings",
     ]);
     ok.iter_mut().for_each(|c| *c = c.replace("DBPATH", &db));
@@ -457,6 +461,9 @@ fn commits_help_loops_and_reads_the_denied_run_needed() {
             "cargo clippy --manifest-path ../other/Cargo.toml".to_owned(),
             "cargo xtask sync-skills".to_owned(),
             "cargo run -p xtask -- sync-skills".to_owned(),
+            "cargo xtask brief -- install ripgrep".to_owned(),
+            "cargo xtask brief -- test --manifest-path ../other/Cargo.toml".to_owned(),
+            "cargo xtask brief --log ../secret.txt".to_owned(),
             "env GIT_DIR=../other git status".to_owned(),
             "env -i git status".to_owned(),
             // Redirects out of the scope or worktree stay denied.

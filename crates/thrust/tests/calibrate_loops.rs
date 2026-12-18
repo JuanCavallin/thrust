@@ -6,9 +6,15 @@ mod common;
 
 use common::*;
 use serde_json::json;
-use thrust_board::service::calibrate::{MIN_TOKEN_SAMPLES, tier_advice};
+use thrust_board::service::activity::{CTX_BINS_KEY, MODEL_KEY};
+use thrust_board::service::calibrate::{
+    MIN_TOKEN_SAMPLES, RepoFacts, RouteOpts, RouteTuning, route_out, tier_advice,
+};
+use thrust_board::service::reeval::regulate::{measured_knee, measured_knee_by_model};
 use thrust_core::plan::PlannedTask;
+use thrust_core::reeval::knee::KNEE_BIN_TOKENS;
 use thrust_core::router::MIN_SIMILAR;
+use thrust_core::sim::estimate::Priors;
 use thrust_store::rusqlite;
 
 const REPO: &str = "repo";
@@ -110,6 +116,87 @@ fn router_suggests_a_cheaper_tier_once_it_has_the_data_and_not_before() {
 }
 
 #[test]
+fn the_router_judges_a_tier_per_model_once_sessions_record_them() {
+    let f = setup();
+    // `cheap` was pointed at another model halfway: the old one needed a second attempt every
+    // time, the new one lands first try. Pooled that is 5 of 10, under the router's 80 percent.
+    let mut tasks: Vec<PlannedTask> = (0..5)
+        .map(|i| shaped(&format!("o{i}"), "cheap", Some("high")))
+        .collect();
+    tasks.extend((0..5).map(|i| shaped(&format!("n{i}"), "cheap", Some("high"))));
+    let board = create(&f.svc(), REPO, "past", tasks, None).board.id;
+    for i in 0..5 {
+        finish(&f, &board, &format!("o{i}"), 2, 1000, 50_000);
+        finish(&f, &board, &format!("n{i}"), 1, 1000, 50_000);
+    }
+    let new = plan(vec![shaped("next", "frontier", None)], None);
+
+    // No session recorded a model: the history is as it always was.
+    let history = f.svc().tier_history(REPO).unwrap();
+    assert_eq!(history.len(), 10);
+    assert!(history.iter().all(|p| p.model.is_none()));
+    assert!(tier_advice(&new, &history).is_empty());
+
+    for i in 0..5 {
+        ran_on(&f, &board, &format!("o{i}"), "m-old");
+        ran_on(&f, &board, &format!("n{i}"), "m-new");
+    }
+    let history = f.svc().tier_history(REPO).unwrap();
+    assert_eq!(history.iter().filter(|p| p.model.is_some()).count(), 10);
+    let advice = tier_advice(&new, &history);
+    assert_eq!(advice.len(), 1, "{advice:?}");
+    let s = &advice[0].suggestion;
+    assert_eq!(
+        (s.tier.as_str(), s.effort.as_deref(), s.model.as_deref()),
+        ("cheap", Some("high"), Some("m-new"))
+    );
+    assert_eq!((s.samples, s.similar), (5, 10));
+    let json = serde_json::to_value(&advice[0]).unwrap();
+    assert_eq!(json["suggestion"]["model"], "m-new");
+}
+
+#[test]
+fn knees_are_measured_per_model_from_the_sessions_that_recorded_one() {
+    let f = setup();
+    let ours = |c: &thrust_store::Conn| {
+        (
+            measured_knee(c).unwrap(),
+            measured_knee_by_model(c).unwrap(),
+        )
+    };
+    // 60 sessions: waste rises from bin 2 on the first half, from bin 4 on the second.
+    let board = record_sessions(&f, 60, |b| if b < 2 { 1 } else { 4 });
+    for i in 30..60 {
+        set_bins(&f, &board, &format!("h{i}"), |b| if b < 4 { 1 } else { 4 });
+    }
+    let (global, by_model) = f.store.read(|c| Ok(ours(c))).unwrap();
+    assert!(global.is_some());
+    assert!(by_model.is_empty(), "no model recorded: nothing per model");
+
+    for i in 0..60 {
+        let m = if i < 30 { "m-a" } else { "m-b" };
+        ran_on(&f, &board, &format!("h{i}"), m);
+    }
+    let (after, by_model) = f.store.read(|c| Ok(ours(c))).unwrap();
+    assert_eq!(after, global, "the global knee does not move");
+    assert_eq!(
+        by_model,
+        std::collections::BTreeMap::from([
+            ("m-a".to_owned(), 2 * KNEE_BIN_TOKENS),
+            ("m-b".to_owned(), 4 * KNEE_BIN_TOKENS)
+        ])
+    );
+
+    // A model needs 30 sessions of its own: with 29 it falls back to the global knee.
+    ran_on(&f, &board, "h0", "m-c");
+    let (_, by_model) = f.store.read(|c| Ok(ours(c))).unwrap();
+    assert_eq!(
+        by_model.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["m-b"]
+    );
+}
+
+#[test]
 fn token_calibration_predicts_per_shape_only_with_enough_samples() {
     let f = setup();
     let tasks: Vec<PlannedTask> = (0..MIN_TOKEN_SAMPLES)
@@ -158,4 +245,135 @@ fn token_calibration_predicts_per_shape_only_with_enough_samples() {
     let mut other = planned_in("web", &[], "web");
     other.write_scope = vec!["web/app.ts".into()];
     assert!(cal.predicted_tokens(&plan(vec![other], None)).is_empty());
+}
+
+/// Records `key`'s session as having `turns` turns in each of the first 7 context bins, wasting
+/// `waste(bin)` of them (replacing what it recorded before).
+fn set_bins(f: &Fixture, board: &str, key: &str, waste: impl Fn(u64) -> u32) {
+    let id = task_by_key(&f.svc(), board, key).id;
+    let bins: Vec<_> = (0..7u64)
+        .map(|b| json!({"lo": b * KNEE_BIN_TOKENS, "turns": 10, "wasted": waste(b)}))
+        .collect();
+    f.store
+        .write(|tx| {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                rusqlite::params![format!("{CTX_BINS_KEY}s-{id}"), json!(bins).to_string()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// Records that `key`'s session ran on `model`.
+fn ran_on(f: &Fixture, board: &str, key: &str, model: &str) {
+    let id = task_by_key(&f.svc(), board, key).id;
+    f.store
+        .write(|tx| {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                rusqlite::params![format!("{MODEL_KEY}s-{id}"), model],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// `n` finished tasks of one shape, each with a recorded session of `turns` turns in each of
+/// the first 7 context bins, wasting `waste(bin)` of them, and a 100k peak context.
+fn record_sessions(f: &Fixture, n: usize, waste: impl Fn(u64) -> u32) -> String {
+    let tasks: Vec<PlannedTask> = (0..n)
+        .map(|i| shaped(&format!("h{i}"), "standard", None))
+        .collect();
+    let board = create(&f.svc(), REPO, "past", tasks, None).board.id;
+    for i in 0..n {
+        let key = format!("h{i}");
+        finish(f, &board, &key, 1, 1000, 100_000);
+        set_bins(f, &board, &key, &waste);
+    }
+    board
+}
+
+fn independent_shaped(n: usize) -> thrust_core::plan::PlanFile {
+    plan(
+        (0..n)
+            .map(|i| {
+                let mut t = shaped(&format!("n{i}"), "standard", None);
+                t.write_scope = vec![
+                    format!("crates/core/src/n{i}_a.rs"),
+                    format!("crates/core/src/n{i}_b.rs"),
+                ];
+                t
+            })
+            .collect(),
+        None,
+    )
+}
+
+#[test]
+fn route_tuning_has_a_failure_curve_only_once_sessions_give_a_knee() {
+    let f = setup();
+    let new = independent_shaped(6);
+    let root = f.dir.path();
+
+    // No history: today's route, the same bytes with the default tuning and the computed one.
+    let t = f.svc().route_tuning(root, REPO, &new).unwrap();
+    assert_eq!(t, RouteTuning::default());
+
+    // Waste rises from the fourth bin: 1 in 10 early, then 2, 3, 4, 5.
+    record_sessions(&f, 29, |b| if b < 3 { 1 } else { b as u32 - 1 });
+    assert_eq!(
+        f.svc().rot_curve(REPO).unwrap(),
+        None,
+        "29 sessions: no knee"
+    );
+    assert_eq!(f.svc().route_tuning(root, REPO, &new).unwrap(), t);
+    assert_eq!(f.svc().rot_curve("other").unwrap(), None);
+}
+
+#[test]
+fn a_recorded_curve_makes_the_route_pay_for_long_contexts() {
+    let f = setup();
+    record_sessions(&f, 30, |b| if b < 3 { 1 } else { b as u32 - 1 });
+    let new = independent_shaped(6);
+    let t = f.svc().route_tuning(f.dir.path(), REPO, &new).unwrap();
+    let curve = t.rot.expect("30 sessions with a rising waste rate");
+    assert_eq!(curve.knee_tokens, 3 * KNEE_BIN_TOKENS);
+    assert!(curve.per_10k > 0.0);
+    // Each task is predicted from the finished tasks of its shape: a 100k peak.
+    assert_eq!(t.ctx_tokens.len(), 6);
+    assert!(t.ctx_tokens.values().all(|&c| c == 100_000));
+
+    let go = |tuning: &RouteTuning| {
+        route_out(
+            &new,
+            &RepoFacts::default(),
+            &Priors::default(),
+            RouteOpts {
+                max_workers: 3,
+                ..RouteOpts::default()
+            },
+            tuning,
+            false,
+        )
+        .unwrap()
+    };
+    let plain = go(&RouteTuning::default());
+    let rotted = go(&t);
+    let rep = rotted.report.context_rot.clone().expect("reported");
+    assert_eq!(rep.tasks.len(), 6);
+    assert_eq!(plain.report.context_rot, None);
+    assert!(
+        rotted.report.boards[0].p50 > plain.report.boards[0].p50
+            && rotted.report.single.p50 > plain.report.single.p50
+    );
+    // Without a curve nothing else differs, and the JSON has no trace of one.
+    let json = serde_json::to_value(&plain).unwrap();
+    assert!(json.get("context_rot").is_none() && json.get("tuned").is_none());
+    assert!(
+        serde_json::to_value(&rotted)
+            .unwrap()
+            .get("context_rot")
+            .is_some()
+    );
 }

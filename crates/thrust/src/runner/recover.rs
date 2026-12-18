@@ -52,7 +52,17 @@ pub const CONTINUATION_ENV: &str = "THRUST_CONTINUATION";
 
 /// Whether [`CONTINUATION_ENV`] is `1`.
 pub fn continuation_enabled() -> bool {
-    std::env::var(CONTINUATION_ENV).is_ok_and(|v| v.trim() == "1")
+    continuation_env().unwrap_or(false)
+}
+
+/// What [`CONTINUATION_ENV`] says when it is set to anything but blank: on for `1`, off for
+/// any other value. An execution mode only fills the choice in when this is `None`.
+pub fn continuation_env() -> Option<bool> {
+    std::env::var(CONTINUATION_ENV)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .map(|v| v == "1")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,7 +216,8 @@ pub fn on_start_with(
 /// point; unknown when NULL), compactions, same red twice (its task's two latest ended sessions
 /// failed with the same code), stuck (a session of the task since its last retry ended
 /// `NO_PROGRESS`), a failed relaunch, and whether `worktree` is gone (it gets recreated). The
-/// model is not recorded per session, so `model_changed` stays false.
+/// model the next session will run on is not known at the stop, so `model_changed` stays false;
+/// `knee_tokens` is the stopped session's own model's knee, else the global one.
 pub fn stop_facts(
     store: &thrust_store::Store,
     task_id: &str,

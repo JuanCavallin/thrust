@@ -4,8 +4,10 @@
 //! checks the card copies and runs fmt, clippy and tests;
 //! `size` builds the release binary and checks it against the 6 MiB budget; `bench orch` runs the
 //! orchestration benchmark on the fake `claude` (`--check`: against the stored thresholds); `eval`
-//! runs paired arms on the eval set and the bench fixtures (docs/eval.md).
+//! runs paired arms on the eval set and the bench fixtures (docs/eval.md); `brief` runs cargo and
+//! prints only errors, failing tests and a count (`ci --brief` does it for each step).
 mod bench_orch;
+mod brief;
 mod cards;
 mod eval;
 mod golden;
@@ -21,15 +23,17 @@ fn main() -> anyhow::Result<()> {
     match args.first().map(String::as_str) {
         Some("sync-skills") => sync_skills::run(root, &args[1..]).map_err(anyhow::Error::msg),
         Some("cards") => cards::run(root, &args[1..]),
-        Some("ci") => ci(root),
+        Some("ci") => ci(root, args.get(1).map(String::as_str) == Some("--brief")),
+        Some("brief") => brief::run(root, &args[1..]),
         Some("size") => size::run(root, &args[1..]),
         Some("bench") => bench_orch::run(root, &args[1..]),
         Some("eval") => eval::run(root, &args[1..]),
         _ => anyhow::bail!(
             "usage: cargo xtask sync-skills [--check] | cargo xtask cards [--check] \
-             | cargo xtask ci | cargo xtask size \
+             | cargo xtask ci [--brief] | cargo xtask size \
              | cargo xtask bench orch [--check] [--thresholds <file>] \
-             | cargo xtask eval --fingerprint A,B --runs N --budget <usd> [--dry-run]"
+             | cargo xtask eval --fingerprint A,B --runs N --budget <usd> [--dry-run] \
+             | cargo xtask brief [--max-lines N] [--log <file|->] [-- <cargo args>]"
         ),
     }
 }
@@ -37,8 +41,9 @@ fn main() -> anyhow::Result<()> {
 /// The checks every commit must pass (CLAUDE.md), as one command a board can verify with:
 /// `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and
 /// `cargo test --workspace --no-fail-fast`; first, without a build, that no copy of the
-/// session card is stale (`cards --check`).
-fn ci(root: &Path) -> anyhow::Result<()> {
+/// session card is stale (`cards --check`). `brief` prints each cargo step through
+/// [`brief::run_cargo`] instead of cargo's whole output.
+fn ci(root: &Path, brief: bool) -> anyhow::Result<()> {
     eprintln!("xtask ci: cards --check");
     let started = std::time::Instant::now();
     let cards = cards::run(root, &["--check".to_owned()]);
@@ -65,19 +70,24 @@ fn ci(root: &Path) -> anyhow::Result<()> {
     for args in steps {
         eprintln!("xtask ci: cargo {}", args.join(" "));
         let started = std::time::Instant::now();
-        let status = std::process::Command::new(&cargo)
-            .args(args)
-            .current_dir(root)
-            .status()?;
+        let ok = if brief {
+            brief::run_cargo(root, args, 30)? == 0
+        } else {
+            std::process::Command::new(&cargo)
+                .args(args)
+                .current_dir(root)
+                .status()?
+                .success()
+        };
         // One timing line per step, read back by the merge gate's ledger.
         eprintln!(
             "xtask ci: step {} {} {}ms",
             args[0],
-            if status.success() { "ok" } else { "failed" },
+            if ok { "ok" } else { "failed" },
             started.elapsed().as_millis()
         );
-        if !status.success() {
-            anyhow::bail!("cargo {} failed ({status})", args.join(" "));
+        if !ok {
+            anyhow::bail!("cargo {} failed", args.join(" "));
         }
     }
     Ok(())

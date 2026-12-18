@@ -933,3 +933,631 @@ fn context_view_buckets_sessions_by_peak_context() {
         assert!(text.contains(want), "missing {want:?} in:\n{text}");
     }
 }
+
+/// Evidence of `kind` for `task` at minute `min`.
+fn evidence(store: &Store, task: &str, kind: &str, ok: bool, min: i64, data: Value) {
+    store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO evidence (task_id, session_id, kind, ok, data_json, at)
+                 VALUES (?1, 's', ?2, ?3, ?4, ?5)",
+                rusqlite::params![task, kind, i64::from(ok), data.to_string(), at(min)],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// A gate verify run (`run` 1 or 2) on tree `sha`.
+fn gate_run(store: &Store, task: &str, min: i64, run: i64, sha: &str, out: Option<&str>) {
+    let mut data = json!({"argv": ["cargo", "test"], "gate": true, "run": run, "sha": sha});
+    data["exitCode"] = json!(i32::from(out.is_some()));
+    if let Some(o) = out {
+        data["output"] = json!(o);
+    }
+    evidence(store, task, "verify", out.is_none(), min, data);
+}
+
+/// A Stop-hook check of the task: a block (`stop-check`) or a pass (`stop-check-pass`).
+fn stop_check(store: &Store, board: &str, task: &str, min: i64, pass: bool) {
+    let action = if pass {
+        "stop-check-pass"
+    } else {
+        "stop-check"
+    };
+    event(
+        store,
+        board,
+        min,
+        "observed",
+        Some(task),
+        json!({"action": action}),
+    );
+}
+
+/// Integration drift: a task counts when its last own check before the gate was green and its
+/// gate on the joined tree went red; a flaky red, a red on the target too, a task with no green
+/// own check and fix tasks do not.
+#[test]
+fn drift_counts_own_green_tasks_whose_gate_went_red() {
+    let f = setup();
+    let svc = f.svc();
+    let keys = [
+        "t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t9", "t1-fix-1",
+    ];
+    let v = create(
+        &svc,
+        "/repo",
+        "drift",
+        keys.iter().map(|k| planned(k, &[])).collect(),
+        None,
+    );
+    let b = v.board.id.clone();
+    let id = |k: &str| task_by_key(&svc, &b, k).id;
+    let s = &f.store;
+    let test = |k: &str, ok: bool, min: i64| {
+        evidence(s, &id(k), "test", ok, min, json!({"command": "cargo test"}));
+    };
+    let semantic = "error[E0599]: no method named `x`";
+
+    // t1: green test, red gate (a compile error).
+    test("t1", true, 10);
+    gate_run(s, &id("t1"), 20, 1, "s1", Some(semantic));
+    gate_run(s, &id("t1"), 21, 2, "s1", Some(semantic));
+    // t2: the stop check blocked, then passed; red gate of a format check.
+    stop_check(s, &b, &id("t2"), 5, false);
+    stop_check(s, &b, &id("t2"), 9, true);
+    gate_run(
+        s,
+        &id("t2"),
+        20,
+        1,
+        "s2",
+        Some("Diff in src/t2/lib.rs at line 1:"),
+    );
+    // t3: red first run, green on the rerun of the same tree: flaky.
+    test("t3", true, 10);
+    gate_run(s, &id("t3"), 20, 1, "s3", Some(semantic));
+    gate_run(s, &id("t3"), 21, 2, "s3", None);
+    // t4: its last own test failed.
+    test("t4", true, 5);
+    test("t4", false, 10);
+    gate_run(s, &id("t4"), 20, 1, "s4", Some(semantic));
+    // t5: green test, red gate, and the base check of the target was red too.
+    test("t5", true, 10);
+    gate_run(s, &id("t5"), 20, 1, "s5", Some(semantic));
+    gate_run(s, &id("t5"), 21, 2, "s5", Some(semantic));
+    s.write(|tx| {
+        tx.execute(
+            "INSERT INTO merge_items (id, board_id, task_id, claim_token, branch, head_sha,
+               state, updated_at) VALUES ('m5', ?1, ?2, 1, 'br', 'h', 'held', ?3)",
+            rusqlite::params![b, id("t5"), at(22)],
+        )?;
+        tx.execute(
+            "INSERT INTO gate_steps (item_id, step, ok, ms, cached, at)
+             VALUES ('m5', 'base', 0, 1, 0, ?1)",
+            [at(22)],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    // t6: no own check recorded, green gate.
+    gate_run(s, &id("t6"), 20, 1, "s6", None);
+    // t7: `task verify` was green; the gate hit an environment failure.
+    evidence(s, &id("t7"), "verify", true, 10, json!({"exitCode": 0}));
+    gate_run(
+        s,
+        &id("t7"),
+        20,
+        1,
+        "s7",
+        Some("error: failed to remove file (os error 32)"),
+    );
+    // t8: the stop check passed, but a test failed after it.
+    stop_check(s, &b, &id("t8"), 5, true);
+    test("t8", false, 10);
+    gate_run(s, &id("t8"), 20, 1, "s8", Some(semantic));
+    // t9 never reached the gate; a fix task is left out however it went.
+    test("t9", true, 10);
+    test("t1-fix-1", true, 30);
+    gate_run(s, &id("t1-fix-1"), 40, 1, "sf", Some(semantic));
+
+    let r = report_json(&svc, &b, 120);
+    let d = &r["drift"];
+    assert_eq!(
+        (
+            d["gated"].clone(),
+            d["ownGreen"].clone(),
+            d["drifted"].clone(),
+            d["baseRed"].clone()
+        ),
+        (json!(8), json!(5), json!(3), json!(1)),
+        "{d}"
+    );
+    assert_eq!(d["rate"], 0.38, "3 of 8 gated tasks: {d}");
+    assert_eq!(
+        d["byClass"],
+        json!({"semantic": 1, "infra": 1, "format": 1, "outsideScope": 0, "ownTest": 0, "unknown": 0})
+    );
+    let list: Vec<(String, String, String)> = d["list"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| {
+            (
+                t["key"].as_str().unwrap().to_owned(),
+                t["class"].as_str().unwrap().to_owned(),
+                t["ownCheck"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    let want = |k: &str, c: &str, o: &str| (k.to_owned(), c.to_owned(), o.to_owned());
+    assert_eq!(
+        list,
+        [
+            want("t1", "semantic", "test"),
+            want("t2", "format", "stop-check"),
+            want("t7", "infra", "verify"),
+        ]
+    );
+    assert_eq!(d["list"][0]["at"], at(20));
+    // The per-task flag: null before the gate and for fix tasks.
+    let flags: Vec<Value> = keys
+        .iter()
+        .map(|k| by_key(&r, k)["drifted"].clone())
+        .collect();
+    assert_eq!(
+        flags,
+        [
+            json!(true),
+            json!(true),
+            json!(false),
+            json!(false),
+            json!(false),
+            json!(false),
+            json!(true),
+            json!(false),
+            Value::Null,
+            Value::Null
+        ]
+    );
+
+    let cwd = tempfile::tempdir().unwrap();
+    let o = thrust(cwd.path(), &f.path(), &["board", "report", "--board", &b]);
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(o.status.success(), "{text}");
+    for want in [
+        "integration drift: 3 of 8 gated tasks (38.0%): semantic 1, infra 1, format 1, outside scope 0, own test 0, unknown 0; 5 green on their own checks, 1 red on the target too (not counted)".to_owned(),
+        format!("  {} {} format (own check: stop-check)", at(20), id("t2")),
+    ] {
+        assert!(text.contains(&want), "missing {want:?} in:\n{text}");
+    }
+    let (outside, _) = text.split_once("<untrusted-board-content>").unwrap();
+    assert!(!outside.contains("t1-fix-1"), "keys stay in the block");
+}
+
+/// `--compare` pairs the drift of tasks gated on both boards (lower is better).
+#[test]
+fn compare_pairs_integration_drift() {
+    let f = setup();
+    let svc = f.svc();
+    let board = |title: &str, red: bool| {
+        let keys = ["k1", "k2", "k3", "k4"];
+        let v = create(
+            &svc,
+            "/repo",
+            title,
+            keys.iter().map(|k| planned(k, &[])).collect(),
+            None,
+        );
+        for k in keys {
+            let t = task_by_key(&svc, &v.board.id, k).id;
+            evidence(
+                &f.store,
+                &t,
+                "test",
+                true,
+                10,
+                json!({"command": "cargo test"}),
+            );
+            let out = red.then_some("error[E0599]: no method named `x`");
+            gate_run(&f.store, &t, 20, 1, "s", out);
+            gate_run(&f.store, &t, 21, 2, "s", out);
+        }
+        v.board.id
+    };
+    let old = board("old", true);
+    let new = board("new", false);
+    let r = serde_json::to_value(svc.report_compare_at(&new, &old, now(120)).unwrap()).unwrap();
+    assert_eq!(r["drift"]["drifted"], 0);
+    let m = r["comparison"]["metrics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["metric"] == "integrationDrift")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        m,
+        json!({"metric": "integrationDrift", "better": "lower", "pairs": 4, "medianDiff": -1.0,
+               "ciLow": -1.0, "ciHigh": -1.0, "verdict": "improved"})
+    );
+}
+
+/// A gate refusal of a write outside `task`'s scope, as the PreToolUse gate records it: an edit
+/// tool names the file, a shell command carries it in the reason's `--path` hint.
+fn refuse(db: &Path, task: &str, tool: &str, file: &str) {
+    use thrust_board::hooks::refusals::{Kind, Refusal, record};
+    let reason = format!(
+        "thrust gate: {file} is outside the writeScope of task {task} (src/x/**). To write it, \
+         ask for it: `thrust task scope-request {task} --path {file} --kind mechanical|additive`"
+    );
+    let input = if tool == "Edit" {
+        json!({"file_path": format!("C:/r/.thrust/worktrees/w/{file}")})
+    } else {
+        json!({"command": format!("echo > {file}")})
+    };
+    record(
+        db,
+        &Refusal::new("s1", Kind::Denied, true, tool, &input, &reason, vec![]),
+    );
+}
+
+/// A proposal row: `op` from `from` about `task`, citing `scope`.
+fn proposal(store: &Store, board: &str, n: u32, p: (&str, &str, &str, &[&str], &str)) {
+    let (op, task, from, scope, status) = p;
+    store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO task_proposals (id, board_id, op, task_id, write_scope_json, reason,
+                   proposed_by, proposed_from_task, status, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'r', 's', ?6, ?7, ?8)",
+                rusqlite::params![
+                    format!("p{n}"),
+                    board,
+                    op,
+                    (!task.is_empty()).then_some(task),
+                    json!(scope).to_string(),
+                    (!from.is_empty()).then_some(from),
+                    status,
+                    at(1)
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// A board of tasks `keys`, each with scope `src/<key>/**`, of which `started` ran.
+fn spill_board(
+    svc: &Service<'_>,
+    f: &Fixture,
+    title: &str,
+    keys: &[&str],
+    started: &[&str],
+) -> String {
+    let v = create(
+        svc,
+        "/repo",
+        title,
+        keys.iter().map(|k| planned(k, &[])).collect(),
+        None,
+    );
+    let b = v.board.id;
+    for k in started {
+        status(
+            &f.store,
+            &b,
+            &task_by_key(svc, &b, k).id,
+            2,
+            "ready",
+            "running",
+        );
+    }
+    b
+}
+
+/// Scope spillover: gate refusals of a write outside the task's scope, proposals citing paths its
+/// scope does not cover, and widenings of a running task, per task and for the board.
+#[test]
+fn spillover_counts_refusals_proposals_and_widenings() {
+    let f = setup();
+    let svc = f.svc();
+    let b = spill_board(&svc, &f, "spill", &["a", "b", "c", "d"], &["a", "b", "d"]);
+    let id = |k: &str| task_by_key(&svc, &b, k).id;
+    let db = f.path();
+
+    // a: two edits and a shell command refused on one file; b and d: one file each.
+    refuse(&db, &id("a"), "Edit", "src/shared.rs");
+    refuse(&db, &id("a"), "Edit", "src/shared.rs");
+    refuse(&db, &id("a"), "Bash", "src/shared.rs");
+    refuse(&db, &id("b"), "Edit", "src/other.rs");
+    refuse(&db, &id("d"), "Edit", "src/<weird>.rs");
+    // Not counted: a task of no board here, and an undecided call.
+    refuse(&db, "t_elsewhere", "Edit", "src/shared.rs");
+    {
+        use thrust_board::hooks::refusals::{Kind, Refusal, record};
+        let why = format!("outside the writeScope of task {}", id("a"));
+        let input = json!({"command": "cd x"});
+        record(
+            &db,
+            &Refusal::new("s1", Kind::Unsure, true, "Bash", &input, &why, vec![]),
+        );
+    }
+    // a widened with the same file after it started.
+    event(
+        &f.store,
+        &b,
+        5,
+        "board.edited",
+        None,
+        json!({"added": [], "removed": [], "updated": ["a"],
+               "widened": [{"task": "a", "added": ["src/shared.rs"]}]}),
+    );
+    // Proposals: a follow-up from a citing one file outside a's scope and one inside; b widening
+    // itself; and three that are not spillover (accepted update, another task's update, all in).
+    proposal(
+        &f.store,
+        &b,
+        1,
+        (
+            "add",
+            "",
+            &id("a"),
+            &["src/shared.rs", "src/a/extra.rs"],
+            "proposed",
+        ),
+    );
+    proposal(
+        &f.store,
+        &b,
+        2,
+        (
+            "update",
+            &id("b"),
+            &id("b"),
+            &["src/b/**", "src/new.rs"],
+            "proposed",
+        ),
+    );
+    proposal(
+        &f.store,
+        &b,
+        3,
+        (
+            "update",
+            &id("b"),
+            &id("b"),
+            &["src/b/**", "src/late.rs"],
+            "accepted",
+        ),
+    );
+    proposal(
+        &f.store,
+        &b,
+        4,
+        (
+            "update",
+            &id("d"),
+            &id("a"),
+            &["src/d/**", "src/z.rs"],
+            "proposed",
+        ),
+    );
+    proposal(
+        &f.store,
+        &b,
+        5,
+        ("add", "", &id("a"), &["src/a/more.rs"], "proposed"),
+    );
+
+    let r = report_json(&svc, &b, 120);
+    assert_eq!(
+        r["spillover"],
+        json!({
+            "tasks": 3, "affected": 3, "refusals": 5, "proposals": 2, "widenings": 1,
+            "total": 8, "rate": 2.67,
+            "topPaths": [
+                {"path": "src/shared.rs", "count": 5, "tasks": 1},
+                {"path": "src/<weird>.rs", "count": 1, "tasks": 1},
+                {"path": "src/new.rs", "count": 1, "tasks": 1},
+                {"path": "src/other.rs", "count": 1, "tasks": 1},
+            ]
+        })
+    );
+    assert_eq!(
+        by_key(&r, "a")["spillover"],
+        json!({"refusals": 3, "proposals": 1, "widenings": 1, "total": 5, "paths": ["src/shared.rs"]})
+    );
+    assert_eq!(
+        by_key(&r, "b")["spillover"],
+        json!({"refusals": 1, "proposals": 1, "widenings": 0, "total": 2,
+               "paths": ["src/new.rs", "src/other.rs"]})
+    );
+    assert_eq!(by_key(&r, "c")["spillover"], Value::Null, "never started");
+
+    // The text report: counts outside the block, paths inside it with `<` escaped.
+    let cwd = tempfile::tempdir().unwrap();
+    let o = thrust(cwd.path(), &db, &["board", "report", "--board", &b]);
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(o.status.success(), "{text}");
+    let want = "scope spillover: 8 events over 3 started tasks (2.67 per task, 3 affected): 5 gate refusals, 2 proposals outside scope, 1 scope widenings; top paths below";
+    assert!(text.contains(want), "missing {want:?} in:\n{text}");
+    let (outside, inside) = text.split_once("<untrusted-board-content>").unwrap();
+    assert!(!outside.contains("shared.rs"), "{outside}");
+    assert!(
+        inside.contains("spillover path src/shared.rs (5 times, 1 tasks)"),
+        "{inside}"
+    );
+    assert!(inside.contains("src/&lt;weird>.rs"), "{inside}");
+    assert!(
+        inside.contains(&format!("spillover {}: src/shared.rs", id("a"))),
+        "{inside}"
+    );
+}
+
+/// A board with no refusal record, proposal or widening reports zero events, and one that never
+/// started reports no rate.
+#[test]
+fn spillover_is_zero_without_events_and_unrated_before_any_start() {
+    let f = setup();
+    let svc = f.svc();
+    let b = spill_board(&svc, &f, "quiet", &["a", "b"], &["a"]);
+    let r = report_json(&svc, &b, 120);
+    assert_eq!(
+        r["spillover"],
+        json!({"tasks": 1, "affected": 0, "refusals": 0, "proposals": 0, "widenings": 0,
+               "total": 0, "rate": 0.0, "topPaths": []})
+    );
+    let idle = spill_board(&svc, &f, "idle", &["a"], &[]);
+    let r = report_json(&svc, &idle, 120);
+    assert_eq!(r["spillover"]["tasks"], 0);
+    assert_eq!(r["spillover"]["rate"], Value::Null);
+    let cwd = tempfile::tempdir().unwrap();
+    let o = thrust(
+        cwd.path(),
+        &f.path(),
+        &["board", "report", "--board", &idle],
+    );
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(text.contains("scope spillover: no task started"), "{text}");
+}
+
+/// `--compare` pairs the spillover of tasks that started on both boards (lower is better).
+#[test]
+fn compare_pairs_scope_spillover() {
+    let f = setup();
+    let svc = f.svc();
+    let keys = ["k1", "k2", "k3", "k4"];
+    let old = spill_board(&svc, &f, "old", &keys, &keys);
+    let new = spill_board(&svc, &f, "new", &keys, &keys);
+    for k in keys {
+        let t = task_by_key(&svc, &old, k).id;
+        refuse(&f.path(), &t, "Edit", "src/shared.rs");
+        refuse(&f.path(), &t, "Edit", "src/shared.rs");
+    }
+    let r = serde_json::to_value(svc.report_compare_at(&new, &old, now(120)).unwrap()).unwrap();
+    assert_eq!(r["spillover"]["total"], 0);
+    let m = r["comparison"]["metrics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["metric"] == "scopeSpillover")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        m,
+        json!({"metric": "scopeSpillover", "better": "lower", "pairs": 4, "medianDiff": -2.0,
+               "ciLow": -2.0, "ciHigh": -2.0, "verdict": "improved"})
+    );
+}
+
+/// The shadow verifier's section: runs by verdict, each task's first verdict against how its gate
+/// went, reasons in the untrusted block; a board without runs reports as it always did.
+#[test]
+fn verifier_section_counts_verdicts_against_the_gate() {
+    use thrust_board::service::verifier::{Done, Meta, Verdict};
+
+    let f = setup();
+    let svc = f.svc();
+    let quiet = create(&svc, "/repo", "quiet", vec![planned("a", &[])], None)
+        .board
+        .id;
+    let r = report_json(&svc, &quiet, 120);
+    assert!(r.get("verifier").is_none(), "{r}");
+    assert!(by_key(&r, "a").get("verifier").is_none(), "{r}");
+
+    let tasks = vec![planned("a", &[]), planned("b", &[]), planned("c", &[])];
+    let b = create(&svc, "/repo", "verified", tasks, None).board.id;
+    let id = |k: &str| task_by_key(&svc, &b, k).id;
+    landed(&f.store, &b, &id("a"), "a", 1, None);
+    landed(&f.store, &b, &id("b"), "b", 2, None);
+    let run = |key: &str, head: &str, result: Result<(&str, &str, &[&str]), &str>| {
+        let done = Done {
+            meta: Meta {
+                board_id: b.clone(),
+                task_id: id(key),
+                item_id: "m".into(),
+                head: head.into(),
+            },
+            model: "sonnet".into(),
+            result: result
+                .map(|(v, why, unmet)| Verdict {
+                    verdict: v.into(),
+                    reason: why.into(),
+                    unmet: unmet.iter().map(|u| (*u).to_owned()).collect(),
+                })
+                .map_err(str::to_owned),
+            ms: 2000,
+            diff_bytes: 10,
+            cut: false,
+            cost_usd: Some(0.25),
+        };
+        svc.verifier_record(&done).unwrap();
+    };
+    // Flagged, then landed on the first gate; clear, then needed two; no verdict; and a later
+    // verdict of `a` that does not replace its first in the score.
+    run("a", "h1", Ok(("fail", "closes <b> early", &["c1"])));
+    run("b", "h2", Ok(("pass", "meets all", &[])));
+    run("c", "h3", Err("timeout after 300s"));
+    run("a", "h4", Ok(("pass", "now fine", &[])));
+
+    let r = report_json(&svc, &b, 120);
+    let v = &r["verifier"];
+    assert_eq!(
+        (
+            v["runs"].clone(),
+            v["pass"].clone(),
+            v["fail"].clone(),
+            v["unsure"].clone(),
+            v["errors"].clone()
+        ),
+        (json!(4), json!(2), json!(1), json!(0), json!(1)),
+        "{v}"
+    );
+    assert_eq!(v["meanS"], json!(2.0));
+    assert_eq!(v["costUsd"], json!(1.0));
+    assert_eq!(
+        v["score"],
+        json!({"decided": 2, "flaggedRed": 0, "flaggedGreen": 1, "clearRed": 1,
+               "clearGreen": 0, "pending": 0})
+    );
+    assert_eq!(v["list"][0]["verdict"], "fail");
+    assert_eq!(v["list"][0]["unmet"], json!(["c1"]));
+    assert_eq!(v["list"][2]["verdict"], "error");
+    assert_eq!(v["list"][2]["error"], "timeout after 300s");
+    // A task shows its latest run.
+    assert_eq!(by_key(&r, "a")["verifier"], "pass");
+    assert_eq!(by_key(&r, "c")["verifier"], "error");
+
+    let cwd = tempfile::tempdir().unwrap();
+    let o = thrust(cwd.path(), &f.path(), &["board", "report", "--board", &b]);
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(
+        text.contains("verifier (shadow, changes nothing): 4 runs: 2 pass, 1 fail, 0 unsure, 1 without a verdict, mean 2.0 s, $1.00; reasons below"),
+        "{text}"
+    );
+    assert!(
+        text.contains("against the gate, first verdict per task: 2 decided: flagged and red 0, flagged and green 1, clear and red 1, clear and green 0; 0 not decided yet"),
+        "{text}"
+    );
+    // The model's words are inside the untrusted block, `<` escaped.
+    let block = &text[text
+        .find("<untrusted-board-content>")
+        .expect("an untrusted block")..];
+    assert!(
+        block.contains(&format!(
+            "verifier {} fail: closes &lt;b> early (unmet: c1)",
+            id("a")
+        )),
+        "{block}"
+    );
+    assert!(block.contains("timeout after 300s"), "{block}");
+    assert!(!text.contains("closes <b>"), "{text}");
+    let o = thrust(
+        cwd.path(),
+        &f.path(),
+        &["board", "report", "--board", &quiet],
+    );
+    assert!(!String::from_utf8_lossy(&o.stdout).contains("verifier"));
+}

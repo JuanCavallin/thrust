@@ -4,7 +4,8 @@
 //! - Stop: a worker on a worktree board whose plan has a `check` argv runs it in its worktree,
 //!   bounded to [`CHECK_TIMEOUT`]. A failure blocks the stop with the first [`ERROR_LINES`]
 //!   error lines, inside the untrusted block, at most [`MAX_CHECK_BLOCKS`] times. A missing
-//!   tool, a timeout or the stop after the last block lets the stop through.
+//!   tool, a timeout or the stop after the last block lets the stop through. A pass is recorded
+//!   as an `observed` event ([`STOP_CHECK_PASS_ACTION`]) for the report's integration drift.
 //! - PostToolUse on Edit/Write/MultiEdit of a `.rs` file: `rustfmt` on the file's text, fed on
 //!   stdin so out-of-line modules it declares (other files, maybe out of scope) are not touched.
 //! - SubagentStop: a report over [`REPORT_CAP`] characters is sent back once with
@@ -30,6 +31,9 @@ const ERROR_LINE_CAP: usize = 300;
 const CHECK_OUTPUT_CAP: usize = 64 * 1024;
 /// `observed` event `action` recorded for each blocked stop.
 pub const STOP_CHECK_ACTION: &str = "stop-check";
+/// `observed` event `action` recorded when the check passed: `board report` reads it as the
+/// task's own check being green before the merge gate.
+pub const STOP_CHECK_PASS_ACTION: &str = "stop-check-pass";
 
 /// How long rustfmt may run after an edit (`hooks.json` gives the hook 15 s).
 pub const RUSTFMT_TIMEOUT: Duration = Duration::from_secs(10);
