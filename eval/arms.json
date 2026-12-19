@@ -32,15 +32,25 @@
       "workers": 4,
       "description": "A thrust board on plan.json, four workers."
     },
-    "thrust-sprint": {
+    "thrust-default": {
       "kind": "thrust",
-      "mode": "sprint",
-      "description": "A thrust board run with `thrust run --mode sprint`: today's two workers, continuation off. Pair it with thrust-2 as a null check."
+      "mode": "default",
+      "description": "A thrust board run with auto:8 admission and continuation off."
     },
     "thrust-overnight": {
       "kind": "thrust",
       "mode": "overnight",
       "description": "A thrust board run with `thrust run --mode overnight`: one worker, continuation on."
+    },
+    "thrust-thrifty": {
+      "kind": "thrust",
+      "mode": "thrifty",
+      "description": "A thrust board run with one worker and continuation off."
+    },
+    "thrust-turbo": {
+      "kind": "thrust",
+      "mode": "turbo",
+      "description": "A thrust board run with no worker-count cap and continuation off. Admission still checks ready tasks, memory and disk."
     },
     "thrust-verifier": {
       "kind": "thrust",

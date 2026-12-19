@@ -36,7 +36,7 @@ pub fn set(tx: &Tx, board: &str, workers: Option<Workers>) -> rusqlite::Result<(
     Ok(())
 }
 
-/// Parses a `--workers` value for [`set`]: `N`, `auto`, `auto:N`, or `run` to clear the cap.
+/// Parses a worker policy, or `run` to restore the run's policy.
 pub fn parse(s: &str) -> Result<Option<Workers>, String> {
     if s.trim() == "run" {
         return Ok(None);
@@ -93,6 +93,7 @@ mod tests {
             parse("auto:3"),
             Ok(Some(Workers::Auto { max: 3 }))
         ));
+        assert_eq!(parse("unlimited"), Ok(Some(Workers::Unlimited)));
         assert_eq!(parse("run"), Ok(None));
         assert!(parse("0").is_err());
         assert!(parse("many").is_err());
