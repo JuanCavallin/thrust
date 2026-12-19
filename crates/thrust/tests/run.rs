@@ -1494,7 +1494,7 @@ fn step_down_requeues_the_newest_without_an_attempt() {
     let log = lines.join("\n");
     assert_eq!(during_wait, 2, "no claim in the cool-off\n{log}");
 
-    assert_eq!(rep.workers_max, 2);
+    assert_eq!(rep.workers_max, Some(2));
     assert_eq!(rep.step_downs.len(), 1, "{rep:?}");
     let sd = &rep.step_downs[0];
     assert_eq!(sd.task_key, "b", "the newest session is stopped");

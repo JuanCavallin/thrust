@@ -9,7 +9,8 @@
 //!   `min(max, cpus / 2)` (`min(max, 2)` with unknown memory) with the other runs: its share is
 //!   `cap - others`, then `min(share, ready + active, 1 + (effective - floor) / per_session)`,
 //!   at least 1 when nothing runs elsewhere. A share of 0 waits for a slot.
-//! - Memory gate (both modes): each more session needs `per_session` above the floor. With
+//! - `Unlimited` uses ready tasks and memory to size each batch.
+//! - Memory gate (all policies): each more session needs `per_session` above the floor. With
 //!   nothing running anywhere the first session is always allowed, so a board makes progress.
 //! - `StepDown` when `available < critical` and at least two of this run's sessions run.
 //!
@@ -35,21 +36,25 @@ const UNKNOWN_MEM_WORKERS: usize = 2;
 /// it yet.
 pub const WARMUP: Duration = Duration::from_secs(90);
 
-/// `--workers N | auto | auto:N`.
+/// `--workers N | auto | auto:N | unlimited`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Workers {
     Fixed(usize),
     Auto { max: usize },
+    Unlimited,
 }
 
 impl Workers {
-    /// Parses `N`, `auto` or `auto:N`; N is at least 1.
+    /// Parses a positive count, an auto policy, or unlimited.
     pub fn parse(s: &str) -> Result<Self, String> {
         let s = s.trim();
+        if s.eq_ignore_ascii_case("unlimited") {
+            return Ok(Workers::Unlimited);
+        }
         let count = |v: &str| match v.parse::<usize>() {
             Ok(n) if n >= 1 => Ok(n),
             _ => Err(format!(
-                "--workers wants a number >= 1, `auto` or `auto:N`, got `{s}`"
+                "--workers wants a number >= 1, `auto`, `auto:N` or `unlimited`, got `{s}`"
             )),
         };
         match s.strip_prefix("auto") {
@@ -64,10 +69,11 @@ impl Workers {
         }
     }
 
-    /// The most sessions this setting ever runs at once (what `runs.workers` stores).
-    pub fn max(self) -> usize {
+    /// The configured session-count ceiling, if any.
+    pub fn max(self) -> Option<usize> {
         match self {
-            Workers::Fixed(n) | Workers::Auto { max: n } => n,
+            Workers::Fixed(n) | Workers::Auto { max: n } => Some(n),
+            Workers::Unlimited => None,
         }
     }
 }
@@ -77,6 +83,7 @@ impl fmt::Display for Workers {
         match self {
             Workers::Fixed(n) => write!(f, "{n}"),
             Workers::Auto { max } => write!(f, "auto:{max}"),
+            Workers::Unlimited => f.write_str("unlimited"),
         }
     }
 }
@@ -204,6 +211,7 @@ pub fn decide(w: Workers, i: &Inputs) -> Decision {
                 Some(n) => n,
                 None => return slot_wait(),
             },
+            Workers::Unlimited => return Decision::Claim(i.ready),
         };
         return Decision::Claim(limit.saturating_sub(i.active));
     };
@@ -219,13 +227,15 @@ pub fn decide(w: Workers, i: &Inputs) -> Decision {
             let Some(share) = share(max.min(i.cpus / 2)) else {
                 return slot_wait();
             };
-            let by_mem = 1 + available.saturating_sub(floor) / per_session;
+            let by_mem = (available.saturating_sub(floor) / per_session).saturating_add(1);
             let mut limit = share.min(i.ready.saturating_add(i.active));
             if i.others == 0 {
                 limit = limit.max(1);
             }
             (limit, usize::try_from(by_mem).unwrap_or(usize::MAX))
         }
+        // Free memory, after the warming charge, measures how many more sessions fit.
+        Workers::Unlimited => (i.active.saturating_add(i.ready), usize::MAX),
     };
     if unbounded <= i.active {
         return Decision::Claim(0);
@@ -235,7 +245,7 @@ pub fn decide(w: Workers, i: &Inputs) -> Decision {
     // Each new session needs `per_session` above the floor.
     let fit = available.saturating_sub(floor) / per_session;
     let mut fit = usize::try_from(fit).unwrap_or(usize::MAX);
-    if i.active + i.others == 0 {
+    if i.active == 0 && i.others == 0 {
         fit = fit.max(1);
     }
     match want.min(fit) {
@@ -428,6 +438,7 @@ mod tests {
             ("auto", auto(4)),
             ("auto:1", auto(1)),
             ("auto:8", auto(8)),
+            (" Unlimited ", Workers::Unlimited),
         ];
         for (s, want) in ok {
             assert_eq!(Workers::parse(s), Ok(want), "{s:?}");
@@ -436,8 +447,10 @@ mod tests {
         for s in bad.split(',') {
             assert!(Workers::parse(s).is_err(), "{s:?} should be refused");
         }
-        assert_eq!(Workers::Fixed(3).max(), 3);
-        assert_eq!(auto(6).max(), 6);
+        assert_eq!(Workers::Fixed(3).max(), Some(3));
+        assert_eq!(auto(6).max(), Some(6));
+        assert_eq!(Workers::Unlimited.max(), None);
+        assert_eq!(Workers::Unlimited.to_string(), "unlimited");
         assert_eq!(auto(6).to_string(), "auto:6");
         assert_eq!(Workers::parse(&auto(6).to_string()), Ok(auto(6)));
     }
@@ -642,7 +655,7 @@ mod tests {
             active: 1,
             ..base()
         };
-        for w in [Workers::Fixed(4), auto(4)] {
+        for w in [Workers::Fixed(4), auto(4), Workers::Unlimited] {
             assert_eq!(decide(w, &i), wait(), "{w}");
         }
         // The reason does not change while only available memory moves.
@@ -663,7 +676,12 @@ mod tests {
             active: 2,
             ..base()
         };
-        for w in [Workers::Fixed(4), auto(4), Workers::Fixed(2)] {
+        for w in [
+            Workers::Fixed(4),
+            auto(4),
+            Workers::Fixed(2),
+            Workers::Unlimited,
+        ] {
             match decide(w, &i) {
                 Decision::StepDown(r) => assert!(r.contains("low memory"), "{r}"),
                 other => panic!("{w}: expected a step-down, got {other:?}"),
@@ -744,6 +762,93 @@ mod tests {
     fn fixed_ignores_other_boards_in_its_limit() {
         let i = machine(Some(12 * G), 3, 5);
         assert_eq!(decide(Workers::Fixed(3), &i), Decision::Claim(3));
+    }
+
+    #[test]
+    fn auto_eight_respects_ready_tasks_cpu_sharing_and_memory() {
+        let i = Inputs {
+            ready: 12,
+            cpus: 24,
+            ..base()
+        };
+        assert_eq!(decide(auto(8), &i), Decision::Claim(8));
+        for ready in [1, 3] {
+            assert_eq!(
+                decide(auto(8), &Inputs { ready, ..i }),
+                Decision::Claim(ready)
+            );
+        }
+        assert_eq!(
+            decide(
+                auto(8),
+                &Inputs {
+                    mem: mem(7 * G),
+                    ..i
+                }
+            ),
+            Decision::Claim(5)
+        );
+        assert_eq!(
+            decide(
+                auto(8),
+                &Inputs {
+                    cpus: 8,
+                    others: 2,
+                    ..i
+                }
+            ),
+            Decision::Claim(2)
+        );
+    }
+
+    #[test]
+    fn unlimited_is_bounded_by_ready_work_and_memory_after_warmup() {
+        let w = Workers::Unlimited;
+        let i = Inputs {
+            ready: 10,
+            cpus: 2,
+            others: 2,
+            ..base()
+        };
+        assert_eq!(decide(w, &i), Decision::Claim(10));
+        assert_eq!(decide(w, &Inputs { ready: 0, ..i }), Decision::Claim(0));
+        assert_eq!(
+            decide(
+                w,
+                &Inputs {
+                    ready: 3,
+                    active: 2,
+                    ..i
+                }
+            ),
+            Decision::Claim(3)
+        );
+        assert_eq!(
+            decide(
+                w,
+                &Inputs {
+                    mem: mem(7 * G),
+                    active: 2,
+                    warming: 2,
+                    ..i
+                }
+            ),
+            Decision::Claim(3)
+        );
+        assert_eq!(
+            decide(
+                w,
+                &Inputs {
+                    mem: None,
+                    active: 2,
+                    ..i
+                }
+            ),
+            Decision::Claim(10)
+        );
+        let low = Inputs { mem: mem(G), ..i };
+        assert_wait(decide(w, &low), "waiting for memory");
+        assert_eq!(decide(w, &Inputs { others: 0, ..low }), Decision::Claim(1));
     }
 
     #[test]

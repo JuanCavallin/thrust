@@ -78,7 +78,7 @@ const STRIPPED_ENV: &[&str] = &[
 const ARM_KINDS: &[&str] = &["thrust", "native", "auto", "oracle", "noop", "planner"];
 /// The execution modes `thrust run --mode` takes (`thrust_core::execmode`); a `thrust` arm names
 /// one in `mode`.
-const ARM_MODES: &[&str] = &["sprint", "overnight"];
+const ARM_MODES: &[&str] = &["default", "overnight", "thrifty", "turbo"];
 
 // ---------------------------------------------------------------------------------------------
 // Options
@@ -2346,14 +2346,14 @@ mod tests {
 
     #[test]
     fn a_mode_arm_runs_the_board_under_the_preset_unless_it_names_workers() {
-        let sprint = arm(
-            "s",
-            json!({"kind": "thrust", "mode": "sprint", "description": "x"}),
+        let default = arm(
+            "d",
+            json!({"kind": "thrust", "mode": "default", "description": "x"}),
         );
-        assert_eq!(arm_workers(&sprint), None);
+        assert_eq!(arm_workers(&default), None);
         assert_eq!(
-            run_args("b1", arm_workers(&sprint), sprint.mode.as_deref()),
-            ["run", "--board", "b1", "--mode", "sprint"]
+            run_args("b1", arm_workers(&default), default.mode.as_deref()),
+            ["run", "--board", "b1", "--mode", "default"]
         );
         let wide = arm(
             "w",
@@ -2380,10 +2380,10 @@ mod tests {
         let two = arm("t", json!({"kind": "thrust"}));
         assert_eq!(arm_workers(&two), Some(2));
         // The mode is config: it changes the fingerprint and shows as the one difference.
-        assert_ne!(sprint.fingerprint, two.fingerprint);
-        assert_eq!(arm_differences(&sprint, &two), vec!["mode".to_owned()]);
+        assert_ne!(default.fingerprint, two.fingerprint);
+        assert_eq!(arm_differences(&default, &two), vec!["mode".to_owned()]);
         // Only a thrust arm, and only a mode `thrust run` knows.
-        assert!(parse_arm("n", &json!({"kind": "native", "mode": "sprint"})).is_err());
+        assert!(parse_arm("n", &json!({"kind": "native", "mode": "default"})).is_err());
         assert!(parse_arm("x", &json!({"kind": "thrust", "mode": "fast"})).is_err());
         assert!(parse_arm("x", &json!({"kind": "thrust", "mode": 1})).is_err());
     }
@@ -2442,8 +2442,10 @@ mod tests {
         let arms = load_arms(&root.join("eval/arms.json")).unwrap();
         assert!(arms.iter().any(|a| a.name == "oracle") && arms.iter().any(|a| a.name == "noop"));
         for (name, mode) in [
-            ("thrust-sprint", "sprint"),
+            ("thrust-default", "default"),
             ("thrust-overnight", "overnight"),
+            ("thrust-thrifty", "thrifty"),
+            ("thrust-turbo", "turbo"),
         ] {
             let a = arms.iter().find(|a| a.name == name).unwrap();
             assert_eq!((a.kind.as_str(), a.mode.as_deref()), ("thrust", Some(mode)));

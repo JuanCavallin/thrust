@@ -16,17 +16,19 @@ Merge queue:
   or `thrust merge reject <taskId> <reason>`.
 - A red gate sends the task back to its worker as running: fix, commit, `task done` again.
 
-Unattended runs: `thrust run --board <id> [--workers N|auto|auto:N] [--reserve 2G]` starts
-headless claude sessions on the user's own plan, never an API key (worktree boards only; default
-2 workers). Ask the user first. `--workers auto` (or `auto:<max>`, default max 4) sizes
+Unattended runs: `thrust run --board <id> [--workers N|auto|auto:N|unlimited] [--reserve 2G]` starts
+headless sessions on the user's own plan, through the provider's subscription (worktree boards
+only, two workers without a mode or worker flag). Ask the user first. `--workers auto` (or `auto:<max>`, default max 4) sizes
 concurrency from free memory, CPUs and ready tasks, and shares the machine with other boards'
 runs (their sessions count against the cap). `--reserve <size>` (env THRUST_RUN_RESERVE,
-default 2G) is memory kept free: no session starts below it, and when memory gets critically low
-the newest session stops and its task is requeued without counting an attempt.
+default 2G) is memory kept free. An idle machine may start one session for progress. When memory
+gets critically low, the newest session stops and its task is requeued without counting an attempt.
 
-`--mode sprint|overnight` (or `run.mode` in `.thrust/settings.json`) presets workers and the
-continuation decisions: overnight is one worker with continuation on. `--workers` and a
-`workers` setting win over it; see docs/operations.md.
+`--mode default|overnight|thrifty|turbo` (or `run.mode` in `.thrust/settings.json`) presets workers and the
+continuation decisions. Default uses auto:8. Overnight and thrifty use one worker, and only
+overnight enables continuation. Turbo uses ready tasks and available memory to size its batch
+with no worker-count cap. `--workers` and a `workers` setting override the preset worker
+policy. See docs/operations.md.
 
 To free memory, `thrust board pause` (running sessions finish, no new ones start) or fewer
 workers. Never kill `thrust run` or its sessions; an interrupted run recovers its tasks on

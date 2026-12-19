@@ -73,7 +73,7 @@ pub struct BoardReport {
     /// The plan-time forecast against the measured wall; `None` on boards without a
     /// `plan.forecast` event.
     pub forecast: Option<ForecastCheck>,
-    /// Idle worker capacity by why it was idle; `None` without runner runs.
+    /// Idle worker capacity by why it was idle. Absent without capped runs.
     pub idle: Option<Idle>,
     /// What-ifs from the simulator on the board's real durations; `None` without durations.
     pub counterfactuals: Option<Counterfactuals>,
@@ -281,6 +281,7 @@ struct Event {
 struct Session {
     task_id: String,
     span: Span,
+    uncapped: bool,
     ended: bool,
     outcome: Option<String>,
     tokens_in: u64,
@@ -405,7 +406,8 @@ fn load_sessions(c: &Conn, board_id: &str, now_ms: i64) -> Result<Vec<Session>> 
                 rs.cost_usd, {cache}, {prefix},
                 (SELECT MIN(s.at) FROM run_steps s WHERE s.session_id = rs.id),
                 (SELECT COUNT(*) FROM run_steps s WHERE s.session_id = rs.id),
-                {peak}, {turns}, (SELECT m.value FROM meta m WHERE m.key = ?2 || rs.id)
+                {peak}, {turns}, (SELECT m.value FROM meta m WHERE m.key = ?2 || rs.id),
+                r.workers = 0
          FROM run_sessions rs JOIN runs r ON r.id = rs.run_id
          WHERE r.board_id = ?1 ORDER BY rs.started_at, rs.id"
     ))?;
@@ -426,6 +428,7 @@ fn load_sessions(c: &Conn, board_id: &str, now_ms: i64) -> Result<Vec<Session>> 
             r.get::<_, Option<i64>>(12)?,
             r.get::<_, Option<i64>>(13)?,
             r.get::<_, Option<String>>(14)?,
+            r.get::<_, bool>(15)?,
         ))
     })?;
     let mut out = Vec::new();
@@ -446,12 +449,14 @@ fn load_sessions(c: &Conn, board_id: &str, now_ms: i64) -> Result<Vec<Session>> 
             peak_ctx,
             turns,
             usage,
+            uncapped,
         ) = row?;
         let Some(start) = ms(&start) else { continue };
         let end_ms = end.as_deref().and_then(ms);
         out.push(Session {
             task_id,
             span: (start, end_ms.unwrap_or(now_ms).max(start)),
+            uncapped,
             ended: end_ms.is_some(),
             outcome,
             tokens_in: u64_of(t_in),
@@ -941,7 +946,7 @@ pub struct ForecastCheck {
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Idle {
-    /// Workers of the board's runs times their minutes.
+    /// Configured workers of capped runs times their minutes.
     pub capacity_min: f64,
     /// Worker-minutes a headless session ran.
     pub busy_min: f64,
@@ -958,7 +963,7 @@ pub struct Idle {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Counterfactuals {
-    /// The workers of the board's runs (the most at once), 1 without runs.
+    /// Largest configured cap or observed concurrency under an uncapped policy, at least 1.
     pub workers: u32,
     /// The simulated makespan of the board as it ran, minutes.
     pub baseline_min: f64,
@@ -1133,7 +1138,7 @@ struct RunSpan {
     start: i64,
     /// `None` while the run is open (or its process died without closing it).
     end: Option<i64>,
-    workers: u32,
+    workers: Option<u32>,
 }
 
 struct RedRow {
@@ -1158,7 +1163,8 @@ fn load_runs(c: &Conn, board_id: &str) -> Result<Vec<RunSpan>> {
         out.push(RunSpan {
             start,
             end: end.as_deref().and_then(ms),
-            workers: u32::try_from(workers.max(1)).unwrap_or(1),
+            // Zero in the integer column represents an uncapped run.
+            workers: (workers != 0).then(|| u32::try_from(workers.max(1)).unwrap_or(1)),
         });
     }
     Ok(out)
@@ -1283,9 +1289,10 @@ fn idle_of(inp: &Inputs, board_end: i64, ready: &[Span], paused: &[Span]) -> Opt
     let runs: Vec<(Span, u32)> = inp
         .runs
         .iter()
-        .map(|r| {
+        .filter_map(|r| {
+            let workers = r.workers?;
             let end = r.end.unwrap_or(board_end).min(board_end);
-            ((r.start, end.max(r.start)), r.workers)
+            Some(((r.start, end.max(r.start)), workers))
         })
         .filter(|(s, _)| s.1 > s.0)
         .collect();
@@ -1293,7 +1300,12 @@ fn idle_of(inp: &Inputs, board_end: i64, ready: &[Span], paused: &[Span]) -> Opt
         return None;
     }
     let mut points: Vec<i64> = runs.iter().flat_map(|(s, _)| [s.0, s.1]).collect();
-    let sessions: Vec<Span> = inp.sessions.iter().map(|s| s.span).collect();
+    let sessions: Vec<Span> = inp
+        .sessions
+        .iter()
+        .filter(|s| !s.uncapped)
+        .map(|s| s.span)
+        .collect();
     for s in sessions.iter().chain(ready).chain(paused) {
         points.extend([s.0, s.1]);
     }
@@ -1552,7 +1564,22 @@ fn counterfactuals(
     if !dur.values().any(|d| *d > 0.0) {
         return None;
     }
-    let workers = inp.runs.iter().map(|r| r.workers).max().unwrap_or(1).max(1);
+    let capped_workers = inp.runs.iter().filter_map(|r| r.workers).max().unwrap_or(1);
+    // Use the peak number of observed sessions for runs without a configured cap.
+    let mut changes: Vec<_> = inp
+        .sessions
+        .iter()
+        .filter(|s| s.uncapped && s.span.0 < s.span.1)
+        .flat_map(|s| [(s.span.0, 1), (s.span.1, -1)])
+        .collect();
+    changes.sort_unstable(); // End a session before starting one at the same timestamp.
+    let mut live = 0;
+    let mut peak = 0;
+    for (_, change) in changes {
+        live += change;
+        peak = peak.max(live);
+    }
+    let workers = capped_workers.max(peak as u32);
     // Spin-up per session: the measured mean (time to first tool step, startup tokens) when the
     // board has measured sessions, else the simulator's defaults.
     let mut cost = CostModel::default();
@@ -2038,6 +2065,7 @@ mod tests {
             first_step: first,
             steps,
             prefix: None,
+            uncapped: false,
             peak_ctx: None,
             turns: None,
             wasted: None,

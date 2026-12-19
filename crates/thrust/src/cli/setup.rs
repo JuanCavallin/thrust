@@ -58,7 +58,7 @@ impl SetupArgs {
             Some(w) if workers_ok(w) => Some(w.to_owned()),
             Some(w) => {
                 return Err(usage(format!(
-                    "--workers is auto, auto:N or N (N > 0), not {w}"
+                    "--workers is auto, auto:N, N (N > 0) or unlimited, not {w}"
                 )));
             }
         };
@@ -360,11 +360,11 @@ mod tests {
             ),
             (
                 &["setup", "--workers", "0"],
-                "--workers is auto, auto:N or N (N > 0), not 0",
+                "--workers is auto, auto:N, N (N > 0) or unlimited, not 0",
             ),
             (
                 &["setup", "--workers", "auto:"],
-                "--workers is auto, auto:N or N (N > 0), not auto:",
+                "--workers is auto, auto:N, N (N > 0) or unlimited, not auto:",
             ),
         ] {
             match parse(a) {

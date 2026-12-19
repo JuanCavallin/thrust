@@ -1,7 +1,7 @@
 //! The headless runner, `thrust run` (spec §10.4).
 //!
-//! `thrust run --board <id> [--workers N|auto|auto:N] [--reserve 2G] [--turn-cap N]
-//! [--timeout 30m] [--mode sprint|overnight]` holds `runner-<boardId>.lock` next to the DB,
+//! `thrust run --board <id> [--workers N|auto|auto:N|unlimited] [--reserve 2G] [--turn-cap N]
+//! [--timeout 30m] [--mode default|overnight|thrifty|turbo]` holds `runner-<boardId>.lock` next to the DB,
 //! recovers the sessions an earlier runner left open, then loops: reap finished sessions,
 //! claim the ready tasks [`admit::decide`] allows (`task start` semantics: a worktree per
 //! task), spawn one `claude` session each, and drain the board's merge queue. It ends when
@@ -269,8 +269,8 @@ impl RunOptions {
 pub struct RunReport {
     pub run_id: String,
     pub board_id: String,
-    /// The most sessions the run's `--workers` allows at once.
-    pub workers_max: usize,
+    /// The configured session-count ceiling. JSON uses null for an unlimited run.
+    pub workers_max: Option<usize>,
     pub sessions: Vec<SessionReport>,
     /// Sessions stopped because memory ran critically low.
     pub step_downs: Vec<StepDownReport>,
@@ -785,7 +785,10 @@ pub fn run(
                     board.id,
                     std::process::id(),
                     iso(Clock::now()),
-                    opts.workers.max() as i64
+                    // The legacy integer column reserves 0 for an uncapped run.
+                    opts.workers
+                        .max()
+                        .map_or(0, |n| i64::try_from(n).unwrap_or(i64::MAX))
                 ],
             )?;
             Ok(())
@@ -1287,6 +1290,12 @@ impl Runner<'_> {
             }
             Decision::Claim(k) if claiming && k > 0 && self.disk_low("session", log) => {}
             Decision::Claim(k) if claiming && k > 0 => {
+                let batch_sharers = self
+                    .active
+                    .len()
+                    .saturating_add(k.min(ready.len()))
+                    .saturating_add(inputs.others)
+                    .saturating_sub(1);
                 for task_id in ready.iter().take(k) {
                     if self.active.is_empty() && inputs.below_floor() {
                         let free = inputs.mem.map_or(0, |m| m.available);
@@ -1296,7 +1305,7 @@ impl Runner<'_> {
                             human_size(self.opts.reserve)
                         ));
                     }
-                    self.start(task_id, log)?;
+                    self.start(task_id, batch_sharers, log)?;
                 }
                 // A later wait is news again.
                 self.last_wait = None;
@@ -1459,7 +1468,12 @@ impl Runner<'_> {
         }
     }
 
-    fn start(&mut self, task_id: &str, log: &mut dyn FnMut(&str)) -> Result<(), RunError> {
+    fn start(
+        &mut self,
+        task_id: &str,
+        batch_sharers: usize,
+        log: &mut dyn FnMut(&str),
+    ) -> Result<(), RunError> {
         let Some(t) = self.svc.get_task(task_id).map_err(failed)? else {
             return Ok(());
         };
@@ -1550,11 +1564,14 @@ impl Runner<'_> {
             turn_cap,
             ..self.opts.session.clone()
         };
-        // A share of the machine's build jobs: split by the worker cap (or the sessions already
-        // running, if more), so the first session of a wide run does not take every CPU and
-        // keep it while later ones start.
+        // Share build jobs by the worker cap, or by the admitted batch and live sessions
+        // for an uncapped run, so the first session leaves CPU time for the rest.
         if !cargo_env::is_set(&cfg.env, "CARGO_BUILD_JOBS") {
-            let sharers = self.active.len().max(self.workers.max().saturating_sub(1));
+            let sharers = self.active.len().max(
+                self.workers
+                    .max()
+                    .map_or(batch_sharers, |n| n.saturating_sub(1)),
+            );
             let jobs = cargo_env::build_jobs(self.opts.machine.cpus, sharers);
             cfg.env
                 .push(("CARGO_BUILD_JOBS".into(), jobs.to_string().into()));
@@ -2093,8 +2110,8 @@ fn install_stop_handlers() -> Vec<String> {
 }
 
 const USAGE: &str = concat!(
-    "usage: thrust run --board <id> [--workers N|auto|auto:N] [--reserve <size>]",
-    " [--session-mem <size>] [--turn-cap N] [--timeout 30m] [--mode sprint|overnight]",
+    "usage: thrust run --board <id> [--workers N|auto|auto:N|unlimited] [--reserve <size>]",
+    " [--session-mem <size>] [--turn-cap N] [--timeout 30m] [--mode default|overnight|thrifty|turbo]",
     " [--on-usage-limit ask|switch|wait] [--json]",
 );
 
@@ -2301,10 +2318,13 @@ pub fn cli(argv: &[String]) -> i32 {
                 say_out!("{}", serde_json::to_string(&rep).unwrap_or_default());
             } else {
                 say_out!(
-                    "run {}: {} session(s), up to {} at once{}{}",
+                    "run {}: {} session(s), {}{}{}",
                     rep.run_id,
                     rep.sessions.len(),
-                    rep.workers_max,
+                    rep.workers_max.map_or_else(
+                        || "unlimited workers".to_owned(),
+                        |n| format!("up to {n} at once")
+                    ),
                     match rep.step_downs.len() {
                         0 => String::new(),
                         n => format!(", {n} low-memory step-down(s)"),

@@ -32,10 +32,9 @@ Each worker is one headless `claude` session plus whatever it builds. On a 16 GB
 with about 6 GB free at idle, a Rust session with its builds peaked near 8 GB; a small Python
 session needs far less.
 
-- `thrust run --workers auto` (or `auto:N`) admits a session only while free memory stays above
-  the reserve (`--reserve`, `THRUST_RUN_RESERVE`) plus the per-session estimate. The runner
-  learns that estimate from the sessions it watches and keeps it in the board DB; asking for
-  more workers does nothing without the memory.
+- Every worker policy checks the memory reserve (`--reserve`, `THRUST_RUN_RESERVE`) and the
+  per-session estimate before starting more sessions. An idle machine may start one session
+  for progress. The runner learns the session estimate from observed peaks and stores it in the board DB.
 - `--session-mem <size>` charges each session less than its real peak, so sessions overlap. Use
   it only when the work is light (`--session-mem 600M --reserve 1536M` ran 6 workers of a small
   Python fixture); for Rust work start with 2 workers.
@@ -114,24 +113,28 @@ worktree only), and the whole base check, cached per tip, says whether the base 
 
 ## Execution modes
 
-`thrust run --mode sprint|overnight`, or `run.mode` in `.thrust/settings.json`, is a preset over
-knobs `thrust run` already has. It fills only what you did not set. With no mode `thrust run`
-is exactly what it was.
+`thrust run --mode default|overnight|thrifty|turbo`, or `run.mode` in `.thrust/settings.json`, is a preset over
+worker policy and continuation. With no mode selected, `thrust run` uses two workers
+unless you pass `--workers`.
 
-| Knob | `sprint` | `overnight` |
+| Mode | Worker policy | Continuation |
 | --- | --- | --- |
-| Sessions at once (`--workers`) | 2, today's default | 1 |
-| Continuation decisions (`THRUST_CONTINUATION`, [continuation.md](continuation.md)) | off | on |
-| Per-task checks (stop check, `thrust check`) | on | on |
-| Merge gate | the board's full verify | the board's full verify |
+| `default` | `auto:8`. Runs 1–8 sessions as ready tasks, memory, CPUs and other runners permit. | off |
+| `overnight` | One worker | on |
+| `thrifty` | One worker | off |
+| `turbo` | `unlimited`. No worker-count cap. | off |
 
-The last two rows are on in every run, so a mode has nothing to set for them. `sprint` is
-today's defaults under a name; `overnight` is one session at a time with the continuation
-decisions on ([continuation.md](continuation.md)): each stop gets a recorded choice (resume,
-fork or fresh, with its reason), and with a context knee measured (`restart.knee_tokens`) a
-session that reaches it is wound down and restarted fresh with its handoff. Without a knee
-nothing restarts early. Every task already gets its own session, and a requeued one starts
-fresh with the last checkpoint in its prompt, in either mode.
+Turbo uses the machine-wide admission lock and checks task readiness, the disk threshold, and
+available memory after charging warming sessions and the reserve. It still stops the newest
+session when memory falls below half the reserve and at least two sessions are running.
+If the memory probe is unavailable, Turbo sizes the batch from ready tasks. Use
+`--workers unlimited` to select the same worker policy independently of continuation.
+
+Every mode runs per-task checks and the board's full merge verify. With continuation on, each
+stop records a choice to resume, fork or start fresh. A session that reaches a measured context
+knee (`restart.knee_tokens`) restarts fresh with its handoff. See [continuation.md](continuation.md).
+
+Existing `sprint` values in CLI flags and settings resolve and log as `default`.
 
 What you set wins, strongest first:
 
@@ -147,7 +150,7 @@ naming each value and who decided it. An unknown mode or an unreadable `workers`
 refuses the run (exit 1); `--mode fast` is a usage error (exit 2). Settings example:
 
 ```json
-{ "run": { "mode": "overnight" } }
+{ "run": { "mode": "default" } }
 ```
 
 `overnight` was meant to use the strictest restart and stall caps, but those are constants, not
@@ -156,8 +159,8 @@ knobs: `ESCALATE_AFTER_RESTARTS` (2), `MAX_NOT_DONE_RESPAWNS` (1), `MAX_INTERRUP
 The session token and tool-call caps exist only as a field of the runner. The fix-chain limit is
 per board (`thrust ui set --fix-limit`, `rails.fixLimit` is not read by the run), and it is
 persistent, so a run's mode does not touch it. A mode sets none of these; make one a flag or a
-registry parameter first. To compare the modes on the same plans, use the `thrust-sprint` and
-`thrust-overnight` arms of [eval.md](eval.md) (`thrust-2` is the null pair of `thrust-sprint`).
+registry parameter first. To compare modes on the same plans, use the `thrust-default`,
+`thrust-overnight`, `thrust-thrifty` and `thrust-turbo` arms in [eval.md](eval.md).
 
 ## Fresh read-only verifier (shadow)
 

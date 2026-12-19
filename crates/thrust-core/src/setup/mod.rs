@@ -231,7 +231,7 @@ pub enum Approval {
 pub struct IntakeAnswers {
     pub mode: Option<Mode>,
     pub approval: Option<Approval>,
-    /// `auto`, `auto:N` or `N`, as `thrust run --workers` takes it.
+    /// Worker policy for `thrust run`: auto, auto:N, N or unlimited.
     pub workers: Option<String>,
 }
 
