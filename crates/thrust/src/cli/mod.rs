@@ -720,6 +720,7 @@ impl Cx {
             A::BoardIntent => self.board_intent(&e),
             A::BoardReport => self.board_report(&e),
             A::BoardWait => self.board_wait(&e),
+            A::TaskShow => self.task_show(&e),
             A::TaskClaim => self.task_claim(&e),
             A::TaskRelease => {
                 let sid = self.session()?;
@@ -1268,6 +1269,23 @@ impl Cx {
         )
     }
 
+    fn task_show(&self, e: &Emit) -> Out {
+        let id = self.a.need(2, "task id")?;
+        let svc = self.svc()?;
+        let task = svc
+            .get_task(id)?
+            .ok_or_else(|| board_err(Code::NotFound, format!("no task {id}")))?;
+        let board = svc.get_board(&task.board_id)?;
+        let value = task_detail(&task, board.as_ref());
+        e.ok(&value, || {
+            let details = [
+                task.acceptance.clone(),
+                format!("Write scope: {}", task.write_scope.join(", ")),
+            ];
+            format!("{}\n{}", task_line(&task), untrusted(&details, Cap::ALL))
+        })
+    }
+
     fn task_claim(&self, e: &Emit) -> Out {
         let sid = self.session()?;
         let svc = self.svc()?;
@@ -1299,8 +1317,9 @@ impl Cx {
             Some(t) => {
                 // Worktree mode: `task done` from this checkout is refused; work in a task
                 // worktree instead (`task start` injects the memory there).
-                let worktree = svc
-                    .get_board(&t.board_id)?
+                let board = svc.get_board(&t.board_id)?;
+                let worktree = board
+                    .as_ref()
                     .is_some_and(|b| b.mode == BoardMode::Worktree);
                 let items = if worktree {
                     Vec::new()
@@ -1309,7 +1328,7 @@ impl Cx {
                     dir.map(|d| self.memory_for(&svc, &d, t))
                         .unwrap_or_default()
                 };
-                let mut json = serde_json::to_value(t).expect("task serializes");
+                let mut json = task_detail(t, board.as_ref());
                 if !items.is_empty() {
                     json["memory"] = serde_json::to_value(&items).expect("memory serializes");
                 }
@@ -2183,6 +2202,15 @@ struct ContextSession {
     id: String,
     role: crate::service::Role,
     bound_task_id: Option<String>,
+}
+
+fn task_detail(task: &Task, board: Option<&crate::service::Board>) -> Value {
+    let mut value = serde_json::to_value(task).expect("task serializes");
+    if let Some(board) = board {
+        value["boardMode"] = json!(board.mode);
+        value["verify"] = json!(board.verify_argv());
+    }
+    value
 }
 
 /// One entry per proposal: `<id>  <status>  <op>  ` and, in one untrusted block, its title,

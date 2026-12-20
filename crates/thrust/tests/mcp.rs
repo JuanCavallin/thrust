@@ -97,9 +97,13 @@ fn call(id: i64, tool: &str, args: Value) -> String {
     req(id, "tools/call", json!({"name": tool, "arguments": args}))
 }
 
-/// The JSON payload of a tool result: its last text item.
+/// The JSON payload of a tool result. Structured results carry no text copy.
 fn payload(resp: &Value) -> Value {
     let content = resp["result"]["content"].as_array().unwrap();
+    if let Some(value) = resp["result"].get("structuredContent") {
+        assert!(content.is_empty(), "{resp}");
+        return value.clone();
+    }
     let text = content.last().unwrap()["text"].as_str().unwrap();
     serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_owned()))
 }
@@ -118,13 +122,15 @@ fn task_id(cwd: &Path, db: &Path, key: &str) -> String {
         .to_owned()
 }
 
-const TOOLS: [&str; 34] = [
+const TOOLS: [&str; 36] = [
     "task_add",
     "task_update",
     "board_show",
     "board_map",
+    "board_context",
     "board_report",
     "board_wait",
+    "task_show",
     "task_claim",
     "task_note",
     "task_done",
@@ -190,6 +196,22 @@ fn mcp_initialize_and_list() {
         assert_eq!(t["inputSchema"]["type"], "object", "{t}");
         assert!(t["description"].as_str().is_some_and(|s| !s.is_empty()));
     }
+    for name in [
+        "board_map",
+        "board_context",
+        "board_wait",
+        "task_show",
+        "task_claim",
+        "run_check",
+        "check_output",
+        "plan_lint",
+        "plan_repair",
+        "plan_route",
+        "plan_apply",
+    ] {
+        let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+        assert_eq!(tool["outputSchema"]["type"], "object", "{name}");
+    }
     assert_eq!(r[2]["id"], 3);
     assert_eq!(r[2]["result"], json!({}));
     assert!(!db.exists(), "listing tools never opens the DB");
@@ -222,6 +244,7 @@ fn mcp_claim_round_trip() {
     let claimed = payload(&r[0]);
     assert_eq!(claimed["id"], a.as_str());
     assert_eq!(claimed["status"], "running");
+    assert_eq!(claimed["boardMode"], "shared");
     assert_eq!(
         claimed["claimedBy"],
         "<untrusted-board-content>w</untrusted-board-content>"
@@ -236,6 +259,7 @@ fn mcp_claim_round_trip() {
     assert_eq!(ta["status"], "review", "{ta}");
     assert!(payload(&r[4])["id"].is_number());
     assert_eq!(payload(&r[5])["v"], 1);
+    assert_eq!(payload(&r[5])["layers"][0][0]["id"], a);
 
     // The planner reads the message through its own server.
     let (_, r) = serve(d.path(), &db, Some("p"), &[call(1, "msg_inbox", json!({}))]);
@@ -290,7 +314,7 @@ fn mcp_untrusted_wrapped() {
             call(2, "board_map", json!({})),
         ],
     );
-    for resp in &r {
+    for resp in &r[..1] {
         let content = resp["result"]["content"].as_array().unwrap();
         let all: String = content
             .iter()
@@ -305,6 +329,11 @@ fn mcp_untrusted_wrapped() {
             "{all}"
         );
     }
+    let map = payload(&r[1]);
+    assert_eq!(
+        map["layers"][0][0]["title"],
+        "<untrusted-board-content>Do &lt;script>x&lt;/script> now</untrusted-board-content>"
+    );
     let shown = payload(&r[0]);
     let titles: Vec<&str> = shown["tasks"]
         .as_array()
@@ -320,6 +349,90 @@ fn mcp_untrusted_wrapped() {
     );
     let map = payload(&r[1]);
     assert!(map["layers"].to_string().contains("&lt;script>"), "{map}");
+}
+
+#[test]
+fn mcp_board_context_task_show_and_wait_return_structured_data() {
+    let (d, db) = board("Do A");
+    let a = task_id(d.path(), &db, "a");
+    let (_, r) = serve(
+        d.path(),
+        &db,
+        Some("w"),
+        &[
+            call(1, "task_show", json!({"taskId": a})),
+            call(2, "task_claim", json!({"taskId": a})),
+            call(3, "board_context", json!({})),
+            call(4, "board_wait", json!({"timeout": "0", "since": 0})),
+            call(5, "task_show", json!({"taskId": "missing"})),
+        ],
+    );
+    assert_eq!(payload(&r[0])["id"], a);
+    assert!(payload(&r[0])["writeScope"].is_array());
+    assert_eq!(payload(&r[1])["status"], "running");
+    assert_eq!(payload(&r[2])["session"]["role"], "worker");
+    assert_eq!(payload(&r[2])["held"], json!([a]));
+    assert_eq!(payload(&r[3])["outcome"], "timeout");
+    assert!(payload(&r[3])["cursor"].is_i64());
+    assert_eq!(payload(&r[4])["error"]["code"], "NOT_FOUND");
+
+    let (_, second) = serve(
+        d.path(),
+        &db,
+        Some("p"),
+        &[call(1, "task_claim", json!({}))],
+    );
+    assert_eq!(payload(&second[0])["status"], "running");
+    let (_, r) = serve(
+        d.path(),
+        &db,
+        Some("w2"),
+        &[
+            call(1, "task_claim", json!({})),
+            call(2, "task_claim", json!({"taskId": a})),
+        ],
+    );
+    assert_eq!(payload(&r[0])["error"]["code"], "NO_READY_TASK");
+    assert_eq!(payload(&r[1])["error"]["code"], "CONFLICT");
+}
+
+#[test]
+fn mcp_check_handle_can_be_passed_directly_to_check_output() {
+    let (d, db) = board("Do A");
+    let config = d.path().join(".thrust");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("commands.json"),
+        r#"{"test":["git","--version"]}"#,
+    )
+    .unwrap();
+    let a = task_id(d.path(), &db, "a");
+    let (_, r) = serve(
+        d.path(),
+        &db,
+        Some("w"),
+        &[
+            call(1, "task_claim", json!({"taskId": a})),
+            call(2, "run_check", json!({"kind": "test", "taskId": a})),
+        ],
+    );
+    let check = payload(&r[1]);
+    assert_eq!(check["ok"], true, "{check}");
+    assert_eq!(check["digest"]["failing"], json!([]));
+    let (_, r) = serve(
+        d.path(),
+        &db,
+        Some("w"),
+        &[call(
+            1,
+            "check_output",
+            json!({"handle": check["handle"], "page": 1}),
+        )],
+    );
+    let output = payload(&r[0]);
+    assert_eq!(output["handle"], check["handle"]);
+    assert_eq!(output["page"], 1);
+    assert!(output["text"].as_str().unwrap().contains("git version"));
 }
 
 #[test]

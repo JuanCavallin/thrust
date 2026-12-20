@@ -86,6 +86,7 @@ actions! {
     TaskAdd => "task.add",
     TaskUpdate => "task.update",
     TaskRm => "task.rm",
+    TaskShow => "task.show" [any],
     TaskClaim => "task.claim",
     TaskStart => "task.start",
     TaskRelease => "task.release" [own],

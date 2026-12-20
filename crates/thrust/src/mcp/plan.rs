@@ -22,15 +22,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Serialize;
-use serde_json::{Map, Value, json};
-use thrust_core::plan::{PlanFile, parse_plan_file};
+use serde_json::{Map, Value};
+use thrust_core::plan::{PlanError, PlanFile, parse_plan_file};
 use thrust_core::sim::estimate::Priors;
 use thrust_core::subplan::SubplanIssue;
 use thrust_git::RepoId;
 use thrust_store::{OpenMode, Store};
 
 use super::tools;
-use crate::cli::output::{INTRO, json_line};
+use crate::cli::output::json_line;
 use crate::cli::{CliError, db_path};
 use crate::service::calibrate::{
     MAX_RUNS, MAX_WORKERS, RepoFacts, RouteOpts, RouteTuning, lint_out, repair_out, route_out,
@@ -45,7 +45,7 @@ const NO_SESSION: &str = "INVALID: no session; set THRUST_SESSION in this server
 /// `isError`, as for the other tools.
 pub fn call(cwd: &Path, session: Option<&str>, name: &str, args: &Map<String, Value>) -> Value {
     if let Err(m) = check_args(name, args) {
-        return tools::error_result("INVALID: the arguments were refused", &[m]);
+        return tools::refusal(name, "INVALID: the arguments were refused", &[m]);
     }
     let cx = Cx::new(cwd, session);
     let out = match name {
@@ -61,7 +61,7 @@ pub fn call(cwd: &Path, session: Option<&str>, name: &str, args: &Map<String, Va
     };
     match out {
         Ok(r) => r,
-        Err(e) => refused(e),
+        Err(e) => tools::cli_error(name, e),
     }
 }
 
@@ -82,17 +82,13 @@ fn command(cwd: &Path, session: Option<&str>, name: &str, args: &Map<String, Val
         None if needs_session => return tools::error_result(NO_SESSION, &[]),
         None => {}
     }
-    super::run_command(cwd, &argv)
+    super::run_command(cwd, name, &argv)
 }
 
 /// The arguments against the tool's input schema: no unknown names, the required ones present
 /// and each of its type. `null` counts as absent, as in `tools::argv`.
 fn check_args(name: &str, args: &Map<String, Value>) -> Result<(), String> {
-    let tool = tools::list()
-        .into_iter()
-        .find(|t| t["name"] == name)
-        .ok_or_else(|| format!("unknown tool {name}"))?;
-    let schema = &tool["inputSchema"];
+    let schema = tools::input_schema(name).ok_or_else(|| format!("unknown tool {name}"))?;
     let props = schema["properties"]
         .as_object()
         .cloned()
@@ -129,31 +125,61 @@ fn check_args(name: &str, args: &Map<String, Value>) -> Result<(), String> {
     Ok(())
 }
 
-/// A refused call, as `super::run_command` reports one.
-fn refused(e: CliError) -> Value {
-    match e {
-        CliError::Usage(m) => {
-            tools::error_result("INVALID: the command was refused as malformed", &[m])
-        }
-        CliError::Board(e) => {
-            let mut details = vec![e.message.clone()];
-            details.extend(e.problems.iter().map(|p| p.message.clone()));
-            tools::error_result(
-                &format!("{}: the board refused this call", e.code.as_str()),
-                &details,
-            )
-        }
-    }
-}
-
 fn board_err(code: Code, msg: impl Into<String>) -> CliError {
     CliError::Board(BoardError::new(code, msg))
 }
 
 /// The plan argument as the CLI would read it from a file; parse errors name it `plan`.
-fn plan_arg(args: &Map<String, Value>) -> Result<PlanFile, CliError> {
+fn plan_arg(args: &Map<String, Value>) -> Result<PlanFile, PlanError> {
     let text = args.get("plan").map(Value::to_string).unwrap_or_default();
-    parse_plan_file(&text).map_err(|e| board_err(Code::Invalid, e.message_for("plan")))
+    parse_plan_file(&text)
+}
+
+fn invalid_plan(name: &str, args: &Map<String, Value>, error: PlanError) -> Value {
+    let mut result = tools::refusal(
+        name,
+        "INVALID: the board refused this call",
+        &[error.message_for("plan")],
+    );
+    let info = &mut result["structuredContent"]["error"];
+    let field = match error {
+        PlanError::Task { index, issue } => {
+            let prefix = if args["plan"].is_array() {
+                "plan"
+            } else {
+                "plan.tasks"
+            };
+            let index = index - 1;
+            if let Some(key) = args["plan"]
+                .as_array()
+                .or_else(|| args["plan"]["tasks"].as_array())
+                .and_then(|tasks| tasks.get(index))
+                .and_then(|task| task["key"].as_str())
+            {
+                let mut key = Value::String(key.to_owned());
+                tools::guard(&mut key);
+                info["taskKey"] = key;
+            }
+            if issue.path.is_empty() {
+                format!("{prefix}.{index}")
+            } else {
+                format!("{prefix}.{index}.{}", issue.path)
+            }
+        }
+        PlanError::TaskCount if args["plan"].is_object() => "plan.tasks".into(),
+        PlanError::Verify => "plan.verify".into(),
+        PlanError::Check => "plan.check".into(),
+        PlanError::Workspace => "plan.workspace".into(),
+        PlanError::Requirements(issue)
+        | PlanError::Constraints(issue)
+        | PlanError::Decisions(issue) => {
+            format!("plan.{}", issue.path)
+        }
+        _ => "plan".into(),
+    };
+    // A diagnostic path can include a plan-supplied map key.
+    info["path"] = Value::String(field.replace('<', "&lt;"));
+    result
 }
 
 /// A string argument, `None` when absent or empty.
@@ -253,10 +279,13 @@ impl<'a> Cx<'a> {
 
     fn lint(&self, args: &Map<String, Value>) -> Result<Value, CliError> {
         self.gate(BoardAction::PlanLint, None)?;
-        let plan = plan_arg(args)?;
+        let plan = match plan_arg(args) {
+            Ok(plan) => plan,
+            Err(error) => return Ok(invalid_plan("plan_lint", args, error)),
+        };
         let (repo, priors) = self.plan_context(false)?;
         let r = lint_out(&plan, &repo, &priors);
-        Ok(tools::result(&json_line(&r), !r.ok))
+        Ok(tools::command_result("plan_lint", &json_line(&r), !r.ok))
     }
 
     /// The repaired plan comes back under `plan` instead of being written to a file. It is the
@@ -264,21 +293,26 @@ impl<'a> Cx<'a> {
     /// the next plan tool as is; the rest of the result is guarded as usual.
     fn repair(&self, args: &Map<String, Value>) -> Result<Value, CliError> {
         self.gate(BoardAction::PlanRepair, None)?;
-        let plan = plan_arg(args)?;
+        let plan = match plan_arg(args) {
+            Ok(plan) => plan,
+            Err(error) => return Ok(invalid_plan("plan_repair", args, error)),
+        };
         let r = repair_out(plan, self.fold_case());
         let mut v: Value = serde_json::from_str(&json_line(&r)).expect("a repair serializes");
-        let repaired = v
+        let mut repaired = v
             .as_object_mut()
             .and_then(|m| m.remove("plan"))
             .unwrap_or(Value::Null);
-        let wrapped = tools::guard(&mut v);
-        v["plan"] = repaired;
-        let mut content = Vec::new();
-        if wrapped {
-            content.push(json!({"type": "text", "text": INTRO}));
+        // The imported plan can carry board-creation fields outside PlanFile. Keep them
+        // when handing the repaired plan back for plan_apply.
+        for field in ["title", "check"] {
+            if let Some(value) = args["plan"].get(field) {
+                repaired[field] = value.clone();
+            }
         }
-        content.push(json!({"type": "text", "text": v.to_string()}));
-        Ok(json!({"content": content, "isError": !r.check.ok}))
+        tools::guard_command("plan_repair", &mut v);
+        v["plan"] = repaired;
+        Ok(tools::structured(v, !r.check.ok))
     }
 
     fn route(&self, args: &Map<String, Value>) -> Result<Value, CliError> {
@@ -293,7 +327,10 @@ impl<'a> Cx<'a> {
         if let Some(n) = int_arg(args, "seed", 0, u64::MAX)? {
             opts.seed = n;
         }
-        let plan = plan_arg(args)?;
+        let plan = match plan_arg(args) {
+            Ok(plan) => plan,
+            Err(error) => return Ok(invalid_plan("plan_route", args, error)),
+        };
         let (repo, priors) = self.plan_context(true)?;
         let tuning = match self.repo()?.cloned() {
             Some(r) if db_path().exists() => {
@@ -303,7 +340,7 @@ impl<'a> Cx<'a> {
             None => RouteTuning::default(),
         };
         let r = route_out(&plan, &repo, &priors, opts, &tuning, self.fold_case())?;
-        Ok(tools::result(&json_line(&r), false))
+        Ok(tools::command_result("plan_route", &json_line(&r), false))
     }
 
     /// `plan subplan`: accepted and degraded are results, rejected is an error result (the
@@ -317,7 +354,7 @@ impl<'a> Cx<'a> {
             .repo()?
             .cloned()
             .ok_or_else(|| CliError::Usage("not inside a git repository".to_owned()))?;
-        let plan = plan_arg(args)?;
+        let plan = plan_arg(args).map_err(|e| board_err(Code::Invalid, e.message_for("plan")))?;
         let svc = self.svc()?;
         let outcome = svc.submit_subplan(&repo, sid, task_id, &plan)?;
         let (word, board, issues, is_error): (_, _, &[SubplanIssue], _) = match &outcome {
@@ -341,9 +378,12 @@ impl<'a> Cx<'a> {
     /// the commands (run with `yes` through the CLI's command table and role gate) are the CLI's.
     /// Every file is removed when `files` drops, after the command, whatever its outcome.
     fn apply(&self, args: &Map<String, Value>) -> Value {
-        let files = match plan_arg(args).and_then(|_| PlanFiles::write(&args["plan"])) {
+        if let Err(error) = plan_arg(args) {
+            return invalid_plan("plan_apply", args, error);
+        }
+        let files = match PlanFiles::write(&args["plan"]) {
             Ok(f) => f,
-            Err(e) => return refused(e),
+            Err(e) => return tools::cli_error("plan_apply", e),
         };
         let mut argv = vec![
             "plan".to_owned(),
@@ -360,7 +400,7 @@ impl<'a> Cx<'a> {
         if let Some(s) = self.session {
             argv.extend(["--session".to_owned(), s.to_owned()]);
         }
-        super::run_command(self.cwd, &argv)
+        super::run_command(self.cwd, "plan_apply", &argv)
     }
 }
 
@@ -480,6 +520,7 @@ impl<'a> NestedView<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn obj(v: Value) -> Map<String, Value> {
         v.as_object().unwrap().clone()

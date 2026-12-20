@@ -152,15 +152,28 @@ fn is_error(resp: &Value) -> bool {
     resp["result"]["isError"].as_bool().unwrap()
 }
 
-/// The JSON payload of a tool result: its last text item.
+/// The JSON payload of a tool result. Structured results carry no text copy.
 fn payload(resp: &Value) -> Value {
     let content = resp["result"]["content"].as_array().unwrap();
+    if let Some(value) = resp["result"].get("structuredContent") {
+        assert!(content.is_empty(), "{resp}");
+        return value.clone();
+    }
     let text = content.last().unwrap()["text"].as_str().unwrap();
     serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_owned()))
 }
 
 /// Every text item of a result, joined.
 fn text(resp: &Value) -> String {
+    if let Some(error) = resp["result"].pointer("/structuredContent/error") {
+        assert_eq!(resp["result"]["content"], json!([]));
+        return format!(
+            "{}: {}\n{}",
+            error["code"].as_str().unwrap(),
+            error["message"].as_str().unwrap(),
+            error["details"]
+        );
+    }
     resp["result"]["content"]
         .as_array()
         .unwrap()
@@ -221,7 +234,7 @@ fn lint_repair_and_route_take_the_plan_as_json() {
     let (d, db) = repo();
     let mut bad = task("a", "src/a.rs");
     bad["criteria"] = json!([{"id": "c1", "text": "it works", "test": null}]);
-    let broken = json!({"request": "demo", "tasks": [
+    let broken = json!({"request": "demo", "title": "Demo", "check": ["git", "--version"], "tasks": [
         {"key": "Api Task", "title": "Api", "acceptance": "w", "writeScope": ["src\\api.rs"],
          "dependsOnKeys": ["ghost"], "workflowId": "default"},
         {"key": "web", "title": "Web", "acceptance": "w", "writeScope": ["./web//index.ts"],
@@ -235,6 +248,11 @@ fn lint_repair_and_route_take_the_plan_as_json() {
             call(2, "plan_lint", json!({"plan": [task("a", "src/a.rs")]})),
             call(3, "plan_repair", json!({"plan": broken})),
             call(4, "plan_lint", json!({"plan": {"tasks": "nope"}})),
+            call(
+                5,
+                "plan_lint",
+                json!({"plan": {"tasks": [{"key": "broken"}]}}),
+            ),
         ],
     );
     // Lint: an error lint is an error result, in the CLI's shape.
@@ -242,7 +260,7 @@ fn lint_repair_and_route_take_the_plan_as_json() {
     let v = payload(&r[0]);
     assert_eq!(v["ok"], false);
     assert_eq!(v["errors"], 1);
-    assert_eq!(plain(&v["lints"][0]["code"]), "CRITERION_WITHOUT_TEST");
+    assert_eq!(v["lints"][0]["code"], "CRITERION_WITHOUT_TEST");
     assert!(!is_error(&r[1]), "{}", r[1]);
     assert_eq!(payload(&r[1])["ok"], true);
     assert!(!db.exists(), "plan lint and repair never create the DB");
@@ -260,12 +278,17 @@ fn lint_repair_and_route_take_the_plan_as_json() {
     assert_eq!(v["plan"]["tasks"][0]["writeScope"], json!(["src/api.rs"]));
     assert_eq!(v["plan"]["tasks"][1]["dependsOnKeys"], json!(["api-task"]));
     let repaired = v["plan"].clone();
+    assert_eq!(repaired["title"], "Demo");
+    assert_eq!(repaired["check"], json!(["git", "--version"]));
 
     // A plan the parser refuses names `plan`, inside the untrusted block.
     assert!(is_error(&r[3]));
     let t = text(&r[3]);
     assert!(t.starts_with("INVALID: the board refused this call"), "{t}");
     assert!(t.contains(OPEN), "{t}");
+    assert_eq!(payload(&r[3])["error"]["path"], "plan.tasks");
+    assert_eq!(payload(&r[4])["error"]["path"], "plan.tasks.0.title");
+    assert_eq!(plain(&payload(&r[4])["error"]["taskKey"]), "broken");
 
     // Route refuses the broken plan with its problems, as the CLI does.
     let route = tool(d.path(), &db, None, "plan_route", json!({"plan": broken}));

@@ -3,7 +3,10 @@
 
 use serde_json::{Map, Value, json};
 
+use crate::cli::CliError;
 use crate::cli::output::{Cap, INTRO, untrusted};
+
+use super::schema;
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -157,6 +160,12 @@ const TOOLS: &[Tool] = &[
         params: &[BOARD],
     },
     Tool {
+        name: "board_context",
+        description: "The current session's role, held tasks, open boards and allowed modes.",
+        cmd: &["board", "context"],
+        params: &[],
+    },
+    Tool {
         name: "board_report",
         description: "What landed and failed on the board, with gate attempts and spend.",
         cmd: &["board", "report"],
@@ -164,8 +173,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "board_wait",
-        description: "Wait until no task on the board can move on its own, or the timeout passes \
-                      (then an error result). Read-only.",
+        description: "Wait for a board change or a settled board. Returns an outcome and cursor. Read-only.",
         cmd: &["board", "wait"],
         params: &[
             Param {
@@ -173,10 +181,29 @@ const TOOLS: &[Tool] = &[
                 kind: Kind::Str,
                 required: false,
                 arg: Arg::Flag("timeout"),
-                description: "How long to wait: 30m, 12h or seconds; 30m when omitted.",
+                description: "How long to wait: 30m, 12h or seconds; 0 reads once; defaults to 30m.",
+            },
+            Param {
+                name: "since",
+                kind: Kind::Int,
+                required: false,
+                arg: Arg::Flag("since"),
+                description: "Cursor returned by the previous wait, or 0 to read from the beginning.",
             },
             BOARD,
         ],
+    },
+    Tool {
+        name: "task_show",
+        description: "Inspect a task's status, dependencies, acceptance, write scope and board verification.",
+        cmd: &["task", "show"],
+        params: &[Param {
+            name: "taskId",
+            kind: Kind::Str,
+            required: true,
+            arg: Arg::Pos,
+            description: "Task id.",
+        }],
     },
     Tool {
         name: "task_claim",
@@ -856,37 +883,62 @@ pub fn list() -> Vec<Value> {
         .iter()
         .chain(PLAN_TOOLS)
         .map(|t| {
-            let mut props = Map::new();
-            for p in t.params {
-                let schema = match p.kind {
-                    Kind::Str => json!({"type": "string", "description": p.description}),
-                    Kind::List => json!({"type": "array", "items": {"type": "string"},
-                                         "description": p.description}),
-                    Kind::Int => json!({"type": "integer", "description": p.description}),
-                    Kind::Bool => json!({"type": "boolean", "description": p.description}),
-                    Kind::Json => json!({"type": ["array", "object"],
-                                         "description": p.description}),
-                };
-                props.insert(p.name.to_owned(), schema);
-            }
-            let required: Vec<&str> = t
-                .params
-                .iter()
-                .filter(|p| p.required)
-                .map(|p| p.name)
-                .collect();
-            json!({
+            let mut definition = json!({
                 "name": t.name,
                 "description": t.description,
-                "inputSchema": {
-                    "type": "object",
-                    "properties": props,
-                    "required": required,
-                    "additionalProperties": false,
-                },
-            })
+                "inputSchema": tool_input(t),
+            });
+            if schema::STRUCTURED.contains(&t.name) {
+                definition["outputSchema"] = schema::output(t.name);
+            }
+            definition
         })
         .collect()
+}
+
+pub(super) fn input_schema(name: &str) -> Option<Value> {
+    TOOLS
+        .iter()
+        .chain(PLAN_TOOLS)
+        .find(|tool| tool.name == name)
+        .map(tool_input)
+}
+
+fn tool_input(tool: &Tool) -> Value {
+    let mut properties = Map::new();
+    for param in tool.params {
+        let mut value = match param.kind {
+            Kind::Str => json!({"type": "string"}),
+            Kind::List => json!({"type": "array", "items": {"type": "string"}}),
+            Kind::Int => json!({"type": "integer"}),
+            Kind::Bool => json!({"type": "boolean"}),
+            Kind::Json => schema::plan(),
+        };
+        match (tool.name, param.name) {
+            ("run_check", "kind") => value["enum"] = json!(["test", "build", "lint"]),
+            ("check_output", "page" | "failure") => value["minimum"] = json!(1),
+            ("board_wait", "since") => value["minimum"] = json!(0),
+            _ => {}
+        }
+        value["description"] = json!(param.description);
+        properties.insert(param.name.to_owned(), value);
+    }
+    let required: Vec<_> = tool
+        .params
+        .iter()
+        .filter(|p| p.required)
+        .map(|p| p.name)
+        .collect();
+    let mut input = json!({
+        "type": "object",
+        "properties": properties,
+        "required": required,
+        "additionalProperties": false,
+    });
+    if tool.name == "check_output" {
+        input["not"] = json!({"required": ["page", "failure"]});
+    }
+    input
 }
 
 /// Why a call's arguments were refused (JSON-RPC `-32602`).
@@ -1085,6 +1137,138 @@ pub fn result(json_text: &str, is_error: bool) -> Value {
     };
     content.push(json!({"type": "text", "text": text}));
     json!({"content": content, "isError": is_error})
+}
+
+pub(super) fn structured(value: Value, is_error: bool) -> Value {
+    debug_assert!(value.is_object());
+    // Board prose is already marked by the caller. MCP's content array carries no duplicate.
+    json!({"content": [], "structuredContent": value, "isError": is_error})
+}
+
+pub(super) fn command_result(name: &str, text: &str, is_error: bool) -> Value {
+    if !schema::STRUCTURED.contains(&name) {
+        return result(text, is_error);
+    }
+    let Ok(mut value) = serde_json::from_str::<Value>(text) else {
+        return refusal(name, "UNAVAILABLE: the command did not return JSON", &[]);
+    };
+    if name == "task_claim" && value.is_null() {
+        return refusal(name, "NO_READY_TASK: nothing to claim", &[]);
+    }
+    if !value.is_object() {
+        return refusal(
+            name,
+            "UNAVAILABLE: the command did not return a JSON object",
+            &[],
+        );
+    }
+    guard_command(name, &mut value);
+    structured(value, is_error)
+}
+
+pub(super) fn guard_command(name: &str, value: &mut Value) {
+    // Preserve typed fields that are generated by the relevant command. In particular, a
+    // check handle must be reusable verbatim as the next tool's input.
+    let trusted: &[&str] = match name {
+        "run_check" | "check_output" => &["handle", "task"],
+        "plan_apply" => &["target", "route", "parentTaskId"],
+        "task_show" | "task_claim" => &["boardMode"],
+        "board_context" => &["allowedModes", "held"],
+        _ => &[],
+    };
+    let fields: Vec<_> = trusted
+        .iter()
+        .filter_map(|key| value.as_object_mut()?.remove(*key).map(|v| (*key, v)))
+        .collect();
+    let role = if name == "board_context" {
+        value["session"]
+            .as_object_mut()
+            .and_then(|session| session.remove("role"))
+    } else {
+        None
+    };
+    let diagnostic_path = match name {
+        "plan_lint" => Some("/lints"),
+        "plan_repair" => Some("/check/problems"),
+        _ => None,
+    };
+    let diagnostics = diagnostic_path
+        .and_then(|path| value.pointer_mut(path))
+        .map(Value::take);
+    guard(value);
+    for (key, field) in fields {
+        value[key] = field;
+    }
+    if let Some(role) = role {
+        value["session"]["role"] = role;
+    }
+    if let Some((path, mut diagnostics)) = diagnostic_path.zip(diagnostics) {
+        guard_diagnostics(&mut diagnostics);
+        *value
+            .pointer_mut(path)
+            .expect("diagnostics field was retained") = diagnostics;
+    }
+}
+
+fn guard_diagnostics(value: &mut Value) {
+    let Some(items) = value.as_array_mut() else {
+        return;
+    };
+    for item in items {
+        // Diagnostic codes and severities are enums from Thrust. Their messages and keys
+        // can quote board content and retain the same guard as other tool fields.
+        let code = item["code"].take();
+        let severity = item
+            .as_object_mut()
+            .and_then(|fields| fields.remove("severity"));
+        guard(item);
+        item["code"] = code;
+        if let Some(severity) = severity {
+            item["severity"] = severity;
+        }
+    }
+}
+
+pub(super) fn refusal(name: &str, headline: &str, details: &[String]) -> Value {
+    if !schema::STRUCTURED.contains(&name) {
+        return error_result(headline, details);
+    }
+    let (code, message) = headline.split_once(": ").unwrap_or(("INVALID", headline));
+    let mut details = json!(
+        details
+            .iter()
+            .take(ERROR_CAP.max_items)
+            .map(|detail| detail.chars().take(ERROR_CAP.item).collect::<String>())
+            .collect::<Vec<_>>()
+    );
+    guard(&mut details);
+    structured(
+        json!({"error": {"code": code, "message": message, "details": details}}),
+        true,
+    )
+}
+
+pub(super) fn cli_error(name: &str, error: CliError) -> Value {
+    match error {
+        CliError::Usage(message) => refusal(
+            name,
+            "INVALID: the command was refused as malformed",
+            &[message],
+        ),
+        CliError::Board(error) => {
+            let mut details = vec![error.message];
+            let headline = format!("{}: the board refused this call", error.code.as_str());
+            if !schema::STRUCTURED.contains(&name) {
+                details.extend(error.problems.into_iter().map(|problem| problem.message));
+                return error_result(&headline, &details);
+            }
+            let mut value = refusal(name, &headline, &details);
+            let mut problems = json!(error.problems);
+            guard_diagnostics(&mut problems);
+            value["structuredContent"]["error"]["problems"] = problems;
+            value
+        }
+    }
 }
 
 /// A failed call: `headline` is Thrust's own text (`FORBIDDEN: the board refused this call`);

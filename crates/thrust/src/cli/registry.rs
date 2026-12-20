@@ -314,6 +314,10 @@ const COMMANDS: &[Cmd] = &[
         ..Cmd::NONE
     },
     Cmd {
+        usage: &["task show <id>"],
+        ..Cmd::NONE
+    },
+    Cmd {
         usage: &[
             "task claim [<taskId>] [--agent <label>] | release <id> | note <id> <text> | done <id>",
         ],
