@@ -7,14 +7,13 @@
 //! pass the same role gate as the CLI.
 
 pub mod plan;
+mod schema;
 pub mod tools;
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
-
-use crate::cli::CliError;
 
 /// MCP revisions this server speaks; the client's is echoed when listed, else the first.
 const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-11-25", "2025-03-26", "2024-11-05"];
@@ -261,7 +260,8 @@ impl Server {
             Some(_) => return Err("arguments must be an object".to_owned()),
         };
         if self.headless && !WORKER_TOOLS.contains(&name) {
-            return Ok(tools::error_result(
+            return Ok(tools::refusal(
+                name,
                 "FORBIDDEN: worker tool unavailable",
                 &[],
             ));
@@ -286,10 +286,16 @@ impl Server {
         } else if !matches!(name, "task_add" | "task_update")
             && !matches!(
                 name,
-                "board_show" | "board_map" | "task_related" | "memory_ls" | "memory_show"
+                "board_show"
+                    | "board_map"
+                    | "task_show"
+                    | "task_related"
+                    | "memory_ls"
+                    | "memory_show"
             )
         {
-            return Ok(tools::error_result(
+            return Ok(tools::refusal(
+                name,
                 "INVALID: no session; set THRUST_SESSION in this server's environment",
                 &[],
             ));
@@ -307,7 +313,7 @@ impl Server {
                 ));
             }
         }
-        Ok(run_command(&self.cwd, &argv))
+        Ok(run_command(&self.cwd, name, &argv))
     }
 }
 
@@ -388,20 +394,10 @@ fn commit_files(cwd: &Path, sid: &str, task: &str, paths: &Value) -> Result<(), 
     Ok(())
 }
 
-fn run_command(cwd: &Path, argv: &[String]) -> Value {
+fn run_command(cwd: &Path, name: &str, argv: &[String]) -> Value {
     match crate::cli::exec(cwd, argv) {
-        Ok((text, code)) => tools::result(&text, code != 0),
-        Err(CliError::Usage(m)) => {
-            tools::error_result("INVALID: the command was refused as malformed", &[m])
-        }
-        Err(CliError::Board(e)) => {
-            let mut details = vec![e.message.clone()];
-            details.extend(e.problems.iter().map(|p| p.message.clone()));
-            tools::error_result(
-                &format!("{}: the board refused this call", e.code.as_str()),
-                &details,
-            )
-        }
+        Ok((text, code)) => tools::command_result(name, &text, code != 0),
+        Err(error) => tools::cli_error(name, error),
     }
 }
 
