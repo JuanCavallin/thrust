@@ -254,13 +254,13 @@ fn the_settings_mode_applies_and_a_settings_workers_beats_the_preset() {
 }
 
 #[test]
-fn the_mode_flag_beats_the_settings_mode() {
+fn the_sprint_alias_selects_default_and_beats_the_settings_mode() {
     let env = Env::one(Some(r#"{"run": {"mode": "overnight"}}"#));
     let out = env.run(QUICK, &["--mode", "sprint"], None);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
     let log = stderr(&out);
     assert!(
-        log.contains("mode sprint: workers 2 (preset), continuation off (preset)"),
+        log.contains("mode default: workers auto:8 (preset), continuation off (preset)"),
         "{log}"
     );
     assert!(!log.contains("mode overnight"), "{log}");
@@ -286,7 +286,10 @@ fn an_unknown_mode_is_refused_before_anything_runs() {
     assert_eq!(out.status.code(), Some(2), "{}", text(&out));
     let log = stderr(&out);
     assert!(log.contains("--mode: unknown mode `fast`"), "{log}");
-    assert!(log.contains("[--mode sprint|overnight]"), "{log}");
+    assert!(
+        log.contains("[--mode default|overnight|thrifty|turbo]"),
+        "{log}"
+    );
     assert_eq!(env.status("a"), TaskStatus::Ready);
 
     let env = Env::one(Some(r#"{"run": {"mode": "fast"}}"#));
@@ -300,7 +303,7 @@ fn an_unknown_mode_is_refused_before_anything_runs() {
     assert_eq!(env.status("a"), TaskStatus::Ready);
 
     // The flag wins, so a bad settings mode does not matter.
-    let out = env.run(QUICK, &["--mode", "sprint"], None);
+    let out = env.run(QUICK, &["--mode", "default"], None);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
 
     let env = Env::one(Some(r#"{"workers": "0", "run": {"mode": "overnight"}}"#));
@@ -320,8 +323,8 @@ fn overnight_turns_the_continuation_choice_on_unless_the_variable_says_otherwise
         (&[], None, 0),
         (&["--mode", "overnight"], None, 1),
         (&["--mode", "overnight"], Some("0"), 0),
-        (&["--mode", "sprint"], None, 0),
-        (&["--mode", "sprint"], Some("1"), 1),
+        (&["--mode", "default"], None, 0),
+        (&["--mode", "default"], Some("1"), 1),
     ];
     for (args, var, want) in cases {
         let env = Env::one(None);

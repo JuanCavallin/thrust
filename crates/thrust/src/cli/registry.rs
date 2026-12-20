@@ -398,7 +398,7 @@ const COMMANDS: &[Cmd] = &[
     Cmd {
         usage: &[
             "run --board <id> [--workers N|auto|auto:N] [--reserve <size>] [--session-mem <size>]",
-            "    [--turn-cap N] [--timeout 30m] [--mode sprint|overnight] [--on-usage-limit ask|switch|wait]",
+            "    [--turn-cap N] [--timeout 30m] [--mode default|overnight|thrifty|turbo] [--on-usage-limit ask|switch|wait]",
             "    [--json]   (headless Claude Code and Codex sessions; a mode presets workers and",
             "                continuation, flags and settings win; docs/operations.md)",
         ],

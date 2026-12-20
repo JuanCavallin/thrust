@@ -1,7 +1,7 @@
 //! The headless runner, `thrust run` (spec §10.4).
 //!
 //! `thrust run --board <id> [--workers N|auto|auto:N] [--reserve 2G] [--turn-cap N]
-//! [--timeout 30m] [--mode sprint|overnight]` holds `runner-<boardId>.lock` next to the DB,
+//! [--timeout 30m] [--mode default|overnight|thrifty|turbo]` holds `runner-<boardId>.lock` next to the DB,
 //! recovers the sessions an earlier runner left open, then loops: reap finished sessions,
 //! claim the ready tasks [`admit::decide`] allows (`task start` semantics: a worktree per
 //! task), spawn one `claude` session each, and drain the board's merge queue. It ends when
@@ -2102,7 +2102,7 @@ fn install_stop_handlers() -> Vec<String> {
 
 const USAGE: &str = concat!(
     "usage: thrust run --board <id> [--workers N|auto|auto:N] [--reserve <size>]",
-    " [--session-mem <size>] [--turn-cap N] [--timeout 30m] [--mode sprint|overnight]",
+    " [--session-mem <size>] [--turn-cap N] [--timeout 30m] [--mode default|overnight|thrifty|turbo]",
     " [--on-usage-limit ask|switch|wait] [--json]",
 );
 

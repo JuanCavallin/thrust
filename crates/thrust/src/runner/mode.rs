@@ -145,8 +145,11 @@ mod tests {
             (r.continuation, r.continuation_from),
             (true, Source::Preset)
         );
-        let r = resolve(ExecMode::Sprint, &Explicit::default());
-        assert_eq!((r.workers, r.continuation), (fixed(2), false));
+        let r = resolve(ExecMode::Default, &Explicit::default());
+        assert_eq!(
+            (r.workers, r.workers_from, r.continuation),
+            (Workers::Auto { max: 8 }, Source::Preset, false)
+        );
     }
 
     #[test]
@@ -165,7 +168,7 @@ mod tests {
             workers: Some((fixed(3), Source::Settings)),
             continuation: Some(true),
         };
-        let r = resolve(ExecMode::Sprint, &e);
+        let r = resolve(ExecMode::Default, &e);
         assert_eq!((r.workers, r.workers_from), (fixed(3), Source::Settings));
         assert_eq!((r.continuation, r.continuation_from), (true, Source::Env));
     }
@@ -186,7 +189,7 @@ mod tests {
     }
 
     #[test]
-    fn sprint_is_what_thrust_run_does_without_a_mode() {
+    fn without_a_mode_the_runner_starts_with_two_fixed_workers() {
         let o = RunOptions::new(
             "b".into(),
             SessionConfig {
@@ -199,19 +202,8 @@ mod tests {
             },
             ".".into(),
         );
-        let p = ExecMode::Default.preset();
-        assert_eq!(
-            o.workers,
-            match p.workers {
-                thrust_core::execmode::PresetWorkers::Fixed(n) => Workers::Fixed(n),
-                thrust_core::execmode::PresetWorkers::Auto { max } => Workers::Auto { max },
-                thrust_core::execmode::PresetWorkers::Unlimited => Workers::Unlimited,
-            }
-        );
-        // `RunOptions::new` reads the environment; the preset is the unset case.
-        if recover::continuation_env().is_none() {
-            assert_eq!(o.continuation, p.continuation);
-        }
+        assert_eq!(o.workers, fixed(2));
+        assert_eq!(o.continuation, recover::continuation_enabled());
     }
 
     #[test]
