@@ -40,12 +40,16 @@ pub const WARMUP: Duration = Duration::from_secs(90);
 pub enum Workers {
     Fixed(usize),
     Auto { max: usize },
+    Unlimited,
 }
 
 impl Workers {
     /// Parses `N`, `auto` or `auto:N`; N is at least 1.
     pub fn parse(s: &str) -> Result<Self, String> {
         let s = s.trim();
+        if s.eq_ignore_ascii_case("unlimited") {
+            return Ok(Workers::Unlimited);
+        }
         let count = |v: &str| match v.parse::<usize>() {
             Ok(n) if n >= 1 => Ok(n),
             _ => Err(format!(
@@ -68,6 +72,7 @@ impl Workers {
     pub fn max(self) -> usize {
         match self {
             Workers::Fixed(n) | Workers::Auto { max: n } => n,
+            Workers::Unlimited => usize::MAX,
         }
     }
 }
@@ -77,6 +82,7 @@ impl fmt::Display for Workers {
         match self {
             Workers::Fixed(n) => write!(f, "{n}"),
             Workers::Auto { max } => write!(f, "auto:{max}"),
+            Workers::Unlimited => f.write_str("unlimited"),
         }
     }
 }
@@ -204,6 +210,7 @@ pub fn decide(w: Workers, i: &Inputs) -> Decision {
                 Some(n) => n,
                 None => return slot_wait(),
             },
+            Workers::Unlimited => i.ready.saturating_add(i.active),
         };
         return Decision::Claim(limit.saturating_sub(i.active));
     };
@@ -226,6 +233,11 @@ pub fn decide(w: Workers, i: &Inputs) -> Decision {
             }
             (limit, usize::try_from(by_mem).unwrap_or(usize::MAX))
         }
+        Workers::Unlimited => (
+            i.ready.saturating_add(i.active),
+            usize::try_from(1 + available.saturating_sub(floor) / per_session)
+                .unwrap_or(usize::MAX),
+        ),
     };
     if unbounded <= i.active {
         return Decision::Claim(0);

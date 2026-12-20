@@ -94,6 +94,25 @@ pub struct BoardReport {
     pub comparison: Option<Comparison>,
     /// Wasted-turn and red rates by the sessions' peak context size.
     pub context: ContextView,
+    /// Derived calibration metrics (retry density and first-pass rate by token bucket).
+    pub calibration: CalibrationMetrics,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenBucketRate {
+    pub label: String,
+    pub tasks: usize,
+    pub first_pass: usize,
+    pub rate: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CalibrationMetrics {
+    pub retry_density: Option<f64>,
+    pub first_pass_rate: Option<f64>,
+    pub first_pass_by_tokens: Vec<TokenBucketRate>,
 }
 
 /// Tokens of headless sessions by kind. `input` is the whole prompt side, cache reads and
@@ -893,12 +912,14 @@ fn build(
         r.verifier = v;
     }
     let context = context_view(&inp.sessions, &inp.reds);
+    let out_totals = totals(&outcomes);
+    let calibration = calibration_metrics(&outcomes, tasks.len(), &out_totals);
 
     BoardReport {
         board_id,
         status,
         counts,
-        totals: totals(&outcomes),
+        totals: out_totals,
         outcomes,
         at: inp.at.clone(),
         wall_min,
@@ -919,6 +940,54 @@ fn build(
         gate_rules: inp.rules.clone(),
         comparison: None,
         context,
+        calibration,
+    }
+}
+
+fn calibration_metrics(
+    outcomes: &[OutcomeRecord],
+    task_count: usize,
+    totals: &OutcomeTotals,
+) -> CalibrationMetrics {
+    let retries = totals
+        .attempts
+        .saturating_sub((totals.landed + totals.failed) as u64);
+    let retry_density = (task_count > 0).then(|| retries as f64 / task_count as f64);
+    let first_pass_total = outcomes
+        .iter()
+        .filter(|o| o.outcome == thrust_core::outcome::Outcome::Landed && o.attempts == 1)
+        .count();
+    let first_pass_rate =
+        (!outcomes.is_empty()).then(|| first_pass_total as f64 / outcomes.len() as f64);
+    let mut b_low = (0usize, 0usize);
+    let mut b_mid = (0usize, 0usize);
+    let mut b_high = (0usize, 0usize);
+    for o in outcomes {
+        let fp = usize::from(o.outcome == thrust_core::outcome::Outcome::Landed && o.attempts == 1);
+        let slot = if o.tokens_in < 50_000 {
+            &mut b_low
+        } else if o.tokens_in < 150_000 {
+            &mut b_mid
+        } else {
+            &mut b_high
+        };
+        slot.0 += 1;
+        slot.1 += fp;
+    }
+    let mk = |label: &str, (n, fp): (usize, usize)| TokenBucketRate {
+        label: label.to_owned(),
+        tasks: n,
+        first_pass: fp,
+        rate: (n > 0).then(|| fp as f64 / n as f64),
+    };
+    CalibrationMetrics {
+        retry_density,
+        first_pass_rate,
+        first_pass_by_tokens: vec![
+            mk("<50k", b_low),
+            mk("50k-150k", b_mid),
+            mk("150k+", b_high),
+        ],
     }
 }
 

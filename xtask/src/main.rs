@@ -11,6 +11,7 @@ mod brief;
 mod cards;
 mod eval;
 mod golden;
+mod sim_sweep;
 mod size;
 mod sync_skills;
 
@@ -28,11 +29,13 @@ fn main() -> anyhow::Result<()> {
         Some("size") => size::run(root, &args[1..]),
         Some("bench") => bench_orch::run(root, &args[1..]),
         Some("eval") => eval::run(root, &args[1..]),
+        Some("sim") => sim_sweep::run(root, &args[1..]),
         _ => anyhow::bail!(
             "usage: cargo xtask sync-skills [--check] | cargo xtask cards [--check] \
              | cargo xtask ci [--brief] | cargo xtask size \
              | cargo xtask bench orch [--check] [--thresholds <file>] \
              | cargo xtask eval --fingerprint A,B --runs N --budget <usd> [--dry-run] \
+             | cargo xtask sim sweep [--history <dir>] [--workers 1,2,4,8] [--max-files 2,5,15] [--json] \
              | cargo xtask brief [--max-lines N] [--log <file|->] [-- <cargo args>]"
         ),
     }

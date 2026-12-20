@@ -39,6 +39,7 @@ pub fn repair(plan: &mut crate::plan::PlanFile, fold_case: bool) -> Vec<Fix> {
     clean_deps(plan, &mut fixes);
     normalize_scopes(plan, &mut fixes);
     default_workflow(plan, &mut fixes);
+    normalize_interfaces(plan, &mut fixes);
     fill_spec_at(plan, &mut fixes);
     // Each pass can make work for another (a dropped edge leaves a tests step with one
     // dependency, a fold merges consumes); run them until none finds anything.
@@ -53,6 +54,26 @@ pub fn repair(plan: &mut crate::plan::PlanFile, fold_case: bool) -> Vec<Fix> {
         }
     }
     fixes
+}
+
+/// Coerce `interfaces.needs` from an empty array `[]` (a common planner draft typo) to `{}`.
+fn normalize_interfaces(plan: &mut PlanFile, fixes: &mut Vec<Fix>) {
+    for t in &mut plan.tasks {
+        let Some(ifaces) = t.extra.get_mut("interfaces").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        if let Some(needs) = ifaces.get_mut("needs")
+            && let Some(arr) = needs.as_array()
+            && arr.is_empty()
+        {
+            *needs = Value::Object(serde_json::Map::new());
+            fix(
+                fixes,
+                &t.key,
+                "normalized `interfaces.needs` from [] to {}".to_owned(),
+            );
+        }
+    }
 }
 
 /// A Rust `interfaces.spec` entry without `at` gets its owner's (implementer's, else its own
@@ -1034,5 +1055,21 @@ mod tests {
                 "{:?}", report.problems
             );
         }
+    }
+
+    #[test]
+    fn repair_coerces_empty_interfaces_needs_array_to_object() {
+        let mut p = plan(vec![task("a", &["src/a.rs"], &[])]);
+        p.tasks[0].extra.insert(
+            "interfaces".into(),
+            serde_json::json!({"consumes": [], "produces": [], "needs": []}),
+        );
+        let fixes = repair(&mut p, false);
+        assert!(fixes.iter().any(|f| f.what.contains("interfaces.needs")));
+        assert_eq!(
+            p.tasks[0].extra["interfaces"]["needs"],
+            serde_json::json!({})
+        );
+        assert!(crate::plan::parse_plan_file(&serde_json::to_string(&p).unwrap()).is_ok());
     }
 }

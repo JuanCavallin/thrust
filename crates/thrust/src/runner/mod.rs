@@ -1053,6 +1053,14 @@ impl Runner<'_> {
             )),
             _ => {}
         }
+        if std::env::var_os("THRUST_HEADLESS_EVAL").is_some_and(|v| !v.is_empty())
+            && !matches!(settled, Some((_, "accepted")))
+        {
+            return Err(RunError::Failed(format!(
+                "{} paused ({reason}): usage limit reached",
+                provider.name()
+            )));
+        }
         if let Some((id, "pending")) = settled {
             let msg = format!(
                 "{} paused ({}). Continue with {} until {}? [y/N]  thrust handoff answer {id} accept|decline --board {}",

@@ -78,7 +78,7 @@ const STRIPPED_ENV: &[&str] = &[
 const ARM_KINDS: &[&str] = &["thrust", "native", "auto", "oracle", "noop", "planner"];
 /// The execution modes `thrust run --mode` takes (`thrust_core::execmode`); a `thrust` arm names
 /// one in `mode`.
-const ARM_MODES: &[&str] = &["sprint", "overnight"];
+const ARM_MODES: &[&str] = &["sprint", "overnight", "thrifty"];
 
 // ---------------------------------------------------------------------------------------------
 // Options
@@ -922,7 +922,14 @@ impl Status {
 /// An infra fault named by the arm's output, or `None` for an agent outcome.
 fn infra_fault(out: &str) -> Option<&'static str> {
     let l = out.to_ascii_lowercase();
-    if l.contains("usage limit") || l.contains("limit reached") || l.contains("rate_limit") {
+    if l.contains("usage limit")
+        || l.contains("limit reached")
+        || l.contains("rate_limit")
+        || l.contains("usage_handoff")
+        || l.contains("paused for usage")
+        || l.contains("paused (low_usage)")
+        || (l.contains("plan window") && l.contains("% used"))
+    {
         Some("plan_limit")
     } else if l.contains("api error")
         || l.contains("overloaded_error")
@@ -1131,6 +1138,7 @@ fn board(
         "THRUST_BOARD_DB".into(),
         cell.join("board.sqlite").to_string_lossy().into_owned(),
     ));
+    env.push(("THRUST_HEADLESS_EVAL".into(), "1".into()));
     let mut plan: Value = read_json(&task.dir.join("plan.json"))?;
     if let (Some(effort), Some(tasks)) = (
         arm.config.get("effort").and_then(Value::as_str),
@@ -1197,7 +1205,7 @@ fn board(
         // The shadow verifier's sessions are not worker sessions but they are the arm's cost.
         run.cost += v["verifier"]["costUsd"].as_f64().unwrap_or(0.0);
     }
-    if r.code != Some(0) && !r.timed_out {
+    if r.code != Some(0) || r.timed_out {
         run.infra = infra_fault(&r.out).map(str::to_owned);
     }
     let score_dir = cell.join("score");
@@ -2296,6 +2304,17 @@ mod tests {
 
     #[test]
     fn infra_faults_are_told_from_agent_failures() {
+        assert_eq!(infra_fault("Usage limit reached"), Some("plan_limit"));
+        assert_eq!(
+            infra_fault("thrust run: case: USAGE_HANDOFF paused for usage"),
+            Some("plan_limit")
+        );
+        assert_eq!(
+            infra_fault("claude plan window 99% used: no new sessions"),
+            Some("plan_limit")
+        );
+        assert_eq!(infra_fault("API error: 500"), Some("api_error"));
+        assert_eq!(infra_fault("normal test failure"), None);
         assert_eq!(
             infra_fault("Claude AI usage limit reached|1700000000"),
             Some("plan_limit")

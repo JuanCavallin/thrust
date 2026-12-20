@@ -639,7 +639,7 @@ pub(crate) fn check_criteria(path: &str, v: Option<&Value>) -> Result<Vec<Criter
         .collect()
 }
 
-fn check_extra(name: &str, v: &Value) -> Result<(), Issue> {
+fn check_extra(name: &str, v: &Value, lenient: bool) -> Result<(), Issue> {
     let some = Some(v);
     match name {
         "tier" => check_enum(name, some, &["local", "cheap", "standard", "frontier"]),
@@ -677,13 +677,17 @@ fn check_extra(name: &str, v: &Value) -> Result<(), Issue> {
                 }
             }
             if let Some(x) = o.get("needs") {
-                let p = join(name, "needs");
-                for (k, v) in check_object(&p, Some(x))? {
-                    if !matches!(v.as_str(), Some("compile" | "behavior")) {
-                        return Err(issue(
-                            &join(&p, k),
-                            "Invalid option: expected one of \"compile\"|\"behavior\"".into(),
-                        ));
+                if lenient && x.as_array().is_some_and(Vec::is_empty) {
+                    // Lenient parse for `plan repair`: `normalize_interfaces` coerces `[]` -> `{}`.
+                } else {
+                    let p = join(name, "needs");
+                    for (k, v) in check_object(&p, Some(x))? {
+                        if !matches!(v.as_str(), Some("compile" | "behavior")) {
+                            return Err(issue(
+                                &join(&p, k),
+                                "Invalid option: expected one of \"compile\"|\"behavior\"".into(),
+                            ));
+                        }
                     }
                 }
             }
@@ -828,7 +832,7 @@ fn parse_planned_task_with(v: &Value, min_workflow: usize) -> Result<PlannedTask
         if name == "criteria" {
             criteria = Some(check_criteria(name, Some(x))?);
         } else {
-            check_extra(name, x)?;
+            check_extra(name, x, min_workflow == 0)?;
             extra.insert(name.to_owned(), x.clone());
         }
     }

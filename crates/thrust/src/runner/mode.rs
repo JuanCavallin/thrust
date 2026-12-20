@@ -12,7 +12,7 @@ use std::fmt;
 use std::path::Path;
 
 use serde_json::Value;
-use thrust_core::execmode::ExecMode;
+use thrust_core::execmode::{ExecMode, PresetWorkers};
 use thrust_core::setup::Settings;
 
 use super::admit::Workers;
@@ -58,9 +58,12 @@ pub struct Resolved {
 /// `mode`'s preset under what the person set.
 pub fn resolve(mode: ExecMode, e: &Explicit) -> Resolved {
     let p = mode.preset();
-    let (workers, workers_from) = e
-        .workers
-        .unwrap_or((Workers::Fixed(p.workers), Source::Preset));
+    let preset_workers = match p.workers {
+        PresetWorkers::Fixed(n) => Workers::Fixed(n),
+        PresetWorkers::Auto { max } => Workers::Auto { max },
+        PresetWorkers::Unlimited => Workers::Unlimited,
+    };
+    let (workers, workers_from) = e.workers.unwrap_or((preset_workers, Source::Preset));
     let (continuation, continuation_from) = match e.continuation {
         Some(c) => (c, Source::Env),
         None => (p.continuation, Source::Preset),
@@ -196,8 +199,15 @@ mod tests {
             },
             ".".into(),
         );
-        let p = ExecMode::Sprint.preset();
-        assert_eq!(o.workers, fixed(p.workers));
+        let p = ExecMode::Default.preset();
+        assert_eq!(
+            o.workers,
+            match p.workers {
+                thrust_core::execmode::PresetWorkers::Fixed(n) => Workers::Fixed(n),
+                thrust_core::execmode::PresetWorkers::Auto { max } => Workers::Auto { max },
+                thrust_core::execmode::PresetWorkers::Unlimited => Workers::Unlimited,
+            }
+        );
         // `RunOptions::new` reads the environment; the preset is the unset case.
         if recover::continuation_env().is_none() {
             assert_eq!(o.continuation, p.continuation);

@@ -99,7 +99,7 @@ pub(in crate::cli) const SECTIONS: [&str; 6] = [
     "`decisions`: each open choice with `options`, `default`, `touches`, `reversible`, `blocks`.",
     "`tasks[]`: `key`, `title`, `acceptance`, `writeScope`, `dependsOnKeys`, `workflowId` \
      (\"default\"), `criteria` [{`id`, `text`, `test`}], `covers`, `interfaces` {`consumes`, \
-     `produces`, `spec`, `needs`}, `estimate` {`low`, `mode`, `high`}, and `expand` only for a deferred node. At \
+     `produces`, `spec`, `needs` (object `{\"<sig>\": \"compile\"|\"behavior\"}`)}, `estimate` {`low`, `mode`, `high`}, and `expand` only for a deferred node. At \
      most 32 tasks, no dependency cycles.",
     "`verify` (optional): the board's verify command as an argv array, e.g. [\"cargo\", \"test\"]; \
      `check` (optional) a fast argv the merge gate runs first.",
