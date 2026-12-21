@@ -290,9 +290,13 @@ fn call(id: i64, tool: &str, args: Value) -> String {
     json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params}).to_string()
 }
 
-/// The JSON payload of a tool result: its last text item.
+/// The JSON payload of a tool result. Structured results carry no text copy.
 fn payload(resp: &Value) -> Value {
     let content = resp["result"]["content"].as_array().unwrap();
+    if let Some(value) = resp["result"].get("structuredContent") {
+        assert!(content.is_empty(), "{resp}");
+        return value.clone();
+    }
     let text = content.last().unwrap()["text"].as_str().unwrap();
     serde_json::from_str(text).unwrap_or_else(|e| panic!("{e}: {text}"))
 }

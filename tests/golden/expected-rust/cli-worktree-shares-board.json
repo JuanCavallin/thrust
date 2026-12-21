@@ -21,7 +21,7 @@
   },
   {
     "exit": 0,
-    "stdout": "{\"acceptance\":\"works\",\"agentLabel\":null,\"boardId\":\"<b1>\",\"claimedBy\":\"wt-s\",\"createdAt\":\"<ts>\",\"dependsOn\":[],\"id\":\"<t1>\",\"key\":\"w\",\"leaseExpiresAt\":\"<ts>\",\"note\":null,\"plan\":{\"acceptance\":\"works\",\"dependsOnKeys\":[],\"key\":\"w\",\"title\":\"Worktree task\",\"workflowId\":\"default\",\"writeScope\":[\"only-in-wt.txt\"]},\"reason\":null,\"reviewBranch\":null,\"reviewHead\":null,\"reviewWorktree\":null,\"status\":\"running\",\"title\":\"Worktree task\",\"updatedAt\":\"<ts>\",\"writeScope\":[\"only-in-wt.txt\"]}\n",
+    "stdout": "{\"acceptance\":\"works\",\"agentLabel\":null,\"boardId\":\"<b1>\",\"boardMode\":\"shared\",\"claimedBy\":\"wt-s\",\"createdAt\":\"<ts>\",\"dependsOn\":[],\"id\":\"<t1>\",\"key\":\"w\",\"leaseExpiresAt\":\"<ts>\",\"note\":null,\"plan\":{\"acceptance\":\"works\",\"dependsOnKeys\":[],\"key\":\"w\",\"title\":\"Worktree task\",\"workflowId\":\"default\",\"writeScope\":[\"only-in-wt.txt\"]},\"reason\":null,\"reviewBranch\":null,\"reviewHead\":null,\"reviewWorktree\":null,\"status\":\"running\",\"title\":\"Worktree task\",\"updatedAt\":\"<ts>\",\"verify\":[\"git\",\"cat-file\",\"-e\",\"HEAD:only-in-wt.txt\"],\"writeScope\":[\"only-in-wt.txt\"]}\n",
     "stderr": ""
   }
 ]

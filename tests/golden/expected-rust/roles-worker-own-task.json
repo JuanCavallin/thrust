@@ -11,7 +11,7 @@
   },
   {
     "exit": 0,
-    "stdout": "{\"id\":\"<t1>\",\"boardId\":\"<b1>\",\"key\":\"a\",\"title\":\"Do a\",\"acceptance\":\"works\",\"writeScope\":[\"src/a.ts\"],\"dependsOn\":[],\"status\":\"running\",\"reason\":null,\"claimedBy\":\"w1\",\"agentLabel\":null,\"leaseExpiresAt\":\"<ts>\",\"note\":null,\"plan\":{\"key\":\"a\",\"title\":\"Do a\",\"acceptance\":\"works\",\"writeScope\":[\"src/a.ts\"],\"dependsOnKeys\":[],\"workflowId\":\"default\"},\"reviewWorktree\":null,\"reviewBranch\":null,\"reviewHead\":null,\"createdAt\":\"<ts>\",\"updatedAt\":\"<ts>\"}\n",
+    "stdout": "{\"acceptance\":\"works\",\"agentLabel\":null,\"boardId\":\"<b1>\",\"boardMode\":\"shared\",\"claimedBy\":\"w1\",\"createdAt\":\"<ts>\",\"dependsOn\":[],\"id\":\"<t1>\",\"key\":\"a\",\"leaseExpiresAt\":\"<ts>\",\"note\":null,\"plan\":{\"acceptance\":\"works\",\"dependsOnKeys\":[],\"key\":\"a\",\"title\":\"Do a\",\"workflowId\":\"default\",\"writeScope\":[\"src/a.ts\"]},\"reason\":null,\"reviewBranch\":null,\"reviewHead\":null,\"reviewWorktree\":null,\"status\":\"running\",\"title\":\"Do a\",\"updatedAt\":\"<ts>\",\"verify\":null,\"writeScope\":[\"src/a.ts\"]}\n",
     "stderr": ""
   },
   {
