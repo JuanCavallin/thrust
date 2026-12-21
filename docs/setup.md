@@ -9,7 +9,7 @@ confirms one by one, then `thrust setup --write`.
 
 ```
 thrust setup [--json] [--write] [--force] [--skills] [--no-intake]
-             [--mode shared|worktree] [--approval auto|manual] [--workers auto|auto:N|N]
+             [--mode shared|worktree] [--approval auto|manual] [--workers auto|auto:N|N|unlimited]
 thrust skill lint <path>...
 ```
 
@@ -83,7 +83,7 @@ defaults without asking.
 | --- | --- | --- | --- |
 | `mode` | Run each task in its own worktree with a merge queue, or all in one checkout? | `worktree`, `shared` | `worktree` |
 | `approval` | Land verified tasks automatically, or wait for your approval? | `auto`, `manual` | `auto` |
-| `workers` | How many headless workers may run at once? | `auto`, `1`, `2`, `4` (any `auto:N` or `N`) | `auto` |
+| `workers` | How many headless workers may run at once? | `auto`, `1`, `2`, `4` (any `auto:N` or `N`), `unlimited` | `auto` |
 
 ## `.thrust/settings.json`
 
@@ -111,7 +111,7 @@ Every field is optional when read; a missing field takes its default. Unknown fi
 | --- | --- | --- |
 | `version` | `1` | The format version. |
 | `verify` | detected, else `null` | The board verify command as an argv (no shell). `null`: none; `board create` needs one given. |
-| `workers` | `"auto"` | `thrust run --workers`: `auto` (memory-aware admission), `auto:N` (at most N) or `N` (fixed). |
+| `workers` | `"auto"` | `thrust run --workers`: `auto` (memory-aware admission), `auto:N` (at most N), `N` (fixed) or `unlimited` (ready tasks and memory limit sessions). |
 | `mode` | `"worktree"` | Board mode: `worktree` (a worktree per task, merge queue) or `shared` (one checkout). |
 | `approval` | `"auto"` | Worktree boards: `auto` lands a verified task; `manual` waits for a person. |
 | `merge.batch` | `4` | The most queued items of a board the merge queue verifies together, in one run of the verify ([docs/operations.md](operations.md#batched-merge-verification)). `1` verifies each item alone. |
@@ -121,7 +121,7 @@ Every field is optional when read; a missing field takes its default. Unknown fi
 | `rails.maxDepth` | `2` | Child-board nesting depth below the root board. |
 | `rails.maxChildren` | `1` | Unsettled child boards per task. |
 | `rails.maxDescendants` | `16` | Boards under one root board. |
-| `run.mode` | absent | `sprint` or `overnight`: `thrust run`'s execution mode when `--mode` is not given ([operations.md](operations.md#execution-modes)). Not written by `thrust setup`; `--write` keeps it. With it set, `thrust run` also reads `workers` (unless it is the default `auto`). |
+| `run.mode` | absent | `default`, `overnight`, `thrifty` or `turbo`. `thrust run`'s execution mode when `--mode` is not given ([operations.md](operations.md#execution-modes)). Not written by `thrust setup`; `--write` keeps it. With it set, `thrust run` also reads `workers` (unless it is the default `auto`). |
 | `verifier.mode`, `verifier.model` | absent | `shadow` turns on the fresh read-only verifier that reviews each gated task's diff and changes nothing; `model` names the model, `sonnet` by default. `THRUST_VERIFIER` and `THRUST_VERIFIER_MODEL` win ([operations.md](operations.md#fresh-read-only-verifier-shadow)). Not written by `thrust setup`; `--write` keeps them. |
 
 ## The plugin catalog

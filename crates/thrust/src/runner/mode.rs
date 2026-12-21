@@ -147,8 +147,8 @@ mod tests {
         );
         let r = resolve(ExecMode::Default, &Explicit::default());
         assert_eq!(
-            (r.workers, r.workers_from, r.continuation),
-            (Workers::Auto { max: 8 }, Source::Preset, false)
+            (r.workers, r.continuation),
+            (Workers::Auto { max: 8 }, false)
         );
     }
 
@@ -189,7 +189,7 @@ mod tests {
     }
 
     #[test]
-    fn without_a_mode_the_runner_starts_with_two_fixed_workers() {
+    fn no_mode_keeps_the_runner_defaults() {
         let o = RunOptions::new(
             "b".into(),
             SessionConfig {
@@ -203,7 +203,10 @@ mod tests {
             ".".into(),
         );
         assert_eq!(o.workers, fixed(2));
-        assert_eq!(o.continuation, recover::continuation_enabled());
+        // `RunOptions::new` reads the environment; the preset is the unset case.
+        if recover::continuation_env().is_none() {
+            assert!(!o.continuation);
+        }
     }
 
     #[test]

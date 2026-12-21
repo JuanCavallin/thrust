@@ -85,6 +85,17 @@ impl Env {
     /// `thrust run --board <id> <args>` with `script` for the fake `claude`; `continuation` sets
     /// or (when `None`) removes `THRUST_CONTINUATION`.
     fn run(&self, script: &str, args: &[&str], continuation: Option<&str>) -> Output {
+        self.run_on_machine(script, args, continuation, 8, 64 * GIB)
+    }
+
+    fn run_on_machine(
+        &self,
+        script: &str,
+        args: &[&str],
+        continuation: Option<&str>,
+        cpus: usize,
+        free: u64,
+    ) -> Output {
         let script_path = self.path("script.txt");
         std::fs::write(&script_path, script).unwrap();
         let mut c = Command::new(env!("CARGO_BIN_EXE_thrust"));
@@ -96,8 +107,8 @@ impl Env {
             .env("THRUST_CLAUDE_BIN", fake_claude::fake_claude())
             .env("THRUST_CODEX_BIN", "thrust-no-such-codex")
             .env("FAKE_CLAUDE_SCRIPT", &script_path)
-            .env("THRUST_TEST_MEM", format!("{},{}", 64 * GIB, 64 * GIB))
-            .env("THRUST_TEST_CPUS", "8")
+            .env("THRUST_TEST_MEM", format!("{free},{}", 64 * GIB))
+            .env("THRUST_TEST_CPUS", cpus.to_string())
             .env_remove("THRUST_RUN_RESERVE")
             .env_remove("CARGO_BUILD_JOBS")
             .env_remove("CARGO_TARGET_DIR")
@@ -116,6 +127,23 @@ impl Env {
             .lines()
             .map(|l| l.parse().unwrap())
             .collect()
+    }
+
+    /// The runner records each session before reaping any session from its admission batch.
+    fn peak_sessions(&self) -> u32 {
+        self.store
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT COALESCE(MAX((
+                    SELECT COUNT(*) FROM run_sessions AS live
+                    WHERE live.started_at <= started.started_at
+                      AND live.ended_at > started.started_at
+                 )), 0) FROM run_sessions AS started",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap()
     }
 
     /// A session of a dead runner on task `a`, for the next run's recovery to requeue.
@@ -213,11 +241,11 @@ fn a_workers_flag_beats_the_preset() {
     let env = Env::new(&[("a", "src/a/**"), ("b", "src/b/**")], None);
     let dir = env.p("live");
     let script = format!("init\nenter {dir}\nsleep 2500\nleave {dir}\n{WORK}done\nresult\n");
-    let out = env.run(&script, &["--mode", "overnight", "--workers", "2"], None);
+    let out = env.run(&script, &["--mode", "turbo", "--workers", "2"], None);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
     let log = stderr(&out);
     assert!(
-        log.contains("mode overnight: workers 2 (flag), continuation on (preset)"),
+        log.contains("mode turbo: workers 2 (flag), continuation off (preset)"),
         "{log}"
     );
     assert_eq!(env.counts("live").iter().max(), Some(&2), "{log}");
@@ -225,21 +253,22 @@ fn a_workers_flag_beats_the_preset() {
 
 #[test]
 fn the_settings_mode_applies_and_a_settings_workers_beats_the_preset() {
-    // run.mode alone: the preset's one worker.
-    let env = Env::one(Some(r#"{"run": {"mode": "overnight"}}"#));
+    let env = Env::one(Some(r#"{"run": {"mode": "default"}}"#));
     let out = env.run(QUICK, &[], None);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
     assert!(
-        stderr(&out).contains("mode overnight: workers 1 (preset), continuation on (preset)"),
+        stderr(&out).contains("mode default: workers auto:8 (preset), continuation off (preset)"),
         "{}",
         text(&out)
     );
-    // A workers the person chose beats it.
-    let env = Env::one(Some(r#"{"workers": "3", "run": {"mode": "overnight"}}"#));
+    assert_eq!(env.peak_sessions(), 1);
+    // A workers setting also beats the preset through the legacy mode name.
+    let env = Env::one(Some(r#"{"workers": "3", "run": {"mode": "sprint"}}"#));
     let out = env.run(QUICK, &[], None);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
     assert!(
-        stderr(&out).contains("workers 3 (.thrust/settings.json), continuation on (preset)"),
+        stderr(&out)
+            .contains("mode default: workers 3 (.thrust/settings.json), continuation off (preset)"),
         "{}",
         text(&out)
     );
@@ -264,6 +293,58 @@ fn the_sprint_alias_selects_default_and_beats_the_settings_mode() {
         "{log}"
     );
     assert!(!log.contains("mode overnight"), "{log}");
+}
+
+#[test]
+fn default_uses_at_most_eight_ready_tasks_at_a_time() {
+    let keys = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"];
+    let scopes = keys.map(|key| format!("src/{key}/**"));
+    let tasks: Vec<_> = keys
+        .iter()
+        .zip(&scopes)
+        .map(|(&key, scope)| (key, scope.as_str()))
+        .collect();
+    for (ready, expected) in [(3, 3), (12, 8)] {
+        let env = Env::new(&tasks[..ready], None);
+        let out = env.run_on_machine(QUICK, &["--mode", "default"], None, 32, 64 * GIB);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+        assert_eq!(env.peak_sessions(), expected, "{}", text(&out));
+    }
+}
+
+#[test]
+fn turbo_claims_ready_tasks_up_to_available_memory_and_reports_no_cap() {
+    let tasks = [("a", "src/a/**"), ("b", "src/b/**"), ("c", "src/c/**")];
+    for (free, expected) in [(4 * GIB, 2), (64 * GIB, 3)] {
+        let env = Env::new(&tasks, None);
+        let args = [
+            "--mode",
+            "turbo",
+            "--reserve",
+            "2G",
+            "--session-mem",
+            "1G",
+            "--json",
+        ];
+        // One CPU would make auto serial. Turbo can use all the memory that fits.
+        let script = "init\nsleep 500\ncommit src\ndone\nresult\n";
+        let out = env.run_on_machine(script, &args, None, 1, free);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+        let log = stderr(&out);
+        assert!(
+            log.contains("mode turbo: workers unlimited (preset), continuation off (preset)"),
+            "{log}"
+        );
+        assert_eq!(env.peak_sessions(), expected, "{}", text(&out));
+
+        let run: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(run.get("workersMax"), Some(&Value::Null));
+        assert_eq!(run["sessions"].as_array().unwrap().len(), tasks.len());
+        let svc = Service::new(&env.store, env.repo.id().fold_case);
+        let report = svc.report(&env.board).unwrap();
+        assert!(report.idle.is_none());
+        assert_eq!(report.counterfactuals.unwrap().workers, expected);
+    }
 }
 
 #[test]
@@ -323,8 +404,8 @@ fn overnight_turns_the_continuation_choice_on_unless_the_variable_says_otherwise
         (&[], None, 0),
         (&["--mode", "overnight"], None, 1),
         (&["--mode", "overnight"], Some("0"), 0),
-        (&["--mode", "default"], None, 0),
-        (&["--mode", "default"], Some("1"), 1),
+        (&["--mode", "thrifty"], None, 0),
+        (&["--mode", "thrifty"], Some("1"), 1),
     ];
     for (args, var, want) in cases {
         let env = Env::one(None);

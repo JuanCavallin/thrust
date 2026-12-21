@@ -504,10 +504,13 @@ pub fn settings(root: &Path, report: &SetupReport, answers: &IntakeAnswers) -> S
     out
 }
 
-/// `auto`, `auto:N` or `N` with N a positive integer (as `thrust run --workers` takes it).
+/// A worker policy accepted by `thrust setup --workers`.
 pub fn workers_ok(w: &str) -> bool {
     let positive = |n: &str| n.parse::<u32>().is_ok_and(|n| n > 0);
-    w == "auto" || w.strip_prefix("auto:").is_some_and(positive) || positive(w)
+    w == "auto"
+        || w.eq_ignore_ascii_case("unlimited")
+        || w.strip_prefix("auto:").is_some_and(positive)
+        || positive(w)
 }
 
 /// `settings.json` as written: pretty JSON, LF, a trailing newline.

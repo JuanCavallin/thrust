@@ -24,7 +24,7 @@ Ask the intake in one AskUserQuestion call, one question per intake entry, with 
 
 - `mode`: Run each task in its own worktree with a merge queue, or all in one checkout? `worktree` (default) or `shared`.
 - `approval`: Land verified tasks automatically, or wait for your approval? `auto` (default) or `manual`.
-- `workers`: How many headless workers may run at once? `auto` (default), `1`, `2` or `4`; any `auto:N` or `N` is accepted.
+- `workers`: How many headless workers may run at once? `auto` (default), `1`, `2`, `4` or `unlimited`. Any positive count or `auto:N` also works.
 
 Add to the first question a "Skip, use defaults" option. Skipping means `--no-intake` and no answer flags. Otherwise pass every answer as a flag: `--mode <m> --approval <a> --workers <w>`. A question the person left unanswered takes its default.
 

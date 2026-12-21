@@ -397,7 +397,7 @@ const COMMANDS: &[Cmd] = &[
     },
     Cmd {
         usage: &[
-            "run --board <id> [--workers N|auto|auto:N] [--reserve <size>] [--session-mem <size>]",
+            "run --board <id> [--workers N|auto|auto:N|unlimited] [--reserve <size>] [--session-mem <size>]",
             "    [--turn-cap N] [--timeout 30m] [--mode default|overnight|thrifty|turbo] [--on-usage-limit ask|switch|wait]",
             "    [--json]   (headless Claude Code and Codex sessions; a mode presets workers and",
             "                continuation, flags and settings win; docs/operations.md)",
@@ -439,7 +439,7 @@ const COMMANDS: &[Cmd] = &[
     Cmd {
         usage: &[
             "ui set --board <id> [--approval auto|manual] [--fix-limit 0..3]",
-            "       [--workers N|auto|auto:N|run] [--session-mem <size>|learn]",
+            "       [--workers N|auto|auto:N|unlimited|run] [--session-mem <size>|learn]",
             "       [--autonomy manual|bounded]",
             "       (planner only; both change a running run: its worker cap and the memory it charges",
             "        each session, below the real peak to overlap sessions; bounded autonomy lets the",
@@ -566,7 +566,7 @@ const COMMANDS: &[Cmd] = &[
     Cmd {
         usage: &[
             "setup [--json] [--write] [--force] [--skills] [--no-intake]   (never opens the DB; no network)",
-            "      [--mode shared|worktree] [--approval auto|manual] [--workers auto|auto:N|N]  (intake)",
+            "      [--mode shared|worktree] [--approval auto|manual] [--workers auto|auto:N|N|unlimited]  (intake)",
         ],
         bools: &["force", "skills"],
         ..Cmd::NONE

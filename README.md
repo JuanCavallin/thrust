@@ -88,12 +88,12 @@ checkpoint in a fresh session. Running work stays on its current CLI when the wi
   - `thrust merge status` lists items. With `--approval manual`, a green item waits for
     `thrust merge approve <taskId>` (or `thrust merge reject <taskId> <reason>`).
   - `task verify` does not apply: the merge queue's verify is the gate.
-- **`thrust run --board <id> [--workers N|auto|auto:N] [--reserve <size>] [--turn-cap N] [--timeout 30m] [--mode sprint|overnight] [--on-usage-limit ask|switch|wait]`** works a worktree-mode
-  board unattended: it starts headless Claude Code or Codex CLI sessions (default 2 workers, 30 minutes
+- **`thrust run --board <id> [--workers N|auto|auto:N|unlimited] [--reserve <size>] [--turn-cap N] [--timeout 30m] [--mode default|overnight|thrifty|turbo] [--on-usage-limit ask|switch|wait]`** works a worktree-mode
+  board unattended: it starts headless Claude Code or Codex CLI sessions (2 workers without a mode or worker flag, 30 minutes
   each), one task worktree per session, and drains the merge queue as tasks finish. It spends
   the assigned CLI’s subscription through its local login and never uses an API key: a session that
   reports API-key billing is killed and its task blocked. Exit 0 when the run ends, 1 when it
-  is refused or aborted, 2 on a usage error.
+  is refused or aborted, 2 on a usage error. The `default` mode uses `auto:8`, and `turbo` scales to ready tasks and available memory with no worker-count cap. See [execution modes](docs/operations.md#execution-modes).
 - **`thrust gate refusals [--since 7d] [--json]`** lists what the scope gate denied or could not
   decide, grouped by program and reason with the latest example. Headless sessions are refused
   anything the gate does not explicitly allow (`cd src && ls`, for one), so this is where to

@@ -140,8 +140,10 @@ is left out. The per-task estimate error is in [Estimate error](#estimate-error)
 
 ## Idle capacity
 
-The runner's capacity is the workers of each of the board's `runs` times its minutes, in
-**worker-minutes** (a run that never closed counts until the board ended, else until `at`).
+The runner's capacity is each capped run's configured workers times its minutes, in
+**worker-minutes**. A run that never closed counts until the board ended, else until `at`.
+The database stores uncapped runs as `runs.workers = 0` and excludes them from idle-capacity
+totals. `thrust run --json` reports `workersMax: null` for an uncapped run.
 **busyMin** is the worker-minutes a headless session ran (at most the capacity at any moment).
 Each idle worker-minute goes to one cause:
 
@@ -162,8 +164,8 @@ tasks again on their **real durations**: each task's `workMin`, else its estimat
 Cancelled tasks and edges to them are left out, conflicts count as 0. The spin-up per session is
 the board's measured mean (the time to the first tool step and the startup tokens of the measured
 sessions), else the simulator's defaults; the merge gate is the simulator's 3 minutes.
-**baselineMin** is that simulation with the board's workers (the most any run had, 1 without
-runs). Each counterfactual compares a changed board with the baseline, so the model's own error
+**baselineMin** is that simulation with the largest configured worker cap or observed
+concurrency during an uncapped run, with a minimum of one worker. Each counterfactual compares a changed board with the baseline, so the model's own error
 mostly cancels:
 
 - **fuse**: every task under 15 work minutes joins another: one with a single dependency joins
