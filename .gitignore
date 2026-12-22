@@ -1,2 +1,5 @@
 .superpowers/
 /target
+/dataset/
+/tools/planner-*/.venv/
+/tools/planner-*/__pycache__/

@@ -200,6 +200,15 @@ Not covered: the replay scores scopes and order, not whether the tasks would pas
 is one sample of what the work needed; and a hot file needs the repo's history to be known, so
 a repo clone without it scores no hot-file barriers.
 
+## Planner optimization and training
+
+Use the [planner RL workflow](../tools/planner-rl/README.md) to export portable
+replay tasks, rescore saved completions, tune the GEPA baseline, and train and
+evaluate planner adapters on HiPerGator.
+
+Pair `planner` with `planner-stripped` to measure how filenames in the curated
+history requests affect replay scores.
+
 ## Sources
 
 terminal-bench (oracle and no-op checks, whole-cell reruns), SWE-bench (FAIL_TO_PASS and

@@ -1,0 +1,6 @@
+name: thrust-planner-bootstrap
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11.18
+  - uv=0.13.7
