@@ -1,0 +1,302 @@
+{
+  "request": "Make the merge gate faster and safer, forecast batched merges, add an opt-in history section and pin planner training inputs. Full detail: docs/superpowers/plans/2026-12-22-automation-and-training-freeze.md. Done when every criterion passes and the full check is green.",
+  "verify": [
+    "cargo",
+    "xtask",
+    "ci"
+  ],
+  "check": [
+    "cargo",
+    "check",
+    "--workspace",
+    "--all-targets"
+  ],
+  "requirements": [
+    {
+      "id": "R1",
+      "text": "IF the related-tests step is red THEN THE SYSTEM SHALL rerun it and check the target before blaming the task."
+    },
+    {
+      "id": "R2",
+      "text": "WHEN given changed files THE SYSTEM SHALL run only the test targets they affect."
+    },
+    {
+      "id": "R3",
+      "text": "WHERE THRUST_NEXTEST=1 is set THE SYSTEM SHALL run the full check's tests with cargo nextest and read its failures for reruns."
+    },
+    {
+      "id": "R4",
+      "text": "WHEN a plan is routed THE SYSTEM SHALL forecast merges in batches of the configured size."
+    },
+    {
+      "id": "R5",
+      "text": "WHERE THRUST_CTX_ON names history THE SYSTEM SHALL show the worker at most 5 strong related finished tasks."
+    },
+    {
+      "id": "R6",
+      "text": "IF a pinned training input changed THEN THE SYSTEM SHALL refuse to start a training stage."
+    },
+    {
+      "id": "R7",
+      "text": "IF a plan omits workflowId THEN plan repair SHALL set it to default."
+    }
+  ],
+  "constraints": [
+    "Do not change CostModel::default(), planreward.rs, planscore.rs, planlint.rs, scope.rs, archmap or the plan prompt output: planner training depends on them.",
+    "Do not create .thrust/commands.json on this board: the running merge queue keeps its start-time binary and would use the file without the related-red fix.",
+    "No new crate dependency and no schema migration.",
+    "review: a deleted test file must be skipped by the affected run (affected-c1)",
+    "review: a red target must not create a fix task (related-red-c1)",
+    "review: a title holding the closing untrusted tag stays escaped (history-c1)"
+  ],
+  "decisions": [],
+  "tasks": [
+    {
+      "key": "related-red",
+      "title": "Retry and base-check a red quick check",
+      "acceptance": "The four merge_commands tests named in the plan pass and existing rerun and infra tests stay green.",
+      "writeScope": [
+        "crates/thrust/src/service/merge/gate.rs",
+        "crates/thrust/tests/merge_commands.rs"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "related-red-c1",
+          "text": "A flaky, base-red or non-building related step never creates a fix task; an owned red does.",
+          "test": "cargo test -p thrust-board --test merge_commands"
+        }
+      ],
+      "covers": [
+        "R1"
+      ],
+      "interfaces": {
+        "produces": [],
+        "consumes": []
+      },
+      "estimate": {
+        "low": 20,
+        "mode": 35,
+        "high": 60
+      },
+      "tier": "standard"
+    },
+    {
+      "key": "affected",
+      "title": "Run affected tests before the full check",
+      "acceptance": "cargo xtask affected maps changed files to test targets. .thrust/commands.json is NOT created here: it is switched on after the board, with the new binary.",
+      "writeScope": [
+        "xtask/src/affected.rs",
+        "xtask/src/main.rs",
+        "docs/operations.md"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "affected-c1",
+          "text": "Source, test, deleted test and docs paths map as specified.",
+          "test": "cargo test -p xtask affected"
+        }
+      ],
+      "covers": [
+        "R2"
+      ],
+      "interfaces": {
+        "produces": [
+          "pub fn select(root: &Path, files: &[String]) -> Affected"
+        ],
+        "consumes": []
+      },
+      "estimate": {
+        "low": 15,
+        "mode": 25,
+        "high": 45
+      },
+      "tier": "standard"
+    },
+    {
+      "key": "nextest",
+      "title": "Time the build apart and add opt-in nextest",
+      "acceptance": "xtask ci prints a build step before the test step; THRUST_NEXTEST=1 switches the test step and digest reads nextest failures; unset is unchanged.",
+      "writeScope": [
+        "xtask/src/main.rs",
+        "crates/thrust-core/src/digest.rs",
+        "crates/thrust/src/service/timings.rs",
+        "docs/operations.md"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [
+        "affected"
+      ],
+      "criteria": [
+        {
+          "id": "nextest-c1",
+          "text": "Nextest failure lines give the right rerun selectors, once each.",
+          "test": "cargo test -p thrust-core digest"
+        },
+        {
+          "id": "nextest-c2",
+          "text": "The build step lands in gate_steps.",
+          "test": "cargo test -p thrust-board --lib timings"
+        }
+      ],
+      "covers": [
+        "R3"
+      ],
+      "interfaces": {
+        "produces": [],
+        "consumes": []
+      },
+      "estimate": {
+        "low": 20,
+        "mode": 35,
+        "high": 60
+      },
+      "tier": "standard"
+    },
+    {
+      "key": "route-batch",
+      "title": "Forecast batched merges",
+      "acceptance": "Batch 1 matches the serial report; batch 4 merges four ready tasks in one gate; reward output is byte-identical.",
+      "writeScope": [
+        "crates/thrust-core/src/sim/mod.rs",
+        "crates/thrust-core/src/sim/tests.rs",
+        "crates/thrust/src/service/calibrate.rs",
+        "crates/thrust/src/cli/plan/route.rs",
+        "crates/thrust/src/cli/plan/apply.rs",
+        "crates/thrust/src/mcp/plan.rs",
+        "crates/thrust/tests/calibrate_loops.rs",
+        "crates/thrust/tests/cli_plan.rs",
+        "xtask/src/sim_sweep.rs"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "route-batch-c1",
+          "text": "Batched and serial forecasts are as specified.",
+          "test": "cargo test -p thrust-core sim"
+        },
+        {
+          "id": "route-batch-c2",
+          "text": "plan route reports the configured batch.",
+          "test": "cargo test -p thrust-board --test cli_plan"
+        }
+      ],
+      "covers": [
+        "R4"
+      ],
+      "interfaces": {
+        "produces": [
+          "RouteInput.merge_batch: usize"
+        ],
+        "consumes": []
+      },
+      "estimate": {
+        "low": 25,
+        "mode": 45,
+        "high": 75
+      },
+      "tier": "frontier"
+    },
+    {
+      "key": "history",
+      "title": "Opt-in history section",
+      "acceptance": "Unset leaves the prompt byte-identical; history shows at most 5 strong finished tasks, escaped.",
+      "writeScope": [
+        "crates/thrust/src/runner/spawn.rs",
+        "crates/thrust/tests/run_context.rs",
+        "eval/arms.json"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "history-c1",
+          "text": "The section is off by default, capped, strong-only and escaped.",
+          "test": "cargo test -p thrust-board --test run_context"
+        }
+      ],
+      "covers": [
+        "R5"
+      ],
+      "interfaces": {
+        "produces": [],
+        "consumes": []
+      },
+      "estimate": {
+        "low": 20,
+        "mode": 40,
+        "high": 70
+      },
+      "tier": "standard"
+    },
+    {
+      "key": "repair-workflow",
+      "title": "Let plan repair fill a missing workflowId",
+      "acceptance": "plan repair accepts a plan without workflowId and writes default; plan check stays strict; the plan format block names the field.",
+      "writeScope": [
+        "crates/thrust-core/src/plan.rs",
+        "docs/plan-format.md",
+        "plugins/*/skills/plan/SKILL.md"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "repair-workflow-c1",
+          "text": "A missing workflowId repairs to default and is still refused by the strict parser.",
+          "test": "cargo test -p thrust-core plan::"
+        }
+      ],
+      "covers": [
+        "R7"
+      ],
+      "interfaces": {
+        "produces": [],
+        "consumes": []
+      },
+      "estimate": {
+        "low": 8,
+        "mode": 15,
+        "high": 25
+      },
+      "tier": "standard"
+    },
+    {
+      "key": "freeze",
+      "title": "Pin planner training inputs",
+      "acceptance": "freeze.py check fails on any changed, missing or added input and run_stage.sh calls it first.",
+      "writeScope": [
+        "tools/planner-rl/freeze.py",
+        "tools/planner-rl/test_freeze.py",
+        "tools/planner-rl/slurm/run_stage.sh",
+        "tools/planner-rl/README.md"
+      ],
+      "workflowId": "default",
+      "dependsOnKeys": [],
+      "criteria": [
+        {
+          "id": "freeze-c1",
+          "text": "Write, check, change, add, missing and overwrite cases behave as specified.",
+          "test": "python -m unittest discover -s tools/planner-rl -p test_freeze.py"
+        }
+      ],
+      "covers": [
+        "R6"
+      ],
+      "interfaces": {
+        "produces": [],
+        "consumes": []
+      },
+      "estimate": {
+        "low": 15,
+        "mode": 25,
+        "high": 40
+      },
+      "tier": "standard"
+    }
+  ]
+}
