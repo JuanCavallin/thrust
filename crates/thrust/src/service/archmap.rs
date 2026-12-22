@@ -20,6 +20,7 @@ use thrust_store::rusqlite::{OptionalExtension, params};
 
 use super::{BoardError, Code, Result, Service};
 use crate::proc::{EnvPolicy, RunSpec, resolve_binary, run_bounded};
+use thrust_core::archmap::likely::Landing;
 
 /// Files larger than this are not read (spec 2).
 pub const MAX_FILE_BYTES: u64 = 256 * 1024;
@@ -50,6 +51,33 @@ pub struct ArchOutcome {
 }
 
 impl Service<'_> {
+    /// The newest first-parent landings before `HEAD` (subject and changed files), at most
+    /// [`LOG_COMMITS`], for ranking the files a request is likely to change. Bulk commits
+    /// (more than [`MAX_FILES_PER_COMMIT`] files) are left out; an unborn `HEAD` has none.
+    pub fn landing_history(&self, repo_root: &Path) -> Result<Vec<Landing>> {
+        let (_, git) = open_repo(repo_root)?;
+        if head_tree(&git)?.is_none() {
+            return Ok(Vec::new());
+        }
+        let n = LOG_COMMITS.to_string();
+        let log = run_git(
+            &git,
+            &[
+                "-c",
+                "core.quotePath=false",
+                "log",
+                "--first-parent",
+                "--no-merges",
+                "--no-renames",
+                "--name-only",
+                "--format=%x1e%s",
+                "-n",
+                &n,
+            ],
+        )?;
+        Ok(parse_landings(&String::from_utf8_lossy(&log.stdout)))
+    }
+
     /// The map of the repository at `repo_root`, from the cache unless `refresh`.
     pub fn arch_map(&self, repo_root: &Path, refresh: bool) -> Result<ArchMap> {
         Ok(self.arch_map_outcome(repo_root, refresh)?.map)
@@ -207,6 +235,23 @@ fn build_map(git: &Git, has_head: bool) -> Result<ArchMap> {
         ChurnStats::default()
     };
     Ok(archmap::build(files, manifests, &churn))
+}
+
+/// `git log --name-only --format=%x1e%s` output as landings.
+fn parse_landings(log: &str) -> Vec<Landing> {
+    log.split('\x1e')
+        .filter_map(|entry| {
+            let mut lines = entry.lines();
+            let subject = lines.next()?.trim().to_owned();
+            let files: Vec<String> = lines
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_owned)
+                .collect();
+            (!subject.is_empty() && !files.is_empty() && files.len() <= MAX_FILES_PER_COMMIT)
+                .then_some(Landing { subject, files })
+        })
+        .collect()
 }
 
 /// A tracked regular file's text, or `None` when it is missing, a link, larger than

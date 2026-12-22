@@ -9,27 +9,52 @@
 use crate::cli::*;
 use crate::service::calibrate::repair_out;
 
-/// `load_plan`, except an empty `workflowId` parses so repair can default it. `plan check`
-/// keeps refusing it.
-fn load_plan_for_repair(path: &std::path::Path) -> Result<thrust_core::plan::PlanFile, CliError> {
-    let label = path.display().to_string();
-    let text = std::fs::read_to_string(path).map_err(|e| {
-        board_err(
-            Code::Invalid,
-            format!("Cannot read {label}: {}", io_text(&e)),
-        )
-    })?;
-    thrust_core::plan::parse_plan_file_lenient(&text)
-        .map_err(|e| board_err(Code::Invalid, e.message_for(&label)))
-}
-
 impl Cx {
     pub(in crate::cli) fn plan_repair(&self, e: &Emit) -> Out {
         let file = resolve(&self.cwd, self.a.need(2, "plan file")?);
-        let plan = load_plan_for_repair(&file)?;
-        let mut r = repair_out(plan, self.fold_case());
+        let label = file.display().to_string();
+        let text = std::fs::read_to_string(&file).map_err(|e| {
+            board_err(
+                Code::Invalid,
+                format!("Cannot read {label}: {}", io_text(&e)),
+            )
+        })?;
+        let fold_case = self.fold_case();
+        let mechanical = thrust_core::plan::parse_plan_file_lenient(&text)
+            .map(|plan| repair_out(plan, fold_case));
+        let candidate = if !mechanical.as_ref().is_ok_and(|r| r.check.ok)
+            && std::env::var_os("THRUST_PLANNER_SIDECAR").is_some()
+        {
+            super::sidecar::draft(
+                &format!(
+                    "Repair this thrust plan. Preserve its request, verification commands and scopes wherever possible.\n\n{text}"
+                ),
+                fold_case,
+            )
+        } else {
+            None
+        };
+        let mut r = if let Some(plan) = &candidate {
+            let checked = thrust_core::plan::parse_plan_file(&plan.to_string())
+                .expect("checked sidecar draft");
+            crate::service::calibrate::RepairOut {
+                check: thrust_core::plan::check_plan(&checked.tasks, fold_case),
+                plan: checked,
+                fixes: vec![thrust_core::repair::Fix {
+                    key: None,
+                    what: "received a valid sidecar draft".to_owned(),
+                }],
+                written: false,
+            }
+        } else {
+            mechanical.map_err(|e| board_err(Code::Invalid, e.message_for(&label)))?
+        };
         if self.a.has("write") && !r.fixes.is_empty() {
-            let mut text = serde_json::to_string_pretty(&r.plan).expect("a plan serializes");
+            let mut text = match &candidate {
+                Some(draft) => serde_json::to_string_pretty(draft),
+                None => serde_json::to_string_pretty(&r.plan),
+            }
+            .expect("a plan serializes");
             text.push('\n');
             std::fs::write(&file, text).map_err(|err| {
                 board_err(

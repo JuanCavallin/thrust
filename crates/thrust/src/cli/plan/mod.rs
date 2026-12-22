@@ -13,4 +13,5 @@ mod reward;
 mod route;
 mod scaffold;
 mod score;
+mod sidecar;
 mod subplan;

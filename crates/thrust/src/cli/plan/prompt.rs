@@ -26,6 +26,8 @@ use crate::cli::*;
 use crate::service::calibrate::{RepoFacts, plan_estimates};
 use crate::service::{MemoryStatus, Role};
 
+/// Likely files listed in the brief at most.
+const MAX_LIKELY: usize = 20;
 /// Intake questions at most (spec 5).
 const MAX_QUESTIONS: usize = 5;
 /// Memory hits listed at most.
@@ -77,8 +79,9 @@ pub(in crate::cli) const RULES: [&str; 12] = [
     "A fast check. Set `verify` (the full test command) and a fast `check` argv the merge gate \
      runs first, e.g. [\"cargo\", \"check\"] (preflight NoFastCheck when they are missing).",
     "Narrow, disjoint write scopes. `writeScope` lists forward-slash globs for exactly the files \
-     the task writes, its tests included; start from the map's modules. Tasks that can run at \
-     the same time never overlap; tasks whose scopes overlap or whose files change together \
+     the task writes, its tests included; start from the map's modules. A glob without a `/` \
+     matches that name in every directory, so a root-level file is written `./README.md`. Tasks \
+     that can run at the same time never overlap; tasks whose scopes overlap or whose files change together \
      (coupling 40 or more) get a dependency.",
     "Deferred `expand` only for a large node whose breakdown depends on work that has not \
      landed: `\"expand\": {\"mode\": \"deferred\", \"reason\": ...}`. Its holder plans the \
@@ -96,10 +99,12 @@ pub(in crate::cli) const SECTIONS: [&str; 6] = [
     "`request`: the request in one paragraph: the goal and what is true when it is done.",
     "`requirements`: EARS requirements with ids (R1, R2, ...).",
     "`constraints`: the global constraints, then the `review:` focus items.",
-    "`decisions`: each open choice with `options`, `default`, `touches`, `reversible`, `blocks`.",
+    "`decisions`: each open choice as {`id`, `question`, `options`, `default`, `touches`, \
+     `reversible`, `blocks`}.",
     "`tasks[]`: `key`, `title`, `acceptance`, `writeScope`, `dependsOnKeys`, `workflowId` \
      (\"default\"), `criteria` [{`id`, `text`, `test`}], `covers`, `interfaces` {`consumes`, \
-     `produces`, `spec`, `needs` (object `{\"<sig>\": \"compile\"|\"behavior\"}`)}, `estimate` {`low`, `mode`, `high`}, and `expand` only for a deferred node. At \
+     `produces`, `spec` [{`kind` (\"fn\"|\"type\"|\"trait\"|\"cliCommand\"|\"httpRoute\"), \
+     `name`, `sig`}], `needs` (object `{\"<sig>\": \"compile\"|\"behavior\"}`)}, `estimate` {`low`, `mode`, `high`}, and `expand` only for a deferred node. At \
      most 32 tasks, no dependency cycles.",
     "`verify` (optional): the board's verify command as an argv array, e.g. [\"cargo\", \"test\"]; \
      `check` (optional) a fast argv the merge gate runs first.",
@@ -163,6 +168,14 @@ struct MapOut {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct LikelyOut {
+    path: String,
+    why: &'static str,
+    tests: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct BoardOut {
     id: String,
     title: String,
@@ -204,6 +217,8 @@ struct PromptOut {
     sections: &'static [&'static str],
     angles: Vec<AngleOut>,
     arch_map: MapOut,
+    /// Files the request likely changes, from names and similar past landings.
+    likely: Vec<LikelyOut>,
     boards: Vec<BoardOut>,
     related: Vec<RelatedOut>,
     memory: Vec<MemoryOut>,
@@ -214,6 +229,8 @@ struct PromptOut {
     #[serde(skip_serializing_if = "Option::is_none")]
     intake_skipped: Option<&'static str>,
     next: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    planner_draft: Option<serde_json::Value>,
     brief: String,
 }
 
@@ -286,6 +303,21 @@ impl Cx {
             &priors,
             fold,
         );
+        // History is read only when there is a map to rank against.
+        let likely = match (&map, &repo, &svc) {
+            (Some(m), Some(r), Some(s)) if !request_text.trim().is_empty() => {
+                let history = s.landing_history(&r.toplevel).unwrap_or_default();
+                archmap::likely::likely_files(m, &request_text, &history, MAX_LIKELY)
+                    .into_iter()
+                    .map(|l| LikelyOut {
+                        tests: m.tests_for.get(&l.path).cloned().unwrap_or_default(),
+                        path: l.path,
+                        why: l.why.label(),
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
         let arch_map = MapOut {
             available: map.is_some(),
             budget,
@@ -415,6 +447,7 @@ impl Cx {
                 .map(|&(name, guidance)| AngleOut { name, guidance })
                 .collect(),
             arch_map,
+            likely,
             boards,
             related,
             memory,
@@ -422,10 +455,28 @@ impl Cx {
             intake,
             intake_skipped,
             next,
+            planner_draft: None,
             brief: String::new(),
         };
         out.brief = render(&out);
-        e.ok(&out, || out.brief.clone())
+        if let Some(path) = std::env::var_os("THRUST_PLANNER_PROMPT_FILE").filter(|p| !p.is_empty())
+            && let Ok(instructions) = std::fs::read_to_string(self.cwd.join(path))
+            && !instructions.trim().is_empty()
+        {
+            out.brief = format!("{}\n\n{}", instructions.trim(), out.brief);
+        }
+        if out.request.is_some() {
+            out.planner_draft = super::sidecar::draft(&out.brief, self.fold_case());
+        }
+        e.ok(&out, || {
+            let mut brief = out.brief.clone();
+            if let Some(draft) = &out.planner_draft {
+                let text = serde_json::to_string_pretty(draft).expect("draft serializes");
+                brief.push_str("\n\nSidecar draft:\n");
+                brief.push_str(&untrusted(&[text], output::Cap::ALL));
+            }
+            brief
+        })
     }
 }
 
@@ -722,6 +773,30 @@ fn render(o: &PromptOut) -> String {
             "Unavailable: {}",
             output::clean(o.arch_map.error.as_deref().unwrap_or("no map"), 300)
         ));
+    }
+
+    if !o.likely.is_empty() {
+        s.push(String::new());
+        s.push("## Likely files".to_owned());
+        s.push(
+            "Ranked from the request's words (file names and exported names) and from the files \
+             similar past landings changed. A starting point for write scopes, not a scope: \
+             confirm each before you plan it."
+                .to_owned(),
+        );
+        let lines: Vec<String> = o
+            .likely
+            .iter()
+            .map(|l| {
+                let tests = if l.tests.is_empty() {
+                    String::new()
+                } else {
+                    format!("; tests {}", l.tests.join(", "))
+                };
+                format!("{} ({}{tests})", l.path, l.why)
+            })
+            .collect();
+        s.push(untrusted(&lines, Cap::ALL));
     }
 
     s.push(String::new());

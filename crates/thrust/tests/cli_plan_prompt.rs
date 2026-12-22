@@ -650,5 +650,55 @@ fn rules_teach_the_spec_needs_edges_session_cap_and_fast_check() {
         assert!(all.contains(want), "rules lack {want}");
     }
     let brief = v["brief"].as_str().unwrap();
-    assert!(brief.contains("`spec`, `needs`"), "{brief}");
+    for want in [
+        "`spec` [{`kind` (\"fn\"|\"type\"|\"trait\"|\"cliCommand\"|\"httpRoute\")",
+        "`needs` (object",
+        "{`id`, `question`, `options`",
+    ] {
+        assert!(brief.contains(want), "brief lacks {want}: {brief}");
+    }
+}
+
+#[test]
+fn likely_files_rank_names_and_past_landings_inside_the_untrusted_block() {
+    let r = Repo::new();
+    std::fs::write(r.root.join("docs/guide.md"), "# Guide\nParsing notes\n").unwrap();
+    git(&r.root, &["add", "-A"]);
+    git(
+        &r.root,
+        &["commit", "-q", "-m", "Document parser behaviour"],
+    );
+
+    let v = r.json(&[
+        "plan",
+        "prompt",
+        "--request",
+        "Make the parser faster",
+        "--no-intake",
+    ]);
+    let likely = v["likely"].as_array().unwrap();
+    let parser = likely
+        .iter()
+        .find(|l| l["path"] == "src/parser/mod.rs")
+        .expect("the file the request names");
+    assert_eq!(parser["why"], "name");
+    assert!(
+        likely.iter().all(|l| l["path"] != "src/engine/mod.rs"),
+        "{likely:?}"
+    );
+    let docs = likely
+        .iter()
+        .find(|l| l["path"] == "docs/guide.md")
+        .expect("a past landing's file");
+    assert_eq!(docs["why"], "history");
+    let brief = v["brief"].as_str().unwrap();
+    let section = &brief[brief.find("## Likely files").expect("section")..];
+    let section = &section[..section.find("## Board state").unwrap()];
+    assert!(section.contains("<untrusted-board-content>"), "{section}");
+    assert!(section.contains("- src/parser/mod.rs (name)"), "{section}");
+
+    // A request that matches nothing has no section.
+    let v = r.json(&["plan", "prompt", "--request", "Zzyzx quux", "--no-intake"]);
+    assert!(v["likely"].as_array().unwrap().is_empty());
+    assert!(!v["brief"].as_str().unwrap().contains("## Likely files"));
 }
