@@ -37,6 +37,18 @@
       "mode": "default",
       "description": "A thrust board run with auto:8 admission and continuation off."
     },
+    "thrust-adaptive-shadow": {
+      "kind": "thrust",
+      "mode": "default",
+      "adaptiveRoute": "shadow",
+      "description": "The default runner records suggested admission caps and merge priorities alongside its usual decisions."
+    },
+    "thrust-adaptive": {
+      "kind": "thrust",
+      "mode": "default",
+      "adaptiveRoute": "on",
+      "description": "The default runner applies live admission caps and priority for queued changes that release dependent work."
+    },
     "thrust-overnight": {
       "kind": "thrust",
       "mode": "overnight",
@@ -70,6 +82,11 @@
       "kind": "planner",
       "effort": "low",
       "description": "planner at low effort."
+    },
+    "planner-stripped": {
+      "kind": "planner",
+      "stripRequestPaths": true,
+      "description": "The planner arm with repository filenames redacted from the history request."
     },
     "ctx-never-restart": {
       "kind": "native",

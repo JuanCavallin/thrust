@@ -54,6 +54,12 @@ Compare arms that differ in one setting. When two arms differ in more than one, 
 prints `UNLIKE` and the keys: a difference cannot be pinned on one of them. Arms marked
 `pending` wait on a setting that does not exist yet and are refused.
 
+Compare `thrust-default`, `thrust-adaptive-shadow` and `thrust-adaptive` on the same
+multi-task fixtures to evaluate live routing. These arms all start from the fixture's
+task graph and use the same worker preset. The cell's board DB retains
+`route.admission` and `route.merge` events. Compare elapsed time, worker tokens,
+first-pass landing and hidden-test pass rates before enabling the new policy broadly.
+
 `oracle` against `noop` runs the whole harness without a model: every task should land on one
 and fail on the other.
 

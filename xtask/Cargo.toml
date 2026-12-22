@@ -10,4 +10,5 @@ publish = false
 anyhow.workspace = true
 # `xtask eval` reads plans, fixtures, arms and stream-json.
 serde_json.workspace = true
+tempfile.workspace = true
 

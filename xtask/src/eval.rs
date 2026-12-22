@@ -32,6 +32,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, bail};
 use serde_json::{Map, Value, json};
 
+mod corpus;
 mod planner;
 
 const USAGE: &str = "usage: cargo xtask eval --fingerprint A,B[,C...] [--runs N] [--budget USD] \
@@ -183,6 +184,11 @@ fn parse_opts(root: &Path, args: &[String]) -> anyhow::Result<Opts> {
 }
 
 pub fn run(root: &Path, args: &[String]) -> anyhow::Result<()> {
+    match args.first().map(String::as_str) {
+        Some("mine") => return corpus::mine(root, &args[1..]),
+        Some("rescore") => return corpus::rescore(root, &args[1..]),
+        _ => {}
+    }
     let o = parse_opts(root, args)?;
     let arms = load_arms(&o.arms_file)?;
     let tasks = load_tasks(root, &o)?;
@@ -237,8 +243,10 @@ struct Arm {
     /// `thrust run --mode` for a `thrust` arm. Its preset sets the worker count unless the arm
     /// names `workers` too.
     mode: Option<String>,
+    adaptive_route: Option<String>,
     env: BTreeMap<String, String>,
     pending: Option<String>,
+    plans: Option<BTreeMap<String, Value>>,
 }
 
 /// A stable 16-hex-digit FNV-1a hash (thrust_core::outcome::hash_hex).
@@ -290,6 +298,19 @@ fn parse_arm(name: &str, v: &Value) -> anyhow::Result<Arm> {
             Some(m.to_owned())
         }
     };
+    let adaptive_route = match config.get("adaptiveRoute") {
+        None => None,
+        Some(value) => {
+            if kind != "thrust" {
+                bail!("arm {name}: adaptiveRoute only applies to a thrust arm");
+            }
+            let policy = value
+                .as_str()
+                .filter(|v| matches!(*v, "off" | "shadow" | "on"))
+                .with_context(|| format!("arm {name}: adaptiveRoute must be off, shadow or on"))?;
+            Some(policy.to_owned())
+        }
+    };
     let mut env = BTreeMap::new();
     if let Some(e) = config.get("env") {
         for (k, v) in e
@@ -321,8 +342,10 @@ fn parse_arm(name: &str, v: &Value) -> anyhow::Result<Arm> {
         fingerprint,
         workers,
         mode,
+        adaptive_route,
         env,
         pending,
+        plans: None,
     })
 }
 
@@ -335,7 +358,26 @@ fn load_arms(path: &Path) -> anyhow::Result<Vec<Arm>> {
         .get("arms")
         .and_then(Value::as_object)
         .with_context(|| format!("{} has no arms object", path.display()))?;
-    arms.iter().map(|(n, a)| parse_arm(n, a)).collect()
+    arms.iter()
+        .map(|(n, a)| {
+            let mut arm = parse_arm(n, a)?;
+            if let Some(plans) = a.get("plansFile") {
+                if arm.kind != "thrust" {
+                    bail!("arm {n}: plansFile requires kind thrust");
+                }
+                let plans = plans
+                    .as_str()
+                    .filter(|p| !p.is_empty())
+                    .with_context(|| format!("arm {n}: plansFile must name a JSON file"))?;
+                let file = path.parent().unwrap_or_else(|| Path::new(".")).join(plans);
+                let values: BTreeMap<String, Value> = serde_json::from_value(read_json(&file)?)?;
+                let digest = hash_hex(serde_json::to_string(&values)?.as_bytes());
+                arm.fingerprint = hash_hex(format!("{}:{digest}", arm.fingerprint).as_bytes());
+                arm.plans = Some(values);
+            }
+            Ok(arm)
+        })
+        .collect()
 }
 
 /// The config keys two arms disagree on (description and pending ignored).
@@ -957,6 +999,7 @@ struct ArmRun {
     infra: Option<String>,
     route: Option<String>,
     leak: bool,
+    live: Option<Value>,
     /// Where to score: the repo, or a checkout of its main branch after a board run.
     score_dir: Option<PathBuf>,
 }
@@ -1139,7 +1182,13 @@ fn board(
         cell.join("board.sqlite").to_string_lossy().into_owned(),
     ));
     env.push(("THRUST_HEADLESS_EVAL".into(), "1".into()));
-    let mut plan: Value = read_json(&task.dir.join("plan.json"))?;
+    let mut plan = match &arm.plans {
+        Some(plans) => plans
+            .get(&task.id)
+            .cloned()
+            .with_context(|| format!("arm {} has no plan for {}", arm.name, task.id))?,
+        None => read_json(&task.dir.join("plan.json"))?,
+    };
     if let (Some(effort), Some(tasks)) = (
         arm.config.get("effort").and_then(Value::as_str),
         plan["tasks"].as_array_mut(),
@@ -1187,6 +1236,9 @@ fn board(
     }
     let mut a = vec![exe_s.clone()];
     a.extend(run_args(&id, workers, arm.mode.as_deref()));
+    if let Some(policy) = arm.adaptive_route.as_deref() {
+        a.extend(sv(&["--adaptive-route", policy]));
+    }
     let r = exec(&a, repo, &env, None, task.max_wall)?;
     std::fs::write(cell.join("run.txt"), &r.out)?;
     let mut run = ArmRun {
@@ -1204,6 +1256,19 @@ fn board(
         run.cost = tk["costUsd"].as_f64().unwrap_or(0.0);
         // The shadow verifier's sessions are not worker sessions but they are the arm's cost.
         run.cost += v["verifier"]["costUsd"].as_f64().unwrap_or(0.0);
+        if arm.plans.is_some() {
+            let merged = t(sv(&["merge", "status", "--board", &id, "--json"]))?;
+            if merged.code != Some(0) {
+                bail!("merge status: {}", tail(&merged.out, 3));
+            }
+            let items: Vec<Value> = serde_json::from_str(&merged.out)?;
+            let collision = items.iter().any(|i| i["state"] == "conflict")
+                || r.out.contains("conflicts resolved by tools:");
+            run.live = Some(json!({
+                "first_pass": v["calibration"]["firstPassRate"].as_f64().unwrap_or(0.0),
+                "collision": collision,
+            }));
+        }
     }
     if r.code != Some(0) || r.timed_out {
         run.infra = infra_fault(&r.out).map(str::to_owned);
@@ -1314,6 +1379,7 @@ fn run_cell(root: &Path, o: &Opts, task: &Task, arm: &Arm, cell: &Path) -> anyho
         "hiddenTotal": s.total,
         "route": run.route,
         "leak": run.leak,
+        "live": run.live,
         "tail": s.tail,
     }))
 }

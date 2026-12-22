@@ -130,22 +130,57 @@ fn replay_in(
     dir: &Path,
     hist: &Path,
 ) -> anyhow::Result<Replay> {
-    let env = vec![(
-        "THRUST_BOARD_DB".to_owned(),
-        dir.join("planner.sqlite").to_string_lossy().into_owned(),
-    )];
+    let env = vec![
+        (
+            "THRUST_BOARD_DB".to_owned(),
+            dir.join("planner.sqlite").to_string_lossy().into_owned(),
+        ),
+        ("THRUST_PLANNER_SIDECAR".to_owned(), String::new()),
+        ("THRUST_PLANNER_PROMPT_FILE".to_owned(), String::new()),
+    ];
     let thrust = |args: &[&str]| -> anyhow::Result<Ran> {
         let mut a = vec![exe.to_string_lossy().into_owned()];
         a.extend(args.iter().map(|s| (*s).to_owned()));
         exec(&a, hist, &env, None, STEP_LIMIT)
     };
-    let request = std::fs::read_to_string(task.dir.join("request.md"))
+    let diff = git(
+        root,
+        &[
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            &h.base,
+            &h.merge,
+        ],
+    )?;
+    let mut request = std::fs::read_to_string(task.dir.join("request.md"))
         .with_context(|| format!("{}: request.md", task.id))?;
+    if matches!(&src, PlanSource::Model { arm, .. } if arm.config.get("stripRequestPaths") == Some(&Value::Bool(true)))
+    {
+        let tracked = git(hist, &["ls-files", "-z"])?;
+        request = super::corpus::strip_names(
+            &request,
+            super::corpus::split_paths(&diff)
+                .into_iter()
+                .chain(super::corpus::split_paths(&tracked)),
+        );
+    }
     let brief = thrust(&["plan", "prompt", "--request", &request, "--no-intake"])?;
     if brief.code != Some(0) || brief.out.trim().is_empty() {
         bail!("plan prompt: {}", tail(&brief.out, 3));
     }
     std::fs::write(dir.join("brief.md"), &brief.out)?;
+    let facts = thrust(&["plan", "score", "--export-facts", "--json"])?;
+    if facts.code != Some(0) {
+        bail!("export reward facts: {}", tail(&facts.out, 3));
+    }
+    std::fs::write(dir.join("facts.json"), &facts.out)?;
+    let diff_path = dir.join("diff.txt");
+    std::fs::write(&diff_path, &diff)?;
+    let raw_path = dir.join("completion.txt");
+    // A retry in the same cell must never pick up an earlier attempt's plan.
+    std::fs::write(&raw_path, "")?;
 
     let mut run = ArmRun::default();
     let text = match src {
@@ -169,6 +204,7 @@ fn replay_in(
         });
     };
     let plan = dir.join("plan.json");
+    std::fs::write(raw_path, &text)?;
     std::fs::write(&plan, &text)?;
     let plan_s = plan.to_string_lossy().into_owned();
 
@@ -196,20 +232,6 @@ fn replay_in(
     // Informational: the planner's own lints on what it wrote (exit 1 on an error lint).
     let lint = json_in(&thrust(&["plan", "lint", &plan_s, "--json"])?.out);
 
-    let diff = git(
-        root,
-        &[
-            "-c",
-            "core.quotepath=off",
-            "diff",
-            "--name-only",
-            "--no-renames",
-            &h.base,
-            &h.merge,
-        ],
-    )?;
-    let diff_path = dir.join("diff.txt");
-    std::fs::write(&diff_path, &diff)?;
     let scored = thrust(&[
         "plan",
         "score",
