@@ -8,7 +8,7 @@
 
 use serde::Serialize;
 use thrust_core::optimize::Suggestion;
-use thrust_core::sim::{Forecast, Route};
+use thrust_core::sim::{Bottleneck, Forecast, Route};
 
 use crate::cli::*;
 use crate::service::calibrate::{
@@ -69,10 +69,16 @@ fn route_text(r: &RouteOut) -> String {
     lines.push(format!("one session: {}", forecast(&rep.single)));
     for f in &rep.boards {
         lines.push(format!(
-            "board, {}: {}, {:.0}% busy",
+            "board, {}: {}, {:.0}% busy{}",
             workers_word(f.workers),
             forecast(f),
-            f.utilization * 100.0
+            f.utilization * 100.0,
+            match f.bottleneck {
+                Some(Bottleneck::CriticalPath) => ", limited by the critical path",
+                Some(Bottleneck::Workers) => ", limited by workers",
+                Some(Bottleneck::MergeGate) => ", limited by the merge gate",
+                None => "",
+            }
         ));
     }
     lines.push(format!(

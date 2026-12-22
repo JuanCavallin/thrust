@@ -14,7 +14,7 @@ pub mod replay;
 pub mod rng;
 pub mod rot;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -71,6 +71,8 @@ pub enum SimError {
     Cycle(String),
     #[error("unknown dependency {0}")]
     UnknownDep(String),
+    #[error("inconsistent in-flight state for {0}")]
+    InvalidLiveTask(String),
 }
 
 /// One task's place in a schedule.
@@ -285,12 +287,33 @@ fn work(d: f64, rework_p: f64, cost: &Cost) -> f64 {
 /// rank (ties: topological order). A finished task frees its worker and joins the merge queue,
 /// FIFO by finish time (ties: rank); dependents become ready when the merge completes.
 fn simulate(g: &Graph, d: &[f64], workers: u32, cost: &Cost) -> Run {
+    let w: Vec<f64> = (0..g.len())
+        .map(|v| work(d[v], g.rework_p[v], cost))
+        .collect();
+    schedule_from(g, &w, workers, cost.gate, 1, &InFlight::default())
+}
+
+#[derive(Default)]
+struct InFlight {
+    running: Vec<usize>,
+    queued: Vec<usize>,
+    gating: Vec<usize>,
+    gate_remaining: f64,
+}
+
+fn schedule_from(
+    g: &Graph,
+    w: &[f64],
+    workers: u32,
+    gate: f64,
+    batch: usize,
+    initial: &InFlight,
+) -> Run {
     let n = g.len();
-    let w: Vec<f64> = (0..n).map(|v| work(d[v], g.rework_p[v], cost)).collect();
     let mut rank = vec![0.0; n];
     for &v in g.order.iter().rev() {
         let tail = g.children[v].iter().map(|&c| rank[c]).fold(0.0, f64::max);
-        rank[v] = w[v] + cost.gate + tail;
+        rank[v] = w[v] + gate + tail;
     }
     let mut topo_pos = vec![0; n];
     for (p, &v) in g.order.iter().enumerate() {
@@ -308,22 +331,40 @@ fn simulate(g: &Graph, d: &[f64], workers: u32, cost: &Cost) -> Run {
     }
 
     let mut waiting: Vec<usize> = g.deps.iter().map(Vec::len).collect();
+    let started: BTreeSet<usize> = initial
+        .running
+        .iter()
+        .chain(&initial.queued)
+        .chain(&initial.gating)
+        .copied()
+        .collect();
     let mut ready: BTreeSet<usize> = (0..n)
-        .filter(|&v| waiting[v] == 0)
+        .filter(|&v| waiting[v] == 0 && !started.contains(&v))
         .map(|v| prio[v])
         .collect();
-    let mut free: BTreeSet<u32> = (0..workers.max(1)).collect();
+    let mut free: BTreeSet<u32> = (0..workers.max(1).min(n as u32)).collect();
     // (end, task, worker)
     let mut running: Vec<(f64, usize, u32)> = Vec::new();
     // (merged, task)
-    let mut merging: Vec<(f64, usize)> = Vec::new();
+    let mut merging: Vec<(f64, usize)> = initial
+        .gating
+        .iter()
+        .map(|&v| (initial.gate_remaining, v))
+        .collect();
+    let mut queue: VecDeque<usize> = initial.queued.iter().copied().collect();
     let mut slot_of = vec![usize::MAX; n];
     let mut slots: Vec<(usize, u32, f64, f64, f64)> = Vec::with_capacity(n);
-    let mut queue_free = 0.0f64;
+    for (i, &v) in initial.running.iter().enumerate() {
+        let worker = i as u32;
+        free.remove(&worker);
+        slot_of[v] = slots.len();
+        slots.push((v, worker, 0.0, w[v], w[v]));
+        running.push((w[v], v, worker));
+    }
     let mut now = 0.0f64;
     let mut makespan = 0.0f64;
     loop {
-        while !free.is_empty() && !ready.is_empty() {
+        while running.len() < workers.max(1) as usize && !free.is_empty() && !ready.is_empty() {
             let (Some(p), Some(wk)) = (ready.pop_first(), free.pop_first()) else {
                 break;
             };
@@ -332,6 +373,20 @@ fn simulate(g: &Graph, d: &[f64], workers: u32, cost: &Cost) -> Run {
             slot_of[v] = slots.len();
             slots.push((v, wk, now, end, end));
             running.push((end, v, wk));
+        }
+        if merging.is_empty() && !queue.is_empty() {
+            let count = if gate == 0.0 {
+                queue.len()
+            } else {
+                batch.min(queue.len())
+            };
+            for v in queue.drain(..count) {
+                let merged = now + gate;
+                if slot_of[v] != usize::MAX {
+                    slots[slot_of[v]].4 = merged;
+                }
+                merging.push((merged, v));
+            }
         }
         let next = running
             .iter()
@@ -344,29 +399,107 @@ fn simulate(g: &Graph, d: &[f64], workers: u32, cost: &Cost) -> Run {
         now = t;
         let mut ending: Vec<(f64, usize, u32)> = running.extract_if(.., |r| r.0 <= t).collect();
         ending.sort_by_key(|r| prio[r.1]);
-        for (end, v, wk) in ending {
+        for (_, v, wk) in ending {
             free.insert(wk);
-            let merged = end.max(queue_free) + cost.gate;
-            queue_free = merged;
-            slots[slot_of[v]].4 = merged;
-            merging.push((merged, v));
+            queue.push_back(v);
+        }
+        if gate == 0.0 && merging.iter().all(|(end, _)| *end <= now) {
+            for v in queue.drain(..) {
+                if slot_of[v] != usize::MAX {
+                    slots[slot_of[v]].4 = now;
+                }
+                merging.push((now, v));
+            }
         }
         for (merged, v) in merging.extract_if(.., |m| m.0 <= t) {
             makespan = makespan.max(merged);
             for &c in &g.children[v] {
                 waiting[c] -= 1;
-                if waiting[c] == 0 {
+                if waiting[c] == 0 && !started.contains(&c) {
                     ready.insert(prio[c]);
                 }
             }
         }
     }
-    debug_assert_eq!(slots.len(), n, "a validated DAG schedules every task");
+    debug_assert_eq!(slots.len() + initial.queued.len() + initial.gating.len(), n);
     Run {
         slots,
         makespan,
         busy: w.iter().sum(),
     }
+}
+
+/// Tasks already in progress in a remaining-work forecast. Pending tasks use their
+/// normal estimate and pay startup. Running tasks use the supplied remaining
+/// minutes and occupy a slot even when the new cap is below the active count.
+pub struct LiveWork<'a> {
+    pub running: &'a BTreeMap<String, f64>,
+    pub queued: &'a [String],
+    pub gating: &'a [String],
+    pub gate_remaining: f64,
+    pub merge_batch: usize,
+}
+
+/// Wall time to land the remaining DAG. Queue entries are in enqueue order.
+pub fn remaining_minutes(
+    tasks: &[SimTask],
+    live: &LiveWork<'_>,
+    workers: u32,
+    cost: &CostModel,
+) -> Result<f64, SimError> {
+    let g = Graph::new(tasks)?;
+    let cost = Cost::new(cost);
+    let mut w: Vec<f64> = g
+        .est
+        .iter()
+        .enumerate()
+        .map(|(v, e)| work(nonneg(e.mode), g.rework_p[v], &cost))
+        .collect();
+    let mut initial = InFlight {
+        gate_remaining: nonneg(live.gate_remaining),
+        ..InFlight::default()
+    };
+    let mut started = BTreeSet::new();
+    for key in live
+        .gating
+        .iter()
+        .chain(live.queued)
+        .chain(live.running.keys())
+    {
+        let Some(v) = g.keys.iter().position(|k| k == key) else {
+            return Err(SimError::InvalidLiveTask(key.clone()));
+        };
+        if !g.deps[v].is_empty() || !started.insert(key) {
+            return Err(SimError::InvalidLiveTask(key.clone()));
+        }
+    }
+    for key in live.gating {
+        if let Some(v) = g.keys.iter().position(|k| k == key) {
+            w[v] = 0.0;
+            initial.gating.push(v);
+        }
+    }
+    for key in live.queued {
+        if let Some(v) = g.keys.iter().position(|k| k == key) {
+            w[v] = 0.0;
+            initial.queued.push(v);
+        }
+    }
+    for (v, key) in g.keys.iter().enumerate() {
+        if let Some(&minutes) = live.running.get(key) {
+            w[v] = nonneg(minutes);
+            initial.running.push(v);
+        }
+    }
+    Ok(schedule_from(
+        &g,
+        &w,
+        workers,
+        cost.gate,
+        live.merge_batch.max(1),
+        &initial,
+    )
+    .makespan)
 }
 
 /// The longest dependency chain by `dur` and its length.
@@ -407,6 +540,18 @@ pub fn list_schedule(
     })
 }
 
+/// What sets the finish time of a forecast: the largest of its three lower bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Bottleneck {
+    /// The heaviest dependency chain: another worker would not help.
+    CriticalPath,
+    /// Worker time: there is ready work and no free worker.
+    Workers,
+    /// The serial merge queue: finished tasks wait to land.
+    MergeGate,
+}
+
 /// A simulated outcome for one worker count.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Forecast {
@@ -416,6 +561,9 @@ pub struct Forecast {
     pub tokens: u64,
     pub utilization: f64,
     pub criticality: BTreeMap<String, f64>,
+    /// Absent for one session doing everything and for an empty plan.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bottleneck: Option<Bottleneck>,
 }
 
 /// One PERT-beta draw: alpha = 1 + 4 (mode - low) / (high - low), beta = 1 + 4 (high - mode) /
@@ -493,6 +641,8 @@ fn board_forecast(g: &Graph, workers: u32, model: &CostModel, runs: u32, seed: u
     let mut capacity = 0.0;
     let mut tokens = 0.0;
     let mut on_path = vec![0u32; g.len()];
+    // Summed over the runs, in `Bottleneck` order.
+    let mut bounds = [0.0; 3];
     for run in 0..runs {
         let d = draw(g, seed, run);
         let run = simulate(g, &d, workers, &cost);
@@ -505,9 +655,15 @@ fn board_forecast(g: &Graph, workers: u32, model: &CostModel, runs: u32, seed: u
             tokens += model.spinup_tokens as f64 + tokens_for(dv + rework, model);
             weight.push(work(dv, g.rework_p[v], &cost) + cost.gate);
         }
-        for v in g.longest(&weight).0 {
+        let (path, chain) = g.longest(&weight);
+        for v in path {
             on_path[v] += 1;
         }
+        // The last task to finish still lands after the work; the first to land is worked first.
+        let first = weight.iter().copied().reduce(f64::min).unwrap_or(0.0) - cost.gate;
+        bounds[0] += chain;
+        bounds[1] += run.busy / f64::from(workers) + cost.gate;
+        bounds[2] += first + cost.gate * g.len() as f64;
     }
     spans.sort_by(f64::total_cmp);
     Forecast {
@@ -522,6 +678,16 @@ fn board_forecast(g: &Graph, workers: u32, model: &CostModel, runs: u32, seed: u
             .zip(&on_path)
             .map(|(k, &c)| (k.clone(), f64::from(c) / f64::from(runs)))
             .collect(),
+        bottleneck: (g.len() > 0).then(|| {
+            let [chain, work, gate] = bounds;
+            if chain >= work && chain >= gate {
+                Bottleneck::CriticalPath
+            } else if work >= gate {
+                Bottleneck::Workers
+            } else {
+                Bottleneck::MergeGate
+            }
+        }),
     }
 }
 
@@ -560,6 +726,7 @@ fn single_forecast(g: &Graph, model: &CostModel, runs: u32, seed: u64, rot_p: f6
         tokens: (tokens / f64::from(runs)).round() as u64,
         utilization: if capacity > 0.0 { busy / capacity } else { 0.0 },
         criticality: g.keys.iter().map(|k| (k.clone(), 1.0)).collect(),
+        bottleneck: None,
     }
 }
 

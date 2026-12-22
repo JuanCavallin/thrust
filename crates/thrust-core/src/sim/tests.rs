@@ -35,6 +35,90 @@ fn slot<'a>(s: &'a Schedule, key: &str) -> &'a Slot {
 }
 
 #[test]
+fn remaining_schedule_accounts_for_finish_order_and_batches() {
+    // A unblocks C. B may finish first, but only A can release the long chain.
+    let tasks = [
+        task("a", &[], 2.0),
+        task("b", &[], 2.0),
+        task("c", &["a"], 10.0),
+    ];
+    let mut cost = bare();
+    cost.merge_gate_min = 3.0;
+    let running = BTreeMap::new();
+    let after_b_then_a = ["b".into(), "a".into()];
+    let after_a_then_b = ["a".into(), "b".into()];
+    let mut live = LiveWork {
+        running: &running,
+        queued: &after_b_then_a,
+        gating: &[],
+        gate_remaining: 0.0,
+        merge_batch: 1,
+    };
+    assert_eq!(remaining_minutes(&tasks, &live, 2, &cost), Ok(19.0));
+    live.queued = &after_a_then_b;
+    assert_eq!(remaining_minutes(&tasks, &live, 2, &cost), Ok(16.0));
+    live.queued = &after_b_then_a;
+    live.merge_batch = 2;
+    assert_eq!(remaining_minutes(&tasks, &live, 2, &cost), Ok(16.0));
+    // Once B is gating, a new recommendation cannot move A ahead of it.
+    live.gating = &after_b_then_a[..1];
+    live.queued = &after_b_then_a[1..];
+    live.gate_remaining = 1.0;
+    assert_eq!(remaining_minutes(&tasks, &live, 2, &cost), Ok(17.0));
+}
+
+#[test]
+fn lowering_the_cap_keeps_active_workers_and_does_not_recharge_startup() {
+    let tasks = [
+        task("a", &[], 40.0),
+        task("b", &[], 30.0),
+        task("c", &[], 3.0),
+    ];
+    let mut cost = bare();
+    cost.spinup_min = 1.0;
+    let running = BTreeMap::from([("a".into(), 4.0), ("b".into(), 2.0)]);
+    let live = LiveWork {
+        running: &running,
+        queued: &[],
+        gating: &[],
+        gate_remaining: 0.0,
+        merge_batch: 1,
+    };
+    assert_eq!(remaining_minutes(&tasks, &live, 1, &cost), Ok(8.0));
+    assert_eq!(remaining_minutes(&tasks, &live, 2, &cost), Ok(6.0));
+    assert_eq!(remaining_minutes(&tasks, &live, 3, &cost), Ok(4.0));
+}
+
+#[test]
+fn a_forecast_names_what_limits_it() {
+    let limit = |tasks: &[SimTask], workers, gate| {
+        let mut cost = bare();
+        cost.merge_gate_min = gate;
+        monte_carlo(tasks, workers, &cost, 1, 0).unwrap()
+    };
+    let three = [
+        task("a", &[], 20.0),
+        task("b", &[], 20.0),
+        task("c", &[], 20.0),
+    ];
+    // The first free worker takes the third task: 40 minutes, not a third session.
+    let two = limit(&three, 2, 0.0);
+    assert_eq!((two.p50, two.bottleneck), (40.0, Some(Bottleneck::Workers)));
+    assert_eq!(
+        limit(&three, 3, 0.0).bottleneck,
+        Some(Bottleneck::CriticalPath)
+    );
+    // A slow serial gate takes back what the third worker would have saved.
+    let (g2, g3) = (limit(&three, 2, 25.0), limit(&three, 3, 25.0));
+    assert_eq!(g3.bottleneck, Some(Bottleneck::MergeGate));
+    assert_eq!((g2.p50, g3.p50), (95.0, 95.0));
+    let chain = [task("a", &[], 20.0), task("b", &["a"], 20.0)];
+    let chained = limit(&chain, 2, 0.0);
+    assert_eq!(chained.bottleneck, Some(Bottleneck::CriticalPath));
+    assert_eq!(limit(&[], 2, 0.0).bottleneck, None);
+}
+
+#[test]
 fn critical_path_of_a_diamond_takes_the_heavy_side() {
     let t = vec![
         task("a", &[], 1.0),
