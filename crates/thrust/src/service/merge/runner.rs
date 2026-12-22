@@ -498,7 +498,7 @@ enum End {
         /// An owned red's failure tail, for the chain's guard and the fix's scope.
         tail: Option<String>,
     },
-    Awaiting,
+    Awaiting(Vec<String>),
     Requeued(String),
     Paused(String),
     /// The drain was stopped during the infra retry: nothing is recorded, the item stays
@@ -1025,11 +1025,13 @@ impl Run<'_, '_, '_> {
             if let Some(f) = self.o.after_gate.as_mut() {
                 f(it, &gate);
             }
+            let quality = super::quality::warnings(&wg, &t0, &gate);
 
             // 6. Approve.
             if self.board.merge_approval == "manual" && !approved {
-                return Ok(End::Awaiting);
+                return Ok(End::Awaiting(quality));
             }
+            notes.extend(quality);
 
             // 7. Advance, pinned to the gated SHA, only if the claim and the branch still hold.
             if let Some(why) = self.claim_check(it)? {
@@ -1255,12 +1257,16 @@ impl Run<'_, '_, '_> {
                     self.hold(it, key, &why, Some(&t0), None)?,
                 )
             }
-            End::Awaiting => {
-                let why = format!(
+            End::Awaiting(notes) => {
+                let mut why = format!(
                     "green at {}; waiting for thrust merge approve {}",
                     short(it.gate_sha.as_deref().unwrap_or("")),
                     task.id
                 );
+                for note in notes {
+                    why.push_str("; ");
+                    why.push_str(&note);
+                }
                 let it2 = self.svc.tx(|tx| {
                     let i =
                         queue::set_state_in(tx, &it.id, ItemState::AwaitingApproval, Some(&why))?;

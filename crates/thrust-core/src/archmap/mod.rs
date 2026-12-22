@@ -17,6 +17,7 @@ mod js;
 pub mod likely;
 mod manifest;
 mod python;
+pub mod quality;
 pub mod rank;
 mod render;
 mod rust;

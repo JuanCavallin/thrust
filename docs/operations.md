@@ -200,6 +200,25 @@ recommendation before applying it. The run report includes `routeDecisions`.
 Board events `route.admission` and `route.merge` record the decisions for later
 comparison with elapsed time, token spend and first-pass landing rate.
 
+## Merge code quality warnings
+
+Enable the Rust pilot with `"merge": { "qualityWarnings": true }` in
+`.thrust/settings.json`. Thrust enables it in its own repo. The checks run after the existing
+merge gate passes and compare the verified commit with its target base. Read the warnings in
+`thrust merge status`. For a batch, the last landed item carries warnings for the integrated
+prefix. On a manual board, the warnings appear while approval is pending.
+
+- `new-rust-clone` shows two locations when the candidate adds another occurrence of a normalized
+  token run. It scans committed Rust files, ignores comments and literal contents, and excludes
+  test, fixture, vendor, generated and build paths. A move or an existing duplicate with the same
+  occurrence count stays quiet. Treat a match as a place to inspect before sharing an abstraction.
+- `canonical-process` points the three Thrust check and verifier modules to `proc::run_bounded`
+  or `proc::run_bounded_until` when a change introduces an explicit `std::process::Command`
+  import or qualified reference. Qualified paths and aliased imports are checked syntactically.
+
+Warnings and incomplete scans cannot block approval, change the verify result, or create fix
+tasks. This pilot uses the Rust source scanner and Git already shipped with Thrust.
+
 ## Fresh read-only verifier (shadow)
 
 A task's own checks passing says its tests are green, not that its diff does what its acceptance

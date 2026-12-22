@@ -65,6 +65,7 @@ struct FileDiff {
     created: bool,
     saw_minus: bool,
     hunks: usize,
+    added_ranges: Vec<std::ops::Range<usize>>,
     /// Tests that left and arrived: (path, name).
     removed: Vec<String>,
     added: Vec<String>,
@@ -125,6 +126,17 @@ pub fn scan(diff: &str) -> Result<Weakening, String> {
         .map(|(p, n)| format!("{p}::{n}"))
         .collect();
     Ok(out)
+}
+
+/// One-based ranges on the new side of a zero-context unified diff.
+pub fn added_ranges(
+    diff: &str,
+) -> Result<std::collections::BTreeMap<String, Vec<std::ops::Range<usize>>>, String> {
+    Ok(parse(diff)?
+        .into_iter()
+        .filter(|f| !f.path.is_empty() && !f.added_ranges.is_empty())
+        .map(|f| (f.path, f.added_ranges))
+        .collect())
 }
 
 /// A deleted file whose base name came back as a created file: a move, not a deletion.
@@ -221,6 +233,21 @@ fn parse(diff: &str) -> Result<Vec<FileDiff>, String> {
             }
             let f = files.last_mut().expect("a file exists");
             f.hunks += 1;
+            if nn > 0 {
+                let new = rest.split_whitespace().nth(1).unwrap_or_default();
+                let start = new
+                    .trim_start_matches('+')
+                    .split(',')
+                    .next()
+                    .unwrap_or_default();
+                let start = start
+                    .parse::<usize>()
+                    .map_err(|_| format!("line {}: bad new hunk start", n + 1))?;
+                let end = start
+                    .checked_add(nn)
+                    .ok_or_else(|| format!("line {}: new hunk range overflow", n + 1))?;
+                f.added_ranges.push(start..end);
+            }
             f.pending_old = false;
             f.pending_new = false;
             old_left = o;

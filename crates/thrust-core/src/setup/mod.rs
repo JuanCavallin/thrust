@@ -345,6 +345,9 @@ pub struct MergeSettings {
     /// temporary integration branch, verified once, and landed together on green. `1` (or `0`)
     /// verifies each item alone.
     pub batch: u32,
+    /// Report new Rust clones and canonical API violations in merge notes.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub quality_warnings: bool,
 }
 
 impl Default for MergeSettings {
@@ -352,6 +355,7 @@ impl Default for MergeSettings {
         MergeSettings {
             close_satisfied: false,
             batch: DEFAULT_MERGE_BATCH,
+            quality_warnings: false,
         }
     }
 }

@@ -400,6 +400,69 @@ fn merge_batch_in_the_settings_file_sets_the_size() {
 }
 
 #[test]
+fn quality_warnings_report_batch_sibling_clones_and_manual_api_findings() {
+    let repo = Repo::new();
+    write(
+        &repo.root,
+        ".thrust/settings.json",
+        r#"{"merge":{"qualityWarnings":true}}"#,
+    );
+    commit_all(&repo.root, "enable advisory checks");
+    let f = setup();
+    let svc = f.svc();
+    let board = wboard(&svc, &repo, &[("a", "src/a/**"), ("b", "src/b/**")]);
+    let source = "fn identical(n: u32) -> u32 {\n\
+        let x = n.wrapping_add(123);\n\
+        let y = x.wrapping_mul(89);\n\
+        let z = y.rotate_left(17);\n\
+        z ^ x.saturating_sub(44)\n\
+        }\n";
+    let add_copy = |key| {
+        done(&svc, &repo, &board, key, |wt| {
+            write(wt, &format!("src/{key}/helper.rs"), source);
+            commit_all(wt, "add Rust helper");
+        })
+        .0
+    };
+    let a = add_copy("a");
+    let b = add_copy("b");
+    run(&svc, &f, opts(red_verify(&Calls::default()), Some(2)));
+    assert_eq!(item(&svc, &a).state, ItemState::Landed);
+    let batch = item(&svc, &b);
+    assert_eq!(batch.state, ItemState::Landed);
+    let note = batch.reason.unwrap();
+    assert!(note.contains("quality [new-rust-clone]"), "{note}");
+    assert!(
+        note.contains("src/a/helper.rs") && note.contains("src/b/helper.rs"),
+        "{note}"
+    );
+
+    let path = "crates/thrust/src/service/check.rs";
+    let board = wboard(&svc, &repo, &[("check", path)]);
+    svc.set_merge_approval(&board, "manual").unwrap();
+    let (task, _) = done(&svc, &repo, &board, "check", |wt| {
+        write(
+            wt,
+            path,
+            "use std::process::Command as Raw;\nfn check() { Raw::new(\"tool\"); }\n",
+        );
+        commit_all(wt, "add check");
+    });
+    run(&svc, &f, opts(red_verify(&Calls::default()), Some(1)));
+    let pending = item(&svc, &task);
+    assert_eq!(pending.state, ItemState::AwaitingApproval);
+    assert!(
+        pending
+            .reason
+            .unwrap()
+            .contains("quality [canonical-process]")
+    );
+    merge::approve(&svc, &task).unwrap();
+    run(&svc, &f, opts(red_verify(&Calls::default()), Some(1)));
+    assert_eq!(item(&svc, &task).state, ItemState::Landed);
+}
+
+#[test]
 fn one_red_item_is_bisected_and_only_it_fails() {
     let repo = Repo::new();
     git(&repo.root, &["checkout", "-q", "--detach"]);

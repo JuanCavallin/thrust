@@ -10,6 +10,7 @@ pub mod holds;
 pub mod lock;
 pub mod pool;
 pub mod prefetch;
+mod quality;
 pub mod queue;
 pub mod recover;
 pub mod runner;

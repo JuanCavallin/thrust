@@ -480,6 +480,7 @@ impl Run<'_, '_, '_> {
                 f(&r.it, &l.tips[i + 1]);
             }
         }
+        let mut quality = crate::service::merge::quality::warnings(&self.repo, l.t0, &l.tips[l.k]);
         let adv = match advance(&self.repo, l.target, l.t0, &l.tips[l.k]) {
             Ok(a) => a,
             Err(AdvanceError::Moved) => {
@@ -517,6 +518,9 @@ impl Run<'_, '_, '_> {
                 note.push("flaky: verify was green only on the rerun".into());
             }
             note.extend(r.rb.notes.iter().cloned());
+            if i + 1 == l.k {
+                note.append(&mut quality);
+            }
             if l.retries > 0 {
                 note.push(INFRA_GREEN_NOTE.into());
             }

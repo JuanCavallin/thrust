@@ -476,8 +476,8 @@ fn previous_settings(root: &Path) -> Value {
 }
 
 /// The settings `--write` would write: each answer given, else the one already in
-/// `.thrust/settings.json`, else its default; verify from the report. Existing `worktrees` and
-/// `usage` settings are kept.
+/// `.thrust/settings.json`, else its default; verify from the report. Existing `merge`,
+/// `worktrees`, and `usage` settings are kept.
 pub fn settings(root: &Path, report: &SetupReport, answers: &IntakeAnswers) -> Settings {
     let prev = previous_settings(root);
     let field = |k: &str| prev.get(k).cloned();
@@ -495,6 +495,9 @@ pub fn settings(root: &Path, report: &SetupReport, answers: &IntakeAnswers) -> S
         }),
     };
     let mut out = core::render_settings(report, &answers);
+    if let Some(m) = field("merge").and_then(|v| serde_json::from_value(v).ok()) {
+        out.merge = m;
+    }
     if let Some(w) = field("worktrees").and_then(|v| serde_json::from_value(v).ok()) {
         out.worktrees = w;
     }
@@ -865,17 +868,19 @@ mod tests {
     }
 
     #[test]
-    fn write_keeps_the_keys_setup_does_not_know() {
+    fn write_keeps_merge_settings_and_unknown_top_level_keys() {
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(d.path().join(".thrust")).unwrap();
         std::fs::write(
             d.path().join(SETTINGS_FILE),
-            r#"{"mode":"shared","verifier":{"mode":"shadow","model":"opus"},"run":{"mode":"overnight"}}"#,
+            r#"{"mode":"shared","merge":{"batch":1,"qualityWarnings":true},"verifier":{"mode":"shadow","model":"opus"},"run":{"mode":"overnight"}}"#,
         )
         .unwrap();
         let s = settings(d.path(), &SetupReport::default(), &IntakeAnswers::default());
         let text = settings_json(d.path(), &s);
         let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["merge"]["batch"], 1);
+        assert_eq!(v["merge"]["qualityWarnings"], true);
         assert_eq!(v["verifier"]["mode"], "shadow");
         assert_eq!(v["verifier"]["model"], "opus");
         assert_eq!(v["run"]["mode"], "overnight");
