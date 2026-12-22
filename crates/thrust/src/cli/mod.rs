@@ -27,6 +27,7 @@ mod ui;
 #[cfg(windows)]
 mod viewer;
 mod wait;
+mod watch;
 
 use std::cell::OnceCell;
 use std::io::Write;
@@ -623,6 +624,9 @@ impl Cx {
             }
             let pauses = svc.pauses(&board)?;
             return e.ok(&pauses, || handoff_lines(&pauses));
+        }
+        if group == "ui" && cmd == "watch" {
+            return self.watch();
         }
         if group == "ui" {
             return self.ui(&cmd);

@@ -417,6 +417,13 @@ const COMMANDS: &[Cmd] = &[
     },
     Cmd {
         usage: &[
+            "ui watch [--board <id>] [--page sessions|map|inbox|options] [--once]",
+            "               (the live board in a terminal; split a pane beside Codex CLI)",
+        ],
+        ..Cmd::NONE
+    },
+    Cmd {
+        usage: &[
             "ui snapshot [--board <id>]        (the Claude Code pane's read model; never creates the DB)",
         ],
         ..Cmd::NONE
