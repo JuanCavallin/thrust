@@ -20,6 +20,7 @@ pub mod optimize;
 pub mod outcome;
 pub mod plan;
 pub mod planlint;
+pub mod planreward;
 pub mod planscore;
 pub mod preflight;
 pub mod protected;

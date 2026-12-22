@@ -9,6 +9,7 @@ mod lint;
 mod prompt;
 mod reeval;
 mod repair;
+mod reward;
 mod route;
 mod scaffold;
 mod score;

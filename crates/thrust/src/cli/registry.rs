@@ -155,8 +155,11 @@ const COMMANDS: &[Cmd] = &[
     Cmd {
         usage: &[
             "plan score --plan <plan.json> --diff-files <file|->   (a plan's scopes against the files a landing changed)",
+            "    | --reward [--facts <facts.json>] [--mode <mode>] [--batch <in.jsonl|->] --json",
+            "    | --export-facts --json",
         ],
-        values: &["plan", "diff-files"],
+        values: &["plan", "diff-files", "facts", "mode", "batch"],
+        bools: &["reward", "export-facts"],
         ..Cmd::NONE
     },
     Cmd {

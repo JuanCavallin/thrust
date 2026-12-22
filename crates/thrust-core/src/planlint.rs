@@ -27,6 +27,8 @@ pub enum LintCode {
     ContractsNotFirst,
     HotFile,
     CoupledScopes,
+    /// A direct dependency with no evidence in scopes, coupling or interfaces.
+    FakeEdge,
     OverBudget,
     Uncovered,
     Orphan,
@@ -99,6 +101,8 @@ pub struct Lint {
 /// default of 32.
 #[derive(Default)]
 pub struct LintContext<'a> {
+    /// Check dependencies for explicit evidence when scoring a planner rollout.
+    pub check_fake_edges: bool,
     pub contracts: &'a [String],
     pub hot_files: &'a [String],
     pub churn: Option<&'a crate::coupling::ChurnStats>,
@@ -146,6 +150,17 @@ pub fn lint_plan(plan: &crate::plan::PlanFile, ctx: &LintContext<'_>) -> Vec<Lin
 /// (`ScaffoldPlan::frozen`), which no task may write (`FrozenFileInScope`).
 pub fn lint_plan_frozen(plan: &PlanFile, ctx: &LintContext<'_>, frozen: &[String]) -> Vec<Lint> {
     let a = Analysis::new(plan);
+    let coupling = a.coupling_degrees(ctx.churn);
+    lint_analysis(plan, ctx, frozen, &a, &coupling)
+}
+
+pub(crate) fn lint_analysis(
+    plan: &PlanFile,
+    ctx: &LintContext<'_>,
+    frozen: &[String],
+    a: &Analysis<'_>,
+    coupling: &[Vec<u32>],
+) -> Vec<Lint> {
     let mut out = Out::default();
     for (i, t) in plan.tasks.iter().enumerate() {
         lint_criteria(i, t, &mut out);
@@ -153,19 +168,72 @@ pub fn lint_plan_frozen(plan: &PlanFile, ctx: &LintContext<'_>, frozen: &[String
         lint_estimate_gap(i, t, ctx, &mut out);
         lint_tier(i, t, &mut out);
     }
-    lint_scope_miss(&a, ctx, &mut out);
-    lint_criterion_tests(&a, ctx, &mut out);
-    lint_unowned_tests(&a, ctx, &mut out);
+    lint_scope_miss(a, ctx, &mut out);
+    lint_criterion_tests(a, ctx, &mut out);
+    lint_unowned_tests(a, ctx, &mut out);
     lint_standalone_tests(plan, &mut out);
-    lint_contracts(&a, ctx, &mut out);
-    lint_hot_files(&a, ctx, &mut out);
-    lint_coupling(&a, ctx, &mut out);
-    lint_learned(&a, ctx, &mut out);
+    lint_contracts(a, ctx, &mut out);
+    lint_hot_files(a, ctx, &mut out);
+    lint_coupling(a, coupling, &mut out);
+    if ctx.check_fake_edges {
+        lint_fake_edges(plan, a, coupling, &mut out);
+    }
+    lint_learned(a, ctx, &mut out);
     lint_budget(plan, ctx, &mut out);
     lint_coverage(plan, &mut out);
-    lint_interfaces(&a, ctx, &mut out);
-    lint_scaffold(plan, &a, frozen, &mut out);
+    lint_interfaces(a, ctx, &mut out);
+    lint_scaffold(plan, a, frozen, &mut out);
     out.finish()
+}
+
+pub(crate) fn lint_barrier(a: &Analysis<'_>, path: &RepoPath, is_contract: bool) -> Vec<Lint> {
+    let mut out = Out::default();
+    let one = [path.to_string()];
+    if is_contract {
+        lint_contracts(
+            a,
+            &LintContext {
+                contracts: &one,
+                ..LintContext::default()
+            },
+            &mut out,
+        );
+    } else {
+        lint_hot_files(
+            a,
+            &LintContext {
+                hot_files: &one,
+                ..LintContext::default()
+            },
+            &mut out,
+        );
+    }
+    out.finish()
+}
+
+fn lint_fake_edges(plan: &PlanFile, a: &Analysis<'_>, coupling: &[Vec<u32>], out: &mut Out) {
+    let providers = Providers::new(plan);
+    let scaffold = scaffold_mode(plan);
+    for (i, task) in a.tasks.iter().enumerate() {
+        let consumes = task.consume_needs();
+        for dep in &task.depends_on_keys {
+            let Some(j) = position(a.tasks, dep) else {
+                continue;
+            };
+            let shared_scope = a.scopes[i]
+                .as_ref()
+                .zip(a.scopes[j].as_ref())
+                .is_some_and(|(left, right)| overlaps(left, right));
+            let coupled = coupling[i][j] >= COUPLING_WARN;
+            let consumes_output = consumes.iter().any(|(signature, needs)| {
+                (!scaffold || *needs == Needs::Behavior) && providers.of(i, signature).contains(&j)
+            });
+            if !(shared_scope || coupled || consumes_output) {
+                out.push(i, LintCode::FakeEdge, Severity::Warn, vec![a.key(i), a.key(j)],
+                    format!("task {} depends on {dep} without a shared scope, co-change or consumed output", task.key));
+            }
+        }
+    }
 }
 
 /// Lints with their sort position (task index, `usize::MAX` for plan-wide).
@@ -203,7 +271,7 @@ pub(crate) struct Analysis<'p> {
     tasks: &'p [PlannedTask],
     /// Transitive predecessors of each task (indices), excluding itself unless on a cycle.
     anc: Vec<BTreeSet<usize>>,
-    scopes: Vec<Option<Scope>>,
+    pub(crate) scopes: Vec<Option<Scope>>,
 }
 
 impl<'p> Analysis<'p> {
@@ -248,6 +316,35 @@ impl<'p> Analysis<'p> {
 
     pub(crate) fn writes(&self, i: usize, path: &RepoPath) -> bool {
         self.scopes[i].as_ref().is_some_and(|s| s.matches(path))
+    }
+
+    /// Resolve each co-change path against the plan's scopes once per plan.
+    pub(crate) fn coupling_degrees(
+        &self,
+        churn: Option<&crate::coupling::ChurnStats>,
+    ) -> Vec<Vec<u32>> {
+        let n = self.tasks.len();
+        let mut degree = vec![vec![0; n]; n];
+        let Some(churn) = churn.filter(|c| n > 1 && !c.pairs.is_empty()) else {
+            return degree;
+        };
+        let mut owners = BTreeMap::new();
+        for pair in &churn.pairs {
+            for path in [&pair.a, &pair.b] {
+                owners.entry(path).or_insert_with(|| {
+                    to_repo_path(path).ok().map_or_else(Vec::new, |p| {
+                        (0..n).filter(|&i| self.writes(i, &p)).collect()
+                    })
+                });
+            }
+            for &i in &owners[&pair.a] {
+                for &j in &owners[&pair.b] {
+                    degree[i][j] = degree[i][j].max(pair.degree);
+                    degree[j][i] = degree[i][j];
+                }
+            }
+        }
+        degree
     }
 }
 
@@ -530,19 +627,10 @@ fn lint_hot_files(a: &Analysis<'_>, ctx: &LintContext<'_>, out: &mut Out) {
 
 /// Concurrent tasks whose scopes change together (`crate::coupling::scope_coupling`, the same
 /// measure `plan route` and the optimizer use).
-fn lint_coupling(a: &Analysis<'_>, ctx: &LintContext<'_>, out: &mut Out) {
-    let Some(churn) = ctx.churn else { return };
-    for i in 0..a.tasks.len() {
-        for j in i + 1..a.tasks.len() {
-            if a.scopes[i].is_none() || a.scopes[j].is_none() || !a.concurrent(i, j) {
-                continue;
-            }
-            let degree = crate::coupling::scope_coupling(
-                &a.tasks[i].write_scope,
-                &a.tasks[j].write_scope,
-                churn,
-            );
-            if degree >= COUPLING_WARN {
+fn lint_coupling(a: &Analysis<'_>, coupling: &[Vec<u32>], out: &mut Out) {
+    for (i, degrees) in coupling.iter().enumerate() {
+        for (j, &degree) in degrees.iter().enumerate().skip(i + 1) {
+            if degree >= COUPLING_WARN && a.concurrent(i, j) {
                 out.push(
                     i,
                     LintCode::CoupledScopes,

@@ -747,6 +747,7 @@ pub fn lint_out(plan: &PlanFile, repo: &RepoFacts, priors: &Priors) -> LintOut {
     let est = bare(&plan_estimates(plan, priors));
     let calibrated = calibrated_priors(plan, priors);
     let ctx = LintContext {
+        check_fake_edges: true,
         contracts: &repo.contracts,
         hot_files: &repo.hot_files,
         churn: repo.map.then_some(&repo.churn),

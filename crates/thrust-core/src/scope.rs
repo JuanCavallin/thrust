@@ -167,15 +167,14 @@ impl Scope {
 
     /// True when some glob of the scope matches `path`.
     pub fn matches(&self, path: &RepoPath) -> bool {
+        let (repo, path) = split_repo(path.as_str());
         let rel = if self.fold_case {
-            path.path().to_lowercase()
+            Cow::Owned(path.to_lowercase())
         } else {
-            path.path().to_owned()
+            Cow::Borrowed(path)
         };
         let segs: Vec<&str> = rel.split('/').collect();
-        self.globs
-            .iter()
-            .any(|g| g.matches_parts(path.repo(), &segs))
+        self.globs.iter().any(|g| g.matches_parts(repo, &segs))
     }
 }
 

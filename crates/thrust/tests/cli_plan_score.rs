@@ -105,6 +105,39 @@ const TREE: [(&str, &str); 4] = [
 ];
 
 #[test]
+fn reward_batch_scores_without_a_checkout_and_keeps_row_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("absent.sqlite");
+    let facts = write(
+        dir.path(),
+        "facts.json",
+        r#"{"files":["src/a.ts","src/b.ts"]}"#,
+    );
+    let plan = json!({"tasks": [task("a", &["src/a.ts"], &[])]});
+    let row = json!({"completion": plan, "changed": ["src/a.ts"], "mode": "turbo"});
+    let input = format!("malformed\n{row}\n");
+    let (code, out, err) = run(
+        dir.path(),
+        &db,
+        &[
+            "plan", "score", "--reward", "--facts", &facts, "--batch", "-", "--json",
+        ],
+        Some(&input),
+    );
+    assert_eq!(code, 0, "{err}");
+    let scores: Vec<Value> = out
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(scores.len(), 2);
+    assert_eq!(scores[0]["valid"], false);
+    assert_eq!(scores[1]["valid"], true);
+    assert_eq!(scores[1]["mode"], "turbo");
+    assert_eq!(scores[1]["vector"]["coverage"], 1.0);
+    assert!(!db.exists());
+}
+
+#[test]
 fn scores_recall_spillover_collisions_and_a_loose_contract() {
     let (d, db) = repo(&TREE);
     let r = d.path();

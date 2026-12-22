@@ -27,7 +27,7 @@ use std::collections::BTreeSet;
 use serde::Serialize;
 
 use crate::plan::{PlanFile, check_scope};
-use crate::planlint::{Analysis, LintCode, LintContext, lint_plan};
+use crate::planlint::{Analysis, lint_barrier};
 use crate::scope::{RepoPath, to_repo_path};
 
 /// What the repo, as of the landing's base, says about hub files and its tree.
@@ -127,6 +127,15 @@ fn repo_path(raw: &str) -> Option<RepoPath> {
 
 /// Scores `plan` against the files `changed` by the landing.
 pub fn score(plan: &PlanFile, changed: &[String], facts: &ReplayFacts<'_>) -> ReplayScore {
+    score_with_analysis(plan, changed, facts, &Analysis::new(plan))
+}
+
+pub(crate) fn score_with_analysis(
+    plan: &PlanFile,
+    changed: &[String],
+    facts: &ReplayFacts<'_>,
+    a: &Analysis<'_>,
+) -> ReplayScore {
     let mut ignored = 0;
     let mut paths: BTreeSet<RepoPath> = BTreeSet::new();
     for raw in changed.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
@@ -139,7 +148,6 @@ pub fn score(plan: &PlanFile, changed: &[String], facts: &ReplayFacts<'_>) -> Re
     }
     let paths: Vec<RepoPath> = paths.into_iter().collect();
 
-    let a = Analysis::new(plan);
     let n = plan.tasks.len();
     let writers = |p: &RepoPath| -> Vec<usize> { (0..n).filter(|&i| a.writes(i, p)).collect() };
 
@@ -177,10 +185,7 @@ pub fn score(plan: &PlanFile, changed: &[String], facts: &ReplayFacts<'_>) -> Re
                 .filter_map(|f| repo_path(f))
                 .chain(paths.iter().cloned())
                 .collect();
-            let declared = tree
-                .iter()
-                .filter(|p| (0..n).any(|i| a.writes(i, p)))
-                .count();
+            let declared = declared_files(a, &tree);
             (ratio(covered, declared), PrecisionBasis::Files)
         }
         None => {
@@ -213,38 +218,16 @@ pub fn score(plan: &PlanFile, changed: &[String], facts: &ReplayFacts<'_>) -> Re
     };
     let mut scaffolded = Vec::new();
     let mut barriers = Vec::new();
-    for (kind, code, hub) in [
-        (
-            BarrierKind::Contract,
-            LintCode::ContractsNotFirst,
-            changed_hub(facts.contracts),
-        ),
-        (
-            BarrierKind::Hot,
-            LintCode::HotFile,
-            changed_hub(facts.hot_files),
-        ),
+    for (kind, hub) in [
+        (BarrierKind::Contract, changed_hub(facts.contracts)),
+        (BarrierKind::Hot, changed_hub(facts.hot_files)),
     ] {
         for p in hub {
             if kind == BarrierKind::Contract && stubbed.contains(&p) {
                 scaffolded.push(p.to_string());
                 continue;
             }
-            let one = [p.to_string()];
-            let ctx = match kind {
-                BarrierKind::Contract => LintContext {
-                    contracts: &one,
-                    ..LintContext::default()
-                },
-                BarrierKind::Hot => LintContext {
-                    hot_files: &one,
-                    ..LintContext::default()
-                },
-            };
-            let lints: Vec<_> = lint_plan(plan, &ctx)
-                .into_iter()
-                .filter(|l| l.code == code)
-                .collect();
+            let lints = lint_barrier(a, &p, kind == BarrierKind::Contract);
             if lints.is_empty() {
                 continue;
             }
@@ -298,6 +281,32 @@ pub fn score(plan: &PlanFile, changed: &[String], facts: &ReplayFacts<'_>) -> Re
             .collect(),
         clean,
     }
+}
+
+/// Split each tree path once for pattern matching. On a single-repo tree,
+/// anchored literals can be counted by lookup without a scan.
+fn declared_files(a: &Analysis<'_>, tree: &BTreeSet<RepoPath>) -> usize {
+    let single_repo = tree.iter().all(|p| p.repo().is_none());
+    let mut literal = BTreeSet::new();
+    let mut patterns = Vec::new();
+    for glob in a.scopes.iter().flatten().flat_map(|scope| scope.globs()) {
+        if single_repo && let Some(exact) = glob.exact_path().and_then(|p| repo_path(&p)) {
+            literal.insert(exact);
+        } else {
+            patterns.push(glob);
+        }
+    }
+    if patterns.is_empty() {
+        return literal.iter().filter(|p| tree.contains(*p)).count();
+    }
+    tree.iter()
+        .filter(|p| {
+            literal.contains(p) || {
+                let parts: Vec<_> = p.path().split('/').collect();
+                patterns.iter().any(|g| g.matches_parts(p.repo(), &parts))
+            }
+        })
+        .count()
 }
 
 #[cfg(test)]
@@ -369,6 +378,41 @@ mod tests {
         assert_eq!(s.precision, Some(0.4));
         assert_eq!(s.recall, Some(1.0));
         assert!(s.clean);
+    }
+
+    #[test]
+    fn tree_precision_handles_anchored_paths_basename_globs_and_repo_qualifiers() {
+        let p = plan(vec![task("a", &["./README.md", "mod.ts", "src/a.ts"], &[])]);
+        let tree = strs(&[
+            "README.md",
+            "docs/README.md",
+            "docs/mod.ts",
+            "src/mod.ts",
+            "src/a.ts",
+        ]);
+        let changed = strs(&["src/mod.ts", "src/a.ts"]);
+        for files in [
+            tree.clone(),
+            tree.iter().map(|p| format!("docs:{p}")).collect(),
+        ] {
+            let changed = if files[0].starts_with("docs:") {
+                changed.iter().map(|p| format!("docs:{p}")).collect()
+            } else {
+                changed.clone()
+            };
+            assert_eq!(
+                score(
+                    &p,
+                    &changed,
+                    &ReplayFacts {
+                        files: Some(&files),
+                        ..ReplayFacts::default()
+                    }
+                )
+                .precision,
+                Some(0.5)
+            );
+        }
     }
 
     #[test]

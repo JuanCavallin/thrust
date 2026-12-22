@@ -29,6 +29,15 @@ struct ScoreOut {
 
 impl Cx {
     pub(in crate::cli) fn plan_score(&self, e: &Emit) -> Out {
+        if self.a.has("reward") || self.a.has("export-facts") {
+            return self.plan_reward(e);
+        }
+        if ["facts", "mode", "batch"]
+            .iter()
+            .any(|name| self.a.nonempty(name).is_some())
+        {
+            return Err(usage("--facts, --mode and --batch require --reward"));
+        }
         let plan_file = self
             .a
             .nonempty("plan")
@@ -94,7 +103,7 @@ impl Cx {
 }
 
 /// Paths from `git diff --name-only` (newline) or `-z` (NUL) output, blank entries dropped.
-fn parse_diff_files(text: &str) -> Vec<String> {
+pub(super) fn parse_diff_files(text: &str) -> Vec<String> {
     text.split(['\n', '\0'])
         .map(|l| l.trim_end_matches('\r'))
         .filter(|l| !l.trim().is_empty())

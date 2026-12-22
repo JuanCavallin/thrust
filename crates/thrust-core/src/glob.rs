@@ -73,6 +73,15 @@ impl Glob {
         self.repo.as_deref()
     }
 
+    /// A single unqualified literal, already anchored and normalized.
+    pub(crate) fn exact_path(&self) -> Option<String> {
+        let [segments] = self.alts.as_slice() else {
+            return None;
+        };
+        (self.repo.is_none() && !segments.iter().any(|seg| is_wild(seg)))
+            .then(|| segments.join("/"))
+    }
+
     pub(crate) fn folded(&self) -> Glob {
         Glob {
             source: self.source.clone(),
@@ -200,6 +209,9 @@ fn is_wild(seg: &str) -> bool {
 
 /// One segment against one name: `*` is any run of characters, `?` exactly one.
 fn seg_matches(pat: &str, name: &str) -> bool {
+    if !pat.contains(['*', '?']) {
+        return pat == name;
+    }
     let pat: Vec<char> = pat.chars().collect();
     let name: Vec<char> = name.chars().collect();
     let (mut p, mut n) = (0, 0);
@@ -225,6 +237,13 @@ fn seg_matches(pat: &str, name: &str) -> bool {
 /// Segments of a glob against segments of a path. A `**` segment is zero or more
 /// segments, except a trailing one, which needs at least one (`src/**` is not `src`).
 fn path_matches(glob: &[String], path: &[&str]) -> bool {
+    if !glob.iter().any(|seg| seg == "**") {
+        return glob.len() == path.len()
+            && glob
+                .iter()
+                .zip(path)
+                .all(|(seg, name)| seg_matches(seg, name));
+    }
     let cols = path.len() + 1;
     let mut memo: Vec<Option<bool>> = vec![None; (glob.len() + 1) * cols];
     fn go(
