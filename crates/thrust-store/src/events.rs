@@ -76,6 +76,8 @@ event_types! {
     BoardAutoedit => "board.autoedit",
     BoardOverride => "board.override",
     PlanForecast => "plan.forecast",
+    RouteAdmission => "route.admission",
+    RouteMerge => "route.merge",
     SessionRestart => "session.restart",
     TuneChanged => "tune.changed",
     // The plan scaffold (ADR 0002): landed on the target before start, or failed at a stage.

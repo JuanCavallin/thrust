@@ -252,6 +252,83 @@ fn a_workers_flag_beats_the_preset() {
 }
 
 #[test]
+fn adaptive_admission_can_observe_or_apply_a_lower_cap() {
+    for (policy, peak) in [("shadow", 2), ("on", 1)] {
+        let env = Env::new(
+            &[("a", "src/a/**"), ("b", "src/b/**"), ("c", "src/c/**")],
+            None,
+        );
+        let signal = env.p("b-started");
+        let wait = if policy == "shadow" {
+            format!("when a waitfile {signal} 20000\n")
+        } else {
+            String::new()
+        };
+        let script = format!("init\n{wait}when b count {signal}\n{WORK}done\nresult\n");
+        let out = env.run(
+            &script,
+            &[
+                "--workers",
+                "2",
+                "--adaptive-route",
+                policy,
+                "--route-token-budget",
+                "1",
+                "--json",
+            ],
+            None,
+        );
+        assert!(out.status.success(), "{}", text(&out));
+        let run: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let first = &run["routeDecisions"][0];
+        assert_eq!(first["availableCap"], 2, "{run}");
+        assert_eq!(first["suggestedCap"], 1, "{run}");
+        assert_eq!(first["applied"], policy == "on", "{run}");
+        assert_eq!(first["overTokenBudget"], true, "{run}");
+        assert_eq!(env.peak_sessions(), peak, "{}", text(&out));
+        for key in ["a", "b", "c"] {
+            assert_eq!(env.status(key), TaskStatus::Done, "{}", text(&out));
+        }
+    }
+}
+
+#[test]
+fn adaptive_admission_reuses_the_first_free_lane_without_waiting_for_the_other_worker() {
+    let env = Env::new(
+        &[("a", "src/a/**"), ("b", "src/b/**"), ("c", "src/c/**")],
+        None,
+    );
+    let signal = env.p("c-started");
+    let script = format!(
+        "init\nwhen b waitfile {signal} 20000\nwhen c count {signal}\n{WORK}done\nresult\n"
+    );
+    let out = env.run(
+        &script,
+        &["--workers", "2", "--adaptive-route", "on", "--json"],
+        None,
+    );
+    assert!(out.status.success(), "{}", text(&out));
+    let overlapped = env
+        .store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT sc.started_at < sb.ended_at FROM run_sessions sc
+         JOIN tasks tc ON tc.id=sc.task_id
+         JOIN run_sessions sb ON sb.run_id=sc.run_id
+         JOIN tasks tb ON tb.id=sb.task_id
+         WHERE tc.key='c' AND tb.key='b'",
+                [],
+                |row| row.get::<_, bool>(0),
+            )?)
+        })
+        .unwrap();
+    assert!(overlapped, "C should start before B exits: {}", text(&out));
+    for key in ["a", "b", "c"] {
+        assert_eq!(env.status(key), TaskStatus::Done, "{}", text(&out));
+    }
+}
+
+#[test]
 fn the_settings_mode_applies_and_a_settings_workers_beats_the_preset() {
     let env = Env::one(Some(r#"{"run": {"mode": "default"}}"#));
     let out = env.run(QUICK, &[], None);

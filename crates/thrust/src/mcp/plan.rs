@@ -393,6 +393,9 @@ impl<'a> Cx<'a> {
         if args.get("yes") == Some(&Value::Bool(true)) {
             argv.push("--yes".to_owned());
         }
+        if args.get("keepTasks") == Some(&Value::Bool(true)) {
+            argv.push("--keep-tasks".to_owned());
+        }
         if let Some(b) = str_arg(args, "board") {
             argv.extend(["--board".to_owned(), b.to_owned()]);
         }

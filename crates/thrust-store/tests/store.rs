@@ -396,7 +396,7 @@ fn event_row_shape() {
 #[test]
 fn event_type_names_match_node() {
     let names: Vec<&str> = EventType::ALL.iter().map(|e| e.as_str()).collect();
-    assert_eq!(names.len(), 39);
+    assert_eq!(names.len(), 41);
     assert_eq!(names[0], "board.created");
     assert_eq!(names[20], "related.shown");
     assert_eq!(
@@ -426,6 +426,8 @@ fn event_type_names_match_node() {
             "board.autoedit",
             "board.override",
             "plan.forecast",
+            "route.admission",
+            "route.merge",
             "session.restart",
             "tune.changed",
             "scaffold.landed",
@@ -539,7 +541,15 @@ fn v4_db_migrates_to_v5() {
         .read(|c| {
             assert_eq!(
                 columns(c, "runs"),
-                ["id", "board_id", "pid", "started_at", "ended_at", "workers"]
+                [
+                    "id",
+                    "board_id",
+                    "pid",
+                    "started_at",
+                    "ended_at",
+                    "workers",
+                    "adaptive_route"
+                ]
             );
             assert_eq!(
                 columns(c, "run_sessions"),
@@ -727,6 +737,11 @@ fn v5_db_migrates_to_latest() {
         .read(|c| {
             let runs: i64 = c.query_row("SELECT count(*) FROM runs", [], |r| r.get(0))?;
             assert_eq!(runs, 1, "v5 rows preserved");
+            let route: String =
+                c.query_row("SELECT adaptive_route FROM runs WHERE id='r1'", [], |r| {
+                    r.get(0)
+                })?;
+            assert_eq!(route, "off");
             let mode: String =
                 c.query_row("SELECT mode FROM boards WHERE id = 'b1'", [], |r| r.get(0))?;
             assert_eq!(mode, "worktree");

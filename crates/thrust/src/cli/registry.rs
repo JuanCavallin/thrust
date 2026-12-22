@@ -123,12 +123,12 @@ const COMMANDS: &[Cmd] = &[
     },
     Cmd {
         usage: &[
-            "plan apply <file> [--yes] [--parent <taskId> | --board <id>]",
+            "plan apply <file> [--yes] [--keep-tasks] [--parent <taskId> | --board <id>]",
             "           [--mode shared|worktree] [--target <branch>] [--approval auto|manual]  (a new board)",
             "           [--override <CODE,...>]  (accept the blocking preflight findings it names)",
         ],
         values: &["parent", "mode", "target", "approval", "override"],
-        bools: &["yes"],
+        bools: &["yes", "keep-tasks"],
         ..Cmd::NONE
     },
     Cmd {
@@ -401,11 +401,18 @@ const COMMANDS: &[Cmd] = &[
     Cmd {
         usage: &[
             "run --board <id> [--workers N|auto|auto:N|unlimited] [--reserve <size>] [--session-mem <size>]",
+            "    [--adaptive-route off|shadow|on] [--route-token-budget <tokens>]",
             "    [--turn-cap N] [--timeout 30m] [--mode default|overnight|thrifty|turbo] [--on-usage-limit ask|switch|wait]",
             "    [--json]   (headless Claude Code and Codex sessions; a mode presets workers and",
             "                continuation, flags and settings win; docs/operations.md)",
         ],
-        own: &["reserve", "turn-cap", "on-usage-limit"],
+        own: &[
+            "reserve",
+            "turn-cap",
+            "on-usage-limit",
+            "adaptive-route",
+            "route-token-budget",
+        ],
         ..Cmd::NONE
     },
     Cmd {

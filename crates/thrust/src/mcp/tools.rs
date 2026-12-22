@@ -738,6 +738,13 @@ const PLAN_TOOLS: &[Tool] = &[
                 arg: Arg::Flag("yes"),
                 description: "Run the commands instead of only listing them.",
             },
+            Param {
+                name: "keepTasks",
+                kind: Kind::Bool,
+                required: false,
+                arg: Arg::Flag("keep-tasks"),
+                description: "Keep the task graph when the forecast favors a single session.",
+            },
             BOARD,
         ],
     },

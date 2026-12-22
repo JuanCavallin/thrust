@@ -59,6 +59,8 @@ use crate::service::{
 };
 
 mod batch;
+mod priority;
+pub(crate) use batch::configured as configured_batch;
 
 /// CAS (and branch-moved) retries after the first try.
 pub const CAS_RETRIES: u32 = 2;
@@ -354,23 +356,25 @@ pub fn drain_with(
             rep.stopped = Some(format!("waiting: {low}"));
             break;
         }
+        let mut group = if batching {
+            batch::group(svc, &board, &repo, &it, o.batch)?
+        } else {
+            vec![it.clone()]
+        };
+        priority::reorder(svc, &board, &mut group);
+        let gated = &group[0];
         // The prefetch made for this item lands in the cache before its gate; one made for
         // another item (the queue changed) is waited out and dropped.
         if let Some(p) = pending.take() {
-            if p.item_id == it.id {
+            if p.item_id == gated.id {
                 prefetch::finish(svc, &board.repo_root, p)?;
             } else {
                 prefetch::abandon(p);
             }
         }
-        let group = if batching {
-            batch::group(svc, &board, &repo, &it, o.batch)?
-        } else {
-            vec![it.clone()]
-        };
         // A batch is verified as one: nothing to prefetch behind it.
         if o.prefetch && group.len() == 1 {
-            pending = start_prefetch(svc, &board, &repo, &it)?;
+            pending = start_prefetch(svc, &board, &repo, gated)?;
         }
         let mut run = Run {
             svc,
@@ -384,7 +388,7 @@ pub fn drain_with(
             verifying: &mut verifying,
         };
         let done = if group.len() == 1 {
-            batch::Batched::one(run.item(&it)?)
+            batch::Batched::one(run.item(gated)?)
         } else {
             run.batch(&group)?
         };

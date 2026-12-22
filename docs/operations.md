@@ -162,6 +162,44 @@ persistent, so a run's mode does not touch it. A mode sets none of these; make o
 registry parameter first. To compare modes on the same plans, use the `thrust-default`,
 `thrust-overnight`, `thrust-thrifty` and `thrust-turbo` arms in [eval.md](eval.md).
 
+## Adaptive routing
+
+Keep the task graph even if the initial forecast favors a single session:
+
+```text
+thrust plan apply plan.json --keep-tasks --yes
+thrust run --board <id> --mode default --adaptive-route shadow --json
+```
+
+`thrust plan route` lists the forecast of one session and of each worker count, with
+what limits it: `workers`, the critical path or the merge gate. Another worker helps
+only while `workers` is the limit. The apply preview shows a one-worker board forecast
+when `--keep-tasks` overrides a single-session route. Pick the actual
+worker ceiling with the run's mode or `--workers`. Pass `--workers 1` to run that
+forecast's sequential policy. One board worker runs tasks in separate sessions
+and preserves their dependencies and checks.
+
+`--adaptive-route shadow` records forecasts and merge recommendations while using
+the current dispatcher. `--adaptive-route on` can admit fewer new sessions when
+extra work would buy little time. The forecast accounts for already-running work,
+the serial merge gate, queued reviews, and the configured size of automatic merge
+batches. It refreshes while the runner has a slot and ready work. Lowering the
+recommendation lets active sessions finish. The configured worker and machine
+limits still bound admission. `off` is the default.
+
+On automatic merge boards, the policy can prefer a queued change that would
+immediately release a task on a longer remaining dependency chain. It can include
+that change in the next batch, keeping earlier entries ahead of it. An oldest item
+that has waited ten minutes takes precedence. The merge gate still verifies each
+change or batch and applies the existing approval and hold rules.
+
+Optionally set `--route-token-budget <tokens>` as a soft target for the run's
+reported input and output tokens plus estimated remaining work. Above the target,
+the policy recommends one session at a time. Use shadow mode to see that
+recommendation before applying it. The run report includes `routeDecisions`.
+Board events `route.admission` and `route.merge` record the decisions for later
+comparison with elapsed time, token spend and first-pass landing rate.
+
 ## Fresh read-only verifier (shadow)
 
 A task's own checks passing says its tests are green, not that its diff does what its acceptance

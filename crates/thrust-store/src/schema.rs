@@ -251,6 +251,9 @@ pub const MIGRATIONS: &[&str] = &[
     // v18: who settled a handoff: the person (terminal or `handoff answer`) or their standing
     // `usage.onLimit` policy. NULL while pending and when no switch was possible.
     r#"ALTER TABLE usage_pauses ADD COLUMN decided_by TEXT CHECK(decided_by IN ('user','policy'));"#,
+    // v19: detached merge drains use the active board runner's routing policy too.
+    "ALTER TABLE runs ADD COLUMN adaptive_route TEXT NOT NULL DEFAULT 'off'
+       CHECK(adaptive_route IN ('off','shadow','on'));",
 ];
 
 /// The schema version this binary writes.

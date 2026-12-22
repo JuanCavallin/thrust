@@ -67,6 +67,7 @@
 //! every session's tree is killed, its worktree checkpoint-reset, its task released without counting
 //! anything, and the run closed. Sessions never outlive the runner unsupervised.
 
+pub mod adaptive;
 pub mod admit;
 pub mod cap;
 pub mod cargo_env;
@@ -238,6 +239,9 @@ pub struct RunOptions {
     /// The person's standing answer to a usage handoff (`--on-usage-limit`, else the repo's
     /// `usage.onLimit`, else `ask`).
     pub on_limit: OnLimit,
+    pub adaptive_route: adaptive::Mode,
+    /// Soft target for reported run tokens plus estimated remaining work.
+    pub route_token_budget: Option<u64>,
 }
 
 impl RunOptions {
@@ -259,6 +263,8 @@ impl RunOptions {
             disk: DiskGuard::live(),
             connected: providers::connected,
             on_limit: OnLimit::Ask,
+            adaptive_route: adaptive::Mode::Off,
+            route_token_budget: None,
         }
     }
 }
@@ -276,6 +282,8 @@ pub struct RunReport {
     pub step_downs: Vec<StepDownReport>,
     /// Why the run stopped claiming early (an API-key session).
     pub aborted: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub route_decisions: Vec<adaptive::Decision>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -686,6 +694,9 @@ struct Runner<'s> {
     claim_after: Option<Instant>,
     /// The repo's estimate priors, read once per run, for [`task_budget`].
     priors: Priors,
+    route_tuning: crate::service::calibrate::tuning::RouteTuning,
+    adaptive: adaptive::State,
+    route_merge_batch: usize,
     /// The latest plan-window reading of any session, and until when it holds (its stated
     /// reset, or [`GENERIC_RATE_LIMIT_BACKOFF`] after it was read when it states none).
     windows: std::collections::HashMap<Executor, (PlanWindow, Timestamp)>,
@@ -778,8 +789,8 @@ pub fn run(
     store
         .write(|tx| {
             tx.execute(
-                "INSERT INTO runs (id, board_id, pid, started_at, workers)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO runs (id, board_id, pid, started_at, workers, adaptive_route)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
                     run_id,
                     board.id,
@@ -788,7 +799,8 @@ pub fn run(
                     // The legacy integer column reserves 0 for an uncapped run.
                     opts.workers
                         .max()
-                        .map_or(0, |n| i64::try_from(n).unwrap_or(i64::MAX))
+                        .map_or(0, |n| i64::try_from(n).unwrap_or(i64::MAX)),
+                    opts.adaptive_route.as_str(),
                 ],
             )?;
             Ok(())
@@ -812,6 +824,15 @@ pub fn run(
     ));
     let start_workers = opts.workers;
     let start_charge = session_mem.bytes();
+    let (route_tuning, route_merge_batch) = if opts.adaptive_route == adaptive::Mode::Off {
+        (Default::default(), 1)
+    } else {
+        let root = Path::new(&board.repo_root);
+        (
+            crate::service::calibrate::tuning::RouteTuning::from_registry(root),
+            crate::service::merge::runner::configured_batch(root),
+        )
+    };
     let mut r = Runner {
         svc,
         store,
@@ -839,6 +860,9 @@ pub fn run(
         last_load_error: None,
         claim_after: None,
         priors,
+        route_tuning,
+        route_merge_batch,
+        adaptive: adaptive::State::default(),
         windows: Default::default(),
         prompt: None,
         pause_logged: false,
@@ -1296,8 +1320,10 @@ impl Runner<'_> {
                     self.last_wait = Some(reason);
                 }
             }
-            Decision::Claim(k) if claiming && k > 0 && self.disk_low("session", log) => {}
-            Decision::Claim(k) if claiming && k > 0 => {
+            Decision::Claim(k)
+                if claiming && k > 0 && !ready.is_empty() && self.disk_low("session", log) => {}
+            Decision::Claim(k) if claiming && k > 0 && !ready.is_empty() => {
+                let k = self.adaptive_claims(&ready, k.min(ready.len()), log);
                 let batch_sharers = self
                     .active
                     .len()
@@ -2120,6 +2146,7 @@ fn install_stop_handlers() -> Vec<String> {
 const USAGE: &str = concat!(
     "usage: thrust run --board <id> [--workers N|auto|auto:N|unlimited] [--reserve <size>]",
     " [--session-mem <size>] [--turn-cap N] [--timeout 30m] [--mode default|overnight|thrifty|turbo]",
+    " [--adaptive-route off|shadow|on] [--route-token-budget <tokens>]",
     " [--on-usage-limit ask|switch|wait] [--json]",
 );
 
@@ -2184,6 +2211,8 @@ pub fn cli(argv: &[String]) -> i32 {
     let mut timeout = Duration::from_secs(30 * 60);
     let mut json = false;
     let mut on_limit = None;
+    let mut adaptive_route = adaptive::Mode::Off;
+    let mut route_token_budget = None;
     let usage = |m: &str| {
         say_err!("thrust run: {m}\n{USAGE}");
         2
@@ -2220,9 +2249,20 @@ pub fn cli(argv: &[String]) -> i32 {
                 Some(p) => on_limit = Some(p),
                 None => return usage("--on-usage-limit must be ask, switch or wait"),
             },
+            "--adaptive-route" => match it.next().and_then(|v| adaptive::Mode::parse(v)) {
+                Some(mode) => adaptive_route = mode,
+                None => return usage("--adaptive-route needs off, shadow or on"),
+            },
+            "--route-token-budget" => match it.next().and_then(|v| v.parse::<u64>().ok()) {
+                Some(n) if n > 0 => route_token_budget = Some(n),
+                _ => return usage("--route-token-budget needs a positive integer"),
+            },
             "--json" => json = true,
             other => return usage(&format!("unknown argument {other}")),
         }
+    }
+    if route_token_budget.is_some() && adaptive_route == adaptive::Mode::Off {
+        return usage("--route-token-budget requires --adaptive-route shadow or on");
     }
     let reserve = match reserve {
         Some(n) => n,
@@ -2292,6 +2332,8 @@ pub fn cli(argv: &[String]) -> i32 {
     opts.workers = workers.unwrap_or(opts.workers);
     opts.reserve = reserve;
     opts.session_mem = session_mem;
+    opts.adaptive_route = adaptive_route;
+    opts.route_token_budget = route_token_budget;
     match apply_mode(&mut opts, mode, workers) {
         Ok(Some(line)) => say_err!("thrust run: {line}"),
         Ok(None) => {}

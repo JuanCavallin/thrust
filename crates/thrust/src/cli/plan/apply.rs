@@ -159,7 +159,13 @@ impl Cx {
         // The route needs a valid plan and refuses an invalid one with its problems.
         let (facts, priors) = self.plan_context(true)?;
         let tuning = self.plan_route_tuning(&plan)?;
-        let routed = route_out(&plan, &facts, &priors, RouteOpts::default(), &tuning, fold)?;
+        let mut routed = route_out(&plan, &facts, &priors, RouteOpts::default(), &tuning, fold)?;
+        let preserve = self.a.has("keep-tasks")
+            && matches!(routed.report.route, Route::Single)
+            && plan.tasks.len() > 1;
+        if preserve {
+            routed.report.route = Route::Board { workers: 1 };
+        }
         let route = match routed.report.route {
             Route::Single => "single",
             Route::Board { .. } => "board",
@@ -223,6 +229,11 @@ impl Cx {
             preflight,
             forecast: None,
         };
+        if preserve {
+            out.warnings.push(
+                "The route favors one session. Keeping the task graph for board execution.".into(),
+            );
+        }
         // The plan a new board is made from, for the scaffold.
         let mut created: Option<PlanFile> = None;
 

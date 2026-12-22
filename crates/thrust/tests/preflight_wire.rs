@@ -91,6 +91,28 @@ fn codes(v: &Value) -> Vec<String> {
 }
 
 #[test]
+fn keep_tasks_applies_the_original_graph_as_a_one_worker_board() {
+    let repo = Repo::new();
+    let file = plan_file(&repo);
+    let mut plan: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    plan["tasks"][1]["dependsOnKeys"] = json!(["a"]);
+    std::fs::write(&file, plan.to_string()).unwrap();
+    let legacy = json_of(&repo, &["plan", "apply", &file]);
+    assert_eq!(legacy["route"], "single", "{legacy}");
+    let kept = json_of(&repo, &["plan", "apply", &file, "--keep-tasks", "--yes"]);
+    assert_eq!(kept["route"], "board", "{kept}");
+    assert_eq!(kept["tasks"], json!(["a", "wide"]), "{kept}");
+    assert_eq!(kept["forecast"]["workers"], 1, "{kept}");
+    assert_eq!(
+        kept["results"][0]["tasks"][1]["dependsOn"]
+            .as_array()
+            .map(Vec::len),
+        Some(1),
+        "{kept}"
+    );
+}
+
+#[test]
 fn apply_without_a_policy_warns_and_records_the_forecast() {
     let repo = Repo::new();
     let plan = plan_file(&repo);
