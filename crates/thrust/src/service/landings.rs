@@ -9,7 +9,7 @@
 //! Every step can run again on the same commits, so a capture that stopped halfway, or two at
 //! once, end in the same rows: the cursor moves last.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use jiff::{SignedDuration, Timestamp};
 use thrust_git::{Git, GitError};
@@ -177,6 +177,22 @@ fn main_tip(git: &Git) -> Result<Option<String>> {
         }
     }
     Ok(None)
+}
+
+/// The files on the tip of the main branch; `None` when git cannot say.
+pub(crate) fn files_on_main(repo_root: &str) -> Option<BTreeSet<String>> {
+    let git = Git::new(repo_root);
+    let tip = main_tip(&git).ok()??;
+    let out = git
+        .run(&["ls-tree", "-r", "-z", "--full-tree", "--name-only", &tip])
+        .ok()?;
+    Some(
+        out.stdout
+            .split(|b| *b == 0)
+            .filter(|p| !p.is_empty())
+            .map(|p| String::from_utf8_lossy(p).into_owned())
+            .collect(),
+    )
 }
 
 /// The first-parent commits of `tip` past `since` with the paths each changed, oldest first.

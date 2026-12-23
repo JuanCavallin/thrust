@@ -27,13 +27,21 @@ pub const RECURRENCES: &str = "cause_recurrences";
 /// Evidence reference of a log entry to the cause it answers.
 pub const CAUSE_REF: &str = "cause:";
 
-/// A file that every other change touches says nothing about a cause.
+/// A lock file or a dependency manifest: every other change touches it, so it says nothing about a
+/// cause.
 fn is_noise(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     name.ends_with(".lock")
         || matches!(
             name,
-            "package-lock.json" | "pnpm-lock.yaml" | "go.sum" | "npm-shrinkwrap.json"
+            "package-lock.json"
+                | "pnpm-lock.yaml"
+                | "go.sum"
+                | "npm-shrinkwrap.json"
+                | "Cargo.toml"
+                | "package.json"
+                | "go.mod"
+                | "pyproject.toml"
         )
 }
 
@@ -312,9 +320,18 @@ fn bad_landings(svc: &Service<'_>, repo_root: &str, since: &str) -> Result<Vec<B
 }
 
 /// Bad landings grouped by the file they share: the file in most of them first, and each landing
-/// counted once, so one bad week is not a cause per file.
+/// counted once, so one bad week is not a cause per file. A file since renamed or deleted is not
+/// one: there is nothing left to fix in it.
 fn landings(svc: &Service<'_>, repo_root: &str, since: &str) -> Result<Vec<Cause>> {
     let mut left = bad_landings(svc, repo_root, since)?;
+    if let Some(files) = (!left.is_empty())
+        .then(|| super::landings::files_on_main(repo_root))
+        .flatten()
+    {
+        for l in &mut left {
+            l.paths.retain(|p| files.contains(p));
+        }
+    }
     let mut out = Vec::new();
     loop {
         let mut n: BTreeMap<&str, u32> = BTreeMap::new();

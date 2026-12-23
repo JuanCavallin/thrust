@@ -9,7 +9,7 @@ use std::process::Command;
 
 use common::*;
 use gitrepo::{Repo, git, write};
-use thrust_board::service::{BoardMode, landings};
+use thrust_board::service::{BoardMode, causes, landings};
 
 /// 2026-01-01T00:00:00Z, the hour 0 of [`World::commit`].
 const T0: i64 = 1_767_225_600;
@@ -336,4 +336,31 @@ fn only_the_main_branch_counts() {
     git(bare.path(), &["init", "-q", "-b", "trunk"]);
     let key = thrust_git::repo_key(bare.path()).unwrap().unwrap().key;
     assert_eq!(landings::capture(&w.f.svc(), &key).unwrap(), 0);
+}
+
+#[test]
+fn a_file_that_is_gone_or_a_manifest_is_not_a_cause() {
+    let w = World::new();
+    w.commit(1, "src/a/old.txt", "1", "feat: old");
+    w.commit(2, "src/a/old.txt", "2", "fix: old");
+    std::fs::remove_file(w.repo.root.join("src/a/old.txt")).unwrap();
+    write(&w.repo.root, "Cargo.toml", "1");
+    w.commit(90, "src/a/new.txt", "1", "feat: rename");
+    write(&w.repo.root, "Cargo.toml", "2");
+    w.commit(91, "src/a/new.txt", "2", "fix: new");
+    w.capture();
+    let now = w.f.store.now();
+    w.f.store
+        .write(|tx| {
+            tx.execute("UPDATE landings SET landed_at = ?1", [&now])?;
+            Ok(())
+        })
+        .unwrap();
+    let said: Vec<String> = causes::collect(&w.f.svc(), &w.key)
+        .unwrap()
+        .into_iter()
+        .map(|c| c.summary)
+        .collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("src/a/new.txt"), "{said:?}");
 }

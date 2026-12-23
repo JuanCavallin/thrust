@@ -4,14 +4,14 @@ mod common;
 mod gitrepo;
 
 use common::*;
-use gitrepo::Repo;
+use gitrepo::{Repo, git, write};
 use thrust_board::service::{BoardMode, causes};
 use thrust_core::causes::{Cause, CauseKind, candidates, cause_key};
 use thrust_store::rusqlite::{ToSql, params_from_iter};
 
 struct World {
     f: Fixture,
-    _repo: Repo,
+    repo: Repo,
     board: String,
     key: String,
 }
@@ -25,7 +25,7 @@ impl World {
         let board = gitrepo::board(&f.svc(), &repo, BoardMode::Shared, None, &tasks, None);
         World {
             f,
-            _repo: repo,
+            repo,
             board,
             key,
         }
@@ -136,6 +136,11 @@ fn old_and_unclassified_failures_are_no_cause() {
 #[test]
 fn a_bad_landing_counts_once_under_the_file_most_of_them_share() {
     let w = World::new();
+    for path in ["src/a.rs", "src/b.rs", "src/x.rs"] {
+        write(&w.repo.root, path, "x");
+    }
+    git(&w.repo.root, &["add", "-A"]);
+    git(&w.repo.root, &["commit", "-q", "-m", "files"]);
     w.bad_landing("s1", r#"["Cargo.lock","src/a.rs","src/x.rs"]"#);
     w.bad_landing("s2", r#"["Cargo.lock","src/a.rs"]"#);
     w.bad_landing("s3", r#"["Cargo.lock","src/b.rs"]"#);
