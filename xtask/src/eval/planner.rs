@@ -62,7 +62,7 @@ pub(super) fn cell(
         );
     };
     let exe = thrust_exe(root, o, arm);
-    let r = replay(root, &exe, task, h, PlanSource::Model { arm, repo }, dir)?;
+    let r = replay(&o.repo, &exe, task, h, PlanSource::Model { arm, repo }, dir)?;
     let (status, why) = if let Some(i) = &r.run.infra {
         (Status::Infra, i.clone())
     } else if r.run.timed_out {
@@ -102,7 +102,7 @@ fn is_clean(m: &Value) -> bool {
 }
 
 /// Plans `task` from `src`, repairs and lints the plan, and scores it against the merge
-/// commit's diff. A thrust step that fails is a harness error; a plan that is no plan, or does
+/// commit's diff, both from the git repo `root`. A thrust step that fails is a harness error; a plan that is no plan, or does
 /// not pass `plan check` after repair, is a measurement (`valid: false`).
 pub(super) fn replay(
     root: &Path,
@@ -441,7 +441,7 @@ pub(super) fn dry_run(root: &Path, o: &Opts, tasks: &[&Task]) -> anyhow::Result<
             continue;
         };
         let dir = o.out.join("planner-dry").join(safe(&t.id));
-        match replay(root, &exe, t, h, PlanSource::Reference, &dir) {
+        match replay(&o.repo, &exe, t, h, PlanSource::Reference, &dir) {
             Ok(r) if r.metrics["valid"] == true => {
                 println!(
                     "planner ok   {}: {} (reference plan)",
@@ -644,17 +644,24 @@ mod tests {
         .unwrap();
         assert_eq!(bad.metrics["valid"], false, "{}", bad.metrics);
 
-        // The dry run reports the reference plan, and flags it when it is no plan.
+        // The dry run reports the reference plan, and flags it when it is no plan. The commits
+        // come from `--repo`, not from the root the harness runs in.
         let o = parse_opts(
-            &root,
-            &sv(&["--dry-run", "--out", &tmp.join("out").to_string_lossy()]),
+            &tmp,
+            &sv(&[
+                "--dry-run",
+                "--out",
+                &tmp.join("out").to_string_lossy(),
+                "--repo",
+                &root.to_string_lossy(),
+            ]),
         )
         .unwrap();
         let o = Opts {
             thrust: Some(exe),
             ..o
         };
-        let problems = dry_run(&root, &o, &[&task]).unwrap();
+        let problems = dry_run(&tmp, &o, &[&task]).unwrap();
         assert_eq!(problems.len(), 1, "{problems:?}");
         std::fs::write(
             dir.join("plan.json"),
@@ -663,7 +670,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        assert!(dry_run(&root, &o, &[&task]).unwrap().is_empty());
+        assert!(dry_run(&tmp, &o, &[&task]).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

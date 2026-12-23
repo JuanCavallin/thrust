@@ -1,0 +1,364 @@
+{
+  "request": "Port the alerting and notification engine to Rust",
+  "verify": [
+    "cargo",
+    "test",
+    "--manifest-path",
+    "rust/Cargo.toml",
+    "-p",
+    "thewatcher-server"
+  ],
+  "tasks": [
+    {
+      "key": "scaffold",
+      "title": "Declare the ten engine modules and the shared test support",
+      "acceptance": "rust/server/src/lib.rs declares the ten modules, each with an empty file, and rust/server/tests/support has a store fixture for the engine, an HTTP listener and a wait helper. No later task edits lib.rs or the support files.",
+      "writeScope": [
+        "rust/server/src/lib.rs",
+        "rust/server/tests/support/**",
+        "rust/server/src/stdlib_parse.rs",
+        "rust/server/src/retention.rs",
+        "rust/server/src/runbook.rs",
+        "rust/server/src/webhook.rs",
+        "rust/server/src/notification_worker.rs",
+        "rust/server/src/alert_pipeline.rs",
+        "rust/server/src/status_engine.rs",
+        "rust/server/src/offline_alerts.rs",
+        "rust/server/src/command_ack.rs",
+        "rust/server/src/report_generator.rs"
+      ],
+      "dependsOnKeys": [],
+      "workflowId": "default",
+      "criteria": [
+        {
+          "id": "C1",
+          "text": "THE SYSTEM SHALL build the server crate and its tests with the ten modules declared",
+          "test": "cargo test --manifest-path rust/Cargo.toml -p thewatcher-server --no-run"
+        }
+      ],
+      "estimate": {
+        "low": 4,
+        "mode": 8,
+        "high": 15
+      }
+    },
+    {
+      "key": "primitives",
+      "title": "Port number parsing, retention and runbook resolution",
+      "acceptance": "rust/server/src/retention.rs from server/retention.cpp, server/retention.hpp; rust/server/src/runbook.rs from server/runbook.cpp, server/runbook.hpp. The public API is exactly the listed signatures, and each module's test file ports the scenarios of its C++ tests.",
+      "writeScope": [
+        "rust/server/src/stdlib_parse.rs",
+        "rust/server/tests/stdlib_parse.rs",
+        "rust/server/src/retention.rs",
+        "rust/server/tests/retention.rs",
+        "rust/server/src/runbook.rs",
+        "rust/server/tests/runbook.rs"
+      ],
+      "dependsOnKeys": [
+        "scaffold"
+      ],
+      "workflowId": "default",
+      "criteria": [
+        {
+          "id": "C1",
+          "text": "THE SYSTEM SHALL match std::stoi on a decimal prefix with leading whitespace and a sign, and return nothing on overflow or no digits; stoll_whole accepts only a wholly numeric text",
+          "test": "cargo test --manifest-path rust/Cargo.toml -p thewatcher-server --test stdlib_parse"
+        },
+        {
+          "id": "C2",
+          "text": "THE SYSTEM SHALL prune each kind of stored history by its configured age exactly as the C++ does",
+          "test": "cargo test --manifest-path rust/Cargo.toml -p thewatcher-server --test retention"
+        },
+        {
+          "id": "C3",
+          "text": "THE SYSTEM SHALL accept only the URLs the C++ accepts and resolve a runbook by agent, indicator and status in the C++ order of precedence",
+          "test": "cargo test --manifest-path rust/Cargo.toml -p thewatcher-server --test runbook"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "module stdlib_parse",
+          "pub fn stoi(text: &str) -> Option<i32>;",
+          "pub fn stoll_whole(text: &str) -> Option<i64>;",
+          "module retention",
+          "pub fn run_retention(store: &dyn Store, now_ms: i64) -> StoreResult<()>;",
+          "module runbook",
+          "pub fn is_valid_runbook_url(url: &str) -> bool;",
+          "pub fn resolve_runbook_url(store: &dyn Store, agent_id: &str, indicator: &str, status: &str) -> StoreResult<String>;"
+        ]
+      },
+      "estimate": {
+        "low": 12,
+        "mode": 25,
+        "high": 50
+      }
+    },
+    {
+      "key": "webhook",
+      "title": "Port webhook address checks and add the HTTP client",
+      "acceptance": "rust/server/src/webhook.rs from server/webhook_security.cpp, server/webhook_security.hpp. The public API is exactly the listed signatures, and each module's test file ports the scenarios of its C++ tests.",
+      "writeScope": [
+        "rust/server/src/webhook.rs",
+        "rust/server/tests/webhook.rs"
+      ],
+      "dependsOnKeys": [
+        "scaffold"
+      ],
+      "workflowId": "default",
+      "criteria": [
+        {
+          "id": "C1",
+          "text": "THE SYSTEM SHALL refuse restricted addresses and malformed URLs as the C++ does, and post JSON over plain HTTP on std::net without following redirects",
+          "test": "cargo test --manifest-path rust/Cargo.toml -p thewatcher-server --test webhook"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "module webhook",
+          "pub fn is_restricted_ip(address: IpAddr) -> bool;",
+          "pub fn parse_webhook_url(url: &str) -> Option<WebhookTarget>;",
+          "pub fn host_header_value(host: &str, port: u16) -> String;",
+          "pub fn parse_status_line(line: &str) -> Option<i32>;",
+          "pub fn post_json(target: &WebhookTarget, body: &str, timeout: Duration) -> Option<i32>;"
+        ]
+      },
+      "estimate": {
+        "low": 12,
+        "mode": 25,
+        "high": 50
+      }
+    },
+    {
+      "key": "notification-worker",
+      "title": "Port the notification worker",
+      "acceptance": "rust/server/src/notification_worker.rs from server/notification_worker.cpp, server/notification_worker.hpp. The public API is exactly the listed signatures, and each module's test file ports the scenarios of its C++ tests.",
+      "writeScope": [
+        "rust/server/src/notification_worker.rs",
+        "rust/server/tests/notification_worker.rs"
+      ],
+      "dependsOnKeys": [
+        "webhook"
+      ],
+      "workflowId": "default",
+      "criteria": [
+        {
+          "id": "C1",
+          "text": "THE SYSTEM SHALL deliver off the caller's thread with a bounded queue, retries with backoff and drainable results",
+          "test": "cargo test --manifest-path rust/Cargo.toml -p thewatcher-server --test notification_worker"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "module notification_worker",
+          "pub fn is_success_status(http_status: i32) -> bool;",
+          "pub fn deliver_notification(notification: &Notification) -> i32;",
+          "pub fn new() -> Self;",
+          "pub fn with_deliverer(options: Options, deliverer: Deliverer) -> Self;",
+          "pub fn submit(&self, notification: Notification) -> bool;",
+          "pub fn drain_results(&self) -> Vec<DeliveryResult>;",
+          "pub fn pending(&self) -> usize;",
+          "pub fn dropped(&self) -> usize;"
+        ]
+      },
+      "estimate": {
+        "low": 12,
+        "mode": 25,
+        "high": 50
+      }
+    },
+    {
+      "key": "alert-pipeline",
+      "title": "Port the alert pipeline",
+      "acceptance": "rust/server/src/alert_pipeline.rs from server/alert_pipeline.cpp, server/alert_pipeline.hpp. The public API is exactly the listed signatures, and each module's test file ports the scenarios of its C++ tests.",
+      "writeScope": [
+        "rust/server/src/alert_pipeline.rs",
+        "rust/server/tests/alert_pipeline.rs"
+      ],
+      "dependsOnKeys": [
+        "primitives",
+        "notification-worker"
+      ],
+      "workflowId": "default",
+      "criteria": [
+        {
+          "id": "C1",
+          "text": "THE SYSTEM SHALL validate, suppress, deduplicate and store an alert, then queue its webhook payload, in the C++ order",
+          "test": "cargo test --manifest-path rust/Cargo.toml -p thewatcher-server --test alert_pipeline"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "module alert_pipeline",
+          "pub fn log_match_request(",
+          "pub fn is_alert_silenced(store: &dyn Store, agent_id: &str, indicator: &str, now_ms: i64) -> StoreResult<bool>;",
+          "pub fn build_webhook_payload(store: &dyn Store, alert: &AlertRecord, alert_id: i64) -> StoreResult<Value>;",
+          "pub fn new(store: Arc<dyn Store>) -> Self;",
+          "pub fn with_worker(store: Arc<dyn Store>, worker: Arc<NotificationWorker>) -> Self;",
+          "pub fn raise(&self, request: &AlertRequest) -> StoreResult<AlertOutcome>;"
+        ]
+      },
+      "estimate": {
+        "low": 12,
+        "mode": 25,
+        "high": 50
+      }
+    },
+    {
+      "key": "status-engine",
+      "title": "Port the status engine",
+      "acceptance": "rust/server/src/status_engine.rs from server/status_engine.cpp, server/status_engine.hpp. The public API is exactly the listed signatures, and each module's test file ports the scenarios of its C++ tests.",
+      "writeScope": [
+        "rust/server/src/status_engine.rs",
+        "rust/server/tests/status_engine.rs"
+      ],
+      "dependsOnKeys": [
+        "alert-pipeline"
+      ],
+      "workflowId": "default",
+      "criteria": [
+        {
+          "id": "C1",
+          "text": "THE SYSTEM SHALL compute indicator status, baselines, staleness and maintenance as the C++ does and raise alerts through the pipeline",
+          "test": "cargo test --manifest-path rust/Cargo.toml -p thewatcher-server --test status_engine"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "module status_engine",
+          "pub fn status_to_string(status: IndicatorStatus) -> &'static str;",
+          "pub fn status_from_string(value: &str) -> IndicatorStatus;",
+          "pub fn is_worse_status(previous: IndicatorStatus, current: IndicatorStatus) -> bool;",
+          "pub fn new(store: Arc<dyn Store>) -> Self;",
+          "pub fn with_pipeline(store: Arc<dyn Store>, pipeline: Arc<AlertPipeline>) -> Self;",
+          "pub fn evaluate_metrics(&mut self, agent_id: &str, metrics: &SystemMetrics, timestamp_ms: i64) -> StoreResult<()>;",
+          "pub fn enter_maintenance(&mut self, agent_id: &str, reason: &str, until_ms: i64, now_ms: i64) -> StoreResult<()>;",
+          "pub fn pause_agent(&mut self, agent_id: &str, now_ms: i64) -> StoreResult<()>;",
+          "pub fn tracked_agent_count(&self) -> usize;",
+          "pub fn exit_maintenance(&mut self, agent_id: &str) -> StoreResult<()>;",
+          "pub fn reconcile_maintenance(&mut self, now_ms: i64) -> StoreResult<()>;"
+        ]
+      },
+      "estimate": {
+        "low": 25,
+        "mode": 50,
+        "high": 100
+      }
+    },
+    {
+      "key": "offline-alerts",
+      "title": "Port offline alerts",
+      "acceptance": "rust/server/src/offline_alerts.rs from server/offline_alerts.cpp, server/offline_alerts.hpp. The public API is exactly the listed signatures, and each module's test file ports the scenarios of its C++ tests.",
+      "writeScope": [
+        "rust/server/src/offline_alerts.rs",
+        "rust/server/tests/offline_alerts.rs"
+      ],
+      "dependsOnKeys": [
+        "alert-pipeline"
+      ],
+      "workflowId": "default",
+      "criteria": [
+        {
+          "id": "C1",
+          "text": "THE SYSTEM SHALL mark silent agents offline, skip operator disconnects and raise one heartbeat alert each; read a malformed agents.operator_disconnected value as empty",
+          "test": "cargo test --manifest-path rust/Cargo.toml -p thewatcher-server --test offline_alerts"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "module offline_alerts",
+          "pub fn effective_offline_timeout_seconds(offline_after_seconds: i32, heartbeat_interval_seconds: i32) -> i32;",
+          "pub fn new(store: Arc<dyn Store>, pipeline: Arc<AlertPipeline>, default_offline_after_seconds: i32) -> Self;",
+          "pub fn mark_operator_disconnect(&mut self, agent_id: &str) -> StoreResult<()>;",
+          "pub fn agent_seen(&mut self, agent_id: &str) -> StoreResult<()>;",
+          "pub fn is_operator_disconnected(&self, agent_id: &str) -> bool;",
+          "pub fn timeout_seconds_for(&self, heartbeat_interval_seconds: i32) -> StoreResult<i32>;",
+          "pub fn detection_enabled(&self) -> StoreResult<bool>;",
+          "pub fn mark_silent_agents_offline(&self, now_ms: i64) -> StoreResult<Vec<String>>;",
+          "pub fn raise_for_offline_agents(&self, now_ms: i64) -> StoreResult<i32>;"
+        ]
+      },
+      "estimate": {
+        "low": 12,
+        "mode": 25,
+        "high": 50
+      }
+    },
+    {
+      "key": "command-ack",
+      "title": "Port command acknowledgement",
+      "acceptance": "rust/server/src/command_ack.rs from server/command_ack.hpp. The public API is exactly the listed signatures, and each module's test file ports the scenarios of its C++ tests.",
+      "writeScope": [
+        "rust/server/src/command_ack.rs",
+        "rust/server/tests/command_ack.rs"
+      ],
+      "dependsOnKeys": [
+        "status-engine",
+        "offline-alerts"
+      ],
+      "workflowId": "default",
+      "criteria": [
+        {
+          "id": "C1",
+          "text": "THE SYSTEM SHALL apply an acknowledged command to the offline and status engines as the C++ does",
+          "test": "cargo test --manifest-path rust/Cargo.toml -p thewatcher-server --test command_ack"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "module command_ack",
+          "pub fn apply_command_ack("
+        ]
+      },
+      "estimate": {
+        "low": 6,
+        "mode": 12,
+        "high": 24
+      }
+    },
+    {
+      "key": "report-generator",
+      "title": "Port the scheduled report",
+      "acceptance": "rust/server/src/report_generator.rs from server/report_generator.cpp, server/report_generator.hpp. The public API is exactly the listed signatures, and each module's test file ports the scenarios of its C++ tests.",
+      "writeScope": [
+        "rust/server/src/report_generator.rs",
+        "rust/server/tests/report_generator.rs"
+      ],
+      "dependsOnKeys": [
+        "status-engine"
+      ],
+      "workflowId": "default",
+      "criteria": [
+        {
+          "id": "C1",
+          "text": "THE SYSTEM SHALL build and queue the scheduled report as the C++ does, with top-5 ties sorted by agent id",
+          "test": "cargo test --manifest-path rust/Cargo.toml -p thewatcher-server --test report_generator"
+        }
+      ],
+      "interfaces": {
+        "consumes": [],
+        "produces": [
+          "module report_generator",
+          "pub fn build_report_json(store: &dyn Store, now_ms: i64) -> StoreResult<Value>;",
+          "pub fn build_report_notification(store: &dyn Store, now_ms: i64) -> StoreResult<Option<Notification>>;",
+          "pub fn load_report_schedule(store: &dyn Store) -> StoreResult<ReportSchedule>;",
+          "pub fn load_report_last_sent_ms(store: &dyn Store) -> StoreResult<i64>;",
+          "pub fn report_due(schedule: &ReportSchedule, last_sent_ms: i64, now_ms: i64) -> bool;",
+          "pub fn next_report_time_ms(schedule: &ReportSchedule, after_ms: i64) -> i64;",
+          "pub fn report_retry_delay_ms(failures: i32) -> i64;"
+        ]
+      },
+      "estimate": {
+        "low": 12,
+        "mode": 25,
+        "high": 50
+      }
+    }
+  ]
+}

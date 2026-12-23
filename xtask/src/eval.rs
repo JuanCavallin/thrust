@@ -4,6 +4,8 @@
 //! the merge commit, a one-task plan, and hidden tests taken from the merge commit) and
 //! `tools/bench/fixtures/<name>/` (fixture.json v2, see tools/bench/FIXTURES.md). Arms are named
 //! in `eval/arms.json`; an arm's fingerprint is a hash of its config.
+//! `--history <dir> --repo <dir>` replays another repository's commits instead: `eval/external/`
+//! holds such tasks, one directory per task as in `eval/history/`.
 //!
 //! Each cell (task, run, arm) starts from a fresh git repo with no history past the base, runs
 //! the arm on the user's own Claude login (billing variables are stripped from every child),
@@ -37,7 +39,8 @@ mod planner;
 
 const USAGE: &str = "usage: cargo xtask eval --fingerprint A,B[,C...] [--runs N] [--budget USD] \
 [--corpus history|fixtures|all] [--task <id>]... [--out <dir>] [--thrust <exe>] \
-[--dry-run [--screen] [--stability N]] [--arms <file>] [--history <dir>] [--fixtures <dir>]";
+[--dry-run [--screen] [--stability N]] [--arms <file>] [--history <dir>] [--repo <dir>] \
+[--fixtures <dir>]";
 
 /// Below this many pairs the report draws no conclusion.
 const MIN_PAIRS: usize = 6;
@@ -105,6 +108,8 @@ struct Opts {
     stability: u32,
     arms_file: PathBuf,
     history: PathBuf,
+    /// The git repo that holds the history tasks' commits; this one unless `--repo` names another.
+    repo: PathBuf,
     fixtures: PathBuf,
 }
 
@@ -122,6 +127,7 @@ fn parse_opts(root: &Path, args: &[String]) -> anyhow::Result<Opts> {
         stability: 3,
         arms_file: root.join("eval/arms.json"),
         history: root.join("eval/history"),
+        repo: root.to_path_buf(),
         fixtures: root.join("tools/bench/fixtures"),
     };
     let mut it = args.iter();
@@ -164,6 +170,7 @@ fn parse_opts(root: &Path, args: &[String]) -> anyhow::Result<Opts> {
             "--stability" => o.stability = val()?.parse().context("--stability takes a count")?,
             "--arms" => o.arms_file = PathBuf::from(val()?),
             "--history" => o.history = PathBuf::from(val()?),
+            "--repo" => o.repo = std::path::absolute(val()?)?,
             "--fixtures" => o.fixtures = PathBuf::from(val()?),
             other => bail!("unknown argument {other}\n{USAGE}"),
         }
@@ -1300,7 +1307,7 @@ fn run_cell(root: &Path, o: &Opts, task: &Task, arm: &Arm, cell: &Path) -> anyho
             init_repo(&repo)?;
         }
         Source::History(h) => {
-            export_rev(root, &h.base, &repo)?;
+            export_rev(&o.repo, &h.base, &repo)?;
             init_repo(&repo)?;
         }
     }
@@ -1317,7 +1324,7 @@ fn run_cell(root: &Path, o: &Opts, task: &Task, arm: &Arm, cell: &Path) -> anyho
                 Source::Fixture(_) => copy_dir(&task.dir.join("solution"), &repo)?,
                 Source::History(h) => {
                     let sol = cell.join("solution");
-                    export_rev(root, &h.merge, &sol)?;
+                    export_rev(&o.repo, &h.merge, &sol)?;
                     copy_dir(&sol, &repo)?;
                     let _ = std::fs::remove_dir_all(&sol);
                 }
@@ -1355,7 +1362,7 @@ fn run_cell(root: &Path, o: &Opts, task: &Task, arm: &Arm, cell: &Path) -> anyho
         Status::Infra
     } else {
         let dir = run.score_dir.clone().unwrap_or_else(|| repo.clone());
-        s = score(root, task, &dir, &score_target(o, task, cell))?;
+        s = score(&o.repo, task, &dir, &score_target(o, task, cell))?;
         if run.timed_out {
             Status::Timeout
         } else if run.cost > task.max_cost {
@@ -2035,7 +2042,7 @@ fn dry_run(root: &Path, o: &Opts, arms: &[Arm], tasks: &[Task]) -> anyhow::Resul
         let Source::History(h) = &t.source else {
             continue;
         };
-        let mut p = history_problems(root, t, h);
+        let mut p = history_problems(&o.repo, t, h);
         if p.is_empty() {
             println!("ok     {}", t.id);
         } else {
@@ -2060,7 +2067,7 @@ fn dry_run(root: &Path, o: &Opts, arms: &[Arm], tasks: &[Task]) -> anyhow::Resul
             let Source::History(h) = &t.source else {
                 continue;
             };
-            match screen(root, o, t, h) {
+            match screen(o, t, h) {
                 Ok(()) => println!(
                     "screen ok   {}: fails at base, passes {}/{} at merge",
                     t.id, o.stability, o.stability
@@ -2230,7 +2237,7 @@ fn routes(root: &Path, o: &Opts, fixtures: &[&Task]) -> anyhow::Result<()> {
 
 /// The history task's tests fail at base (with the hidden tests copied in) and pass at merge
 /// `o.stability` times out of as many.
-fn screen(root: &Path, o: &Opts, t: &Task, h: &History) -> anyhow::Result<()> {
+fn screen(o: &Opts, t: &Task, h: &History) -> anyhow::Result<()> {
     let dir = o.out.join("screen").join(safe(&t.id));
     let _ = std::fs::remove_dir_all(&dir);
     let target = std::env::var_os("CARGO_TARGET_DIR")
@@ -2245,8 +2252,8 @@ fn screen(root: &Path, o: &Opts, t: &Task, h: &History) -> anyhow::Result<()> {
     ];
     let limit = Duration::from_secs(1800);
     let base = dir.join("base");
-    export_rev(root, &h.base, &base)?;
-    copy_history_hidden(root, h, &base)?;
+    export_rev(&o.repo, &h.base, &base)?;
+    copy_history_hidden(&o.repo, h, &base)?;
     let mut any_fail = false;
     for argv in &h.tests {
         let r = exec(argv, &base, &env, None, limit)?;
@@ -2256,7 +2263,7 @@ fn screen(root: &Path, o: &Opts, t: &Task, h: &History) -> anyhow::Result<()> {
         bail!("the hidden tests already pass at base {}", &h.base[..8]);
     }
     let merge = dir.join("merge");
-    export_rev(root, &h.merge, &merge)?;
+    export_rev(&o.repo, &h.merge, &merge)?;
     for i in 1..=o.stability {
         for argv in &h.tests {
             let r = exec(argv, &merge, &env, None, limit)?;
