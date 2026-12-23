@@ -2092,10 +2092,14 @@ fn worker_sections_at(
     worker_sections(&svc, task, worktree, off)
 }
 
+/// Names the gate's command so a worker leaves it to the gate: workers that ran the full suite
+/// too tripled the builds on the machine and ran it out of memory.
 pub fn verify_line(verify: Option<&[String]>) -> String {
     match verify {
         Some(argv) if !argv.is_empty() => format!(
-            "The merge gate runs `{}` on the merged result: run it once before task done.",
+            "The merge gate runs `{}` on the merged result, which covers any repo rule to run the \
+             full checks on every commit. Don't run it or another full suite yourself: run the \
+             criteria tests, the tests of what you changed, and the formatter and linter.",
             argv.join(" ")
         ),
         _ => String::new(),
@@ -2615,10 +2619,14 @@ mod tests {
     #[test]
     fn the_verify_line_names_the_gate_command() {
         let argv = ["python".to_owned(), "-m".into(), "pytest".into()];
-        assert_eq!(
-            verify_line(Some(&argv)),
-            "The merge gate runs `python -m pytest` on the merged result: run it once before \
-             task done."
+        let line = verify_line(Some(&argv));
+        assert!(
+            line.starts_with("The merge gate runs `python -m pytest` on the merged result"),
+            "{line}"
+        );
+        assert!(
+            line.contains("Don't run it or another full suite yourself"),
+            "{line}"
         );
         assert_eq!(verify_line(None), "");
         assert_eq!(verify_line(Some(&[])), "");
