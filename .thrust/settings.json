@@ -1,4 +1,5 @@
 {
   "worktrees": { "pool": true },
-  "merge": { "qualityWarnings": true }
+  "merge": { "qualityWarnings": true },
+  "tiers": { "cheap": { "model": "claude-sonnet-5-6" } }
 }

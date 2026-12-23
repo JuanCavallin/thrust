@@ -66,6 +66,7 @@ uses the mean normalized mode reward. Use `--mode-specific` to make each mode
 its own generation and evaluation example. Session concurrency affects launcher
 wall time and rate-limit pressure. Worker startup, critical path and merge costs
 belong to the planned execution and can be estimated offline with `speedup.py`.
+Its `cost×` column prices tokens by the models in `.thrust/settings.json` `tiers`.
 
 `--max-evals` is cumulative and GEPA checks it at iteration boundaries.
 `--max-claude-calls` is a separate cumulative cap that includes reflections and
@@ -276,3 +277,10 @@ verification. `THRUST_PLANNER_SIDECAR_N` defaults to three and
 `THRUST_PLANNER_EXEC_MODE` selects a mode for the sidecar prompt. A second invalid
 reply or timeout returns control to the normal brief or mechanical repair. The
 CLI only writes a repaired draft when called with `plan repair --write`.
+
+## TODO
+
+- Add model tier choice to the training reward, once the board has recorded enough
+  Sonnet task outcomes (first-pass rate by tier) to calibrate it. A reward built only on
+  plan text would teach the planner a fixed rule, not whether the cheaper model passes.
+  `simulate.py` also marks every simulated task `standard` and would need to vary it.
