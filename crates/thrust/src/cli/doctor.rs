@@ -811,7 +811,8 @@ fn probe_target_dir(cwd: &Path) -> TargetDir {
 
 fn other_checkouts(target: &Path, repo: &thrust_git::RepoId) -> Vec<String> {
     let norm = |p: &Path| thrust_git::normalize_repo_path(&p.to_string_lossy(), cfg!(windows));
-    let (target_n, own) = (norm(target), norm(&repo.toplevel));
+    let full = |p: &Path| norm(&thrust_git::long_path(p.to_path_buf()));
+    let (target_n, own) = (norm(target), full(&repo.toplevel));
     let mut by_dir: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
     let mut found: Vec<(String, PathBuf)> = Vec::new();
     for profile in ["debug", "release"] {
@@ -843,7 +844,7 @@ fn other_checkouts(target: &Path, repo: &thrust_git::RepoId) -> Vec<String> {
                     .or_insert_with(|| checkout_of(&path, &repo.key))
                     .clone();
                 if let Some(root) = root {
-                    let n = norm(&root);
+                    let n = full(&root);
                     if n != own && !found.iter().any(|(f, _)| *f == n) {
                         found.push((n, root));
                     }
@@ -917,6 +918,7 @@ fn checkout_of(file: &Path, key: &str) -> Option<PathBuf> {
         } else {
             continue;
         };
+        let common = thrust_git::long_path(common);
         let n = thrust_git::normalize_repo_path(&common.to_string_lossy(), cfg!(windows));
         return (n == key).then(|| a.to_path_buf());
     }
@@ -1127,7 +1129,8 @@ mod tests {
             ),
         )
         .unwrap();
-        let key = thrust_git::normalize_repo_path(&common.to_string_lossy(), cfg!(windows));
+        let full = thrust_git::long_path(common);
+        let key = thrust_git::normalize_repo_path(&full.to_string_lossy(), cfg!(windows));
         assert_eq!(
             checkout_of(&main.join("src").join("a.rs"), &key),
             Some(main.clone())

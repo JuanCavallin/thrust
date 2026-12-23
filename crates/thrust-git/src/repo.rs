@@ -145,6 +145,29 @@ pub fn repo_key(cwd: &Path) -> Result<Option<RepoId>, GitError> {
     Ok(Some(id))
 }
 
+/// `p` with Windows short names (`RUNNER~1`) spelled out: git prints a repository's path as it was
+/// given in the main checkout and in full from a linked worktree. Unchanged when it has none, or
+/// does not exist.
+pub fn long_path(p: PathBuf) -> PathBuf {
+    let short = |s: &str| {
+        s.split('~')
+            .skip(1)
+            .any(|t| t.starts_with(|c: char| c.is_ascii_digit()))
+    };
+    if !cfg!(windows) || !short(&p.to_string_lossy()) {
+        return p;
+    }
+    let Ok(real) = std::fs::canonicalize(&p) else {
+        return p;
+    };
+    let real = real.to_string_lossy();
+    match (real.strip_prefix(r"\\?\UNC\"), real.strip_prefix(r"\\?\")) {
+        (Some(share), _) => PathBuf::from(format!(r"\\{share}")),
+        (_, Some(rest)) => PathBuf::from(rest),
+        _ => p,
+    }
+}
+
 fn ask_repo_key(cwd: &Path) -> Result<Option<(RepoId, PathBuf)>, GitError> {
     let git = Git::new(cwd).with_timeout(REPO_KEY_TIMEOUT);
     // One spawn for both paths: hooks pay for every process start.
@@ -172,7 +195,7 @@ fn ask_repo_key(cwd: &Path) -> Result<Option<(RepoId, PathBuf)>, GitError> {
         Err(GitError::Failed { code: Some(1), .. }) => false,
         Err(e) => return Err(e),
     };
-    let common = std::path::absolute(common)?;
+    let common = long_path(std::path::absolute(common)?);
     let id = RepoId {
         key: normalize_repo_path(&common.to_string_lossy(), cfg!(windows)),
         toplevel: std::path::absolute(top)?,
