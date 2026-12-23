@@ -99,3 +99,39 @@ GitGuardian/ggshield#1861 could be added if its Python tests can drive the Rust 
 - 16 GB of memory limits this machine to two workers, and low memory has already kept the second
   one from starting. Time comparisons need enough free memory for both.
 - 24 pairs can show a large difference in how often work lands, not a small one.
+
+## What Tide already measured (added 2026-12-23)
+
+The user turned down a study at the $20,000 scale and asked not to repeat Tide's tests. Tide's
+`docs/BENCHMARKS.md`, `docs/metrics/redis-rust-it8-2026-12.md` and `docs/metrics/plan-cost-2026-12-05.md`
+already hold the Redis final and build-end scores, cost, time, speed, memory and code reviews.
+Don't rerun those.
+
+The one gap was the single agent's score after an hour. Its saved builds were regraded, with no
+model use, at the last commit made within 60 minutes of the repository's first commit:
+
+| Single agent | Commit graded | Passed | Final | Later gain |
+| ------------ | ------------- | ------ | ----- | ---------- |
+| A-1          | 28 min        | 1249   | 1267  | 18         |
+| A-2          | 33 min        | 1262   | 1269  | 7          |
+| A-3          | 50 min        | 1251   | 1255  | 4          |
+
+Scores are out of 1,279. Regrading one tree can move its score by up to 3.
+
+- An hour is enough to tell a working build from a broken one: all three were within 1.4 points of
+  their final score. It is not enough to rank good builds: A-3 led A-1 by 2 at the hour and trailed
+  it by 12 at the end.
+- Uncommitted work is not counted. The cost at that point is unknown because the transcripts are gone.
+- Redis is too easy to separate good setups by score. Use a harder task.
+
+Step times from five boards that ran one 21-step plan:
+
+- The same step's time varied by a median 13% between runs. A 6-worker simulation from measured times
+  came in about 10% under the real build time. It says nothing about correctness.
+- The average was 1.33 minutes per scoped file; the reward assumes 5. On 19 to 21 matched steps, lines
+  added in four other builds tracked time at a rank correlation of 0.76 to 0.86, against 0.55 for file count.
+- All five boards used one plan, so they cannot show which plan is better.
+
+Tide's `ccompiler`, `sqlengine` and `raftkv` projects have graders, but no run records were found.
+Tide also warns that small tasks favor a single agent, so a short wave can reject a setup but not
+prove one.
