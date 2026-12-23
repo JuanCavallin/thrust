@@ -8,6 +8,7 @@ use crate::hooks::context::card;
 
 /// The help topics in the order `thrust help` lists them, each with its `docs/help` text.
 pub const TOPICS: &[(&str, &str)] = &[
+    ("loop", include_str!("../../../../docs/help/loop.md")),
     (
         "planning",
         include_str!("../../../../docs/help/planning.md"),

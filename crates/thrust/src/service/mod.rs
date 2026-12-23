@@ -44,7 +44,7 @@ pub mod studies;
 mod task;
 pub mod timings;
 pub mod tune;
-mod unblock;
+pub(crate) mod unblock;
 pub mod verifier;
 mod verify;
 pub mod wait;

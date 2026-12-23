@@ -11,6 +11,7 @@ mod failures;
 mod gate;
 mod help;
 mod log;
+mod loopcmd;
 mod map;
 pub mod output;
 mod plan;
@@ -660,6 +661,12 @@ impl Cx {
         // Reads of the learning tables; none creates the DB.
         if group == "log" {
             return self.log(&e);
+        }
+        if group == "loop" {
+            return self.loop_cmd(&e);
+        }
+        if group == "study" {
+            return self.study(&e);
         }
         if action_name == "failures.ls" {
             return self.failures_ls(&e);

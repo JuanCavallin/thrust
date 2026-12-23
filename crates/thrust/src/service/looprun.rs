@@ -147,6 +147,37 @@ pub fn mode(root: &Path, g: Option<&Grant>) -> (Autonomy, Vec<&'static str>) {
     }
 }
 
+/// What `loop status` shows of the last tick and the last actions.
+pub fn last(svc: &Service<'_>, repo_root: &str) -> Result<Value> {
+    svc.read(|c| {
+        let state: Option<(Option<String>, String, Option<String>)> = c
+            .query_row(
+                "SELECT stopped, waiting_json, last_tick_at FROM loop_state WHERE repo_root = ?1",
+                [repo_root],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let mut q = c.prepare(
+            "SELECT action_json, intent_at, ok, result FROM loop_actions
+             WHERE repo_root = ?1 ORDER BY id DESC LIMIT 5",
+        )?;
+        let actions = q
+            .query_map([repo_root], |r| {
+                let a: Value = serde_json::from_str(&r.get::<_, String>(0)?).unwrap_or_default();
+                Ok(json!({
+                    "action": a["action"], "detail": a, "at": r.get::<_, String>(1)?,
+                    "ok": r.get::<_, Option<bool>>(2)?, "result": r.get::<_, Option<String>>(3)?,
+                }))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let (stopped, waiting, at) = state.unwrap_or((None, "[]".into(), None));
+        Ok(json!({
+            "stopped": stopped, "lastTickAt": at, "actions": actions,
+            "waiting": serde_json::from_str::<Value>(&waiting).unwrap_or_default(),
+        }))
+    })
+}
+
 /// What the loop used: tokens over a day, GPU-hours over a week.
 pub fn spend(svc: &Service<'_>, repo_root: &str) -> Result<Spend> {
     let ago = |days: i64| {

@@ -580,6 +580,33 @@ const COMMANDS: &[Cmd] = &[
     },
     Cmd {
         usage: &[
+            "loop [--once] [--interval <minutes>]   (learn from what landed and failed, and act on it)",
+            "loop status | stop | resume            (use against limits; `help loop` explains the modes)",
+            "loop allow [--tokens-per-day <n>] [--gpu-hours <n>] [--study-jobs <n>] [--boards-per-day <n>]",
+            "           [--max-failures <n>] [--verify <command>] [--study <names>] [--ssh-host <host>] [--off]",
+        ],
+        values: &[
+            "interval",
+            "tokens-per-day",
+            "gpu-hours",
+            "study-jobs",
+            "boards-per-day",
+            "max-failures",
+            "verify",
+            "study",
+            "ssh-host",
+        ],
+        bools: &["once", "off"],
+        ..Cmd::NONE
+    },
+    Cmd {
+        usage: &[
+            "study ls | show <name>            (experiments in .thrust/studies.json and their runs)",
+        ],
+        ..Cmd::NONE
+    },
+    Cmd {
+        usage: &[
             "plan recall <text> [--kind <k>] [--json]   (similar past tasks as record-only cards)",
         ],
         ..Cmd::NONE
