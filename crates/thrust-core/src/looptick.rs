@@ -137,7 +137,11 @@ pub fn tick(s: &State) -> Tick {
             continue;
         };
         let (study, key) = (v.name.clone(), key.clone());
-        if !v.approved {
+        if let (false, Some(p)) = (v.approved, &v.problem) {
+            t.waiting.push(format!(
+                "run {key} of study {study} is not followed: {p}; or `thrust study close {key}`"
+            ));
+        } else if !v.approved {
             t.waiting.push(format!(
                 "study {study} changed since it was approved; run {key} is not followed until \
                  `thrust loop allow`"
@@ -147,7 +151,7 @@ pub fn tick(s: &State) -> Tick {
         } else if *unknown >= MAX_UNKNOWN {
             t.waiting.push(format!(
                 "run {key} of study {study} has had no known state for {unknown} checks; look at \
-                 it yourself"
+                 it yourself, then `thrust loop resume` to ask again or `thrust study close {key}`"
             ));
         } else {
             t.actions.push(Action::CheckRun { study, key });
@@ -315,11 +319,13 @@ fn launch(s: &State, t: &mut Tick) {
     // One launch per tick: each plan was checked against the same spend.
     let mut launched = false;
     for v in &s.studies {
-        if let Some(p) = &v.problem {
+        // An open run that is not followed was named already.
+        let named = !v.approved && v.open.is_some();
+        if let Some(p) = v.problem.as_ref().filter(|_| !named) {
             t.waiting.push(format!("study {}: {p}", v.name));
         }
         if !v.approved {
-            if v.open.is_none() {
+            if v.open.is_none() && v.problem.is_none() {
                 t.waiting.push(format!(
                     "study {} is not approved; `thrust loop allow`",
                     v.name

@@ -44,4 +44,5 @@ count. Print the current one from `tools/planner-rl`:
 The checkout needs `freeze.py` and an `eval.py` that writes `try` into its comparisons; an older
 one is refused at `collect`. The machine that runs the loop needs `python` on PATH and an open SSH
 connection to the host given with `--ssh-host`. The adapter never logs in: without a session it
-exits 77 and the loop waits for you. Each run writes only in `$THRUST_RL_ROOT/studies/<run key>`.
+exits 77 and the loop waits for you. Each run writes only in `$THRUST_RL_ROOT/studies/<run key>`. An attempt's
+job is `thrust-<run key>-<attempt>`, so a retry never reads the state of the job before it.

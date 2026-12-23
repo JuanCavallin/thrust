@@ -11,7 +11,7 @@ use serde_json::Value;
 use crate::service::grant::GRANT_FILE;
 
 /// The person's commands: `(group, verb)`.
-const COMMANDS: &[(&str, &str)] = &[("loop", "allow"), ("loop", "resume")];
+const COMMANDS: &[(&str, &str)] = &[("loop", "allow"), ("loop", "resume"), ("study", "close")];
 /// SQL that changes the ledgers.
 const SQL: &[&str] = &[
     "insert ", "update ", "delete ", "replace ", "drop ", "alter ",

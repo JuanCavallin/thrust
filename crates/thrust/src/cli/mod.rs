@@ -1917,7 +1917,9 @@ impl Cx {
             return Err(usage("--related and --reason go together"));
         }
         let by = self.a.nonempty("session");
-        let (p, v) = self.svc()?.accept_proposal(&id, by, related.zip(reason))?;
+        let svc = self.svc()?;
+        self.person_for_proposal(&svc, &id, "accept")?;
+        let (p, v) = svc.accept_proposal(&id, by, related.zip(reason))?;
         e.ok(&json!({"proposal": p, "board": v}), || {
             format!(
                 "accepted\n{}\n{}",
@@ -1934,11 +1936,9 @@ impl Cx {
             r => r,
         };
         let by = self.a.nonempty("session");
-        let p = self.svc()?.dismiss_proposal(
-            &id,
-            by,
-            (!reason.is_empty()).then_some(reason.as_str()),
-        )?;
+        let svc = self.svc()?;
+        self.person_for_proposal(&svc, &id, "dismiss")?;
+        let p = svc.dismiss_proposal(&id, by, (!reason.is_empty()).then_some(reason.as_str()))?;
         e.ok(&p, || {
             format!("dismissed\n{}", proposal_lines(std::slice::from_ref(&p)))
         })

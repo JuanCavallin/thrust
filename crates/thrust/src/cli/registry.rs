@@ -605,6 +605,7 @@ const COMMANDS: &[Cmd] = &[
     Cmd {
         usage: &[
             "study ls | show <name>            (experiments in .thrust/studies.json and their runs)",
+            "    | close <run-key>              (you: ends an open run without its result)",
         ],
         ..Cmd::NONE
     },

@@ -158,7 +158,7 @@ pub(crate) fn is_fix(subject: &str) -> bool {
 }
 
 /// The tip of the local main branch: the one `origin/HEAD` names, else `main`, else `master`.
-fn main_tip(git: &Git) -> Result<Option<String>> {
+pub(crate) fn main_tip(git: &Git) -> Result<Option<String>> {
     let named = match git.run(&["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]) {
         Ok(o) => o
             .text()

@@ -43,6 +43,8 @@ const FIRST_FORECAST: u64 = 3_000_000;
 const MAX_PLAN_TASKS: usize = 5;
 /// Runner starts of one board before it counts as failed.
 const MAX_STARTS: u32 = 5;
+/// What a planner call counts as until its own count is known, and for good when it failed.
+const PLANNER_TOKENS: u64 = 200_000;
 const PLANNER_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// Landings a fixed cause must stay away for.
@@ -73,6 +75,18 @@ pub fn is_loop_board(svc: &Service<'_>, board_id: &str) -> bool {
     !matches!(svc.read(|c| approved_verify(c, board_id)), Ok(None))
 }
 
+/// Whether the loop filed this proposal: only a person judges it. A failed read counts as yes.
+pub fn filed_by_loop(svc: &Service<'_>, proposal: &str) -> bool {
+    svc.read(|c| {
+        Ok(c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM loop_filed WHERE proposal_id = ?1)",
+            [proposal],
+            |r| r.get(0),
+        )?)
+    })
+    .unwrap_or(true)
+}
+
 /// Why the loop stopped for good, if it did.
 pub fn stopped(svc: &Service<'_>, repo_root: &str) -> Result<Option<String>> {
     svc.read(|c| {
@@ -98,12 +112,17 @@ pub fn stop(svc: &Service<'_>, repo_root: &str, why: &str) -> Result<()> {
     })
 }
 
-/// The person lets the loop act again; the failure count starts over.
+/// The person lets the loop act again: the failure count starts over, and runs whose state was
+/// lost are asked about again.
 pub fn resume(svc: &Service<'_>, repo_root: &str) -> Result<()> {
     svc.tx(|tx| {
         tx.execute(
             "UPDATE loop_state SET stopped = NULL, stopped_at = NULL, failures = 0
              WHERE repo_root = ?1",
+            [repo_root],
+        )?;
+        tx.execute(
+            "UPDATE study_runs SET unknown_checks = 0 WHERE repo_root = ?1 AND unknown_checks > 0",
             [repo_root],
         )?;
         Ok(())
@@ -218,7 +237,8 @@ pub fn spend(svc: &Service<'_>, repo_root: &str) -> Result<Spend> {
             |r| r.get(0),
         )?;
         let mut q = c.prepare(
-            "SELECT state, COALESCE(gpu_hours, 0), COALESCE(launched_at, updated_at) >= ?2
+            "SELECT state, COALESCE(gpu_hours, 0), COALESCE(launched_at, updated_at) >= ?2,
+                    prior_gpu_hours
              FROM study_runs WHERE repo_root = ?1",
         )?;
         let runs = q
@@ -227,15 +247,17 @@ pub fn spend(svc: &Service<'_>, repo_root: &str) -> Result<Spend> {
                     r.get::<_, String>(0)?,
                     r.get::<_, f64>(1)?,
                     r.get::<_, Option<bool>>(2)?.unwrap_or(true),
+                    r.get::<_, f64>(3)?,
                 ))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        for (state, hours, recent) in runs {
+        for (state, hours, recent, prior) in runs {
             if RunState::parse(&state).is_none_or(RunState::open) {
                 s.jobs += 1;
                 s.gpu_hours_reserved += hours;
+                s.gpu_hours += prior;
             } else if recent {
-                s.gpu_hours += hours;
+                s.gpu_hours += hours + prior;
             }
         }
         s.failures = c
@@ -528,9 +550,11 @@ impl<'a, 's> Loop<'a, 's> {
             if !self.filing.get() && matches!(a, Action::File { .. }) {
                 continue;
             }
-            // `loop stop` holds from the next action on, not the next tick.
-            if stopped(self.svc, &self.repo_root)?.is_some() {
-                break;
+            // `loop stop` holds from the next action on, not the next tick. What already runs is
+            // still followed.
+            let follows = matches!(a, Action::CheckRun { .. } | Action::CollectRun { .. });
+            if !follows && stopped(self.svc, &self.repo_root)?.is_some() {
+                continue;
             }
             let d = self.perform(&state, a)?;
             match &d.action {
@@ -577,10 +601,11 @@ impl<'a, 's> Loop<'a, 's> {
             stop(self.svc, &self.repo_root, &why)?;
             stop_reason = Some(why);
         }
-        let views = match g.as_ref() {
+        let mut views = match g.as_ref() {
             Some(g) => self.studies(g, mode, &mut spend)?,
             None => Vec::new(),
         };
+        self.orphans(&mut views, g.is_some())?;
         let (judged, worth, unjudged) = self.svc.read(|c| {
             Ok(c.query_row(
                 "SELECT COALESCE(SUM(p.status IN ('accepted', 'dismissed')), 0),
@@ -807,6 +832,29 @@ impl<'a, 's> Loop<'a, 's> {
         Ok(views)
     }
 
+    /// Open runs whose study is not in `views`: nothing follows them, so the person is told.
+    fn orphans(&self, views: &mut Vec<StudyView>, allowed: bool) -> Result<()> {
+        let file = thrust_core::study::STUDIES_FILE;
+        let why = if !allowed {
+            "nothing is allowed here, `thrust loop allow`".to_owned()
+        } else if views.iter().any(|v| v.name == file) {
+            format!("{file} cannot be read")
+        } else {
+            format!("the study is not in {file}")
+        };
+        for r in studies::runs(self.svc, &self.repo_root)? {
+            if r.state.open() && !views.iter().any(|v| v.name == r.study) {
+                views.push(StudyView {
+                    name: r.study,
+                    open: Some((r.key, r.state, r.unknown_checks)),
+                    problem: Some(why.clone()),
+                    ..StudyView::default()
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Writes the intent, acts, writes the result. An intent that cannot be written is an error:
     /// nothing is done that the ledger does not know of.
     fn perform(&self, state: &State, action: Action) -> Result<Done> {
@@ -1014,6 +1062,7 @@ impl<'a, 's> Loop<'a, 's> {
             .call(&["plan", "prompt", "--no-intake", "--request", &request(c)])
             .map_err(broke)?;
         let schema = plan_schema().to_string();
+        tokens.set(PLANNER_TOKENS);
         let out = planner
             .ask(
                 &[
@@ -1028,7 +1077,9 @@ impl<'a, 's> Loop<'a, 's> {
                 &prompt,
             )
             .map_err(broke)?;
-        tokens.set(judge::result_tokens(&out));
+        if let n @ 1.. = judge::result_tokens(&out) {
+            tokens.set(n);
+        }
         let mut plan = judge::answer_object(&out).map_err(broke)?;
         check_plan(&plan, &verify).map_err(broke)?;
         plan.insert("verify".into(), json!(verify));
@@ -1191,10 +1242,15 @@ impl<'a, 's> Loop<'a, 's> {
         };
         let (svc, repo, root) = (self.svc, self.repo_root.as_str(), self.root.as_path());
         match action {
-            Action::CheckRun { .. } => studies::check(svc, repo, root, s, host, key)
-                .map_err(broke)?
-                .map(|r| format!("run {key} is {}", r.as_str()))
-                .map_err(missed),
+            Action::CheckRun { .. } => {
+                // A cluster that cannot be asked says nothing about the run: the next tick asks
+                // again, however often it takes.
+                let c = studies::check(svc, repo, root, s, host, key)
+                    .map_err(broke)?
+                    .map_err(|m| (missed(m).0, false))?;
+                let text = format!("run {key} is {}", c.state.as_str());
+                if c.lost { Err((text, true)) } else { Ok(text) }
+            }
             Action::CollectRun { .. } => {
                 let v = studies::collect(svc, repo, root, s, host, key)
                     .map_err(broke)?

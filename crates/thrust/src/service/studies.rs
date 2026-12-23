@@ -215,7 +215,7 @@ pub fn launch(
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?13, ?7, ?8, 'launching', ?9, ?10, ?11, ?12, ?12)
              ON CONFLICT(repo_root, run_key) DO UPDATE SET state = 'launching', attempt = ?9,
                unknown_checks = 0, job_id = NULL, log_id = ?11, launched_at = ?12, updated_at = ?12,
-               config = ?13
+               config = ?13, prior_gpu_hours = prior_gpu_hours + gpu_hours
              WHERE state = 'infra_failed' AND attempt = ?9 - 1",
             params![
                 repo_root,
@@ -251,6 +251,7 @@ pub fn launch(
     env.push(("THRUST_STUDY_PARAMS", params_json));
     env.push(("THRUST_STUDY_HYPOTHESIS", l.hypothesis.to_owned()));
     env.push(("THRUST_STUDY_TRY", nth.to_string()));
+    env.push(("THRUST_STUDY_ATTEMPT", l.attempt.to_string()));
     match command(root, &s.commands.launch, &env, SLOW) {
         Ok(v) => {
             let job = match &v["job_id"] {
@@ -276,7 +277,8 @@ pub fn launch(
             svc.tx(|tx| {
                 if l.attempt > 1 {
                     tx.execute(
-                        "UPDATE study_runs SET state = 'infra_failed', attempt = attempt - 1
+                        "UPDATE study_runs SET state = 'infra_failed', attempt = attempt - 1,
+                           prior_gpu_hours = prior_gpu_hours - gpu_hours
                          WHERE repo_root = ?1 AND run_key = ?2 AND state = 'launching'",
                         params![repo_root, l.key],
                     )?;
@@ -305,6 +307,7 @@ fn run_env(host: Option<&str>, run: &Run, nth: usize) -> Vec<(&'static str, Stri
     ));
     env.push(("THRUST_STUDY_HYPOTHESIS", run.hypothesis.clone()));
     env.push(("THRUST_STUDY_TRY", nth.to_string()));
+    env.push(("THRUST_STUDY_ATTEMPT", run.attempt.to_string()));
     env
 }
 
@@ -324,7 +327,16 @@ fn find(svc: &Service<'_>, repo_root: &str, key: &str) -> Result<(Run, usize)> {
     Ok((all[i].clone(), nth))
 }
 
-/// Asks the scheduler about an open run and stores what it said.
+/// What `status` said about a run.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Checked {
+    pub state: RunState,
+    /// It ended without a result and is not tried again.
+    pub lost: bool,
+}
+
+/// Asks the scheduler about an open run and stores what it said. A command that could not answer
+/// changes nothing: only an answer without a known state counts as unknown.
 pub fn check(
     svc: &Service<'_>,
     repo_root: &str,
@@ -332,30 +344,61 @@ pub fn check(
     s: &Study,
     host: Option<&str>,
     key: &str,
-) -> Result<std::result::Result<RunState, Miss>> {
+) -> Result<std::result::Result<Checked, Miss>> {
     let (run, nth) = find(svc, repo_root, key)?;
     if !run.state.open() {
-        return Ok(Ok(run.state));
+        return Ok(Ok(Checked {
+            state: run.state,
+            lost: false,
+        }));
     }
     let seen = match command(root, &s.commands.status, &run_env(host, &run, nth), QUICK) {
         Ok(v) => serde_json::from_value(v["state"].clone()).unwrap_or(JobState::Unknown),
-        Err(why @ (Miss::Login | Miss::Capacity)) => return Ok(Err(why)),
-        Err(Miss::Failed(_)) => JobState::Unknown,
+        Err(why) => return Ok(Err(why)),
     };
     let (state, unknown) = after_status(&run, seen);
     svc.tx(|tx| {
+        // The person may have closed it while the command ran.
         tx.execute(
             "UPDATE study_runs SET state = ?3, unknown_checks = ?4, updated_at = ?5
-             WHERE repo_root = ?1 AND run_key = ?2",
-            params![repo_root, key, state.as_str(), unknown, tx.now()],
+             WHERE repo_root = ?1 AND run_key = ?2 AND state = ?6",
+            params![
+                repo_root,
+                key,
+                state.as_str(),
+                unknown,
+                tx.now(),
+                run.state.as_str()
+            ],
         )?;
         Ok(())
     })?;
     let last_try = run.attempt >= thrust_core::study::MAX_ATTEMPTS;
-    if state == RunState::Failed || (state == RunState::Infra && last_try) {
+    let lost = state == RunState::Failed || (state == RunState::Infra && last_try);
+    if lost {
         settle(svc, repo_root, key, None, None)?;
     }
-    Ok(Ok(state))
+    Ok(Ok(Checked { state, lost }))
+}
+
+/// The person ends an open run without its result. Its job, if there is one, is theirs to cancel.
+pub fn close(svc: &Service<'_>, repo_root: &str, key: &str) -> Result<()> {
+    let (run, _) = find(svc, repo_root, key)?;
+    if !run.state.open() {
+        return super::err(
+            super::Code::Conflict,
+            format!("run {key} is already {}", run.state.as_str()),
+        );
+    }
+    settle(svc, repo_root, key, None, None)?;
+    svc.tx(|tx| {
+        tx.execute(
+            "UPDATE study_runs SET state = 'failed', updated_at = ?3
+             WHERE repo_root = ?1 AND run_key = ?2",
+            params![repo_root, key, tx.now()],
+        )?;
+        Ok(())
+    })
 }
 
 fn settle(
@@ -396,6 +439,7 @@ struct Collected {
     metrics: BTreeMap<String, f64>,
     #[serde(default)]
     artifacts: BTreeMap<String, String>,
+    /// Of every attempt of the run.
     gpu_hours: Option<f64>,
     #[serde(default)]
     evals: Vec<EvalRow>,
@@ -443,6 +487,7 @@ pub fn collect(
         tx.execute(
             "UPDATE study_runs SET state = 'collected', metrics_json = ?3, artifacts_json = ?4,
                value = ?5, next_step = ?6, blocked_by = ?7, gpu_hours = COALESCE(?8, gpu_hours),
+               prior_gpu_hours = CASE WHEN ?8 IS NULL THEN prior_gpu_hours ELSE 0 END,
                updated_at = ?9, collected_at = ?9
              WHERE repo_root = ?1 AND run_key = ?2",
             params![

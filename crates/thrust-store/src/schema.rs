@@ -351,7 +351,7 @@ pub const MIGRATIONS: &[&str] = &[
      state TEXT NOT NULL CHECK(state IN
        ('launching','running','done','collected','infra_failed','failed','unknown')),
      attempt INTEGER NOT NULL DEFAULT 1, unknown_checks INTEGER NOT NULL DEFAULT 0,
-     job_id TEXT, gpu_hours REAL NOT NULL, log_id TEXT NOT NULL, metrics_json TEXT,
+     job_id TEXT, gpu_hours REAL NOT NULL, prior_gpu_hours REAL NOT NULL DEFAULT 0, log_id TEXT NOT NULL, metrics_json TEXT,
      artifacts_json TEXT, value REAL, next_step TEXT, blocked_by TEXT, launched_at TEXT NOT NULL,
      updated_at TEXT NOT NULL, collected_at TEXT, PRIMARY KEY(repo_root, run_key));
    CREATE INDEX study_runs_study ON study_runs(repo_root, study, launched_at);

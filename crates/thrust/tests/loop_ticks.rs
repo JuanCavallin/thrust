@@ -25,7 +25,7 @@ facts) echo '{"metrics":{"ready":1},"manifest":"m1","series":1,"heldout":"h1"}' 
 launch) read -r code < fake/launch
   if [ "$code" = 0 ]; then echo "$THRUST_RUN_KEY $THRUST_STUDY_TRY" >> fake/launches; echo '{"job_id":"7"}'; fi
   exit "$code" ;;
-status) read -r state < fake/state; echo "{\"state\":\"$state\"}" ;;
+status) read -r state < fake/state; [ "$state" = offline ] && exit 1; echo "{\"state\":\"$state\"}" ;;
 collect) echo '{"metrics":{"gain":0.5},"artifacts":{},"gpu_hours":1.0,"evals":[]}' ;;
 esac
 "#;
@@ -259,6 +259,87 @@ fn no_capacity_and_no_login_wait_without_counting_as_failures() {
     w.tick();
     assert_eq!(w.launches().len(), 1);
     assert_eq!(log::list(&w.f.svc(), &w.key, None, 10).unwrap().len(), 1);
+}
+
+#[test]
+fn a_cluster_that_cannot_be_asked_says_nothing_about_the_run() {
+    let w = World::new();
+    w.tick();
+    w.set("state", "offline");
+    for _ in 0..6 {
+        w.tick();
+    }
+    assert_eq!((w.failures(), w.launches().len()), (0, 1));
+    w.set("state", "done");
+    w.tick();
+    w.tick();
+    assert_eq!(w.state(), Some(RunState::Collected));
+}
+
+#[test]
+fn a_stopped_loop_still_collects_what_ran_and_launches_nothing() {
+    let w = World::new();
+    w.tick();
+    looprun::stop(&w.f.svc(), &w.key, "enough").unwrap();
+    w.set("state", "done");
+    for _ in 0..3 {
+        w.tick();
+    }
+    assert_eq!(w.state(), Some(RunState::Collected));
+    assert_eq!(w.launches().len(), 1);
+}
+
+#[test]
+fn a_failed_job_counts_once_as_a_failure() {
+    let w = World::new();
+    w.tick();
+    w.set("state", "failed");
+    w.tick();
+    assert_eq!((w.state(), w.failures()), (Some(RunState::Failed), 1));
+}
+
+#[test]
+fn a_retry_keeps_the_hours_of_the_attempt_before_it() {
+    let w = World::new();
+    w.tick();
+    w.set("state", "infra_failed");
+    w.tick();
+    assert_eq!((w.state(), w.failures()), (Some(RunState::Infra), 0));
+    // No free GPU: the retry is taken back and nothing is charged twice.
+    let spent = || {
+        let s = looprun::spend(&w.f.svc(), &w.key).unwrap();
+        s.gpu_hours + s.gpu_hours_reserved
+    };
+    w.set("launch", "75");
+    w.tick();
+    assert_eq!(spent(), 2.0);
+    w.set("launch", "0");
+    w.tick();
+    assert_eq!((w.launches().len(), spent()), (2, 4.0));
+    w.tick();
+    assert_eq!((w.state(), w.failures()), (Some(RunState::Infra), 1));
+}
+
+#[test]
+fn a_run_whose_study_is_gone_is_named_until_the_person_closes_it() {
+    let w = World::new();
+    w.tick();
+    let empty = r#"{"schema_version": 1, "studies": []}"#;
+    write(&w.repo.root, ".thrust/studies.json", empty);
+    let t = w.tick();
+    let named = |t: &Ticked| {
+        t.waiting
+            .iter()
+            .filter(|x| x.contains("not followed"))
+            .count()
+    };
+    assert_eq!(named(&t), 1, "{t:?}");
+    let key = studies::runs(&w.f.svc(), &w.key).unwrap()[0].key.clone();
+    studies::close(&w.f.svc(), &w.key, &key).unwrap();
+    assert!(studies::close(&w.f.svc(), &w.key, &key).is_err());
+    assert_eq!(w.state(), Some(RunState::Failed));
+    assert_eq!(log::unsettled(&w.f.svc(), &w.key).unwrap().len(), 0);
+    assert_eq!(named(&w.tick()), 0);
 }
 
 #[test]

@@ -13,6 +13,8 @@ use crate::proc::{EnvPolicy, RunSpec, run_bounded};
 
 /// The exit code of a loop that wants to be started again on the build it adopted.
 pub const EXIT_ADOPT: i32 = 86;
+/// The exit code of a loop that found another one running: no fault of its build.
+pub const EXIT_HELD: i32 = 87;
 /// Set for the loop process the supervisor starts.
 pub const CHILD_ENV: &str = "THRUST_LOOP_CHILD";
 
@@ -54,10 +56,10 @@ pub fn binary(home: &Path, build: &str) -> PathBuf {
         .join(format!("thrust{}", std::env::consts::EXE_SUFFIX))
 }
 
-/// The commit checked out in `root`, when the loop does not run it and did not refuse it.
+/// The tip of the main branch, when the loop does not run it and did not refuse it. What is
+/// checked out in `root` does not matter: it may be a branch that never lands.
 pub fn newer(root: &Path, home: &Path) -> Option<String> {
-    let head = Git::new(root).run(&["rev-parse", "HEAD"]).ok()?;
-    let head = head.text().trim().to_owned();
+    let head = super::landings::main_tip(&Git::new(root)).ok()??;
     let b = read(home);
     let known = [&b.current, &b.refused]
         .into_iter()
@@ -66,21 +68,19 @@ pub fn newer(root: &Path, home: &Path) -> Option<String> {
     (!known && !head.is_empty()).then_some(head)
 }
 
-/// Goes back to the previous build, for one that does not start.
+/// Drops a build that does not start, for the one before it. `None` when there is none: the loop
+/// then runs from the installed binary.
 pub fn roll_back(home: &Path) -> Result<Option<PathBuf>, String> {
     let b = read(home);
-    let Some(prev) = b.previous.clone() else {
-        return Ok(None);
-    };
     write(
         home,
         &Builds {
             refused: b.current,
-            current: Some(prev.clone()),
+            current: b.previous.clone(),
             previous: None,
         },
     )?;
-    Ok(Some(binary(home, &prev)))
+    Ok(b.previous.map(|p| binary(home, &p)))
 }
 
 /// Checks and builds a commit in a worktree of its own and makes it the loop's binary.
@@ -184,5 +184,58 @@ fn prune(home: &Path, b: &Builds) {
             // One still running on Windows stays until the next time.
             let _ = std::fs::remove_dir_all(d.path());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_first_build_that_does_not_start_leaves_the_installed_binary() {
+        let home = tempfile::tempdir().unwrap();
+        let set = |current: &str, previous: Option<&str>| {
+            let b = Builds {
+                current: Some(current.into()),
+                previous: previous.map(Into::into),
+                refused: None,
+            };
+            write(home.path(), &b).unwrap();
+        };
+        set("b", Some("a"));
+        assert_eq!(
+            roll_back(home.path()).unwrap(),
+            Some(binary(home.path(), "a"))
+        );
+        assert_eq!(read(home.path()).refused.as_deref(), Some("b"));
+        set("b", None);
+        assert_eq!(roll_back(home.path()).unwrap(), None);
+        let b = read(home.path());
+        assert_eq!((b.current, b.refused.as_deref()), (None, Some("b")));
+    }
+
+    #[test]
+    fn only_what_landed_on_main_is_a_newer_build() {
+        let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let git = Git::new(repo.path());
+        let commit = |m: &str| {
+            let who = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+            let mut args = who.to_vec();
+            args.extend(["commit", "-q", "--allow-empty", "-m", m]);
+            git.run(&args).unwrap();
+            let head = git.run(&["rev-parse", "HEAD"]).unwrap();
+            head.text().trim().to_owned()
+        };
+        git.run(&["init", "-q", "-b", "main"]).unwrap();
+        let landed = commit("one");
+        git.run(&["checkout", "-q", "-b", "feature"]).unwrap();
+        commit("two");
+        assert_eq!(newer(repo.path(), home.path()), Some(landed.clone()));
+        let b = Builds {
+            refused: Some(landed),
+            ..Builds::default()
+        };
+        write(home.path(), &b).unwrap();
+        assert_eq!(newer(repo.path(), home.path()), None);
     }
 }

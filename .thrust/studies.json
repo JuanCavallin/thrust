@@ -23,6 +23,7 @@
         "tools/planner-rl/study.py",
         "tools/planner-rl/eval.py",
         "tools/planner-rl/reward.py",
+        "tools/planner-rl/train.py",
         "tools/planner-rl/slurm/pipeline.sh",
         "tools/planner-rl/slurm/pipeline.sbatch",
         "tools/planner-rl/slurm/gpu_capacity.sh",

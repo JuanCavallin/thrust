@@ -4,7 +4,8 @@ the most time, and does what its mode allows.
 
 Modes (`autonomy` in `.thrust/settings.json`, except `full`):
 
-- `manual` and `bounded`: it files proposals on your open board. You accept or dismiss them.
+- `manual` and `bounded`: it files proposals on your open board. You accept or dismiss them. That takes a
+  terminal: `thrust task accept <id>` or `thrust task dismiss <id>`.
 - `full`: it also plans boards of its own, runs them, lands them on the local main branch, runs
   approved studies, and puts a tuned parameter back when tasks land less often. Until you have
   judged 10 of its proposals and accepted 7, it only files proposals.
@@ -30,6 +31,8 @@ budget, and four commands (`facts`, `launch`, `status`, `collect`). Each prints 
 as its last line. Exit 75 means no capacity and 77 means you must log in; both are waits. Approve
 one with `thrust loop allow --study <name> [--ssh-host <host>]`. The approval ends when its entry
 or one of its scripts changes. `thrust study ls` and `thrust study show <name>` print the runs.
+A run whose state was lost, or whose study is gone, is named in `loop status`: look at the job, then
+`thrust loop resume` asks again and `thrust study close <run-key>` ends the run without a result.
 
 Protected files are held for you even when the loop's checks pass: its own rules and limits, the
 gate, CI, settings and study files. Add your own in `.thrust/settings.json`:

@@ -66,6 +66,17 @@ class StudyTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"THRUST_STUDY_PARAMS": '{"gate": 1}'}), self.assertRaises(study.Miss):
             study.launch("ab12")
 
+    def test_an_attempt_has_a_job_name_of_its_own(self):
+        with mock.patch.dict(os.environ, {"THRUST_STUDY_ATTEMPT": "2"}):
+            with ran(out="===123\n") as run:
+                study.launch("ab12")
+            self.assertIn(b"export attempt=2\n", run.call_args.kwargs["input"])
+            with ran(out="===\n===\n===t|FAILED\n") as run:
+                self.assertEqual(study.status("ab12"), {"state": "failed"})
+            self.assertIn(b"export attempt=2\n", run.call_args.kwargs["input"])
+        for script in (study.LAUNCH, study.STATUS):
+            self.assertIn('name="thrust-$key-$attempt"', script)
+
     def test_a_host_that_is_an_option_is_refused(self):
         with mock.patch.dict(os.environ, {"THRUST_SSH_HOST": "-oProxyCommand=x"}), ran() as run:
             with self.assertRaises(study.Miss):
@@ -73,10 +84,11 @@ class StudyTest(unittest.TestCase):
         run.assert_not_called()
 
     def test_job_states(self):
-        for args, want in ((("0", "PENDING", ""), "queued"), (("0", "RUNNING", "x|FAILED"), "running"),
-                           (("0", "", ""), "absent"), (("1", "", "t|COMPLETED"), "done"),
-                           (("1", "", "t|FAILED"), "done"), (("0", "", "t|FAILED"), "failed"),
-                           (("1", "", "t|NODE_FAIL"), "infra_failed"), (("0", "", "t|CANCELLED by 5"), "failed")):
+        for args, want in ((("", "PENDING", ""), "queued"), (("", "RUNNING", "x|FAILED"), "running"),
+                           (("", "", ""), "absent"), (("True", "", "t|COMPLETED"), "done"),
+                           (("False", "", "t|FAILED"), "done"), (("", "", "t|FAILED"), "failed"),
+                           (("True", "", "t|FAILED"), "failed"),
+                           (("False", "", "t|NODE_FAIL"), "infra_failed"), (("", "", "t|CANCELLED by 5"), "failed")):
             self.assertEqual(study.job_state(*args), want, args)
 
     def test_collect_reads_the_last_gate_and_the_gpu_time(self):
@@ -88,7 +100,10 @@ class StudyTest(unittest.TestCase):
         self.assertEqual(got["gpu_hours"], 2)
         self.assertAlmostEqual(got["metrics"]["reward_delta"], 0.2)
         self.assertEqual((got["metrics"]["heldout_pass"], got["artifacts"]["grpo-gate"]), (0, "bb"))
-        self.assertEqual(study.results(text + "\n")["metrics"]["reward_delta"], 0.0)
+        with self.assertRaises(study.Miss):
+            study.results(text + "\n")
+        no = "===\n===sft aa\n" + json.dumps({**sft, "pass": False}) + "\n"
+        self.assertEqual(study.results(no)["metrics"]["reward_delta"], 0.0)
         with self.assertRaises(study.Miss):
             study.results("===\n")
 

@@ -14,7 +14,7 @@ use thrust_core::study::Study;
 use crate::cli::*;
 use crate::runner::{RunError, RunnerLock};
 use crate::service::grant::{self, Grant};
-use crate::service::loopbuild::{self, CHILD_ENV, EXIT_ADOPT};
+use crate::service::loopbuild::{self, CHILD_ENV, EXIT_ADOPT, EXIT_HELD};
 use crate::service::looprun::{self, Loop, Ticked};
 use crate::service::{log as evlog, settings, studies, unblock};
 
@@ -50,6 +50,19 @@ impl Cx {
     /// Only the person at a terminal gets past this.
     pub(in crate::cli) fn person(&self, what: &str, word: &str) -> Result<(), CliError> {
         grant::confirm_person(self.a.has("session"), what, word).map_err(usage)
+    }
+
+    /// [`Cx::person`], when the loop filed the proposal: what it may do next hangs on the verdict.
+    pub(in crate::cli) fn person_for_proposal(
+        &self,
+        svc: &crate::service::Service<'_>,
+        id: &str,
+        word: &str,
+    ) -> Result<(), CliError> {
+        if crate::service::looprun::filed_by_loop(svc, id) {
+            self.person(&format!("{word} a proposal of the loop"), word)?;
+        }
+        Ok(())
     }
 
     /// [`Cx::person`], when the loop made the task's board. A task that is not there passes: the
@@ -97,14 +110,22 @@ impl Cx {
             "loop-{}",
             &thrust_core::outcome::hash_hex(repo.as_bytes())[..16]
         );
-        let _lock = RunnerLock::acquire(&db_path(), &lock).map_err(|x| match x {
-            // The message ends with what the holder wrote about itself: its pid and start.
-            RunError::Locked(m) => usage(format!(
-                "another `thrust loop` already runs for this repository {}",
-                m.find('{').map_or("", |i| &m[i..])
-            )),
-            x => usage(x.to_string()),
-        })?;
+        let _lock = match RunnerLock::acquire(&db_path(), &lock) {
+            Ok(l) => l,
+            Err(RunError::Locked(m)) => {
+                // The message ends with what the holder wrote about itself: its pid and start.
+                let m = format!(
+                    "another `thrust loop` already runs for this repository {}",
+                    m.find('{').map_or("", |i| &m[i..])
+                );
+                if child {
+                    eprintln!("loop: {m}");
+                    std::process::exit(EXIT_HELD);
+                }
+                return Err(usage(m));
+            }
+            Err(x) => return Err(usage(x.to_string())),
+        };
         let exe = std::env::current_exe().map_err(|x| usage(x.to_string()))?;
         let l = Loop::new(&svc, db_path(), &repo, root.clone(), exe, home.clone());
         l.recover()?;
@@ -244,6 +265,14 @@ impl Cx {
         let g = grant::load(&grant::default_dir(), &repo)
             .map_err(usage)?
             .unwrap_or_default();
+        if self.a.pos.get(1).is_some_and(|v| v == "close") {
+            let key = self.a.need(2, "run key")?;
+            self.person("end a study run without its result", "close")?;
+            studies::close(&self.svc()?, &repo, key)?;
+            return e.ok(&json!({"key": key, "state": "failed"}), || {
+                format!("run {key} is closed; a job it still has is yours to cancel")
+            });
+        }
         let one = match self.a.pos.get(1).map_or("ls", String::as_str) {
             "ls" => None,
             "show" => Some(self.a.need(2, "study name")?.to_owned()),
@@ -333,11 +362,10 @@ fn supervise(home: &std::path::Path) -> Out {
         match status.code() {
             Some(EXIT_ADOPT) => {}
             Some(0) => return Ok((String::new(), 0)),
+            Some(EXIT_HELD) => return Err(usage("the loop did not start")),
             _ if adopted.is_some() && began.elapsed() < BROKEN_AFTER => {
                 eprintln!("loop: the adopted build failed at once; going back");
-                if loopbuild::roll_back(home).map_err(usage)?.is_none() {
-                    return Err(usage("the loop's build does not start"));
-                }
+                loopbuild::roll_back(home).map_err(usage)?;
             }
             code => return Err(usage(format!("the loop ended with {code:?}"))),
         }

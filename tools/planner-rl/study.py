@@ -44,8 +44,10 @@ cat "$base/freeze.json"
 """
 
 LAUNCH = PRELUDE + r"""
-name="thrust-$key"
-[[ -z $(squeue -h --me -n "$name" -o %i) ]] || { echo "a job named $name exists" >&2; exit 3; }
+name="thrust-$key-$attempt"
+# Every attempt of the run writes in the same folder, so none may still be there.
+names=$(seq -s, -f "thrust-$key-%g" 1 "$attempt")
+[[ -z $(squeue -h --me -n "$names" -o %i) ]] || { echo "a job of run $key exists" >&2; exit 3; }
 python3 "$code/freeze.py" check --root "$base" >&2
 bash "$code/slurm/gpu_capacity.sh" 2 >&2
 # A run writes only in its own folder; the frozen inputs are linked, never copied over.
@@ -64,11 +66,12 @@ printf '===%s\n' "${job%%;*}"
 """
 
 STATUS = PRELUDE + r"""
-name="thrust-$key"
+name="thrust-$key-$attempt"
 live=$(squeue -h --me -n "$name" -o %T)
 past=$(sacct -X -n -P --name "$name" -S now-60days -o End,State)
-gate=0
-compgen -G "$base/studies/$key/runs/*/*/gate-*.json" >/dev/null && gate=1
+last=$(ls -t "$base/studies/$key"/runs/*/*/gate-*.json 2>/dev/null | grep -v passed | head -1 || true)
+gate=
+[[ -z $last ]] || gate=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["pass"])' "$last" 2>/dev/null || true)
 printf '===%s\n===%s\n===%s\n' "$gate" "$(head -1 <<< "$live")" "$(sort <<< "$past" | tail -1)"
 """
 
@@ -164,13 +167,18 @@ def facts(_key):
     }
 
 
+def attempt():
+    """Part of the job's name: a retry must not read the state of the job before it."""
+    return int(os.environ.get("THRUST_STUDY_ATTEMPT") or 1)
+
+
 def launch(key):
     params = json.loads(os.environ.get("THRUST_STUDY_PARAMS") or "{}")
     unknown = params.keys() - STEPS.keys()
     if unknown:
         raise Miss(1, f"unknown parameters: {sorted(unknown)}")
     steps = {STEPS[k]: int(v) for k, v in params.items()}
-    out = remote(LAUNCH, key=key, stages=STAGES, driver_time="2-00:00:00", THRUST_RL_ATTEMPTS=2,
+    out = remote(LAUNCH, key=key, attempt=attempt(), stages=STAGES, driver_time="2-00:00:00", THRUST_RL_ATTEMPTS=2,
                  THRUST_RL_WALLTIME="1-00:00:00",
                  THRUST_STUDY_TRY=int(os.environ.get("THRUST_STUDY_TRY") or 1), **steps)
     job = out[3:].strip()
@@ -189,14 +197,15 @@ def job_state(gate, live, past):
         return "queued"
     if state in RUNNING:
         return "running"
-    # A held-out gate that says no ends the driver with an error, and is a result.
-    if state == "COMPLETED" or (gate == "1" and state == "FAILED"):
+    # A held-out gate that says no ends the driver with an error, and is a result. An error after
+    # a gate that passed is a crash.
+    if state == "COMPLETED" or (gate == "False" and state == "FAILED"):
         return "done"
     return "infra_failed" if state in INFRA else "failed"
 
 
 def status(key):
-    gate, live, past = (line[3:].strip() for line in remote(STATUS, key=key).splitlines()[:3])
+    gate, live, past = (line[3:].strip() for line in remote(STATUS, key=key, attempt=attempt()).splitlines()[:3])
     return {"state": job_state(gate, live, past)}
 
 
@@ -219,6 +228,7 @@ def results(text):
         report = json.loads(body)
         arm = report.get("arms", {}).get("candidate", report)
         metrics.update(valid_rate=arm["valid_rate"], truncations=arm["truncations"])
+        passed = report["pass"]
         if stage == "grpo":
             deltas = [c["mean_deltas"]["scalar"] for c in report["comparisons"]]
             # A cluster checkout that ignores the try number would let a later try pass too easily.
@@ -229,6 +239,8 @@ def results(text):
     if stage is None:
         raise Miss(1, "the run left no held-out gate")
     if stage == "sft":
+        if passed:
+            raise Miss(1, "the first gate passed and the last one is missing")
         # It never got past the first stage: no gain over the baseline.
         metrics["reward_delta"] = 0.0
     return {"metrics": metrics, "artifacts": artifacts, "gpu_hours": gpu_hours(first.splitlines())}
