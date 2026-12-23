@@ -28,6 +28,49 @@ const LIST_MAX: usize = 5;
 /// Characters kept of one named item.
 const ITEM_CAP: usize = 120;
 
+/// Work of the loop that changes how the loop is judged or limited waits for a person, whatever
+/// the board's approval says.
+pub fn loop_paths(
+    svc: &crate::service::Service<'_>,
+    git: &Git,
+    t0: &str,
+    board_id: &str,
+) -> Result<Option<String>> {
+    if !crate::service::looprun::is_loop_board(svc, board_id) {
+        return Ok(None);
+    }
+    let more = match crate::service::settings::RepoSettings::of_repo(git.cwd())
+        .and_then(|s| s.loop_protected())
+    {
+        Ok(more) => more.unwrap_or_default(),
+        Err(why) => return Ok(Some(format!("{HOLD_MARK}{why}"))),
+    };
+    // Without rename detection a file moved away is listed under its old name too.
+    let out = git
+        .run(&[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            t0,
+            "HEAD",
+            "--",
+        ])
+        .map_err(git_err)?;
+    let paths: Vec<String> = out
+        .text()
+        .split('\0')
+        .filter(|p| !p.is_empty() && thrust_core::protected::loop_protected(p, &more))
+        .map(str::to_owned)
+        .collect();
+    Ok((!paths.is_empty()).then(|| {
+        format!(
+            "{HOLD_MARK}the loop changed protected files ({})",
+            list(&paths)
+        )
+    }))
+}
+
 /// What the pre-verify read of a branch found.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Found {

@@ -17,6 +17,7 @@ use thrust_git::{Git, tree::blobs_at};
 use thrust_store::rusqlite::OptionalExtension;
 use thrust_store::{Conn, EventType, Tx, rusqlite};
 
+use super::settings::RepoSettings;
 use super::{BoardError, Code, Result, Service, Task, bad_row, err, must_task};
 use crate::cli::output::{Cap, untrusted};
 
@@ -253,19 +254,20 @@ fn validate(m: &NewMemory) -> Result<Vec<String>> {
 impl Service<'_> {
     /// Records a quarantined memory item from `task_id`, or reinforces a strongly matching
     /// non-rejected item of the same repo. Caps count every row, whatever its status. With
-    /// `THRUST_JUDGE=shadow`, a match in the weak band also goes to the judge (service/judge.rs).
+    /// the judge on (`THRUST_JUDGE`, `experiments.judge`), a match in the weak band also goes to the judge (service/judge.rs).
     pub fn memory_propose(
         &self,
         task_id: &str,
         session: &str,
         m: &NewMemory,
     ) -> Result<ProposeOutcome> {
-        self.memory_propose_with(
-            task_id,
-            session,
-            m,
-            super::judge::Judge::from_env().as_ref(),
-        )
+        let judge = super::judge::Judge::resolve(|| {
+            let root = self
+                .read(|c| Ok(super::must_board(c, &must_task(c, task_id)?.board_id)?.repo_root))
+                .ok()?;
+            RepoSettings::read(&super::unblock::main_worktree(&root)?).ok()
+        });
+        self.memory_propose_with(task_id, session, m, judge.as_ref())
     }
 
     /// [`Service::memory_propose`] with an explicit judge (`None`: no judge). The rule decides;
@@ -926,7 +928,8 @@ fn gotcha_linked(c: &Conn, item: &MemoryItem) -> Result<bool> {
            JOIN boards b ON b.id = t.board_id \
            WHERE b.repo_root = ?1 AND length(tr.test_id) >= 4 AND instr(?2, tr.test_id) > 0) \
          OR EXISTS (SELECT 1 FROM failure_signatures f WHERE f.repo_root = ?1 \
-           AND length(f.signature) >= 12 AND instr(?2, substr(f.signature, 1, 60)) > 0)",
+           AND length(f.signature) >= 12 AND f.signature <> 'unclassified' \
+           AND instr(?2, substr(f.signature, 1, 60)) > 0)",
         rusqlite::params![item.repo_root, text],
         |r| r.get(0),
     )?)
@@ -990,15 +993,19 @@ pub fn sync_failure_items(svc: &Service<'_>, repo_root: &str) -> Result<()> {
         let now = tx.now();
         let mut live: BTreeSet<String> = BTreeSet::new();
         for k in &known {
-            let Some(first) = k.resolutions.first() else {
+            // An item needs a task and board as its origin. A failure only direct commits
+            // resolved has neither; it stays in the ledger.
+            let Some((first, origin)) = k
+                .resolutions
+                .iter()
+                .find_map(|r| r.task_id.as_ref().map(|t| (r, t)))
+            else {
                 continue;
             };
             let Some(board) = tx
-                .query_row(
-                    "SELECT board_id FROM tasks WHERE id = ?1",
-                    [&first.task_id],
-                    |r| r.get::<_, String>(0),
-                )
+                .query_row("SELECT board_id FROM tasks WHERE id = ?1", [origin], |r| {
+                    r.get::<_, String>(0)
+                })
                 .optional()?
             else {
                 continue;
@@ -1007,8 +1014,9 @@ pub fn sync_failure_items(svc: &Service<'_>, repo_root: &str) -> Result<()> {
             for r in &k.resolutions {
                 let blobs: String = tx.query_row(
                     "SELECT blobs_json FROM failure_resolutions \
-                     WHERE repo_root = ?1 AND signature = ?2 AND task_id = ?3",
-                    rusqlite::params![repo_root, k.signature, r.task_id],
+                     WHERE repo_root = ?1 AND signature = ?2 AND task_id IS ?3 \
+                       AND commit_sha = ?4",
+                    rusqlite::params![repo_root, k.signature, r.task_id, r.commit],
                     |r| r.get(0),
                 )?;
                 let blobs: BTreeMap<String, String> =

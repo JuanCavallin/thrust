@@ -542,8 +542,11 @@ const COMMANDS: &[Cmd] = &[
         usage: &[
             "tune promote <param> --evidence <file>   (refused without 6+ pairs, an interval above zero,",
             "                                          no landed loss and a matching manifest)",
+            "       or with --recorded instead of a file: on its last eval run in the ledger, where",
+            "                                          each earlier candidate widens the interval",
         ],
         values: &["evidence"],
+        bools: &["recorded"],
         ..Cmd::NONE
     },
     Cmd {
@@ -568,6 +571,42 @@ const COMMANDS: &[Cmd] = &[
     Cmd {
         usage: &[
             "failures ls [--json]              (known failures: repeated signatures and what resolved them)",
+        ],
+        ..Cmd::NONE
+    },
+    Cmd {
+        usage: &[
+            "log ls [--subject repo|thrust] [--limit <n>] | show <id> | export   (what was chosen, what it was",
+            "       expected to do, and what it did; export prints Markdown)",
+        ],
+        values: &["subject", "limit"],
+        ..Cmd::NONE
+    },
+    Cmd {
+        usage: &[
+            "loop [--once] [--interval <minutes>]   (learn from what landed and failed, and act on it)",
+            "  loop status | stop | resume          (use against limits; `help loop` explains the modes)",
+            "  loop allow [--tokens-per-day <n>] [--gpu-hours <n>] [--study-jobs <n>] [--boards-per-day <n>]",
+            "             [--max-failures <n>] [--verify <command>] [--study <names>] [--ssh-host <host>] [--off]",
+        ],
+        values: &[
+            "interval",
+            "tokens-per-day",
+            "gpu-hours",
+            "study-jobs",
+            "boards-per-day",
+            "max-failures",
+            "verify",
+            "study",
+            "ssh-host",
+        ],
+        bools: &["once", "off"],
+        ..Cmd::NONE
+    },
+    Cmd {
+        usage: &[
+            "study ls | show <name>            (experiments in .thrust/studies.json and their runs)",
+            "    | close <run-key>              (you: ends an open run without its result)",
         ],
         ..Cmd::NONE
     },
@@ -617,8 +656,8 @@ mod tests {
     /// [`BoardAction`], or they never reach it (`run`, `mcp`, `help`). A new command group of
     /// that kind goes here; a single such command in a gated group goes in [`UNGATED`].
     const UNGATED_GROUPS: &[&str] = &[
-        "ui", "gate", "tune", "setup", "skill", "db", "doctor", "stats", "failures", "run", "mcp",
-        "help", "handoff",
+        "ui", "gate", "tune", "setup", "skill", "db", "doctor", "stats", "failures", "log", "loop",
+        "study", "run", "mcp", "help", "handoff",
     ];
     const UNGATED: &[&str] = &["board.map", "board.replay", "plan.recall", "plan.score"];
 

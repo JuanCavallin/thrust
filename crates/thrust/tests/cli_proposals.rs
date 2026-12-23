@@ -450,3 +450,44 @@ fn dismiss_accepts_reason_flag() {
     .unwrap();
     assert_eq!(d["decidedReason"], "why");
 }
+
+#[test]
+fn a_proposal_the_loop_filed_needs_a_person_at_a_terminal() {
+    let (d, db) = board();
+    let (c, db) = (d.path(), db.as_path());
+    let propose = |title: &str| {
+        let args = [
+            "task",
+            "propose",
+            "--title",
+            title,
+            "--acceptance",
+            "w",
+            "--scope",
+            "src/x.ts",
+            "--reason",
+            "r",
+            "--session",
+            "p",
+            "--json",
+        ];
+        let p: Value = serde_json::from_str(&ok(c, db, &args)).unwrap();
+        p["id"].as_str().unwrap().to_owned()
+    };
+    let (filed, other) = (propose("one"), propose("two"));
+    thrust_store::rusqlite::Connection::open(db)
+        .unwrap()
+        .execute(
+            "INSERT INTO loop_filed (repo_root, cause_key, count, proposal_id, at)
+             VALUES ('r', 'c', 1, ?1, 'now')",
+            [&filed],
+        )
+        .unwrap();
+    for verb in ["accept", "dismiss"] {
+        let (code, _, err) = thrust(c, db, &["task", verb, &filed]);
+        assert_ne!(code, 0, "{verb}: {err}");
+    }
+    let list = ok(c, db, &["task", "proposals"]);
+    assert!(list.contains(&format!("{filed}  proposed")), "{list}");
+    ok(c, db, &["task", "dismiss", &other, "--session", "p"]);
+}

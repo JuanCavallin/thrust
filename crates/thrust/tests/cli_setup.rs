@@ -288,8 +288,10 @@ fn write_refuses_edits() {
     assert_eq!(v["settings"]["mode"], "shared");
 
     // A person's edit is refused, naming the file, and left as it is.
-    let edited = settings.replace("\"30m\"", "\"2h\"");
-    assert_ne!(edited, settings);
+    let mut edit: Value = serde_json::from_str(&settings).unwrap();
+    edit["verify"][0] = "mine".into();
+    edit["rails"]["timeout"] = "2h".into();
+    let edited = edit.to_string();
     std::fs::write(root.join(SETTINGS), &edited).unwrap();
     let (code, out, err) = f.setup(&["--write"]);
     assert_eq!(code, 1, "{out} {err}");
@@ -301,13 +303,14 @@ fn write_refuses_edits() {
         edited
     );
 
-    // --force replaces it.
+    // --force replaces what setup works out itself and keeps the choices only a person makes.
     let (code, out, err) = f.setup(&["--write", "--force", "--json"]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(json(&out)["written"][0]["action"], "overwritten");
     let s: Value =
         serde_json::from_str(&std::fs::read_to_string(root.join(SETTINGS)).unwrap()).unwrap();
-    assert_eq!(s["rails"]["timeout"], "30m");
+    assert_eq!(s["verify"][0], "cargo");
+    assert_eq!(s["rails"]["timeout"], "2h");
 
     // --skills over the fixture's hand-written self-test skill: refused like any edited file,
     // and nothing changes (tests/cli_setup_skills.rs covers the skills themselves).

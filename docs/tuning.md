@@ -79,6 +79,13 @@ a revert on `--board` or the repo's board) and changes the config fingerprint: t
 parameters' hash is part of the outcome ledger's profile hash, so evidence measured under the
 old config no longer matches.
 
+`tune promote <param> --recorded` takes no file: the pairs come from the parameter's last eval run
+in the ledger, which a study's `collect` recorded. Two rules are stricter there. The k-th candidate
+tried for a parameter needs an interval of 1 - 0.05/k above zero, failed tries included, and the
+run must have used the values in force now. A fixture that screened a candidate is no evidence for
+it. This is the only way `thrust loop` promotes; it logs a prediction, and if tasks then land less
+often it puts the previous value back.
+
 ## Caveats
 
 Graders are noisy: a regrade can move up to 3 tests and raters spread about 4 points (tide

@@ -40,14 +40,11 @@ const BATCH_LOCK: &str = ".pool-batch.lock";
 /// How long a lease or release waits for [`POOL_LOCK`].
 const LOCK_WAIT: Duration = Duration::from_secs(120);
 const POLL: Duration = Duration::from_millis(100);
-/// `.thrust/settings.json`, relative to the main worktree.
-const SETTINGS_FILE: &str = ".thrust/settings.json";
 
 /// Whether the pool is on for the repo whose main worktree is `main`: `worktrees.pool` in its
 /// `.thrust/settings.json`. Off when the file, the key or valid JSON is missing.
 pub fn enabled(main: &Path) -> bool {
-    std::fs::read_to_string(main.join(SETTINGS_FILE))
-        .ok()
+    crate::service::settings::read_text(main)
         .and_then(|t| serde_json::from_str::<Settings>(&t).ok())
         .is_some_and(|s| s.worktrees.pool)
 }

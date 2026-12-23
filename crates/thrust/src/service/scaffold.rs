@@ -34,8 +34,6 @@ use super::{BoardError, Code, DEFAULT_VERIFY_TIMEOUT, Result, Service, VERIFY_OU
 use crate::clock;
 use crate::proc::{EnvPolicy, RunSpec, run_bounded};
 
-/// `.thrust/settings.json`, relative to the main worktree.
-const SETTINGS_FILE: &str = ".thrust/settings.json";
 /// The trailer that marks a scaffold commit.
 pub const TRAILER: &str = "Thrust-Scaffold";
 /// The board label in the trailer of a scaffold landed without a board.
@@ -44,8 +42,7 @@ const NO_BOARD: &str = "-";
 /// Whether the scaffold is on for `plan apply` in the repo whose main worktree is `main`.
 /// Off when the file, the key or valid JSON is missing.
 pub fn enabled(main: &Path) -> bool {
-    let Some(v) = std::fs::read_to_string(main.join(SETTINGS_FILE))
-        .ok()
+    let Some(v) = crate::service::settings::read_text(main)
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
     else {
         return false;

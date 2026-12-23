@@ -2192,52 +2192,62 @@ const USAGE: &str = concat!(
     " [--on-usage-limit ask|switch|wait] [--json]",
 );
 
-/// Applies the execution mode, when there is one, to `opts`: `--mode`, else `run.mode` in the
-/// main worktree's `.thrust/settings.json`. Returns the log line naming what the mode decided.
-/// `None` and no settings mode leave `opts` as it is, and nothing but the one settings file
-/// is read for it. An unreadable mode or workers setting refuses the run.
-fn apply_mode(
-    opts: &mut RunOptions,
-    flag: Option<ExecMode>,
-    flag_workers: Option<Workers>,
-) -> Result<Option<String>, String> {
-    let main = thrust_git::Git::new(&opts.cwd);
-    let settings = crate::service::merge::main_worktree(&main)
-        .map(|m| mode::read_settings(&m))
-        .unwrap_or_default();
-    let m = match (flag, settings.mode) {
-        (Some(m), _) => m,
-        (None, Some(raw)) => {
-            ExecMode::parse(&raw).map_err(|e| format!(".thrust/settings.json run.mode: {e}"))?
-        }
-        (None, None) => return Ok(None),
+/// How long a session may run when neither `--timeout` nor `rails.timeout` says.
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// The `thrust run` flags that beat a value in `.thrust/settings.json`; `None` was not given.
+struct RunFlags {
+    mode: Option<ExecMode>,
+    workers: Option<Workers>,
+    turn_cap: Option<u32>,
+    timeout: Option<Duration>,
+    adaptive_route: Option<adaptive::Mode>,
+}
+
+/// Fills `opts` from the flags, else the main worktree's `.thrust/settings.json`, else the
+/// execution mode's preset ([`ExecMode::Default`] when none is named) and the built-in values.
+/// Returns the log line naming what the mode decided. A setting the run would use but cannot
+/// read refuses it; one a flag replaces is not looked at.
+fn apply_settings(opts: &mut RunOptions, flags: &RunFlags) -> Result<String, String> {
+    use crate::service::settings::{ADAPTIVE_ROUTE, RepoSettings};
+    let s = RepoSettings::of_repo(&opts.cwd)?;
+    let mode = match flags.mode {
+        Some(m) => m,
+        None => s.run_mode()?.unwrap_or(ExecMode::Default),
     };
-    let from_settings = match &settings.workers {
-        Some(w) => Some((
-            Workers::parse(w).map_err(|e| format!(".thrust/settings.json workers: {e}"))?,
-            mode::Source::Settings,
-        )),
-        None => None,
+    let workers = match flags.workers {
+        Some(w) => Some((w, mode::Source::Flag)),
+        None => s.workers()?.map(|w| (w, mode::Source::Settings)),
     };
+    opts.session.turn_cap = match flags.turn_cap {
+        Some(n) => Some(n),
+        None => s.turn_cap()?,
+    };
+    opts.session.timeout = match flags.timeout {
+        Some(d) => d,
+        None => s.timeout()?.unwrap_or(DEFAULT_TIMEOUT),
+    };
+    opts.adaptive_route = match flags.adaptive_route {
+        Some(m) => m,
+        None => s.experiment(ADAPTIVE_ROUTE)?.unwrap_or(adaptive::Mode::Off),
+    };
+    s.check_other_experiments(|k| std::env::var(k).ok())?;
     let r = mode::resolve(
-        m,
+        mode,
         &mode::Explicit {
-            workers: flag_workers
-                .map(|w| (w, mode::Source::Flag))
-                .or(from_settings),
+            workers,
             continuation: recover::continuation_env(),
         },
     );
     opts.workers = r.workers;
     opts.continuation = r.continuation;
-    Ok(Some(r.to_string()))
+    Ok(r.to_string())
 }
 
 /// `usage.onLimit` in the repo's `.thrust/settings.json`; `ask` when the file, the key or valid
 /// JSON is missing.
 pub fn standing_policy(root: &Path) -> OnLimit {
-    std::fs::read_to_string(root.join(crate::service::setup::SETTINGS_FILE))
-        .ok()
+    crate::service::settings::read_text(root)
         .and_then(|t| serde_json::from_str::<thrust_core::setup::Settings>(&t).ok())
         .map_or(OnLimit::Ask, |s| s.usage.on_limit)
 }
@@ -2250,10 +2260,10 @@ pub fn cli(argv: &[String]) -> i32 {
     let mut reserve = None;
     let mut session_mem = None;
     let mut turn_cap = None;
-    let mut timeout = Duration::from_secs(30 * 60);
+    let mut timeout = None;
     let mut json = false;
     let mut on_limit = None;
-    let mut adaptive_route = adaptive::Mode::Off;
+    let mut adaptive_route = None;
     let mut route_token_budget = None;
     let usage = |m: &str| {
         say_err!("thrust run: {m}\n{USAGE}");
@@ -2284,7 +2294,7 @@ pub fn cli(argv: &[String]) -> i32 {
                 _ => return usage("--turn-cap needs a positive number"),
             },
             "--timeout" => match it.next().and_then(|v| parse_timeout(v)) {
-                Some(d) => timeout = d,
+                Some(d) => timeout = Some(d),
                 None => return usage("--timeout needs a duration like 30m"),
             },
             "--on-usage-limit" => match it.next().and_then(|v| OnLimit::parse(v)) {
@@ -2292,7 +2302,7 @@ pub fn cli(argv: &[String]) -> i32 {
                 None => return usage("--on-usage-limit must be ask, switch or wait"),
             },
             "--adaptive-route" => match it.next().and_then(|v| adaptive::Mode::parse(v)) {
-                Some(mode) => adaptive_route = mode,
+                Some(mode) => adaptive_route = Some(mode),
                 None => return usage("--adaptive-route needs off, shadow or on"),
             },
             "--route-token-budget" => match it.next().and_then(|v| v.parse::<u64>().ok()) {
@@ -2302,9 +2312,6 @@ pub fn cli(argv: &[String]) -> i32 {
             "--json" => json = true,
             other => return usage(&format!("unknown argument {other}")),
         }
-    }
-    if route_token_budget.is_some() && adaptive_route == adaptive::Mode::Off {
-        return usage("--route-token-budget requires --adaptive-route shadow or on");
     }
     let reserve = match reserve {
         Some(n) => n,
@@ -2365,24 +2372,31 @@ pub fn cli(argv: &[String]) -> i32 {
             claude,
             thrust,
             db,
-            turn_cap,
-            timeout,
+            turn_cap: None,
+            timeout: DEFAULT_TIMEOUT,
             env: Vec::new(),
         },
         cwd,
     );
-    opts.workers = workers.unwrap_or(opts.workers);
     opts.reserve = reserve;
     opts.session_mem = session_mem;
-    opts.adaptive_route = adaptive_route;
     opts.route_token_budget = route_token_budget;
-    match apply_mode(&mut opts, mode, workers) {
-        Ok(Some(line)) => say_err!("thrust run: {line}"),
-        Ok(None) => {}
+    let flags = RunFlags {
+        mode,
+        workers,
+        turn_cap,
+        timeout,
+        adaptive_route,
+    };
+    match apply_settings(&mut opts, &flags) {
+        Ok(line) => say_err!("thrust run: {line}"),
         Err(e) => {
             say_err!("thrust run: {e}");
             return 1;
         }
+    }
+    if route_token_budget.is_some() && opts.adaptive_route == adaptive::Mode::Off {
+        return usage("--route-token-budget requires --adaptive-route shadow or on");
     }
     // A standing answer is the person's: a worker session may neither give nor inherit one.
     let worker = ["THRUST_HEADLESS", "THRUST_SESSION"]
@@ -2463,6 +2477,50 @@ mod tests {
     }
 
     #[test]
+    fn rails_reach_the_session_and_flags_beat_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let ok = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        std::fs::create_dir_all(dir.path().join(".thrust")).unwrap();
+        std::fs::write(
+            dir.path().join(crate::service::setup::SETTINGS_FILE),
+            r#"{"rails":{"turnCap":40,"timeout":"1h"}}"#,
+        )
+        .unwrap();
+        let caps = |flags: RunFlags| {
+            let session = SessionConfig {
+                claude: "claude".into(),
+                thrust: PathBuf::from("thrust"),
+                db: PathBuf::from("board.sqlite"),
+                turn_cap: None,
+                timeout: DEFAULT_TIMEOUT,
+                env: Vec::new(),
+            };
+            let mut opts = RunOptions::new("b".into(), session, dir.path().to_path_buf());
+            apply_settings(&mut opts, &flags).unwrap();
+            (opts.session.turn_cap, opts.session.timeout)
+        };
+        let none = || RunFlags {
+            mode: None,
+            workers: None,
+            turn_cap: None,
+            timeout: None,
+            adaptive_route: None,
+        };
+        assert_eq!(caps(none()), (Some(40), Duration::from_secs(3600)));
+        let flags = RunFlags {
+            turn_cap: Some(7),
+            timeout: Some(Duration::from_secs(60)),
+            ..none()
+        };
+        assert_eq!(caps(flags), (Some(7), Duration::from_secs(60)));
+    }
+
+    #[test]
     fn the_standing_policy_comes_from_settings_else_ask() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(standing_policy(dir.path()), OnLimit::Ask, "no file");
@@ -2474,6 +2532,7 @@ mod tests {
             (r#"{"version":1}"#, OnLimit::Ask),
             (r#"{"usage":{"onLimit":"always"}}"#, OnLimit::Ask),
             ("not json", OnLimit::Ask),
+            ("\u{feff}{\"usage\":{\"onLimit\":\"wait\"}}", OnLimit::Wait),
         ] {
             std::fs::write(&file, text).unwrap();
             assert_eq!(standing_policy(dir.path()), want, "{text}");

@@ -17,7 +17,6 @@ use thrust_git::Git;
 use thrust_git::push::{PushRef, push_args, wip_ref};
 
 use super::merge::{board_short, main_worktree};
-use super::setup::SETTINGS_FILE;
 use super::{Service, Task, WorktreeInfo};
 use crate::proc::{EnvPolicy, RunSpec, run_bounded};
 
@@ -37,7 +36,7 @@ pub fn remote(git: &Git) -> Option<String> {
 /// `publish.remote` (nested `{"publish": {"remote": ..}}` or a flat `"publish.remote"` key) from
 /// `root`'s settings file.
 pub fn remote_in(root: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(root.join(SETTINGS_FILE)).ok()?;
+    let text = crate::service::settings::read_text(root)?;
     let v: Value = serde_json::from_str(&text).ok()?;
     v.pointer("/publish/remote")
         .or_else(|| v.get("publish.remote"))
@@ -157,6 +156,7 @@ fn report(svc: &Service<'_>, task: &Task, session: &str, msg: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::setup::SETTINGS_FILE;
 
     #[test]
     fn the_remote_is_read_from_the_settings_file() {

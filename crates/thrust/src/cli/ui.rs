@@ -188,11 +188,26 @@ impl Act<'_> {
         if !open.iter().any(|p| p.id == self.key) {
             return Err(stale());
         }
+        self.not_the_loops(if accept { "accept" } else { "dismiss" })?;
         if accept {
             self.svc.accept_proposal(self.key, Some(&self.sid), None)?;
         } else {
             self.svc
                 .dismiss_proposal(self.key, Some(&self.sid), Some(self.body))?;
+        }
+        Ok(())
+    }
+
+    /// Only a person at a terminal judges what the loop filed.
+    fn not_the_loops(&self, cmd: &str) -> service::Result<()> {
+        if service::looprun::filed_by_loop(self.svc, self.key) {
+            return service::err(
+                service::Code::Conflict,
+                format!(
+                    "the loop filed this; in a terminal run: thrust task {cmd} {}",
+                    self.key
+                ),
+            );
         }
         Ok(())
     }
@@ -276,6 +291,7 @@ impl Act<'_> {
             .svc
             .proposals(self.board, Some(ProposalStatus::Proposed))?;
         if open.iter().any(|p| p.id == self.key) {
+            self.not_the_loops("dismiss")?;
             let why = if self.body.is_empty() {
                 "Resolved"
             } else {
@@ -380,6 +396,15 @@ impl Act<'_> {
         );
         if !waiting || t.status.as_str() != "review" {
             return Err(stale());
+        }
+        if service::looprun::is_loop_board(self.svc, &t.board_id) {
+            return service::err(
+                service::Code::Conflict,
+                format!(
+                    "the loop made this board; in a terminal run: thrust merge {cmd} {}",
+                    self.key
+                ),
+            );
         }
         if cmd == "approve" {
             merge::approve(self.svc, self.key)?;

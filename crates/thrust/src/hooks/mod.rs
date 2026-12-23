@@ -428,8 +428,7 @@ pub fn open_store(db: &Path) -> R<Option<Store>> {
 /// The gate's settings from `<root>/.thrust/settings.json`; the defaults when the file is
 /// missing or unreadable (one small read, inside the PreToolUse budget).
 fn gate_settings(root: &Path) -> GateSettings {
-    std::fs::read_to_string(root.join(crate::service::setup::SETTINGS_FILE))
-        .ok()
+    crate::service::settings::read_text(root)
         .and_then(|t| serde_json::from_str::<Settings>(&t).ok())
         .map(|s| s.gate)
         .unwrap_or_default()
@@ -723,6 +722,18 @@ impl Hook<'_> {
     /// PreToolUse for any tool but Agent/Task: the scope gate (spec §6).
     fn pre_tool(&self, session: &str, cwd: &str, input: &Value) -> R<Outcome> {
         let headless = self.env.headless;
+        if let Some(why) = crate::gate::owner::refused(
+            str_field(input, "tool_name").unwrap_or_default(),
+            input.get("tool_input").unwrap_or(&Value::Null),
+            Path::new(cwd),
+            &crate::service::grant::default_dir(),
+        ) {
+            return Ok(if headless {
+                deny_headless(&why)
+            } else {
+                Outcome::out(deny_json(&why))
+            });
+        }
         let Some(store) = open_store(&self.env.db)? else {
             return Ok(failure(self.event, self.env, "no board database"));
         };

@@ -469,8 +469,7 @@ pub fn render_architecture(map: Option<&ArchMap>) -> String {
 
 /// The `.thrust/settings.json` already there, or `Null`.
 fn previous_settings(root: &Path) -> Value {
-    std::fs::read_to_string(root.join(SETTINGS_FILE))
-        .ok()
+    crate::service::settings::read_text(root)
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or(Value::Null)
 }
@@ -490,24 +489,38 @@ pub fn settings(root: &Path, report: &SetupReport, answers: &IntakeAnswers) -> S
             .or_else(|| field("approval").and_then(|v| serde_json::from_value::<Approval>(v).ok())),
         workers: answers.workers.clone().or_else(|| {
             field("workers")
-                .and_then(|v| v.as_str().map(str::to_owned))
+                .and_then(|v| match v {
+                    Value::String(s) => Some(s),
+                    other => other.as_u64().map(|n| n.to_string()),
+                })
                 .filter(|w| workers_ok(w))
         }),
     };
     let mut out = core::render_settings(report, &answers);
-    if let Some(m) = field("merge").and_then(|v| serde_json::from_value(v).ok()) {
-        out.merge = m;
-    }
-    if let Some(t) = field("tiers").and_then(|v| serde_json::from_value(v).ok()) {
-        out.tiers = t;
-    }
-    if let Some(w) = field("worktrees").and_then(|v| serde_json::from_value(v).ok()) {
-        out.worktrees = w;
-    }
-    if let Some(u) = field("usage").and_then(|v| serde_json::from_value(v).ok()) {
-        out.usage = u;
-    }
+    keep(&mut out.merge, field("merge"));
+    keep(&mut out.tiers, field("tiers"));
+    keep(&mut out.worktrees, field("worktrees"));
+    keep(&mut out.usage, field("usage"));
+    keep(&mut out.rails, field("rails"));
+    keep(&mut out.gate, field("gate"));
     out
+}
+
+/// Copies each field of `prev` that `section` can read onto it, one by one, so a wrong or `null`
+/// field costs only itself.
+fn keep<T: Serialize + serde::de::DeserializeOwned>(section: &mut T, prev: Option<Value>) {
+    let Some(Value::Object(prev)) = prev else {
+        return;
+    };
+    for (k, v) in prev.into_iter().filter(|(_, v)| !v.is_null()) {
+        let Ok(Value::Object(mut all)) = serde_json::to_value(&*section) else {
+            return;
+        };
+        all.insert(k, v);
+        if let Ok(next) = serde_json::from_value(Value::Object(all)) {
+            *section = next;
+        }
+    }
 }
 
 /// A worker policy accepted by `thrust setup --workers`.
@@ -692,7 +705,7 @@ fn hash(text: &str) -> String {
 }
 
 /// Writes through a temp file beside `path` and a rename, so a reader never sees half a file.
-fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".tmp-{}", std::process::id()));
     let tmp = path.with_file_name(name);
@@ -868,6 +881,44 @@ mod tests {
             settings(d.path(), &SetupReport::default(), &given).mode,
             Mode::Worktree
         );
+    }
+
+    #[test]
+    fn write_keeps_rails_gate_and_experiments() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join(".thrust")).unwrap();
+        std::fs::write(
+            d.path().join(SETTINGS_FILE),
+            r#"{"rails":{"turnCap":40,"fixLimit":1},"gate":{"interactive":"tiered"},"autonomy":"bounded","experiments":{"judge":"shadow"}}"#,
+        )
+        .unwrap();
+        let s = settings(d.path(), &SetupReport::default(), &IntakeAnswers::default());
+        let v: Value = serde_json::from_str(&settings_json(d.path(), &s)).unwrap();
+        assert_eq!(v["rails"]["turnCap"], 40);
+        assert_eq!(v["rails"]["fixLimit"], 1);
+        assert_eq!(v["rails"]["timeout"], "30m");
+        assert_eq!(v["gate"]["interactive"], "tiered");
+        assert_eq!(v["autonomy"], "bounded");
+        assert_eq!(v["experiments"]["judge"], "shadow");
+    }
+
+    #[test]
+    fn write_keeps_what_it_can_read_past_a_bad_field_and_a_byte_order_mark() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join(".thrust")).unwrap();
+        std::fs::write(
+            d.path().join(SETTINGS_FILE),
+            "\u{feff}{\"approval\":\"manual\",\"workers\":3,\"run\":{\"mode\":\"overnight\"},
+              \"rails\":{\"fixLimit\":1,\"timeout\":null,\"turnCap\":\"many\"}}",
+        )
+        .unwrap();
+        let s = settings(d.path(), &SetupReport::default(), &IntakeAnswers::default());
+        let v: Value = serde_json::from_str(&settings_json(d.path(), &s)).unwrap();
+        assert_eq!(v["approval"], "manual");
+        assert_eq!(v["workers"], "3");
+        assert_eq!(v["run"]["mode"], "overnight");
+        assert_eq!(v["rails"]["fixLimit"], 1);
+        assert_eq!(v["rails"]["timeout"], "30m");
     }
 
     #[test]

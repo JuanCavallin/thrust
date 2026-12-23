@@ -371,7 +371,7 @@ fn is_telling(line: &str) -> bool {
 }
 
 /// `line` with each hash (7+ hex digits, one a number) as `#`, each run of digits as `N` and
-/// whitespace collapsed.
+/// whitespace collapsed. An error code (`E0308`, `TS2322`, `LNK1104`) stays: it says which error.
 fn normalize_line(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut word = String::new();
@@ -382,8 +382,14 @@ fn normalize_line(line: &str) -> String {
         let hash = word.len() >= 7
             && word.bytes().all(|c| c.is_ascii_hexdigit())
             && word.bytes().any(|c| c.is_ascii_digit());
+        let letters = word.bytes().take_while(u8::is_ascii_uppercase).count();
+        let code = (1..=3).contains(&letters)
+            && (4..=5).contains(&(word.len() - letters))
+            && word.bytes().skip(letters).all(|c| c.is_ascii_digit());
         if hash {
             out.push('#');
+        } else if code {
+            out.push_str(word);
         } else {
             let mut digits = false;
             for c in word.chars() {
@@ -403,6 +409,10 @@ fn normalize_line(line: &str) -> String {
     let mut space = false;
     for c in line.trim().chars() {
         if c.is_ascii_alphanumeric() {
+            if space && !out.is_empty() {
+                out.push(' ');
+            }
+            space = false;
             word.push(c);
             continue;
         }

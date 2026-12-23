@@ -105,7 +105,16 @@ defaults without asking.
 }
 ```
 
-Every field is optional when read; a missing field takes its default. Unknown fields are ignored.
+Every field is optional when read; a missing or `null` field takes its default. Unknown fields are
+ignored. `board create` refuses a value it would use but cannot read in `mode`, `approval`,
+`autonomy` or `rails`; `thrust run` does so for `workers`, `run.mode`, `rails.turnCap`,
+`rails.timeout` and `experiments`. Elsewhere such a value means the default.
+
+A flag beats an environment variable, which beats the value saved on the board, then this file, then
+the built-in default. `mode`, `approval`, `autonomy`, `rails.fixLimit` and the nesting limits are
+copied onto a board when it is created, and a child board copies its parent's: editing the file later
+changes new boards only (`thrust ui set` changes an open one). `thrust doctor` prints each setting's
+effective value and where it comes from.
 
 | Field | Default | Meaning |
 | --- | --- | --- |
@@ -121,8 +130,12 @@ Every field is optional when read; a missing field takes its default. Unknown fi
 | `rails.maxDepth` | `2` | Child-board nesting depth below the root board. |
 | `rails.maxChildren` | `1` | Unsettled child boards per task. |
 | `rails.maxDescendants` | `16` | Boards under one root board. |
-| `run.mode` | absent | `default`, `overnight`, `thrifty` or `turbo`. `thrust run`'s execution mode when `--mode` is not given ([operations.md](operations.md#execution-modes)). Not written by `thrust setup`; `--write` keeps it. With it set, `thrust run` also reads `workers` (unless it is the default `auto`). |
-| `verifier.mode`, `verifier.model` | absent | `shadow` turns on the fresh read-only verifier that reviews each gated task's diff and changes nothing; `model` names the model, `sonnet` by default. `THRUST_VERIFIER` and `THRUST_VERIFIER_MODEL` win ([operations.md](operations.md#fresh-read-only-verifier-shadow)). Not written by `thrust setup`; `--write` keeps them. |
+| `run.mode` | absent | `default`, `overnight`, `thrifty` or `turbo`. `thrust run`'s execution mode when `--mode` is not given ([operations.md](operations.md#execution-modes)). Not written by `thrust setup`; `--write` keeps it. Absent means `default`. |
+| `autonomy` | absent | `manual` or `bounded`: the autonomy a new board starts with ([autonomy.md](autonomy.md)). Absent means `manual`. Not written by `thrust setup`; `--write` keeps it. |
+| `experiments.verifier`, `experiments.judge` | absent | `off` or `shadow`. `THRUST_VERIFIER` and `THRUST_JUDGE` win. |
+| `experiments.adaptiveRoute` | absent | `off`, `shadow` or `on`. `--adaptive-route` wins. |
+| `experiments.subagentHint` | absent | `off` or `on`. `THRUST_SUBAGENT_HINT` wins. |
+| `verifier.mode`, `verifier.model` | absent | `mode` is the earlier name of `experiments.verifier`, which wins when both are set. `shadow` turns on the fresh read-only verifier that reviews each gated task's diff and changes nothing; `model` names the model, `sonnet` by default. `THRUST_VERIFIER` and `THRUST_VERIFIER_MODEL` win ([operations.md](operations.md#fresh-read-only-verifier-shadow)). Not written by `thrust setup`; `--write` keeps them. |
 
 ## The plugin catalog
 

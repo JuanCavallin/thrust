@@ -307,9 +307,9 @@ pub(crate) fn latest_for_task(c: &Conn, task_id: &str) -> Result<Option<MergeIte
     .optional()?)
 }
 
-/// Writes one column of an item (`head_sha` or `gate_sha`).
+/// Writes one column of an item (`head_sha`, `gate_sha` or `base_sha`).
 pub(crate) fn set_sha(tx: &Tx, id: &str, col: &str, sha: &str) -> Result<()> {
-    debug_assert!(matches!(col, "head_sha" | "gate_sha"));
+    debug_assert!(matches!(col, "head_sha" | "gate_sha" | "base_sha"));
     tx.execute(
         &format!("UPDATE merge_items SET {col} = ?1, updated_at = ?2 WHERE id = ?3"),
         rusqlite::params![sha, tx.now(), id],

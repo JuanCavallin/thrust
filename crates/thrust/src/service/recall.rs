@@ -111,8 +111,7 @@ fn cross_repo(repo_root: &str) -> bool {
     } else {
         p
     };
-    std::fs::read_to_string(top.join(super::setup::SETTINGS_FILE))
-        .ok()
+    crate::service::settings::read_text(top)
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .and_then(|v| v["recall"]["crossRepo"].as_bool())
         .unwrap_or(false)

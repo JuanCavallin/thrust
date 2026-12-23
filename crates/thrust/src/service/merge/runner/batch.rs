@@ -36,14 +36,12 @@ use crate::service::merge::queue::{self, ItemState, MergeItem};
 use crate::service::merge::{
     GateStep, branch_sha, commit_of, git_err, main_worktree, record_gate_step, run_ident,
 };
-use crate::service::setup::SETTINGS_FILE;
 use crate::service::{Board, Result, Service, Task, must_task};
 
 /// `merge.batch` of the repo whose main worktree is `main`: the most items one verify covers.
 /// The default when the file, the key or valid JSON is missing.
 pub fn configured(main: &Path) -> usize {
-    let n = std::fs::read_to_string(main.join(SETTINGS_FILE))
-        .ok()
+    let n = crate::service::settings::read_text(main)
         .and_then(|t| serde_json::from_str::<Settings>(&t).ok())
         .map_or(DEFAULT_MERGE_BATCH, |s| s.merge.batch);
     usize::try_from(n).unwrap_or(1)

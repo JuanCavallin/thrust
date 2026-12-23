@@ -73,7 +73,8 @@ pub fn get_autonomy(c: &Conn, board: &str) -> rusqlite::Result<Autonomy> {
 pub fn set_autonomy(tx: &Tx, board: &str, mode: Autonomy) -> rusqlite::Result<()> {
     match mode {
         Autonomy::Manual => tx.execute("DELETE FROM meta WHERE key = ?1", [autonomy_key(board)])?,
-        Autonomy::Bounded => tx.execute(
+        // `Full` is the loop's grant, not a board value: its boards run as bounded ones.
+        Autonomy::Bounded | Autonomy::Full => tx.execute(
             "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, 'bounded')",
             [autonomy_key(board)],
         )?,

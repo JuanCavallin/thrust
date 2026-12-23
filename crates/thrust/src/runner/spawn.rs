@@ -512,8 +512,7 @@ pub fn plugin_dir(cfg: &SessionConfig, worktree: &Path) -> Option<PathBuf> {
 
 /// The repo's `.thrust/settings.json` in the worktree; the defaults when missing or unreadable.
 fn repo_settings(worktree: &Path) -> Settings {
-    std::fs::read_to_string(worktree.join(crate::service::setup::SETTINGS_FILE))
-        .ok()
+    crate::service::settings::read_text(worktree)
         .and_then(|t| serde_json::from_str::<Settings>(&t).ok())
         .unwrap_or_default()
 }
@@ -746,7 +745,7 @@ fn start(
             Ok(mut b) => {
                 b.manifest.on = on.iter().map(|o| o.name().to_owned()).collect();
                 let mut prompt = b.text;
-                if std::env::var(SUB_SCOPE_HINT_ENV).is_ok_and(|v| v.trim() == "1") {
+                if sub_scope_hint_on(worktree) {
                     prompt.push_str(&sub_scope_hint(task));
                 }
                 (prompt, Some(b.manifest))
@@ -1091,8 +1090,19 @@ fn ancestor_claude_mds(worktree: &Path) -> Vec<String> {
 const NOTE_CAP: usize = 6000;
 
 /// `1`: a worker whose write scope splits into independent parts is told it may hand each
-/// part to a subagent (off until a benchmark shows a gain).
+/// part to a subagent (off until a benchmark shows a gain). Unset: `experiments.subagentHint`.
 pub const SUB_SCOPE_HINT_ENV: &str = "THRUST_SUBAGENT_HINT";
+
+/// Whether the hint is on: [`SUB_SCOPE_HINT_ENV`], else `experiments.subagentHint` in the
+/// settings of the repo `worktree` belongs to.
+fn sub_scope_hint_on(worktree: &Path) -> bool {
+    use crate::service::settings::{RepoSettings, SUBAGENT_HINT, experiment_on};
+    let env = std::env::var(SUB_SCOPE_HINT_ENV).ok();
+    experiment_on(env, "1", SUBAGENT_HINT, || {
+        let main = crate::service::merge::main_worktree(&thrust_git::Git::new(worktree)).ok()?;
+        RepoSettings::read(&main).ok()
+    })
+}
 
 /// The independent parts of a write scope: one per distinct literal prefix (the path segments
 /// before the first wildcard), a prefix inside another merged into it. A glob with no literal

@@ -25,7 +25,8 @@ The runner calls one regulation tick per board from its admission loop (every
 ## The setting
 
 `thrust ui set --board <id> --autonomy manual|bounded` (planner only). **Manual is the
-default**: an unset or unreadable setting is Manual, and Manual makes no automatic edit. The
+default** unless `autonomy` in `.thrust/settings.json` says `bounded` when the board is created. An
+unset or unreadable setting is Manual, and Manual makes no automatic edit. The
 pane's snapshot shows it as `ui.autonomy`. A settled board, or one managed on a server, gets
 neither stall triggers nor edits.
 

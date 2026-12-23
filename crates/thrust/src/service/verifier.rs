@@ -4,7 +4,7 @@
 //! goes to `judge_shadow` (subject [`SUBJECT`]) and `board report` shows it beside what the gate
 //! decided. It changes nothing: no task state, no merge, no hold.
 //!
-//! Off unless asked: `THRUST_VERIFIER=shadow` or `verifier.mode` in `.thrust/settings.json` (the
+//! Off unless asked: `THRUST_VERIFIER=shadow` or `experiments.verifier` (once `verifier.mode`) in `.thrust/settings.json` (the
 //! environment wins when set), and `verifier.model` / `THRUST_VERIFIER_MODEL` pick the model. The
 //! session is not the implementer's and has no state: no tools but Read, Glob and Grep, no MCP
 //! servers, no user settings (so no user plugins; the repo's own settings load, as they do for a
@@ -68,7 +68,7 @@ fn model_ok(m: &str) -> bool {
 /// The model of a verifier that is switched on, `None` when it is off. `env` reads an
 /// environment variable and `settings` gives the text of `.thrust/settings.json` (called only
 /// when the environment does not settle both questions). `THRUST_VERIFIER` decides the mode when
-/// it is set to anything but blank, else `verifier.mode`; only `shadow` turns it on. Likewise the
+/// it is set to anything but blank, else `experiments.verifier`, else `verifier.mode`; only `shadow` turns it on. Likewise the
 /// model, which falls back to [`DEFAULT_MODEL`] (also for a name [`model_ok`] refuses).
 pub fn configured(
     env: impl Fn(&str) -> Option<String>,
@@ -86,7 +86,7 @@ pub fn configured(
     let file: Option<Value> = needs_file
         .then(settings)
         .flatten()
-        .and_then(|t| serde_json::from_str(&t).ok());
+        .and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok());
     let setting = |pointer: &str| {
         set(file
             .as_ref()
@@ -94,7 +94,10 @@ pub fn configured(
             .and_then(Value::as_str)
             .map(str::to_owned))
     };
-    let mode = mode_env.or_else(|| setting("/verifier/mode"));
+    // `verifier.mode` is the key's earlier place; `experiments.verifier` wins when both are set.
+    let mode = mode_env
+        .or_else(|| setting("/experiments/verifier"))
+        .or_else(|| setting("/verifier/mode"));
     if mode.as_deref() != Some("shadow") {
         return None;
     }
@@ -466,7 +469,7 @@ impl Service<'_> {
 
 /// The repo's `.thrust/settings.json` as text, for [`Verifier::resolve`].
 pub fn read_settings(main: &Path) -> Option<String> {
-    std::fs::read_to_string(main.join(super::setup::SETTINGS_FILE)).ok()
+    crate::service::settings::read_text(main)
 }
 
 #[cfg(test)]
@@ -528,6 +531,15 @@ mod tests {
             configured(env(&[]), file(r#"{"verifier":{"mode":true}}"#)),
             None
         );
+    }
+
+    #[test]
+    fn the_experiments_key_beats_the_older_one_and_loses_to_the_environment() {
+        let on = r#"{"experiments":{"verifier":"shadow"},"verifier":{"model":"opus"}}"#;
+        assert_eq!(configured(env(&[]), file(on)).as_deref(), Some("opus"));
+        assert_eq!(configured(env(&[(VERIFIER_ENV, "off")]), file(on)), None);
+        let off = r#"{"experiments":{"verifier":"off"},"verifier":{"mode":"shadow"}}"#;
+        assert_eq!(configured(env(&[]), file(off)), None);
     }
 
     #[test]

@@ -10,6 +10,8 @@ pub mod doctor;
 mod failures;
 mod gate;
 mod help;
+mod log;
+mod loopcmd;
 mod map;
 pub mod output;
 mod plan;
@@ -50,6 +52,7 @@ use thrust_store::{OpenMode, Store, StoreError};
 
 use crate::clock;
 use crate::service::nest::Nesting;
+use crate::service::settings::RepoSettings;
 use crate::service::{
     BoardAction, BoardError, BoardMode, BoardView, Code, DEFAULT_VERIFY_TIMEOUT, MemoryItem,
     MemoryKind, MemoryStatus, Message, NewMemory, NewProposal, NewTask, Proposal, ProposalOp,
@@ -663,7 +666,16 @@ impl Cx {
         if group == "tune" {
             return self.tune(&e, &cmd);
         }
-        // Reads of the learning tables; neither creates the DB.
+        // Reads of the learning tables; none creates the DB.
+        if group == "log" {
+            return self.log(&e);
+        }
+        if group == "loop" {
+            return self.loop_cmd(&e);
+        }
+        if group == "study" {
+            return self.study(&e);
+        }
         if action_name == "failures.ls" {
             return self.failures_ls(&e);
         }
@@ -805,7 +817,9 @@ impl Cx {
             A::MergeStatus => self.merge_status(&e),
             A::MergeApprove => {
                 let id = self.a.need(2, "task id")?.to_owned();
-                let it = crate::service::merge::approve(&self.svc()?, &id)?;
+                let svc = self.svc()?;
+                self.person_for(&svc, &id, "approve work of the loop", "approve")?;
+                let it = crate::service::merge::approve(&svc, &id)?;
                 e.ok(&it, || {
                     format!("{} re-queued for the merge gate", it.task_id)
                 })
@@ -816,7 +830,9 @@ impl Cx {
                 if reason.is_empty() {
                     return Err(usage("missing reason"));
                 }
-                let it = crate::service::merge::reject(&self.svc()?, &id, &reason)?;
+                let svc = self.svc()?;
+                self.person_for(&svc, &id, "reject work of the loop", "reject")?;
+                let it = crate::service::merge::reject(&svc, &id, &reason)?;
                 e.ok(&it, || format!("{} rejected; its task failed", it.task_id))
             }
             A::MemoryPropose => self.memory_propose(&e),
@@ -907,8 +923,15 @@ impl Cx {
         if let Some(parent) = self.a.value("parent") {
             return self.board_create_child(e, &repo, &plan, check.as_deref(), &file, parent);
         }
+        // What the flags leave open comes from `.thrust/settings.json`, copied onto the board.
+        let main = crate::service::merge::main_worktree(&thrust_git::Git::new(&self.cwd))?;
+        let invalid = |e: String| board_err(Code::Invalid, e);
+        let settings = RepoSettings::read(&main).map_err(invalid)?;
         let mode = match self.a.value("mode") {
-            None => BoardMode::Shared,
+            None => settings
+                .mode()
+                .map_err(invalid)?
+                .unwrap_or(BoardMode::Shared),
             Some(m) => BoardMode::parse(m)
                 .ok_or_else(|| usage("--mode must be one of shared, worktree"))?,
         };
@@ -925,10 +948,15 @@ impl Cx {
             (_, t) => t.map(str::to_owned),
         };
         let approval = self.a.value("approval");
-        if let Some(a) = approval
-            && (mode != BoardMode::Worktree || !matches!(a, "auto" | "manual"))
-        {
-            return Err(usage("--approval auto|manual needs --mode worktree"));
+        let mut defaults = settings
+            .board_defaults(mode == BoardMode::Worktree && approval.is_none())
+            .map_err(invalid)?;
+        if let Some(a) = approval {
+            defaults.approval = match a {
+                "auto" if mode == BoardMode::Worktree => Some("auto"),
+                "manual" if mode == BoardMode::Worktree => Some("manual"),
+                _ => return Err(usage("--approval auto|manual needs --mode worktree")),
+            };
         }
         let svc = self.svc()?;
         let title = self
@@ -936,7 +964,7 @@ impl Cx {
             .value("title")
             .map(str::to_owned)
             .or_else(|| plan_title(&file));
-        let mut v = svc.create_board_with_check(
+        let v = svc.create_board_with_check(
             &repo,
             &plan,
             check.as_deref(),
@@ -945,11 +973,8 @@ impl Cx {
             mode,
             target.as_deref(),
             self.a.nonempty("session"),
+            &defaults,
         )?;
-        if let Some(a) = approval.filter(|a| *a != "auto") {
-            svc.set_merge_approval(&v.board.id, a)?;
-            v = svc.show(&v.board.id)?;
-        }
         e.ok(&v, || summary(&v))
     }
 
@@ -1956,7 +1981,9 @@ impl Cx {
             return Err(usage("--related and --reason go together"));
         }
         let by = self.a.nonempty("session");
-        let (p, v) = self.svc()?.accept_proposal(&id, by, related.zip(reason))?;
+        let svc = self.svc()?;
+        self.person_for_proposal(&svc, &id, "accept")?;
+        let (p, v) = svc.accept_proposal(&id, by, related.zip(reason))?;
         e.ok(&json!({"proposal": p, "board": v}), || {
             format!(
                 "accepted\n{}\n{}",
@@ -1973,11 +2000,9 @@ impl Cx {
             r => r,
         };
         let by = self.a.nonempty("session");
-        let p = self.svc()?.dismiss_proposal(
-            &id,
-            by,
-            (!reason.is_empty()).then_some(reason.as_str()),
-        )?;
+        let svc = self.svc()?;
+        self.person_for_proposal(&svc, &id, "dismiss")?;
+        let p = svc.dismiss_proposal(&id, by, (!reason.is_empty()).then_some(reason.as_str()))?;
         e.ok(&p, || {
             format!("dismissed\n{}", proposal_lines(std::slice::from_ref(&p)))
         })

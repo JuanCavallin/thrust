@@ -607,3 +607,53 @@ fn a_branch_whose_tip_is_a_wip_commit_is_not_offered_or_accepted() {
     assert!(reason(&it).contains("WIP commit"), "{}", reason(&it));
     assert!(calls.borrow().is_empty(), "held before verify");
 }
+
+/// The hold reason of a loop board's work on `rel`, `None` when it landed.
+fn loop_lands(settings: Option<&str>, rel: &str, by_loop: bool) -> Option<String> {
+    let repo = Repo::new();
+    if let Some(s) = settings {
+        write(&repo.root, ".thrust/settings.json", s);
+        commit_all(&repo.root, "settings");
+    }
+    let f = setup();
+    let svc = f.svc();
+    let b = wboard(&svc, &repo, vec![planned("a", "do a", &["**"])]);
+    if by_loop {
+        f.store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO loop_boards (board_id, repo_root, cause_key, log_id, verify,
+                       tokens_reserved, created_at) VALUES (?1, ?2, 'c', 'l', '[]', 0, 'now')",
+                    [&b, &repo.id().key],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    let (a, _) = done(&svc, &repo, &b, "a", |wt| commit(wt, rel, "new\n"));
+    let calls: Calls = Default::default();
+    run(&svc, &f, green(&calls));
+    let it = item(&svc, &a);
+    if it.state == ItemState::Landed {
+        return None;
+    }
+    assert_eq!(it.state, ItemState::Held, "{}", reason(&it));
+    Some(reason(&it))
+}
+
+#[test]
+fn a_loop_board_cannot_land_a_protected_file_unseen() {
+    let why = loop_lands(None, ".github/workflows/ci.yml", true).expect("held");
+    assert!(why.contains("ci.yml"), "{why}");
+    assert_eq!(loop_lands(None, "src/a/new.txt", true), None);
+    assert_eq!(loop_lands(None, ".github/workflows/ci.yml", false), None);
+}
+
+#[test]
+fn a_repository_adds_protected_paths_and_a_broken_list_holds() {
+    let more = r#"{"loop": {"protected": ["migrations/"]}}"#;
+    assert!(loop_lands(Some(more), "migrations/1.sql", true).is_some());
+    assert!(loop_lands(Some(more), ".github/x.yml", true).is_some());
+    let broken = r#"{"loop": {"protected": "migrations/"}}"#;
+    assert!(loop_lands(Some(broken), "src/a/new.txt", true).is_some());
+}

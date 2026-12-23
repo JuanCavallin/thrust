@@ -30,11 +30,14 @@ use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::Value;
+use thrust_git::RepoId;
 use thrust_store::SCHEMA_VERSION;
 use thrust_store::rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension};
 
 use super::{Emit, Out};
+use crate::service::settings::{Effective, RepoSettings, autonomy_name};
 use crate::service::setup::{claude_bin, probe};
+use crate::service::{grant, looprun, unblock};
 
 /// `git worktree` and `rebase` behaviour the merge queue relies on (plan: git >= 2.31).
 const GIT_MIN: (u64, u64, u64) = (2, 31, 0);
@@ -63,6 +66,8 @@ pub struct Report {
     pub dev_drive: DevDrive,
     pub disk: Disk,
     pub target_dir: TargetDir,
+    /// What this repo's settings come to here, and where each value comes from.
+    pub settings: Vec<Effective>,
     /// Performance advice; never an error or a warning.
     pub recommendations: Vec<String>,
     pub errors: Vec<String>,
@@ -270,6 +275,7 @@ pub fn diagnose(cwd: &Path, db: &Path) -> Report {
         ));
     }
 
+    let settings = probe_settings(cwd, &mut warnings);
     let target_dir = probe_target_dir(cwd);
     if !target_dir.shared_with.is_empty() {
         warnings.push(format!(
@@ -306,6 +312,7 @@ pub fn diagnose(cwd: &Path, db: &Path) -> Report {
         dev_drive,
         disk,
         target_dir,
+        settings,
         recommendations,
         errors,
         warnings,
@@ -412,6 +419,9 @@ impl Report {
                     p.filesystem.as_deref().unwrap_or("file system unknown")
                 ));
             }
+        }
+        for s in &self.settings {
+            lines.push(format!("setting {}: {} ({})", s.name, s.value, s.source));
         }
         lines.push(match self.disk.free_bytes {
             Some(free) => format!(
@@ -631,6 +641,72 @@ fn claude_home() -> PathBuf {
     super::home_dir().join(".claude")
 }
 
+/// The effective settings of the repo at `cwd` (the built-in values outside one); a file or a
+/// value thrust cannot use is a warning, as `board create` and `thrust run` refuse it.
+fn probe_settings(cwd: &Path, warnings: &mut Vec<String>) -> Vec<Effective> {
+    let settings = RepoSettings::of_repo(cwd).unwrap_or_else(|e| {
+        warnings.push(e);
+        RepoSettings::default()
+    });
+    let (mut rows, problems) = settings.effective(|k| std::env::var(k).ok());
+    warnings.extend(problems);
+    if let Ok(Some(repo)) = thrust_git::repo_key(cwd) {
+        rows.extend(probe_loop(&repo, warnings));
+    }
+    rows
+}
+
+/// What `thrust loop` may do here, from the grant only a person can write.
+fn probe_loop(repo: &RepoId, warnings: &mut Vec<String>) -> Vec<Effective> {
+    let root = unblock::main_worktree(&repo.key).unwrap_or_else(|| repo.toplevel.clone());
+    let dir = grant::default_dir();
+    let g = grant::load(&dir, &repo.key).unwrap_or_else(|e| {
+        warnings.push(e);
+        None
+    });
+    let from = if g.is_some() {
+        dir.join(grant::GRANT_FILE).display().to_string()
+    } else {
+        "default".to_owned()
+    };
+    let (mode, missing) = looprun::mode(&root, g.as_ref());
+    let l = g.map(|g| g.limits).unwrap_or_default();
+    let show = |v: Option<String>| v.unwrap_or_else(|| "not set".to_owned());
+    if !missing.is_empty() {
+        warnings.push(format!(
+            "the loop's grant is incomplete ({}), so it only files proposals",
+            missing.join(", ")
+        ));
+    }
+    [
+        ("loop.mode", autonomy_name(mode).to_owned()),
+        (
+            "loop.tokensPerDay",
+            show(l.tokens_per_day.map(|v| v.to_string())),
+        ),
+        (
+            "loop.gpuHoursPerWeek",
+            show(l.gpu_hours_per_week.map(|v| v.to_string())),
+        ),
+        ("loop.studyJobs", show(l.study_jobs.map(|v| v.to_string()))),
+        (
+            "loop.boardsPerDay",
+            show(l.boards_per_day.map(|v| v.to_string())),
+        ),
+        (
+            "loop.maxFailures",
+            show(l.max_failures.map(|v| v.to_string())),
+        ),
+    ]
+    .into_iter()
+    .map(|(name, value)| Effective {
+        name: name.to_owned(),
+        value,
+        source: from.clone(),
+    })
+    .collect()
+}
+
 /// `enabledPlugins` from the user, project and local settings, later files winning.
 fn probe_plugins(cwd: &Path, warnings: &mut Vec<String>) -> Plugins {
     let files = [
@@ -811,7 +887,7 @@ fn probe_target_dir(cwd: &Path) -> TargetDir {
     }
 }
 
-fn other_checkouts(target: &Path, repo: &thrust_git::RepoId) -> Vec<String> {
+fn other_checkouts(target: &Path, repo: &RepoId) -> Vec<String> {
     let norm = |p: &Path| thrust_git::normalize_repo_path(&p.to_string_lossy(), cfg!(windows));
     let full = |p: &Path| norm(&thrust_git::long_path(p.to_path_buf()));
     let (target_n, own) = (norm(target), full(&repo.toplevel));

@@ -1,5 +1,5 @@
 <!-- Session card: SessionStart adds it, `thrust help card` prints it. Under 1600 chars (tested). -->
-Thrust card. `thrust help <topic>` for detail: planning, worktree-merge, decisions, sub-plans, memory, wait, report.
+Thrust card. `thrust help <topic>` for detail: planning, worktree-merge, decisions, sub-plans, memory, wait, report, loop.
 Planner: plan with the plan skill; ask the user before `board start` or `thrust run`; accept proposals and answer decisions only on the user's word (bounded autonomy only auto-applies audited ordering edges and capped scope widening).
 <!-- worker:begin -->
 <!-- Generated from docs/card.md by `cargo xtask sync-skills`: edit that file, not this block. -->

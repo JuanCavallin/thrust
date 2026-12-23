@@ -5,7 +5,7 @@
 //! [`ingest`] reads the repo's failure records since a cursor kept in `meta`:
 //! - an owned gate red: the merge evidence a fix task was made from (`redSignature`, the
 //!   [`classify::signature`](super::merge::classify::signature) of the verify output), with the
-//!   task's failing test ids from `test_results`;
+//!   item's failing test ids from `test_results`. It is kept under its [`failure_key`];
 //! - an infra failure: merge evidence naming an infrastructure kind (`infra: <kind>`);
 //! - a refusal: a contained call the T2 gate struck (`gate_runs`, `refusal: <shape>`).
 //!
@@ -13,14 +13,16 @@
 //! attempt anywhere in the repo, or the gate called the task's red flaky; a flaky signature is
 //! never known. Then every landed task whose fix chain hit a gate-red signature gets a
 //! resolution: the landed sha, the paths the landing changed (inside the task's scope when any
-//! are) with their blobs then, and the failing tests that passed in its gate. Resolutions are
+//! are) with their blobs then, and the failing tests that passed in its gate. A signature no
+//! task resolved may cite a direct landing instead ([`resolve_by_landing`]). Resolutions are
 //! evidence only: nothing a session wrote goes into one.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 use thrust_core::failures::{
-    FailureEvent, FailureKind, KnownFailure, Resolution, is_known, resolution_holds,
+    FailureEvent, FailureKind, KnownFailure, Resolution, UNCLASSIFIED, failure_key, is_known,
+    lesson_state, resolution_holds,
 };
 use thrust_core::scope::{Scope, to_repo_path};
 use thrust_git::Git;
@@ -31,6 +33,8 @@ use super::{Result, Service};
 
 /// The `meta` key prefix of a repo's ingest cursor (`{"evidence":N,"gateRuns":N}`).
 const CURSOR_KEY: &str = "failures.cursor:";
+/// The `meta` key prefix that says a repo's rows from before [`failure_key`] were re-keyed.
+const REKEYED_KEY: &str = "failures.rekeyed:";
 /// Paths kept in one resolution.
 const MAX_PATHS: usize = 50;
 
@@ -83,6 +87,7 @@ pub fn record_failure(svc: &Service<'_>, ev: &FailureEvent) -> Result<()> {
 /// resolutions of landed tasks. Returns how many failure and resolution rows it wrote.
 pub fn ingest(svc: &Service<'_>, repo_root: &str) -> Result<usize> {
     let mut n = svc.tx(|tx| {
+        rekey(tx, repo_root)?;
         let key = format!("{CURSOR_KEY}{repo_root}");
         let cursor: Value = tx
             .query_row("SELECT value FROM meta WHERE key = ?1", [&key], |r| {
@@ -120,11 +125,15 @@ pub fn ingest(svc: &Service<'_>, repo_root: &str) -> Result<usize> {
                 continue;
             }
             let tests = if kind == FailureKind::GateRed {
-                failing_tests(tx, &task_id)?
+                failing_tests(tx, &task_id, v["item"].as_str())?
             } else {
                 Vec::new()
             };
             let flaky = kind == FailureKind::GateRed && is_flaky(tx, &task_id, &tests)?;
+            let signature = match kind {
+                FailureKind::GateRed => failure_key(&signature, &tests),
+                _ => signature,
+            };
             found.push(FailureEvent {
                 repo_root: repo_root.to_owned(),
                 kind,
@@ -171,17 +180,115 @@ pub fn ingest(svc: &Service<'_>, repo_root: &str) -> Result<usize> {
         Ok(n)
     })?;
     n += resolve(svc, repo_root)?;
+    n += resolve_by_landing(svc, repo_root)?;
     Ok(n)
 }
 
-/// The distinct tests that failed in the task's gates.
-fn failing_tests(c: &thrust_store::Conn, task_id: &str) -> Result<Vec<String>> {
+/// Moves the repo's gate-red rows from the raw signature to its [`failure_key`], once.
+/// Exposures and resolutions follow. A task with a resolution whose signature now has several
+/// keys loses all of its resolutions, and [`resolve`] makes them again from the landing.
+fn rekey(tx: &thrust_store::Tx, repo_root: &str) -> Result<()> {
+    let marker = format!("{REKEYED_KEY}{repo_root}");
+    if tx.execute(
+        "INSERT OR IGNORE INTO meta (key, value) VALUES (?1, '1')",
+        [&marker],
+    )? == 0
+    {
+        return Ok(());
+    }
+    let rows: Vec<(i64, String, String, String)> = tx
+        .prepare(
+            "SELECT id, signature, task_id, tests_json FROM failure_signatures
+             WHERE repo_root = ?1 AND kind = 'gate_red' ORDER BY id",
+        )?
+        .query_map([repo_root], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
+        .collect::<std::result::Result<_, _>>()?;
+    let mut keys: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (id, old, task, tests_json) in rows {
+        let tests: Vec<String> = serde_json::from_str(&tests_json).unwrap_or_default();
+        let new = failure_key(&old, &tests);
+        keys.entry(old.clone()).or_default().insert(new.clone());
+        if new == old {
+            continue;
+        }
+        let twin: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT id, tests_json FROM failure_signatures
+                 WHERE repo_root = ?1 AND signature = ?2 AND task_id = ?3",
+                [repo_root, &new, &task],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((twin, theirs)) = twin else {
+            tx.execute(
+                "UPDATE failure_signatures SET signature = ?2 WHERE id = ?1",
+                params![id, new],
+            )?;
+            continue;
+        };
+        let mut all: BTreeSet<String> = serde_json::from_str(&theirs).unwrap_or_default();
+        all.extend(tests);
+        tx.execute(
+            "UPDATE failure_signatures SET tests_json = ?3,
+               flaky = flaky OR (SELECT flaky FROM failure_signatures WHERE id = ?2),
+               at = max(at, (SELECT at FROM failure_signatures WHERE id = ?2))
+             WHERE id = ?1",
+            params![twin, id, serde_json::to_string(&all).unwrap_or_default()],
+        )?;
+        tx.execute("DELETE FROM failure_signatures WHERE id = ?1", [id])?;
+    }
+    for (old, new) in keys {
+        let stays = new.contains(&old);
+        if stays && new.len() == 1 {
+            continue;
+        }
+        for k in &new {
+            tx.execute(
+                "INSERT OR IGNORE INTO failure_exposures (task_id, repo_root, signature, at)
+                 SELECT task_id, repo_root, ?3, at FROM failure_exposures
+                 WHERE repo_root = ?1 AND signature = ?2",
+                [repo_root, &old, k],
+            )?;
+        }
+        if let (1, Some(k)) = (new.len(), new.first()) {
+            tx.execute(
+                "UPDATE OR IGNORE failure_resolutions SET signature = ?3
+                 WHERE repo_root = ?1 AND signature = ?2",
+                [repo_root, &old, k],
+            )?;
+        } else {
+            tx.execute(
+                "DELETE FROM failure_resolutions WHERE repo_root = ?1 AND task_id IN
+                   (SELECT task_id FROM failure_resolutions
+                    WHERE repo_root = ?1 AND signature = ?2)",
+                [repo_root, &old],
+            )?;
+        }
+        if stays {
+            continue;
+        }
+        for table in ["failure_exposures", "failure_resolutions"] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE repo_root = ?1 AND signature = ?2"),
+                [repo_root, &old],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// The distinct tests that failed in the merge item's gates, or in all the task's when the
+/// evidence is from before it named its item.
+fn failing_tests(c: &thrust_store::Conn, task_id: &str, item: Option<&str>) -> Result<Vec<String>> {
     let mut st = c.prepare_cached(
         "SELECT DISTINCT test_id FROM test_results
-         WHERE task_id = ?1 AND outcome = 'fail' ORDER BY test_id",
+         WHERE task_id = ?1 AND outcome = 'fail' AND (?2 IS NULL OR merge_item = ?2)
+         ORDER BY test_id",
     )?;
     let out = st
-        .query_map([task_id], |r| r.get(0))?
+        .query_map(params![task_id, item], |r| r.get(0))?
         .collect::<std::result::Result<_, _>>()?;
     Ok(out)
 }
@@ -255,12 +362,13 @@ fn resolve(svc: &Service<'_>, repo_root: &str) -> Result<usize> {
         for l in landed {
             let mut st = c.prepare_cached(
                 "SELECT signature, tests_json FROM failure_signatures
-                 WHERE repo_root = ?1 AND kind = 'gate_red' AND (task_id IN (?2, ?3)
-                   OR task_id IN (SELECT task_id FROM merge_items WHERE fix_of = ?3))
+                 WHERE repo_root = ?1 AND kind = 'gate_red' AND signature <> ?4
+                   AND (task_id IN (?2, ?3)
+                     OR task_id IN (SELECT task_id FROM merge_items WHERE fix_of = ?3))
                  ORDER BY id",
             )?;
             let sigs: Vec<(String, Vec<String>)> = st
-                .query_map(params![repo_root, l.task_id, l.root], |r| {
+                .query_map(params![repo_root, l.task_id, l.root, UNCLASSIFIED], |r| {
                     let t: String = r.get(1)?;
                     Ok((r.get(0)?, serde_json::from_str(&t).unwrap_or_default()))
                 })?
@@ -331,6 +439,120 @@ fn resolve(svc: &Service<'_>, repo_root: &str) -> Result<usize> {
     Ok(n)
 }
 
+/// Lets a gate-red signature nothing resolved cite a commit made straight on the main branch:
+/// when all its failing tests have since passed in a gate of a task that hit it (or of that
+/// task's fix chain), and exactly one direct `fix:` landing that still stands lies between. A pass
+/// elsewhere says nothing, as the failure was the task's own; with two fixes there is no telling
+/// which.
+fn resolve_by_landing(svc: &Service<'_>, repo_root: &str) -> Result<usize> {
+    let rows: Vec<(String, String, String)> = svc.read(|c| {
+        let mut st = c.prepare(
+            "SELECT signature, tests_json, at FROM failure_signatures s
+             WHERE repo_root = ?1 AND kind = 'gate_red' AND signature <> ?2
+               AND NOT EXISTS (SELECT 1 FROM failure_resolutions r
+                               WHERE r.repo_root = ?1 AND r.signature = s.signature)",
+        )?;
+        let out = st
+            .query_map([repo_root, UNCLASSIFIED], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(out)
+    })?;
+    // Per signature: its failing tests, and when a task last hit it.
+    let mut open: BTreeMap<String, (BTreeSet<String>, String)> = BTreeMap::new();
+    for (sig, tests, at) in rows {
+        let e = open.entry(sig).or_default();
+        e.0.extend(serde_json::from_str::<Vec<String>>(&tests).unwrap_or_default());
+        if at > e.1 {
+            e.1 = at;
+        }
+    }
+    let git = Git::new(repo_root);
+    let mut n = 0;
+    for (sig, (tests, seen_at)) in open {
+        let Some((sha, mut paths)) =
+            svc.read(|c| landing_that_fixed(c, repo_root, &sig, &tests, &seen_at))?
+        else {
+            continue;
+        };
+        paths.truncate(MAX_PATHS);
+        // Without blobs nothing could tell when the fix no longer holds.
+        let Ok(blobs) = blobs_at(&git, &sha, &paths) else {
+            continue;
+        };
+        n += svc.tx(|tx| {
+            Ok(tx.execute(
+                "INSERT OR IGNORE INTO failure_resolutions
+                   (repo_root, signature, landing_sha, commit_sha, paths_json, blobs_json,
+                    tests_flipped_json, at)
+                 VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    repo_root,
+                    sig,
+                    sha,
+                    serde_json::to_string(&paths).unwrap_or_default(),
+                    serde_json::to_string(&blobs).unwrap_or_default(),
+                    serde_json::to_string(&tests).unwrap_or_default(),
+                    tx.now()
+                ],
+            )?)
+        })?;
+    }
+    Ok(n)
+}
+
+/// The one direct fix landed after `seen_at` and before all of `tests` had passed again for the
+/// tasks that hit `sig`.
+fn landing_that_fixed(
+    c: &thrust_store::Conn,
+    repo_root: &str,
+    sig: &str,
+    tests: &BTreeSet<String>,
+    seen_at: &str,
+) -> Result<Option<(String, Vec<String>)>> {
+    let mut passed_at = String::new();
+    for t in tests {
+        let at: Option<String> = c
+            .prepare_cached(
+                "WITH hit(id) AS (SELECT task_id FROM failure_signatures
+                                  WHERE repo_root = ?1 AND signature = ?4),
+                      root(id) AS (SELECT COALESCE(m.fix_of, m.task_id)
+                                   FROM merge_items m JOIN hit ON hit.id = m.task_id)
+                 SELECT min(recorded_at) FROM test_results
+                 WHERE test_id = ?2 AND outcome = 'pass' AND recorded_at > ?3
+                   AND (task_id IN (SELECT id FROM hit)
+                     OR task_id IN (SELECT id FROM root)
+                     OR task_id IN (SELECT task_id FROM merge_items
+                                    WHERE fix_of IN (SELECT id FROM root)))",
+            )?
+            .query_row([repo_root, t, seen_at, sig], |r| r.get(0))?;
+        match at {
+            Some(at) => passed_at = passed_at.max(at),
+            None => return Ok(None),
+        }
+    }
+    let mut st = c.prepare_cached(
+        "SELECT sha, subject, paths_json FROM landings
+         WHERE repo_root = ?1 AND source = 'direct' AND reverted_by IS NULL
+           AND landed_at > ?2 AND landed_at <= ?3",
+    )?;
+    let rows: Vec<(String, String, String)> = st
+        .query_map([repo_root, seen_at, &passed_at], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<std::result::Result<_, _>>()?;
+    let mut fixes = rows
+        .into_iter()
+        .filter(|(_, subject, _)| super::landings::is_fix(subject));
+    Ok(match (fixes.next(), fixes.next()) {
+        (Some((sha, _, paths)), None) => {
+            Some((sha, serde_json::from_str(&paths).unwrap_or_default()))
+        }
+        _ => None,
+    })
+}
+
 /// The paths the landing of `gate` changed: from the board's previous landing when that is an
 /// ancestor, else from the gate's parent; those inside the task's scope when any are. `None`
 /// when git cannot tell.
@@ -380,12 +602,16 @@ fn landed_paths(
 }
 
 /// The signature as a known failure, if it is one: seen in two or more tasks, not flaky, with
-/// a resolution whose paths are unchanged at HEAD and fewer than two failed reuses.
+/// a resolution whose paths are unchanged at HEAD, and not retired: a third task that was shown
+/// it and failed again retires it until someone else resolves the failure ([`lesson_state`]).
 pub fn known_for(
     svc: &Service<'_>,
     repo_root: &str,
     signature: &str,
 ) -> Result<Option<KnownFailure>> {
+    if signature == UNCLASSIFIED {
+        return Ok(None);
+    }
     let row = svc.read(|c| {
         let seen: Option<(String, u32, bool)> = c
             .query_row(
@@ -399,10 +625,10 @@ pub fn known_for(
             return Ok(None);
         };
         let mut st = c.prepare_cached(
-            "SELECT task_id, commit_sha, paths_json, blobs_json, tests_flipped_json
+            "SELECT task_id, commit_sha, paths_json, blobs_json, tests_flipped_json, at
              FROM failure_resolutions WHERE repo_root = ?1 AND signature = ?2 ORDER BY id",
         )?;
-        let res: Vec<(Resolution, BTreeMap<String, String>)> = st
+        let res: Vec<(Resolution, BTreeMap<String, String>, String)> = st
             .query_map(params![repo_root, signature], |r| {
                 let paths: String = r.get(2)?;
                 let blobs: String = r.get(3)?;
@@ -415,22 +641,42 @@ pub fn known_for(
                         tests_flipped: serde_json::from_str(&tests).unwrap_or_default(),
                     },
                     serde_json::from_str(&blobs).unwrap_or_default(),
+                    r.get(5)?,
                 ))
             })?
             .collect::<std::result::Result<_, _>>()?;
-        let failed_reuse: u32 = c.query_row(
-            "SELECT count(DISTINCT e.task_id) FROM failure_exposures e
+        let mut st = c.prepare_cached(
+            "SELECT e.task_id, min(s.at) FROM failure_exposures e
              JOIN failure_signatures s ON s.repo_root = e.repo_root
                AND s.signature = e.signature AND s.task_id = e.task_id
-             WHERE e.repo_root = ?1 AND e.signature = ?2 AND s.at > e.at",
-            params![repo_root, signature],
-            |r| r.get(0),
+             WHERE e.repo_root = ?1 AND e.signature = ?2 AND s.at > e.at GROUP BY e.task_id",
         )?;
-        Ok(Some((seen, res, failed_reuse)))
+        let reuses: Vec<(String, String)> = st
+            .query_map(params![repo_root, signature], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(Some((seen, res, reuses)))
     })?;
-    let Some(((kind, seen_tasks, flaky), res, failed_reuse)) = row else {
+    let Some(((kind, seen_tasks, flaky), res, reuses)) = row else {
         return Ok(None);
     };
+    let life = lesson_state(
+        &reuses,
+        &res.iter()
+            .map(|(r, _, at)| (r.task_id.clone(), at.clone()))
+            .collect::<Vec<_>>(),
+    );
+    if life.retired {
+        return Ok(None);
+    }
+    let failed_reuse = life.failed_reuse;
+    let res: Vec<(Resolution, BTreeMap<String, String>)> = res
+        .into_iter()
+        .zip(life.live)
+        .filter(|(_, live)| *live)
+        .map(|((r, b, _), _)| (r, b))
+        .collect();
     if flaky || res.is_empty() || !is_known(seen_tasks, res.len(), failed_reuse) {
         return Ok(None);
     }

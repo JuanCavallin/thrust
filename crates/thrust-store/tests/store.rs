@@ -1408,3 +1408,44 @@ fn v16_db_migrates_existing_tasks_to_claude() {
         })
         .unwrap();
 }
+
+/// v20 rebuilds `failure_resolutions` so a landing can stand in for the task.
+#[test]
+fn v19_db_keeps_its_resolutions_and_takes_landings() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("board.sqlite");
+    {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        for sql in &thrust_store::MIGRATIONS[..19] {
+            c.execute_batch(sql).unwrap();
+        }
+        c.execute_batch(
+            "INSERT INTO meta (key, value) VALUES ('version', '19');
+             INSERT INTO failure_resolutions (id, repo_root, signature, task_id, commit_sha,
+               paths_json, blobs_json, tests_flipped_json, failed_reuse, at)
+               VALUES (7, '/r', 's', 't1', 'c', '[\"a\"]', '{\"a\":\"b\"}', '[\"t\"]', 1, 'x');",
+        )
+        .unwrap();
+    }
+    let store = Store::open(&path, OpenMode::ReadWrite).unwrap();
+    assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+    store
+        .write(|tx| {
+            let kept: String = tx.query_row(
+                "SELECT id || repo_root || signature || task_id || commit_sha || paths_json
+                   || blobs_json || tests_flipped_json || failed_reuse || at
+                   || coalesce(landing_sha, '-') FROM failure_resolutions",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(kept, r#"7/rst1c["a"]{"a":"b"}["t"]1x-"#);
+            let add = "INSERT INTO failure_resolutions
+                         (repo_root, signature, task_id, landing_sha, commit_sha, paths_json, at)
+                       VALUES ('/r', 's', ?1, ?2, 'd', '[]', 'x')";
+            tx.execute(add, (None::<&str>, Some("d")))?;
+            assert!(tx.execute(add, (None::<&str>, Some("d"))).is_err());
+            assert!(tx.execute(add, (None::<&str>, None::<&str>)).is_err());
+            Ok(())
+        })
+        .unwrap();
+}

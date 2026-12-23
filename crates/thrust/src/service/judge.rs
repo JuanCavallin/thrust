@@ -18,6 +18,7 @@ use serde_json::{Map, Value, json};
 use thrust_store::{Conn, rusqlite};
 
 use super::memory::MemoryItem;
+use super::settings::{JUDGE, RepoSettings, experiment_on};
 use super::{Result, Service};
 use crate::proc::{self, EnvPolicy, RunSpec};
 
@@ -48,13 +49,14 @@ pub struct Judge {
 }
 
 impl Judge {
-    /// The judge when `THRUST_JUDGE=shadow`: `THRUST_CLAUDE_BIN`, else `claude` on PATH (a
-    /// `.js` entry point runs under node). `None` when off or when the CLI is not found.
-    pub fn from_env() -> Option<Judge> {
-        if std::env::var(JUDGE_ENV).ok().as_deref() != Some("shadow") {
-            return None;
-        }
-        Judge::cli(TIMEOUT)
+    /// The judge when `THRUST_JUDGE=shadow` or, with the variable unset, `experiments.judge` in
+    /// `settings` says so: `THRUST_CLAUDE_BIN`, else `claude` on PATH (a `.js` entry point runs
+    /// under node). `None` when off or when the CLI is not found.
+    pub fn resolve(settings: impl FnOnce() -> Option<RepoSettings>) -> Option<Judge> {
+        let env = std::env::var(JUDGE_ENV).ok();
+        experiment_on(env, "shadow", JUDGE, settings)
+            .then(|| Judge::cli(TIMEOUT))
+            .flatten()
     }
 
     /// The CLI as `THRUST_CLAUDE_BIN` or PATH gives it, run with `timeout`, whatever is switched
@@ -153,6 +155,22 @@ fn last_result(out: &str) -> Option<Value> {
 /// What the output's result object says the run cost, in USD.
 pub(crate) fn result_cost(out: &str) -> Option<f64> {
     last_result(out)?["total_cost_usd"].as_f64()
+}
+
+/// The tokens of the run, counted as the loop's limits count them; 0 when the output says none.
+pub(crate) fn result_tokens(out: &str) -> u64 {
+    let n = |k: &str| {
+        last_result(out)
+            .and_then(|v| v["usage"][k].as_u64())
+            .unwrap_or(0)
+    };
+    thrust_core::limits::Tokens {
+        input: n("input_tokens"),
+        cache_write: n("cache_creation_input_tokens"),
+        cache_read: n("cache_read_input_tokens"),
+        output: n("output_tokens"),
+    }
+    .counted()
 }
 
 /// The answer object in a `claude -p --output-format json` (or stream-json) output: the last
