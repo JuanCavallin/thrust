@@ -19,8 +19,9 @@ use crate::proc::{EnvPolicy, RunResult, RunSpec, run_bounded};
 pub const VERIFY_OUTPUT_TAIL: usize = 2000;
 /// Bytes of output kept while the command runs.
 pub const VERIFY_OUTPUT_CAP: usize = 64 * 1024;
-/// The CLI's default `--timeout`.
-pub const DEFAULT_VERIFY_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+/// The CLI's default `--timeout`, and the merge gate's. A green full check has taken 19 of the
+/// earlier 20 minutes on a busy machine, and a timeout reruns the whole check.
+pub const DEFAULT_VERIFY_TIMEOUT: Duration = Duration::from_secs(45 * 60);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct VerifyOutcome {

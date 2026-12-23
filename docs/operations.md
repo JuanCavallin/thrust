@@ -61,7 +61,7 @@ build-dir lock, which blocks every later build. Per-worker target dirs run to se
 - Sessions the runner spawns get `CARGO_INCREMENTAL=0` (a value the run already sets is kept):
   incremental artifacts double a build's disk use.
 - The cargo calls the runner makes before a session (`cargo metadata`, `cargo clean -p`) are
-  killed, process tree and all, after 5 minutes; the merge gate's verify has its own 20 minute
+  killed, process tree and all, after 5 minutes; the merge gate's verify has its own 45 minute
   timeout. A timeout counts as infrastructure, not as a failing task.
 - A gate verify that fails on build infrastructure (link.exe out of memory, disk or PDB limits,
   a full disk, rustc killed for memory, rustc's `linking with link.exe failed: exit code: N`
