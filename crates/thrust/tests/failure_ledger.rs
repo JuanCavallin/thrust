@@ -173,9 +173,9 @@ fn a_changed_resolution_path_ends_the_known_failure() {
     assert!(w.known().is_empty());
 }
 
-/// Two tasks shown the failure that hit it again end it.
+/// Three tasks shown the failure that hit it again end it.
 #[test]
-fn two_failed_reuses_end_the_known_failure() {
+fn three_failed_reuses_end_the_known_failure() {
     let w = World::new();
     w.red("a", "m-a");
     w.land_fix("a-fix-1", "a", "fixed\n");
@@ -199,6 +199,20 @@ fn two_failed_reuses_end_the_known_failure() {
         "INSERT INTO evidence (task_id, session_id, kind, ok, data_json, at)
          VALUES (?1, 'runner', 'merge', 0, json_object('redSignature', ?2), 'x')",
         &[&w.id("b"), KEY],
+    );
+    assert_eq!(w.known()[0].failed_reuse, 2);
+    // A task is shown the lesson once it has hit the failure itself.
+    w.red("c", "m-c");
+    assert!(
+        observations::block(&w.f.svc(), &w.id("c"), 8_000)
+            .unwrap()
+            .contains(KEY)
+    );
+    w.f.advance(1000);
+    w.sql(
+        "INSERT INTO evidence (task_id, session_id, kind, ok, data_json, at)
+         VALUES (?1, 'runner', 'merge', 0, json_object('redSignature', ?2), 'x')",
+        &[&w.id("c"), KEY],
     );
     assert!(w.known().is_empty());
 }

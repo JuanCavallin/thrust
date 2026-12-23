@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::Value;
 use thrust_core::failures::{
     FailureEvent, FailureKind, KnownFailure, Resolution, UNCLASSIFIED, failure_key, is_known,
-    resolution_holds,
+    lesson_state, resolution_holds,
 };
 use thrust_core::scope::{Scope, to_repo_path};
 use thrust_git::Git;
@@ -602,7 +602,8 @@ fn landed_paths(
 }
 
 /// The signature as a known failure, if it is one: seen in two or more tasks, not flaky, with
-/// a resolution whose paths are unchanged at HEAD and fewer than two failed reuses.
+/// a resolution whose paths are unchanged at HEAD, and not retired: a third task that was shown
+/// it and failed again retires it until someone else resolves the failure ([`lesson_state`]).
 pub fn known_for(
     svc: &Service<'_>,
     repo_root: &str,
@@ -624,10 +625,10 @@ pub fn known_for(
             return Ok(None);
         };
         let mut st = c.prepare_cached(
-            "SELECT task_id, commit_sha, paths_json, blobs_json, tests_flipped_json
+            "SELECT task_id, commit_sha, paths_json, blobs_json, tests_flipped_json, at
              FROM failure_resolutions WHERE repo_root = ?1 AND signature = ?2 ORDER BY id",
         )?;
-        let res: Vec<(Resolution, BTreeMap<String, String>)> = st
+        let res: Vec<(Resolution, BTreeMap<String, String>, String)> = st
             .query_map(params![repo_root, signature], |r| {
                 let paths: String = r.get(2)?;
                 let blobs: String = r.get(3)?;
@@ -640,22 +641,42 @@ pub fn known_for(
                         tests_flipped: serde_json::from_str(&tests).unwrap_or_default(),
                     },
                     serde_json::from_str(&blobs).unwrap_or_default(),
+                    r.get(5)?,
                 ))
             })?
             .collect::<std::result::Result<_, _>>()?;
-        let failed_reuse: u32 = c.query_row(
-            "SELECT count(DISTINCT e.task_id) FROM failure_exposures e
+        let mut st = c.prepare_cached(
+            "SELECT e.task_id, min(s.at) FROM failure_exposures e
              JOIN failure_signatures s ON s.repo_root = e.repo_root
                AND s.signature = e.signature AND s.task_id = e.task_id
-             WHERE e.repo_root = ?1 AND e.signature = ?2 AND s.at > e.at",
-            params![repo_root, signature],
-            |r| r.get(0),
+             WHERE e.repo_root = ?1 AND e.signature = ?2 AND s.at > e.at GROUP BY e.task_id",
         )?;
-        Ok(Some((seen, res, failed_reuse)))
+        let reuses: Vec<(String, String)> = st
+            .query_map(params![repo_root, signature], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(Some((seen, res, reuses)))
     })?;
-    let Some(((kind, seen_tasks, flaky), res, failed_reuse)) = row else {
+    let Some(((kind, seen_tasks, flaky), res, reuses)) = row else {
         return Ok(None);
     };
+    let life = lesson_state(
+        &reuses,
+        &res.iter()
+            .map(|(r, _, at)| (r.task_id.clone(), at.clone()))
+            .collect::<Vec<_>>(),
+    );
+    if life.retired {
+        return Ok(None);
+    }
+    let failed_reuse = life.failed_reuse;
+    let res: Vec<(Resolution, BTreeMap<String, String>)> = res
+        .into_iter()
+        .zip(life.live)
+        .filter(|(_, live)| *live)
+        .map(|((r, b, _), _)| (r, b))
+        .collect();
     if flaky || res.is_empty() || !is_known(seen_tasks, res.len(), failed_reuse) {
         return Ok(None);
     }

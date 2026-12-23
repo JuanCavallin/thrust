@@ -472,6 +472,7 @@ pub fn autonomy_name(a: Autonomy) -> &'static str {
     match a {
         Autonomy::Manual => "manual",
         Autonomy::Bounded => "bounded",
+        Autonomy::Full => "full",
     }
 }
 

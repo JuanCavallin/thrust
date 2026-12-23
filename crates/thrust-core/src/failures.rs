@@ -263,7 +263,7 @@ pub const MIN_SEEN_TASKS: u32 = 2;
 pub const MAX_FAILED_REUSE: u32 = 3;
 
 /// Whether a signature counts as known: seen in two or more tasks, resolved at least once and
-/// shown without success fewer than two times. Flaky signatures and resolutions whose paths
+/// shown without success fewer than three times. Flaky signatures and resolutions whose paths
 /// changed since are filtered out before this is asked.
 pub fn is_known(seen_tasks: u32, resolutions: usize, failed_reuse: u32) -> bool {
     seen_tasks >= MIN_SEEN_TASKS && resolutions >= 1 && failed_reuse < MAX_FAILED_REUSE

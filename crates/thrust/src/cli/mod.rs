@@ -10,6 +10,7 @@ pub mod doctor;
 mod failures;
 mod gate;
 mod help;
+mod log;
 mod map;
 pub mod output;
 mod plan;
@@ -656,7 +657,10 @@ impl Cx {
         if group == "tune" {
             return self.tune(&e, &cmd);
         }
-        // Reads of the learning tables; neither creates the DB.
+        // Reads of the learning tables; none creates the DB.
+        if group == "log" {
+            return self.log(&e);
+        }
         if action_name == "failures.ls" {
             return self.failures_ls(&e);
         }

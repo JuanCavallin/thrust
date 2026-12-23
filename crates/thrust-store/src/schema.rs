@@ -282,6 +282,84 @@ pub const MIGRATIONS: &[&str] = &[
       tests_flipped_json, failed_reuse, at FROM failure_resolutions;
    DROP TABLE failure_resolutions;
    ALTER TABLE failure_resolutions_v20 RENAME TO failure_resolutions;"#,
+    // v21: `log_entries`, why something was changed, chosen, studied or tuned, what was
+    // predicted, and what came of it. Append-only: a settled entry never changes, and settling
+    // may only add the outcome. `decisions` rows are listed beside them, never copied.
+    // `repo_root` is `other:<hash>` for an entry about thrust made in another repository.
+    r#"CREATE TABLE log_entries (
+     id TEXT PRIMARY KEY, repo_root TEXT NOT NULL,
+     subject TEXT NOT NULL CHECK(subject IN ('repo','thrust')),
+     kind TEXT NOT NULL CHECK(kind IN ('change','decision','study','tune')),
+     choice TEXT NOT NULL, rejected_json TEXT NOT NULL DEFAULT '[]',
+     evidence_json TEXT NOT NULL DEFAULT '[]', board_id TEXT, task_id TEXT,
+     metric TEXT, direction TEXT CHECK(direction IN ('at_most','at_least')),
+     threshold REAL, check_at TEXT, created_by TEXT NOT NULL, created_at TEXT NOT NULL,
+     result REAL, verdict TEXT CHECK(verdict IN ('hit','miss','inconclusive')),
+     lesson TEXT, settled_at TEXT,
+     CHECK((metric IS NULL) = (check_at IS NULL) AND (metric IS NULL) = (direction IS NULL)
+       AND (metric IS NULL) = (threshold IS NULL)),
+     CHECK((settled_at IS NULL) = (verdict IS NULL)));
+   CREATE INDEX log_entries_repo ON log_entries(repo_root, created_at);
+   CREATE INDEX log_entries_open ON log_entries(repo_root) WHERE settled_at IS NULL;
+   CREATE TRIGGER log_entries_keep BEFORE DELETE ON log_entries BEGIN
+     SELECT RAISE(ABORT, 'log entries are append-only');
+   END;
+   CREATE TRIGGER log_entries_once BEFORE UPDATE ON log_entries
+     WHEN OLD.settled_at IS NOT NULL OR NEW.settled_at IS NULL
+       OR (NEW.id, NEW.repo_root, NEW.subject, NEW.kind, NEW.choice, NEW.rejected_json,
+           NEW.evidence_json, NEW.board_id, NEW.task_id, NEW.metric, NEW.direction,
+           NEW.threshold, NEW.check_at, NEW.created_by, NEW.created_at)
+         IS NOT (OLD.id, OLD.repo_root, OLD.subject, OLD.kind, OLD.choice, OLD.rejected_json,
+           OLD.evidence_json, OLD.board_id, OLD.task_id, OLD.metric, OLD.direction,
+           OLD.threshold, OLD.check_at, OLD.created_by, OLD.created_at)
+   BEGIN
+     SELECT RAISE(ABORT, 'a log entry only gains its outcome, once');
+   END;"#,
+    // v22: `thrust loop`. A `loop_boards` row marks a board, and so its tasks, sessions and
+    // merge items, as made by the loop. `loop_actions` holds the intent of every action before
+    // it is taken and its result after. `loop_filed`: the evidence count a cause was last filed
+    // at. Limits and the grant are not here: they live in `~/.thrust/autonomy.json`.
+    r#"CREATE TABLE loop_state (
+     repo_root TEXT PRIMARY KEY, stopped TEXT, stopped_at TEXT,
+     failures INTEGER NOT NULL DEFAULT 0, waiting_json TEXT NOT NULL DEFAULT '[]',
+     last_tick_at TEXT);
+   CREATE TABLE loop_filed (
+     id INTEGER PRIMARY KEY, repo_root TEXT NOT NULL, cause_key TEXT NOT NULL,
+     count INTEGER NOT NULL, proposal_id TEXT, board_id TEXT, at TEXT NOT NULL);
+   CREATE INDEX loop_filed_cause ON loop_filed(repo_root, cause_key);
+   CREATE TABLE loop_boards (
+     board_id TEXT PRIMARY KEY, repo_root TEXT NOT NULL, cause_key TEXT NOT NULL,
+     log_id TEXT NOT NULL, verify TEXT NOT NULL,
+     state TEXT NOT NULL DEFAULT 'ready' CHECK(state IN ('ready','running','done','failed')),
+     tokens_reserved INTEGER NOT NULL, tokens INTEGER NOT NULL DEFAULT 0,
+     created_at TEXT NOT NULL, started_at TEXT, finished_at TEXT);
+   CREATE INDEX loop_boards_repo ON loop_boards(repo_root, created_at);
+   CREATE TABLE loop_actions (
+     id INTEGER PRIMARY KEY, repo_root TEXT NOT NULL, action_json TEXT NOT NULL,
+     tokens INTEGER NOT NULL DEFAULT 0, intent_at TEXT NOT NULL, ok INTEGER, result TEXT,
+     done_at TEXT);
+   CREATE INDEX loop_actions_repo ON loop_actions(repo_root, intent_at);"#,
+    // v23: studies. `study_runs` is written as `launching` before the launch command runs, so a
+    // crash can never submit the same key twice. `eval_runs`: the scores a study collected, one
+    // row per fixture and arm; a promotion the loop makes is computed from them, not from a file.
+    r#"CREATE TABLE study_runs (
+     repo_root TEXT NOT NULL, run_key TEXT NOT NULL, study TEXT NOT NULL,
+     hypothesis TEXT NOT NULL, params_json TEXT NOT NULL, manifest TEXT NOT NULL,
+     series INTEGER NOT NULL, heldout TEXT NOT NULL,
+     state TEXT NOT NULL CHECK(state IN
+       ('launching','running','done','collected','infra_failed','failed','unknown')),
+     attempt INTEGER NOT NULL DEFAULT 1, unknown_checks INTEGER NOT NULL DEFAULT 0,
+     job_id TEXT, gpu_hours REAL NOT NULL, log_id TEXT NOT NULL, metrics_json TEXT,
+     artifacts_json TEXT, value REAL, blocked_by TEXT, launched_at TEXT NOT NULL,
+     updated_at TEXT NOT NULL, collected_at TEXT, PRIMARY KEY(repo_root, run_key));
+   CREATE INDEX study_runs_study ON study_runs(repo_root, study, launched_at);
+   CREATE TABLE eval_runs (
+     id INTEGER PRIMARY KEY, repo_root TEXT NOT NULL, run_key TEXT NOT NULL,
+     param TEXT NOT NULL, candidate_json TEXT NOT NULL, screen INTEGER NOT NULL,
+     fixture TEXT NOT NULL, arm TEXT NOT NULL CHECK(arm IN ('baseline','candidate')),
+     score REAL NOT NULL, landed INTEGER NOT NULL, tokens INTEGER NOT NULL DEFAULT 0,
+     at TEXT NOT NULL, UNIQUE(repo_root, run_key, fixture, arm));
+   CREATE INDEX eval_runs_param ON eval_runs(repo_root, param);"#,
 ];
 
 /// The schema version this binary writes.

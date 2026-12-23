@@ -572,6 +572,14 @@ const COMMANDS: &[Cmd] = &[
     },
     Cmd {
         usage: &[
+            "log ls [--subject repo|thrust] [--limit <n>] | show <id> | export   (what was chosen, what it was",
+            "       expected to do, and what it did; export prints Markdown)",
+        ],
+        values: &["subject", "limit"],
+        ..Cmd::NONE
+    },
+    Cmd {
+        usage: &[
             "plan recall <text> [--kind <k>] [--json]   (similar past tasks as record-only cards)",
         ],
         ..Cmd::NONE
@@ -616,8 +624,8 @@ mod tests {
     /// [`BoardAction`], or they never reach it (`run`, `mcp`, `help`). A new command group of
     /// that kind goes here; a single such command in a gated group goes in [`UNGATED`].
     const UNGATED_GROUPS: &[&str] = &[
-        "ui", "gate", "tune", "setup", "skill", "db", "doctor", "stats", "failures", "run", "mcp",
-        "help", "handoff",
+        "ui", "gate", "tune", "setup", "skill", "db", "doctor", "stats", "failures", "log", "loop",
+        "study", "run", "mcp", "help", "handoff",
     ];
     const UNGATED: &[&str] = &["board.map", "board.replay", "plan.recall", "plan.score"];
 
