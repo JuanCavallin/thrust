@@ -286,11 +286,13 @@ fn work(d: f64, rework_p: f64, cost: &Cost) -> f64 {
 /// Event-driven list scheduling. A free worker takes the ready task with the highest upward
 /// rank (ties: topological order). A finished task frees its worker and joins the merge queue,
 /// FIFO by finish time (ties: rank); dependents become ready when the merge completes.
-fn simulate(g: &Graph, d: &[f64], workers: u32, cost: &Cost) -> Run {
+/// Each gate takes up to `batch` queued tasks (0 counts as 1).
+fn simulate(g: &Graph, d: &[f64], workers: u32, cost: &Cost, batch: usize) -> Run {
     let w: Vec<f64> = (0..g.len())
         .map(|v| work(d[v], g.rework_p[v], cost))
         .collect();
-    schedule_from(g, &w, workers, cost.gate, 1, &InFlight::default())
+    let batch = batch.max(1);
+    schedule_from(g, &w, workers, cost.gate, batch, &InFlight::default())
 }
 
 #[derive(Default)]
@@ -523,7 +525,7 @@ pub fn list_schedule(
     cost: &CostModel,
 ) -> Result<Schedule, SimError> {
     let g = Graph::new(tasks)?;
-    let run = simulate(&g, &g.durations(dur), workers, &Cost::new(cost));
+    let run = simulate(&g, &g.durations(dur), workers, &Cost::new(cost), 1);
     Ok(Schedule {
         slots: run
             .slots
@@ -548,7 +550,7 @@ pub enum Bottleneck {
     CriticalPath,
     /// Worker time: there is ready work and no free worker.
     Workers,
-    /// The serial merge queue: finished tasks wait to land.
+    /// The merge queue, one gate at a time: finished tasks wait to land.
     MergeGate,
 }
 
@@ -631,9 +633,17 @@ fn tokens_for(minutes: f64, cost: &CostModel) -> f64 {
 }
 
 /// Board semantics for every worker count, 1 included: each task spins up its own session and
-/// merges through the queue.
-fn board_forecast(g: &Graph, workers: u32, model: &CostModel, runs: u32, seed: u64) -> Forecast {
+/// merges through the queue, up to `batch` tasks per gate.
+fn board_forecast(
+    g: &Graph,
+    workers: u32,
+    model: &CostModel,
+    runs: u32,
+    seed: u64,
+    batch: usize,
+) -> Forecast {
     let workers = workers.max(1);
+    let gates = g.len().div_ceil(batch.max(1));
     let runs = runs.max(1);
     let cost = Cost::new(model);
     let mut spans = Vec::with_capacity(runs as usize);
@@ -645,7 +655,7 @@ fn board_forecast(g: &Graph, workers: u32, model: &CostModel, runs: u32, seed: u
     let mut bounds = [0.0; 3];
     for run in 0..runs {
         let d = draw(g, seed, run);
-        let run = simulate(g, &d, workers, &cost);
+        let run = simulate(g, &d, workers, &cost, batch);
         spans.push(run.makespan);
         busy += run.busy;
         capacity += f64::from(workers) * run.makespan;
@@ -663,7 +673,7 @@ fn board_forecast(g: &Graph, workers: u32, model: &CostModel, runs: u32, seed: u
         let first = weight.iter().copied().reduce(f64::min).unwrap_or(0.0) - cost.gate;
         bounds[0] += chain;
         bounds[1] += run.busy / f64::from(workers) + cost.gate;
-        bounds[2] += first + cost.gate * g.len() as f64;
+        bounds[2] += first + cost.gate * gates as f64;
     }
     spans.sort_by(f64::total_cmp);
     Forecast {
@@ -741,7 +751,7 @@ pub fn monte_carlo(
     seed: u64,
 ) -> Result<Forecast, SimError> {
     let g = Graph::new(tasks)?;
-    Ok(board_forecast(&g, workers, cost, runs, seed))
+    Ok(board_forecast(&g, workers, cost, runs, seed, 1))
 }
 
 /// How to run a plan.
@@ -800,6 +810,8 @@ pub struct RouteInput<'a> {
     pub thresholds: RouteThresholds,
     /// The context failure curve; `None` leaves every forecast as it was.
     pub rot: Option<RouteRot<'a>>,
+    /// The most queued tasks one merge gate lands together; 0 and 1 both mean a serial queue.
+    pub merge_batch: usize,
 }
 
 /// Adds each task's context-rot probability to its rework and returns what the curve did.
@@ -850,7 +862,7 @@ pub fn route(input: &RouteInput<'_>) -> Result<RouteReport, SimError> {
     let single_p = context_rot.as_ref().map_or(0.0, |r| r.single_p_fail);
     let single = single_forecast(&g, cost, input.runs, input.seed, single_p);
     let boards: Vec<Forecast> = (1..=input.max_workers.max(1))
-        .map(|n| board_forecast(&g, n, cost, input.runs, input.seed))
+        .map(|n| board_forecast(&g, n, cost, input.runs, input.seed, input.merge_batch))
         .collect();
     let modes: Vec<f64> = g.est.iter().map(|e| nonneg(e.mode)).collect();
     let (path, cp_len) = g.longest(&modes);
