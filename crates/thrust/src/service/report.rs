@@ -36,6 +36,7 @@ use super::board::Counts;
 use super::{Result, Service, Task};
 use crate::clock::{self, Clock};
 
+mod cost;
 mod drift;
 mod spill;
 mod verifier;
@@ -134,7 +135,14 @@ pub struct Tokens {
     pub sessions: usize,
     /// Sessions whose startup could be measured: ended, with their first tool step still kept.
     pub startup_sessions: usize,
+    /// The sum of the costs the sessions reported.
     pub cost_usd: Option<f64>,
+    /// The likely cost of the ended sessions that reported none (see [`cost`]); not in `cost_usd`.
+    pub cost_estimated_usd: Option<f64>,
+    /// Sessions `cost_estimated_usd` covers.
+    pub cost_estimated_sessions: usize,
+    /// Ended sessions that used tokens, reported no cost and could not be estimated.
+    pub cost_unknown_sessions: usize,
 }
 
 /// What fix tasks (`<key>-fix-<n>`, or an outcome with `fixOf`) took of the whole.
@@ -308,6 +316,8 @@ struct Session {
     cache_read: Option<u64>,
     cache_creation: Option<u64>,
     cost_usd: Option<f64>,
+    /// The estimate for an ended session with no `cost_usd`.
+    cost_estimate: Option<f64>,
     first_step: Option<i64>,
     steps: usize,
     /// The hash of the session's prompt prefix, when the store records one.
@@ -426,7 +436,7 @@ fn load_sessions(c: &Conn, board_id: &str, now_ms: i64) -> Result<Vec<Session>> 
                 (SELECT MIN(s.at) FROM run_steps s WHERE s.session_id = rs.id),
                 (SELECT COUNT(*) FROM run_steps s WHERE s.session_id = rs.id),
                 {peak}, {turns}, (SELECT m.value FROM meta m WHERE m.key = ?2 || rs.id),
-                r.workers = 0
+                r.workers = 0, rs.id
          FROM run_sessions rs JOIN runs r ON r.id = rs.run_id
          WHERE r.board_id = ?1 ORDER BY rs.started_at, rs.id"
     ))?;
@@ -448,8 +458,10 @@ fn load_sessions(c: &Conn, board_id: &str, now_ms: i64) -> Result<Vec<Session>> 
             r.get::<_, Option<i64>>(13)?,
             r.get::<_, Option<String>>(14)?,
             r.get::<_, bool>(15)?,
+            r.get::<_, String>(16)?,
         ))
     })?;
+    let estimates = cost::estimates(c, board_id)?;
     let mut out = Vec::new();
     for row in rows {
         let (
@@ -469,6 +481,7 @@ fn load_sessions(c: &Conn, board_id: &str, now_ms: i64) -> Result<Vec<Session>> 
             turns,
             usage,
             uncapped,
+            id,
         ) = row?;
         let Some(start) = ms(&start) else { continue };
         let end_ms = end.as_deref().and_then(ms);
@@ -483,6 +496,7 @@ fn load_sessions(c: &Conn, board_id: &str, now_ms: i64) -> Result<Vec<Session>> 
             cache_read: cr.map(u64_of),
             cache_creation: cc.map(u64_of),
             cost_usd: cost,
+            cost_estimate: estimates.get(&id).copied(),
             first_step: first.as_deref().and_then(ms),
             steps: usize::try_from(steps).unwrap_or(usize::MAX),
             prefix: prefix.filter(|p| !p.is_empty()),
@@ -685,6 +699,11 @@ fn tokens_of<'a>(sessions: impl Iterator<Item = &'a Session>) -> Tokens {
         add_opt(&mut t.cache_creation, s.cache_creation);
         if let Some(c) = s.cost_usd {
             *t.cost_usd.get_or_insert(0.0) += c;
+        } else if let Some(c) = s.cost_estimate {
+            *t.cost_estimated_usd.get_or_insert(0.0) += c;
+            t.cost_estimated_sessions += 1;
+        } else if s.ended && s.tokens_in.saturating_add(s.tokens_out) > 0 {
+            t.cost_unknown_sessions += 1;
         }
         if let Some(st) = startup_tokens(s) {
             let total = s.tokens_in.saturating_add(s.tokens_out);
@@ -2131,6 +2150,7 @@ mod tests {
             cache_read: None,
             cache_creation: None,
             cost_usd: None,
+            cost_estimate: None,
             first_step: first,
             steps,
             prefix: None,

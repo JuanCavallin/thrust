@@ -16,7 +16,8 @@
 //! optimizer's merge savings, lint's smallest task) comes from the done tasks that ran in exactly
 //! one finished headless session: the time to the session's first tool step and its tokens'
 //! spin-up share (`Priors::with_spinup`). The merge gate (how long one merge holds the queue)
-//! comes the same way from the repo's landed merges (`Priors::with_merge_gate`). Once the repo
+//! comes the same way from the repo's last [`RECENT_MERGES`] gated merges (`Priors::with_merge_gate`): the gate grows
+//! with the repo, and a merge done by hand ran no gate. Once the repo
 //! has `MIN_BLEND_SAMPLES` history samples a planner's own estimate is blended toward the
 //! calibrated prior, and lint compares the two.
 //!
@@ -48,7 +49,8 @@ use thrust_store::rusqlite;
 
 pub use self::tuning::RouteTuning;
 use super::activity::CTX_BINS_KEY;
-use super::merge::{main_worktree, runner::configured_batch};
+use super::merge::main_worktree;
+use super::merge::runner::{configured_batch, merged::MERGED_NOTE};
 use super::{BoardError, Code, Result, Service};
 use crate::clock;
 
@@ -66,6 +68,9 @@ pub const MAX_RUNS: u32 = 100_000;
 /// The seed when `--seed` is not given: the optimizer's, so a route is reproducible.
 pub const DEFAULT_SEED: u64 = optimize::SEED;
 
+/// How many of the repo's latest gated merges the merge gate's minutes come from.
+const RECENT_MERGES: usize = 10;
+
 impl Service<'_> {
     /// Priors from the finished tasks of the repo keyed `repo_key`, the spin-up from its
     /// single-session tasks; empty priors and the cost model's spin-up without history.
@@ -75,16 +80,19 @@ impl Service<'_> {
             .with_merge_gate(&self.merge_minutes(repo_key)?))
     }
 
-    /// Minutes from start to landing of every landed merge of the repo's boards.
+    /// Minutes from start to landing of the repo's last [`RECENT_MERGES`] gated merges, latest
+    /// first. A merge a person did by hand ([`MERGED_NOTE`]) ran no gate and is left out.
     pub fn merge_minutes(&self, repo_key: &str) -> Result<Vec<f64>> {
         self.read(|c| {
             let mut st = c.prepare_cached(
                 "SELECT m.started_at, m.updated_at FROM merge_items m
                  JOIN boards b ON b.id = m.board_id
                  WHERE b.repo_root = ?1 AND m.state = 'landed' AND m.started_at IS NOT NULL
-                 ORDER BY m.id",
+                   AND instr(coalesce(m.reason, ''), ?2) = 0
+                 ORDER BY m.started_at DESC, m.id DESC LIMIT ?3",
             )?;
-            let rows = st.query_map(rusqlite::params![repo_key], |r| {
+            let limit = i64::try_from(RECENT_MERGES).unwrap_or(i64::MAX);
+            let rows = st.query_map(rusqlite::params![repo_key, MERGED_NOTE, limit], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })?;
             let mut out = Vec::new();

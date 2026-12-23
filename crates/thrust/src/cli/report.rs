@@ -24,6 +24,18 @@ fn tokens_line(t: &Tokens) -> String {
     if let Some(c) = t.cost_usd {
         s.push_str(&format!(", ${c:.2}"));
     }
+    if let Some(c) = t.cost_estimated_usd {
+        s.push_str(&format!(
+            ", plus about ${c:.2} estimated for {} session(s) that reported no cost",
+            t.cost_estimated_sessions
+        ));
+    }
+    if t.cost_unknown_sessions > 0 {
+        s.push_str(&format!(
+            ", cost unknown for {} session(s)",
+            t.cost_unknown_sessions
+        ));
+    }
     s
 }
 

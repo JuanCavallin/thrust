@@ -80,6 +80,8 @@ pub enum LintCode {
     /// A scope with a path past runs needed another one with (`.thrust/learned.json`), without
     /// that one.
     LearnedPair,
+    /// A scope entry for a file Claude Code refuses to let a background worker edit.
+    WorkerProtected,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -179,6 +181,7 @@ pub(crate) fn lint_analysis(
         lint_fake_edges(plan, a, coupling, &mut out);
     }
     lint_learned(a, ctx, &mut out);
+    lint_protected(a, ctx, &mut out);
     lint_budget(plan, ctx, &mut out);
     lint_coverage(plan, &mut out);
     lint_interfaces(a, ctx, &mut out);
@@ -691,6 +694,117 @@ fn lint_learned(a: &Analysis<'_>, ctx: &LintContext<'_>, out: &mut Out) {
                 ),
             );
         }
+    }
+}
+
+/// Directories Claude Code protects: an edit inside asks a person, and a background worker has
+/// none to ask (code.claude.com/docs/en/permission-modes, "Protected paths").
+const PROTECTED_DIRS: &[&str] = &[
+    ".git",
+    ".vscode",
+    ".idea",
+    ".husky",
+    ".cargo",
+    ".devcontainer",
+    ".yarn",
+    ".mvn",
+    ".claude",
+];
+/// Files Claude Code protects anywhere, lowercase. `skill.md` is not in its documented list, but
+/// workers' edits to it were refused in real runs.
+const PROTECTED_FILES: &[&str] = &[
+    "skill.md",
+    ".gitconfig",
+    ".gitmodules",
+    ".bashrc",
+    ".bash_profile",
+    ".bash_login",
+    ".bash_aliases",
+    ".bash_logout",
+    ".zshrc",
+    ".zprofile",
+    ".zshenv",
+    ".zlogin",
+    ".zlogout",
+    ".profile",
+    ".envrc",
+    ".npmrc",
+    ".yarnrc",
+    ".yarnrc.yml",
+    ".pnp.cjs",
+    ".pnp.loader.mjs",
+    ".pnpmfile.cjs",
+    "bunfig.toml",
+    ".bunfig.toml",
+    ".bazelrc",
+    ".bazelversion",
+    ".bazeliskrc",
+    ".pre-commit-config.yaml",
+    "lefthook.yml",
+    "lefthook.yaml",
+    ".lefthook.yml",
+    ".lefthook.yaml",
+    "gradle-wrapper.properties",
+    "maven-wrapper.properties",
+    ".devcontainer.json",
+    ".ripgreprc",
+    "pyrightconfig.json",
+    ".mcp.json",
+    ".claude.json",
+];
+
+/// Whether `entry` (a path, or a glob that spells the protected part out) names a protected path.
+fn names_protected(entry: &str) -> bool {
+    let entry = entry.to_ascii_lowercase();
+    let parts: Vec<&str> = entry.split('/').collect();
+    let dir = parts.iter().enumerate().any(|(i, p)| {
+        let next = parts.get(i + 1).copied();
+        match *p {
+            // Claude Code's own exceptions.
+            ".claude" => !matches!(next, Some("worktrees" | "agent-memory")),
+            ".config" => next == Some("git"),
+            p => PROTECTED_DIRS.contains(&p),
+        }
+    });
+    dir || parts.last().is_some_and(|f| PROTECTED_FILES.contains(f))
+}
+
+/// `WorkerProtected`: a scope entry that names a protected path, or a glob whose existing files
+/// are all protected. A wider glob that merely includes one is left alone: the task may not need it.
+fn lint_protected(a: &Analysis<'_>, ctx: &LintContext<'_>, out: &mut Out) {
+    let only_protected = |entry: &str| {
+        let Ok(scope) = Scope::parse(&[entry], false) else {
+            return false;
+        };
+        let mut files = ctx
+            .files
+            .unwrap_or_default()
+            .iter()
+            .filter(|f| to_repo_path(f).is_ok_and(|p| scope.matches(&p)))
+            .peekable();
+        files.peek().is_some() && files.all(|f| names_protected(f))
+    };
+    for (i, t) in a.tasks.iter().enumerate() {
+        let hits: Vec<&str> = t
+            .write_scope
+            .iter()
+            .map(String::as_str)
+            .filter(|e| names_protected(e) || only_protected(e))
+            .collect();
+        if hits.is_empty() {
+            continue;
+        }
+        out.push(
+            i,
+            LintCode::WorkerProtected,
+            Severity::Warn,
+            vec![a.key(i)],
+            format!(
+                "task {} writes {}: Claude Code refuses background workers' edits there, so the task would block; leave that part out and make the edit yourself in an interactive session",
+                t.key,
+                hits.join(", ")
+            ),
+        );
     }
 }
 

@@ -79,7 +79,9 @@ pub struct SessionMem { /* rolling mean of observed peaks, seeded */ }
   ends and fed to `SessionMem`.
 - `StepDown`: kill the newest session's tree, stash-reset its worktree and put its task back to
   ready **without counting an attempt** (the same path as a signalled stop of one session), log
-  `low memory: stopped <key> (<avail> free)`, then wait 60 s before claiming again.
+  `low memory: stopped <key> (<avail> free); no new session for <n> s`, then wait before claiming
+  again: 60 s, doubling with each further step-down up to 16 min, and back to 60 s after 30 calm
+  minutes. The wait never holds when no session of this run is left.
 - The run report and `--json` output carry `workersMax` and the step-downs.
 
 ## 4. Blocks that clear themselves

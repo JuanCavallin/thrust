@@ -648,7 +648,18 @@ fn route_takes_the_spinup_from_single_session_tasks_and_blends_plan_estimates() 
     session("g2", "g", 8, 20, 10, (900_000, 100_000));
     conn.execute("UPDATE tasks SET status = 'done'", [])
         .unwrap();
-    // Three merges landed in 20, 30 and 40 seconds; a failed one is not a merge gate sample.
+    // Three merges landed in 20, 30 and 40 seconds; a failed one is not a merge gate sample, nor
+    // are the three a person merged by hand, which ran no gate.
+    for i in 0..3 {
+        conn.execute(
+            "INSERT INTO merge_items (id, board_id, task_id, claim_token, branch, head_sha, state,
+                                      started_at, updated_at, reason)
+             VALUES (?1, ?2, 't', 1, 'b', 'h', 'landed', '2026-02-01T11:00:00.000Z',
+                     '2026-02-01T11:00:01.000Z', 'merged by hand; thrust ran no check on it')",
+            params![format!("hand{i}"), board],
+        )
+        .unwrap();
+    }
     for (i, (secs, state)) in [
         (20, "landed"),
         (30, "landed"),
@@ -688,7 +699,7 @@ fn route_takes_the_spinup_from_single_session_tasks_and_blends_plan_estimates() 
     assert_eq!(p["median_by_criteria"], json!({"1": 40.0}));
     assert_eq!(p["spinup_samples"], 6, "{p}");
     assert_eq!(p["merge_samples"], 3, "{p}");
-    assert_eq!(p["merge_gate_min"], 0.5, "the median landed merge, 30 s");
+    assert_eq!(p["merge_gate_min"], 0.5, "the median gated merge, 30 s");
     assert_eq!(p["spinup_min"], 2.0);
     assert_eq!(
         p["spinup_tokens"], 20_000,
@@ -724,4 +735,26 @@ fn route_takes_the_spinup_from_single_session_tasks_and_blends_plan_estimates() 
     assert_eq!(gap.len(), 1, "{lint}");
     assert_eq!(gap[0]["keys"], json!(["w"]));
     assert_eq!(gap[0]["severity"], "warn");
+
+    // The gate got slower: ten later merges of 8 minutes push the old ones out of the window. Their
+    // ids sort first, so the order must come from the start time.
+    let conn = Connection::open(&db).unwrap();
+    for i in 0..10 {
+        conn.execute(
+            "INSERT INTO merge_items (id, board_id, task_id, claim_token, branch, head_sha, state,
+                                      started_at, updated_at)
+             VALUES (?1, ?2, 't', 1, 'b', 'h', 'landed', ?3, ?4)",
+            params![
+                format!("a{i}"),
+                board,
+                format!("2026-02-02T{i:02}:00:00.000Z"),
+                format!("2026-02-02T{i:02}:08:00.000Z")
+            ],
+        )
+        .unwrap();
+    }
+    drop(conn);
+    let v = json_of(r, &db, &["plan", "route", &plan], 0);
+    assert_eq!(v["priors"]["merge_samples"], 10, "{}", v["priors"]);
+    assert_eq!(v["priors"]["merge_gate_min"], 8.0);
 }

@@ -626,6 +626,46 @@ fn compare_pairs_tasks_by_key_with_a_bootstrap_interval() {
 }
 
 #[test]
+fn a_stopped_session_without_a_cost_is_estimated_from_its_model() {
+    let f = setup();
+    let b = costed_board(&f, "c", 1, 1.5, 5);
+    let sql = |sql: &str| {
+        f.store
+            .write(|tx| {
+                tx.execute_batch(sql)?;
+                Ok(())
+            })
+            .unwrap();
+    };
+    // Four sessions of 100 fresh input and 10 output: 150 weighted tokens for $1.50 each. Then k4
+    // is stopped after 100 fresh, 80 written and 1000 read tokens: 300 weighted.
+    sql(
+        "UPDATE run_sessions SET cache_read_tokens = 0, cache_creation_tokens = 0;
+         INSERT INTO meta (key, value) SELECT 'activity.model:' || id, 'm1' FROM run_sessions;
+         UPDATE run_sessions SET outcome = 'stepped_down', cost_usd = NULL, tokens_in = 1180,
+           tokens_out = 0, cache_read_tokens = 1000, cache_creation_tokens = 80
+          WHERE id = 'c-k4'",
+    );
+    let t = report_json(&f.svc(), &b, 120)["tokens"].clone();
+    assert_eq!(t["costUsd"], 4.5, "reported costs only: {t}");
+    let est = t["costEstimatedUsd"].as_f64().unwrap();
+    assert!((est - 3.0).abs() < 1e-9, "{t}");
+    assert_eq!(
+        (
+            t["costEstimatedSessions"].clone(),
+            t["costUnknownSessions"].clone()
+        ),
+        (json!(1), json!(0))
+    );
+
+    // Another model's prices do not apply, and the gap is counted instead of hidden.
+    sql("UPDATE meta SET value = 'm2' WHERE key = 'activity.model:c-k4'");
+    let t = report_json(&f.svc(), &b, 120)["tokens"].clone();
+    assert!(t["costEstimatedUsd"].is_null(), "{t}");
+    assert_eq!(t["costUnknownSessions"], 1);
+}
+
+#[test]
 fn open_intervals_end_at_the_report_and_cache_reads_count_when_recorded() {
     let f = setup();
     let svc = f.svc();

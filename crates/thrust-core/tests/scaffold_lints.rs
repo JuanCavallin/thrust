@@ -364,3 +364,44 @@ fn repair_folds_a_tests_only_task_into_its_dependency() {
     // The spec survives the fold.
     assert_eq!(r.tasks[0].interface_spec().len(), 1);
 }
+
+#[test]
+fn scopes_a_background_worker_may_not_edit_are_warned() {
+    let hit = |scope: &[&str], files: &[&str]| {
+        let files: Vec<String> = files.iter().map(|f| (*f).to_owned()).collect();
+        let ctx = LintContext {
+            files: Some(&files),
+            ..LintContext::default()
+        };
+        let lints: Vec<_> = lint_plan(&plan(vec![task("a", scope, &[])]), &ctx)
+            .into_iter()
+            .filter(|l| l.code == LintCode::WorkerProtected)
+            .collect();
+        assert!(lints.iter().all(|l| l.severity == Severity::Warn));
+        lints.len()
+    };
+    let skill = "plugins/x/skills/plan/SKILL.md";
+    for scope in [
+        skill,
+        "plugins/*/skills/plan/SKILL.md",
+        ".claude/settings.json",
+        ".cargo/**",
+        "web/.npmrc",
+        ".config/git/ignore",
+    ] {
+        assert_eq!(hit(&["src/a.rs", scope], &[]), 1, "{scope}");
+    }
+    assert_eq!(hit(&[skill, ".mcp.json"], &[]), 1, "one warning per task");
+    for scope in [
+        "src/a.rs",
+        ".github/workflows/ci.yml",
+        "plugins/x/agents/searcher.md",
+        ".claude/agent-memory/a.md",
+        ".config/app.toml",
+    ] {
+        assert_eq!(hit(&[scope], &[]), 0, "{scope}");
+    }
+    // A glob counts only when every file it has is protected.
+    assert_eq!(hit(&["plugins/x/skills/**"], &[skill]), 1);
+    assert_eq!(hit(&["plugins/**"], &[skill, "plugins/x/a.md"]), 0);
+}
