@@ -1,0 +1,47 @@
+# The planner-rl study
+
+`.thrust/studies.json` holds one study: does training the planner (SFT, DPO, GRPO) raise held-out
+plan reward by at least 0.02 over the untrained planner? Its commands are
+`tools/planner-rl/study.py facts|launch|status|collect`. `thrust help loop` describes studies and
+how you approve one.
+
+## When it launches
+
+Only with a `full` grant, your approval of the study, budget left, and all of:
+
+- 6 or more live pairs, whose reward ranks them the way their real speedup does (Spearman above 0)
+  and where the candidate lands at least as many tasks;
+- the frozen inputs on the cluster pass `freeze.py check`;
+- the inputs, the hypothesis or the parameters differ from every earlier run.
+
+Too many invalid or cut-off plans block the next launch until the data changes. A held-out pass
+also blocks it: the next step is the live gate, and promoting a trained planner stays yours.
+Each later try on the same held-out set needs a wider interval (1 - 0.05/k for the k-th).
+
+## Live pairs
+
+`eval/planner-live-pairs.jsonl`, one object a line, from running one request with both planners:
+
+    {"id": "t1", "reward": "<reward version>", "tier2_delta": 0.12,
+     "baseline": {"wall_sec": 5400, "landed": true},
+     "candidate": {"wall_sec": 4100, "landed": true}}
+
+`reward` is the version that scored the pair, so pairs from before a change to the reward do not
+count. Print the current one from `tools/planner-rl`:
+
+    python -c "import study; print(study.reward_version())"
+
+## On the cluster, once
+
+`~/.config/thrust-rl.env`, which you write:
+
+    THRUST_RL_ROOT=<folder with the frozen inputs, freeze.json and venv>
+    THRUST_RL_CODE=<checkout of tools/planner-rl>
+    SLURM_ACCOUNT=<account>
+    SLURM_QOS=<qos>
+    # optional: THRUST_RL_DRIVER_QOS, THRUST_RL_DRIVER_PARTITION
+
+The checkout needs `freeze.py` and an `eval.py` that writes `try` into its comparisons; an older
+one is refused at `collect`. The machine that runs the loop needs `python` on PATH and an open SSH
+connection to the host given with `--ssh-host`. The adapter never logs in: without a session it
+exits 77 and the loop waits for you. Each run writes only in `$THRUST_RL_ROOT/studies/<run key>`.

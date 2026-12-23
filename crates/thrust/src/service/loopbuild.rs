@@ -107,7 +107,7 @@ fn make(root: &Path, home: &Path, build: &str, verify: &[String]) -> Result<Path
     let schema = git
         .run(&["show", &format!("{build}:{SCHEMA_FILE}")])
         .map_err(|e| e.to_string())?;
-    if schema_version(&schema.text()) != Some(thrust_store::SCHEMA_VERSION.into()) {
+    if schema_version(&schema.text()) != Some(thrust_store::SCHEMA_VERSION) {
         return Err("it changes the database schema; install it yourself".into());
     }
     let tree = dir(home).join("build");
@@ -143,7 +143,10 @@ fn check_and_copy(
         });
         if out.timed_out || out.exit != 0 {
             let tail = out.output_tail.trim();
-            let at = tail.ceil_char_boundary(tail.len().saturating_sub(300));
+            let mut at = tail.len().saturating_sub(300);
+            while !tail.is_char_boundary(at) {
+                at += 1;
+            }
             return Err(format!("{} failed: {}", argv.join(" "), &tail[at..]));
         }
         Ok(())

@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import eval as evaluate
 import study
 
 
@@ -90,6 +91,23 @@ class StudyTest(unittest.TestCase):
         self.assertEqual(study.results(text + "\n")["metrics"]["reward_delta"], 0.0)
         with self.assertRaises(study.Miss):
             study.results("===\n")
+
+    def test_a_later_try_needs_the_clusters_eval_to_know_it(self):
+        def gate(nth):
+            comparison = {"mean_deltas": {"scalar": 0.1}, **({"try": nth} if nth else {})}
+            report = {"arms": {"candidate": {"valid_rate": 1, "truncations": 0}}, "pass": True, "comparisons": [comparison]}
+            return "===\n===grpo bb\n" + json.dumps(report) + "\n"
+        with mock.patch.dict(os.environ, {"THRUST_STUDY_TRY": "2"}):
+            with self.assertRaises(study.Miss):
+                study.results(gate(None))
+            self.assertEqual(study.results(gate(2))["metrics"]["heldout_pass"], 1)
+
+    def test_a_later_try_has_a_wider_interval(self):
+        deltas = [0.01 * i for i in range(20)]
+        low, high = evaluate.interval(deltas)
+        low2, high2 = evaluate.interval(deltas, 2)
+        self.assertLess(low2, low)
+        self.assertGreater(high2, high)
 
 
 if __name__ == "__main__":

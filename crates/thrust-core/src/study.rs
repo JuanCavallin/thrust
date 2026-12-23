@@ -566,7 +566,10 @@ mod tests {
         assert_eq!(launched(plan(&[])), ("h1".into(), 1.0, 1));
         let miss = Some(Verdict::Miss);
         let one = run("h1", 1.0, RunState::Collected, miss);
-        assert_eq!(launched(plan(&[one.clone()])), ("h1".into(), 2.0, 1));
+        assert_eq!(
+            launched(plan(std::slice::from_ref(&one))),
+            ("h1".into(), 2.0, 1)
+        );
         let two = run("h1", 2.0, RunState::Collected, miss);
         assert_eq!(launched(plan(&[one, two])), ("h2".into(), 1.0, 1));
     }

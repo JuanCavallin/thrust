@@ -13,6 +13,7 @@ const TOPICS: &[&str] = &[
     "memory",
     "wait",
     "report",
+    "loop",
 ];
 /// 400 tokens at 4 chars each.
 const CARD_MAX_CHARS: usize = 1600;

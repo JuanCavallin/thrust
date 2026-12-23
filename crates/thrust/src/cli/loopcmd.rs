@@ -98,7 +98,11 @@ impl Cx {
             &thrust_core::outcome::hash_hex(repo.as_bytes())[..16]
         );
         let _lock = RunnerLock::acquire(&db_path(), &lock).map_err(|x| match x {
-            RunError::Locked(_) => usage("another `thrust loop` already runs for this repository"),
+            // The message ends with what the holder wrote about itself: its pid and start.
+            RunError::Locked(m) => usage(format!(
+                "another `thrust loop` already runs for this repository {}",
+                m.find('{').map_or("", |i| &m[i..])
+            )),
             x => usage(x.to_string()),
         })?;
         let exe = std::env::current_exe().map_err(|x| usage(x.to_string()))?;
