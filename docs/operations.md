@@ -157,6 +157,18 @@ When nothing is selected it prints `affected: nothing quick to run` and exits 0.
 not call it by default: a repo opts in with `testRelated` in `.thrust/commands.json`, for example
 `["cargo", "xtask", "affected", "--", "{files}"]`.
 
+## Opt-in history context
+
+`THRUST_CTX_ON` adds parts to the worker context that are off by default. It takes a
+comma-separated list:
+
+- `history`: a section listing finished tasks that strongly match this one.
+- `history-tool`: one line naming `thrust task related`.
+
+Unset means neither. `THRUST_CTX_OFF=history` wins over both. Unknown names are reported as a
+warning. The opt-ins in effect are recorded as `on` in each session's context manifest, and the
+latest manifest's list as `ctxOn` in the task's config fingerprint (left out when empty).
+
 ## Execution modes
 
 `thrust run --mode default|overnight|thrifty|turbo`, or `run.mode` in `.thrust/settings.json`, is a preset over
