@@ -12,12 +12,13 @@ use serde_json::json;
 use thrust_core::plan::PlanFile;
 use thrust_core::state::{BoardStatus, TaskStatus};
 use thrust_core::subplan::{SubplanCode, SubplanIssue, check_subplan};
-use thrust_core::treecaps::{BoardNode, CapRefusal, TreeCap, TreeLimits, check_child_board};
+use thrust_core::treecaps::{BoardNode, CapRefusal, TreeCap, check_child_board};
 use thrust_core::unblock::Unblock;
 use thrust_git::RepoId;
 use thrust_store::{Conn, EventType, Tx, rusqlite};
 
 use super::board::{BoardRow, board_title, plan_verify};
+use super::settings::tree_limits;
 use super::{
     Board, BoardError, BoardView, Code, Result, Service, StatusOpts, Task, TaskPatch, err,
     must_board, must_task,
@@ -194,7 +195,7 @@ impl Service<'_> {
                     ),
                 );
             }
-            let limits = TreeLimits::default();
+            let limits = tree_limits(tx, &board.id)?;
             let depth = match Self::child_depth(tx, &task, &board) {
                 Ok(d) => d,
                 // No sub-plan can fit under the depth cap: the task runs as one task now.
@@ -318,12 +319,13 @@ impl Service<'_> {
         };
         let nodes = repo_nodes(tx, &board.repo_root).map_err(fail)?;
         let siblings = open_children(tx, &parent.id).map_err(fail)?;
-        check_child_board(&nodes, &board.id, siblings, &TreeLimits::default())
+        let limits = tree_limits(tx, &board.id).map_err(|e| fail(e.into()))?;
+        check_child_board(&nodes, &board.id, siblings, &limits)
     }
 
     /// Inserts the child board of `parent` at `depth`, inheriting the parent board's mode,
-    /// target, merge approval, planner and (unless the plan sets one) verify. It starts at once
-    /// when the parent board is running. Returns its id.
+    /// target, merge approval, planner, fix limit, autonomy, nesting limits and (unless the plan
+    /// sets one) verify. It starts at once when the parent board is running. Returns its id.
     fn spawn_child(
         &self,
         tx: &Tx,
@@ -344,6 +346,7 @@ impl Service<'_> {
             parent: Some((&parent.id, depth)),
         };
         let id = self.insert_board(tx, plan, &row)?;
+        super::settings::copy_defaults(tx, &board.id, &id)?;
         if board.status == BoardStatus::Running {
             Self::set_board_status(tx, &must_board(tx, &id)?, BoardStatus::Running)?;
             Self::settle(tx, &id)?;

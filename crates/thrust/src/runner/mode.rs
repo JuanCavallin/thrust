@@ -1,19 +1,14 @@
 //! Execution modes for `thrust run` (docs/operations.md): which of a mode's preset values reach
 //! the run. A preset only fills a knob nobody set: `--workers` and a `workers` in
-//! `.thrust/settings.json` beat it, and so does a `THRUST_CONTINUATION` that is set. With no
-//! mode nothing here is read, so `thrust run` is what it was.
+//! `.thrust/settings.json` beat it, and so does a `THRUST_CONTINUATION` that is set. A run that
+//! names no mode, by flag or `run.mode`, uses `default`.
 //!
-//! The settings read is a plain JSON lookup (like `publish.remote`), so `thrust setup --write`
-//! keeps a `run` key it does not know. A `workers` left at the value `thrust setup` writes
-//! (`auto`) is no choice: setup writes every key, so it cannot be told from an unset one. Pass
-//! `--workers auto` to ask for it under a mode.
+//! A `workers` left at the value `thrust setup` writes (`auto`) is no choice: setup writes every
+//! key, so it cannot be told from an unset one. Pass `--workers auto` to ask for it.
 
 use std::fmt;
-use std::path::Path;
 
-use serde_json::Value;
 use thrust_core::execmode::{ExecMode, PresetWorkers};
-use thrust_core::setup::Settings;
 
 use super::admit::Workers;
 
@@ -92,41 +87,6 @@ impl fmt::Display for Resolved {
     }
 }
 
-/// What `thrust run` reads from `.thrust/settings.json`, as written.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct RunSettings {
-    /// `run.mode`: a string, or a non-string value's JSON text (so it fails to parse).
-    pub mode: Option<String>,
-    /// `workers`, only when it differs from the default `thrust setup` writes.
-    pub workers: Option<String>,
-}
-
-/// [`RunSettings`] from the text of a settings file. A file that is not a JSON object gives
-/// nothing, as every other reader of the file takes it.
-pub fn parse_settings(text: &str) -> RunSettings {
-    let Ok(v) = serde_json::from_str::<Value>(text) else {
-        return RunSettings::default();
-    };
-    let mode = v.pointer("/run/mode").map(|m| match m {
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
-    });
-    let workers = v
-        .get("workers")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|w| !w.is_empty() && *w != Settings::default().workers)
-        .map(str::to_owned);
-    RunSettings { mode, workers }
-}
-
-/// [`RunSettings`] of the repo whose main worktree is `main`: nothing when the file is missing.
-pub fn read_settings(main: &Path) -> RunSettings {
-    std::fs::read_to_string(main.join(crate::service::setup::SETTINGS_FILE))
-        .map(|t| parse_settings(&t))
-        .unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,7 +149,7 @@ mod tests {
     }
 
     #[test]
-    fn no_mode_keeps_the_runner_defaults() {
+    fn run_options_start_from_the_library_defaults() {
         let o = RunOptions::new(
             "b".into(),
             SessionConfig {
@@ -206,31 +166,6 @@ mod tests {
         // `RunOptions::new` reads the environment; the preset is the unset case.
         if recover::continuation_env().is_none() {
             assert!(!o.continuation);
-        }
-    }
-
-    #[test]
-    fn settings_give_the_mode_and_a_workers_that_is_not_the_default() {
-        let s = parse_settings(r#"{"workers": "3", "run": {"mode": "overnight"}}"#);
-        assert_eq!(s.mode.as_deref(), Some("overnight"));
-        assert_eq!(s.workers.as_deref(), Some("3"));
-        // What `thrust setup` writes is no choice.
-        let s = parse_settings(r#"{"workers": "auto", "rails": {"timeout": "30m"}}"#);
-        assert_eq!(s, RunSettings::default());
-        // A bad mode value is kept as written, so the caller can refuse it.
-        assert_eq!(
-            parse_settings(r#"{"run": {"mode": 7}}"#).mode.as_deref(),
-            Some("7")
-        );
-        // Not an object, not JSON, or no `run`: nothing.
-        for t in [
-            "[]",
-            "not json",
-            "{}",
-            r#"{"run": {}}"#,
-            r#"{"workers": 2}"#,
-        ] {
-            assert_eq!(parse_settings(t), RunSettings::default(), "{t}");
         }
     }
 }

@@ -121,7 +121,6 @@ pub fn fingerprint(scope: &[String]) -> String {
 
 /// The task's [`Config`] from the repo's `.thrust` settings and skills and the task's plan.
 fn config(c: &Conn, task: &Task) -> Config {
-    use crate::service::setup::SETTINGS_FILE;
     use thrust_core::setup::skill::{REPO_ARCHITECTURE, SELF_TEST};
     let root: Option<String> = c
         .query_row(
@@ -133,7 +132,7 @@ fn config(c: &Conn, task: &Task) -> Config {
     let root = root.map(std::path::PathBuf::from);
     let settings = root
         .as_ref()
-        .and_then(|r| std::fs::read_to_string(r.join(SETTINGS_FILE)).ok())
+        .and_then(|r| crate::service::settings::read_text(r))
         .and_then(|t| serde_json::from_str::<Settings>(&t).ok());
     let extra = |k: &str| {
         let v = task.plan.as_ref()?.extra.get(k)?.as_str()?;

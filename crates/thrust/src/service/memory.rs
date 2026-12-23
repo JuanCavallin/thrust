@@ -17,6 +17,7 @@ use thrust_git::{Git, tree::blobs_at};
 use thrust_store::rusqlite::OptionalExtension;
 use thrust_store::{Conn, EventType, Tx, rusqlite};
 
+use super::settings::RepoSettings;
 use super::{BoardError, Code, Result, Service, Task, bad_row, err, must_task};
 use crate::cli::output::{Cap, untrusted};
 
@@ -253,19 +254,20 @@ fn validate(m: &NewMemory) -> Result<Vec<String>> {
 impl Service<'_> {
     /// Records a quarantined memory item from `task_id`, or reinforces a strongly matching
     /// non-rejected item of the same repo. Caps count every row, whatever its status. With
-    /// `THRUST_JUDGE=shadow`, a match in the weak band also goes to the judge (service/judge.rs).
+    /// the judge on (`THRUST_JUDGE`, `experiments.judge`), a match in the weak band also goes to the judge (service/judge.rs).
     pub fn memory_propose(
         &self,
         task_id: &str,
         session: &str,
         m: &NewMemory,
     ) -> Result<ProposeOutcome> {
-        self.memory_propose_with(
-            task_id,
-            session,
-            m,
-            super::judge::Judge::from_env().as_ref(),
-        )
+        let judge = super::judge::Judge::resolve(|| {
+            let root = self
+                .read(|c| Ok(super::must_board(c, &must_task(c, task_id)?.board_id)?.repo_root))
+                .ok()?;
+            RepoSettings::read(&super::unblock::main_worktree(&root)?).ok()
+        });
+        self.memory_propose_with(task_id, session, m, judge.as_ref())
     }
 
     /// [`Service::memory_propose`] with an explicit judge (`None`: no judge). The rule decides;

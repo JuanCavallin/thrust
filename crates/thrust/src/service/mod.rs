@@ -31,6 +31,7 @@ pub mod report;
 mod roles;
 pub mod scaffold;
 pub mod scope;
+pub mod settings;
 pub mod setup;
 pub mod stats;
 mod task;

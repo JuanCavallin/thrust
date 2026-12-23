@@ -18,7 +18,7 @@ Merge queue:
 
 Unattended runs: `thrust run --board <id> [--workers N|auto|auto:N|unlimited] [--reserve 2G]` starts
 headless sessions on the user's own plan, through the provider's subscription (worktree boards
-only, two workers without a mode or worker flag). Ask the user first. `--workers auto` (or `auto:<max>`, default max 4) sizes
+only, up to eight workers by default). Ask the user first. `--workers auto` (or `auto:<max>`, default max 4) sizes
 concurrency from free memory, CPUs and ready tasks, and shares the machine with other boards'
 runs (their sessions count against the cap). `--reserve <size>` (env THRUST_RUN_RESERVE,
 default 2G) is memory kept free. An idle machine may start one session for progress. When memory

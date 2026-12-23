@@ -48,6 +48,7 @@ use thrust_store::{OpenMode, Store, StoreError};
 
 use crate::clock;
 use crate::service::nest::Nesting;
+use crate::service::settings::RepoSettings;
 use crate::service::{
     BoardAction, BoardError, BoardMode, BoardView, Code, DEFAULT_VERIFY_TIMEOUT, MemoryItem,
     MemoryKind, MemoryStatus, Message, NewMemory, NewProposal, NewTask, Proposal, ProposalOp,
@@ -898,8 +899,15 @@ impl Cx {
         if let Some(parent) = self.a.value("parent") {
             return self.board_create_child(e, &repo, &plan, check.as_deref(), &file, parent);
         }
+        // What the flags leave open comes from `.thrust/settings.json`, copied onto the board.
+        let main = crate::service::merge::main_worktree(&thrust_git::Git::new(&self.cwd))?;
+        let invalid = |e: String| board_err(Code::Invalid, e);
+        let settings = RepoSettings::read(&main).map_err(invalid)?;
         let mode = match self.a.value("mode") {
-            None => BoardMode::Shared,
+            None => settings
+                .mode()
+                .map_err(invalid)?
+                .unwrap_or(BoardMode::Shared),
             Some(m) => BoardMode::parse(m)
                 .ok_or_else(|| usage("--mode must be one of shared, worktree"))?,
         };
@@ -916,10 +924,15 @@ impl Cx {
             (_, t) => t.map(str::to_owned),
         };
         let approval = self.a.value("approval");
-        if let Some(a) = approval
-            && (mode != BoardMode::Worktree || !matches!(a, "auto" | "manual"))
-        {
-            return Err(usage("--approval auto|manual needs --mode worktree"));
+        let mut defaults = settings
+            .board_defaults(mode == BoardMode::Worktree && approval.is_none())
+            .map_err(invalid)?;
+        if let Some(a) = approval {
+            defaults.approval = match a {
+                "auto" if mode == BoardMode::Worktree => Some("auto"),
+                "manual" if mode == BoardMode::Worktree => Some("manual"),
+                _ => return Err(usage("--approval auto|manual needs --mode worktree")),
+            };
         }
         let svc = self.svc()?;
         let title = self
@@ -927,7 +940,7 @@ impl Cx {
             .value("title")
             .map(str::to_owned)
             .or_else(|| plan_title(&file));
-        let mut v = svc.create_board_with_check(
+        let v = svc.create_board_with_check(
             &repo,
             &plan,
             check.as_deref(),
@@ -936,11 +949,8 @@ impl Cx {
             mode,
             target.as_deref(),
             self.a.nonempty("session"),
+            &defaults,
         )?;
-        if let Some(a) = approval.filter(|a| *a != "auto") {
-            svc.set_merge_approval(&v.board.id, a)?;
-            v = svc.show(&v.board.id)?;
-        }
         e.ok(&v, || summary(&v))
     }
 

@@ -33,6 +33,7 @@ use thrust_store::SCHEMA_VERSION;
 use thrust_store::rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension};
 
 use super::{Emit, Out};
+use crate::service::settings::{Effective, RepoSettings};
 use crate::service::setup::{claude_bin, probe};
 
 /// `git worktree` and `rebase` behaviour the merge queue relies on (plan: git >= 2.31).
@@ -62,6 +63,8 @@ pub struct Report {
     pub dev_drive: DevDrive,
     pub disk: Disk,
     pub target_dir: TargetDir,
+    /// What this repo's settings come to here, and where each value comes from.
+    pub settings: Vec<Effective>,
     /// Performance advice; never an error or a warning.
     pub recommendations: Vec<String>,
     pub errors: Vec<String>,
@@ -269,6 +272,7 @@ pub fn diagnose(cwd: &Path, db: &Path) -> Report {
         ));
     }
 
+    let settings = probe_settings(cwd, &mut warnings);
     let target_dir = probe_target_dir(cwd);
     if !target_dir.shared_with.is_empty() {
         warnings.push(format!(
@@ -305,6 +309,7 @@ pub fn diagnose(cwd: &Path, db: &Path) -> Report {
         dev_drive,
         disk,
         target_dir,
+        settings,
         recommendations,
         errors,
         warnings,
@@ -411,6 +416,9 @@ impl Report {
                     p.filesystem.as_deref().unwrap_or("file system unknown")
                 ));
             }
+        }
+        for s in &self.settings {
+            lines.push(format!("setting {}: {} ({})", s.name, s.value, s.source));
         }
         lines.push(match self.disk.free_bytes {
             Some(free) => format!(
@@ -628,6 +636,18 @@ fn claude_home() -> PathBuf {
         }
     }
     super::home_dir().join(".claude")
+}
+
+/// The effective settings of the repo at `cwd` (the built-in values outside one); a file or a
+/// value thrust cannot use is a warning, as `board create` and `thrust run` refuse it.
+fn probe_settings(cwd: &Path, warnings: &mut Vec<String>) -> Vec<Effective> {
+    let settings = RepoSettings::of_repo(cwd).unwrap_or_else(|e| {
+        warnings.push(e);
+        RepoSettings::default()
+    });
+    let (rows, problems) = settings.effective(|k| std::env::var(k).ok());
+    warnings.extend(problems);
+    rows
 }
 
 /// `enabledPlugins` from the user, project and local settings, later files winning.

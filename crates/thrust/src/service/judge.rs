@@ -18,6 +18,7 @@ use serde_json::{Map, Value, json};
 use thrust_store::{Conn, rusqlite};
 
 use super::memory::MemoryItem;
+use super::settings::{JUDGE, RepoSettings, experiment_on};
 use super::{Result, Service};
 use crate::proc::{self, EnvPolicy, RunSpec};
 
@@ -48,13 +49,14 @@ pub struct Judge {
 }
 
 impl Judge {
-    /// The judge when `THRUST_JUDGE=shadow`: `THRUST_CLAUDE_BIN`, else `claude` on PATH (a
-    /// `.js` entry point runs under node). `None` when off or when the CLI is not found.
-    pub fn from_env() -> Option<Judge> {
-        if std::env::var(JUDGE_ENV).ok().as_deref() != Some("shadow") {
-            return None;
-        }
-        Judge::cli(TIMEOUT)
+    /// The judge when `THRUST_JUDGE=shadow` or, with the variable unset, `experiments.judge` in
+    /// `settings` says so: `THRUST_CLAUDE_BIN`, else `claude` on PATH (a `.js` entry point runs
+    /// under node). `None` when off or when the CLI is not found.
+    pub fn resolve(settings: impl FnOnce() -> Option<RepoSettings>) -> Option<Judge> {
+        let env = std::env::var(JUDGE_ENV).ok();
+        experiment_on(env, "shadow", JUDGE, settings)
+            .then(|| Judge::cli(TIMEOUT))
+            .flatten()
     }
 
     /// The CLI as `THRUST_CLAUDE_BIN` or PATH gives it, run with `timeout`, whatever is switched

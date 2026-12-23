@@ -114,8 +114,7 @@ worktree only), and the whole base check, cached per tip, says whether the base 
 ## Execution modes
 
 `thrust run --mode default|overnight|thrifty|turbo`, or `run.mode` in `.thrust/settings.json`, is a preset over
-worker policy and continuation. With no mode selected, `thrust run` uses two workers
-unless you pass `--workers`.
+worker policy and continuation. With no mode selected, `thrust run` uses `default`.
 
 | Mode | Worker policy | Continuation |
 | --- | --- | --- |
@@ -139,15 +138,17 @@ Existing `sprint` values in CLI flags and settings resolve and log as `default`.
 What you set wins, strongest first:
 
 1. `--workers` on the command line. `--mode` itself beats `run.mode` in settings.
-2. `workers` in `.thrust/settings.json`, read by `thrust run` only when a mode is set. The
-   `auto` that `thrust setup` writes counts as unset (setup writes every key), so ask for it
+2. `workers` in `.thrust/settings.json`. The `auto` that `thrust setup` writes counts as unset (setup writes every key), so ask for it
    with `--workers auto`.
 3. `THRUST_CONTINUATION`, when set to anything but blank: `1` is on, any other value is off.
 4. The preset.
 
 The run's log prints one line, `mode overnight: workers 1 (preset), continuation on (preset)`,
-naming each value and who decided it. An unknown mode or an unreadable `workers` in the settings
-refuses the run (exit 1); `--mode fast` is a usage error (exit 2). Settings example:
+naming each value and who decided it. A settings file that is not a JSON object, or a value in it
+the run would use and cannot read, refuses the run (exit 1); a value a flag replaces is not read.
+`--mode fast` is a usage error (exit 2). `rails.turnCap` and `rails.timeout` stand in for
+`--turn-cap` and `--timeout`, and `experiments.adaptiveRoute` for `--adaptive-route`. `thrust
+doctor` lists every setting's effective value and source. Settings example:
 
 ```json
 { "run": { "mode": "default" } }
@@ -157,7 +158,7 @@ refuses the run (exit 1); `--mode fast` is a usage error (exit 2). Settings exam
 knobs: `ESCALATE_AFTER_RESTARTS` (2), `MAX_NOT_DONE_RESPAWNS` (1), `MAX_INTERRUPTIONS` (3),
 `MAX_LAUNCH_RELAUNCHES` (2), `MAX_PLAN_LIMIT_REQUEUES` (5) and the stall step and replan count.
 The session token and tool-call caps exist only as a field of the runner. The fix-chain limit is
-per board (`thrust ui set --fix-limit`, `rails.fixLimit` is not read by the run), and it is
+per board (`rails.fixLimit` when the board is created, then `thrust ui set --fix-limit`), and it is
 persistent, so a run's mode does not touch it. A mode sets none of these; make one a flag or a
 registry parameter first. To compare modes on the same plans, use the `thrust-default`,
 `thrust-overnight`, `thrust-thrifty` and `thrust-turbo` arms in [eval.md](eval.md).
@@ -230,13 +231,14 @@ no hold. Off by default: with nothing set the merge runner is exactly what it wa
 Turn it on with `THRUST_VERIFIER=shadow`, or in `.thrust/settings.json`:
 
 ```json
-{ "verifier": { "mode": "shadow", "model": "sonnet" } }
+{ "experiments": { "verifier": "shadow" }, "verifier": { "model": "sonnet" } }
 ```
 
 The environment wins when it is set to anything but blank, and only `shadow` turns the verifier on:
 `off`, `block` or any other value is off, over a settings file that says `shadow`.
 `THRUST_VERIFIER_MODEL` (over `verifier.model`) names the model, `sonnet` by default; a name with
-characters outside letters, digits and `._:[]-` is ignored. `thrust setup --write` keeps the key.
+characters outside letters, digits and `._:[]-` is ignored. `thrust setup --write` keeps both keys.
+The earlier `verifier.mode` still works when `experiments.verifier` is not set.
 Nothing runs when the `claude` CLI is not found (`THRUST_CLAUDE_BIN` or PATH).
 
 When the merge runner takes a queued item (the task is in review, its own checks green), it starts

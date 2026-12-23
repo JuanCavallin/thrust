@@ -1,6 +1,6 @@
 //! Execution modes (`thrust run --mode`, `run.mode` in `.thrust/settings.json`): a preset over
 //! the worker count and the continuation decisions that fills only what the person did not set,
-//! and changes nothing without a mode. Runs the real binary with the fake `claude`.
+//! and is `default` when none is named. Runs the real binary with the fake `claude`.
 
 #[path = "common/fake_claude.rs"]
 mod fake_claude;
@@ -423,14 +423,25 @@ fn turbo_claims_ready_tasks_up_to_available_memory_and_reports_no_cap() {
 }
 
 #[test]
-fn without_a_mode_nothing_changes() {
-    // A settings `workers` is not read by `thrust run` today, so it is not read now.
+fn without_a_mode_the_default_preset_runs() {
+    let env = Env::one(None);
+    let out = env.run(QUICK, &[], None);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let log = stderr(&out);
+    assert!(
+        log.contains("mode default: workers auto:8 (preset), continuation off (preset)"),
+        "{log}"
+    );
+
     let env = Env::one(Some(r#"{"workers": "3", "rails": {"timeout": "1h"}}"#));
     let out = env.run(QUICK, &[], None);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
     let log = stderr(&out);
-    assert!(!log.contains("mode "), "{log}");
-    assert!(log.contains("workers 2, reserve"), "{log}");
+    assert!(
+        log.contains("mode default: workers 3 (.thrust/settings.json)"),
+        "{log}"
+    );
+    assert!(log.contains("workers 3, reserve"), "{log}");
     assert_eq!(env.status("a"), TaskStatus::Done);
     assert!(env.restarts().is_empty());
 }

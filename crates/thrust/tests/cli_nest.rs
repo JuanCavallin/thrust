@@ -167,6 +167,34 @@ fn task_of(v: &Value, id: &str) -> Value {
 }
 
 #[test]
+fn a_nesting_limit_in_the_settings_file_is_enforced() {
+    let r = Repo::new();
+    std::fs::create_dir_all(r.root.join(".thrust")).unwrap();
+    std::fs::write(
+        r.root.join(".thrust/settings.json"),
+        r#"{"rails":{"maxDepth":1}}"#,
+    )
+    .unwrap();
+    let root = r.root_board(&["a"]);
+    let a = task_id(&root, "a");
+    r.ok(&format!(
+        "task claim {a} --board {} --session w1",
+        id(&root)
+    ));
+    let f1 = r.write_plan("l1.json", vec![plan_task("b", "src/a/b/**")], None);
+    let c1 = r.json(&format!("board create {f1} --parent {a} --session w1"));
+    let c1_id = id(&c1);
+    r.ok(&format!(
+        "task block {a} parked --until board:{c1_id} --session w1"
+    ));
+    let b = task_id(&c1, "b");
+    r.ok(&format!("task claim {b} --board {c1_id} --session w2"));
+    let f2 = r.write_plan("l2.json", vec![plan_task("c", "src/a/b/c/**")], None);
+    let err = r.fails(&format!("board create {f2} --parent {b} --session w2"));
+    assert!(err.contains("tree cap depth"), "{err}");
+}
+
+#[test]
 fn child_boards_nest_to_depth_two_and_refuse_depth_three() {
     let r = Repo::new();
     let root = r.root_board(&["a"]);
@@ -288,6 +316,18 @@ fn an_accepted_subplan_creates_an_inheriting_child_and_blocks_the_parent_until_i
     let root = r.json(&format!("board create {file} --mode worktree --session p"));
     let root_id = id(&root);
     r.ok(&format!("board start --board {root_id} --session p"));
+    let own = |key: &str, board: &str| -> Option<String> {
+        r.sql()
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                [format!("{key}:{board}")],
+                |row| row.get(0),
+            )
+            .ok()
+    };
+    r.ok(&format!(
+        "ui set --board {root_id} --autonomy bounded --fix-limit 1 --session p"
+    ));
     let big = task_id(&root, "big");
     r.force_claim(&big, "w");
 
@@ -310,6 +350,10 @@ fn an_accepted_subplan_creates_an_inheriting_child_and_blocks_the_parent_until_i
     assert_eq!(cb["targetRef"], root["board"]["targetRef"]);
     assert_eq!(cb["verify"], json!(["cargo", "test"]));
     assert_eq!(cb["status"], "running");
+    for key in ["ui.fix_limit", "reeval.autonomy"] {
+        assert!(own(key, &root_id).is_some(), "{key}");
+        assert_eq!(own(key, &child_id), own(key, &root_id), "{key}");
+    }
     assert_eq!(out["board"]["tasks"].as_array().unwrap().len(), 2);
 
     // The parent is blocked until the child board settles, with no claim.

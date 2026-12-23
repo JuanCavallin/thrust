@@ -192,8 +192,7 @@ pub fn is_scratch(rel: &str) -> bool {
 
 /// Whether `<root>/.thrust/settings.json` turns `gate.contained` on.
 pub fn contained_on(root: &Path) -> bool {
-    std::fs::read_to_string(root.join(crate::service::setup::SETTINGS_FILE))
-        .ok()
+    crate::service::settings::read_text(root)
         .and_then(|t| serde_json::from_str::<thrust_core::setup::Settings>(&t).ok())
         .is_some_and(|s| s.gate.contained)
 }

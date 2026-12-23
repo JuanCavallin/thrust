@@ -21,7 +21,6 @@ use thrust_store::{EventType, Tx};
 use super::{WORKTREES_DIR, ensure_excluded, git_err, main_worktree};
 use crate::gate::shell::{self, Dialect, ShellVerdict};
 use crate::proc::RunResult;
-use crate::service::setup::SETTINGS_FILE;
 use crate::service::{
     Board, NOTE_CAP, Result, Service, StatusOpts, Task, TaskPatch, list_tasks, must_board,
     must_task,
@@ -49,8 +48,7 @@ pub struct Satisfied {
 
 /// Whether `merge.closeSatisfied` is on in `<root>/.thrust/settings.json`.
 pub fn enabled(root: &Path) -> bool {
-    std::fs::read_to_string(root.join(SETTINGS_FILE))
-        .ok()
+    crate::service::settings::read_text(root)
         .and_then(|t| serde_json::from_str::<Settings>(&t).ok())
         .is_some_and(|s| s.merge.close_satisfied)
 }

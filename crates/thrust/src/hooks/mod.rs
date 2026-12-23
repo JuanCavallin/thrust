@@ -428,8 +428,7 @@ pub fn open_store(db: &Path) -> R<Option<Store>> {
 /// The gate's settings from `<root>/.thrust/settings.json`; the defaults when the file is
 /// missing or unreadable (one small read, inside the PreToolUse budget).
 fn gate_settings(root: &Path) -> GateSettings {
-    std::fs::read_to_string(root.join(crate::service::setup::SETTINGS_FILE))
-        .ok()
+    crate::service::settings::read_text(root)
         .and_then(|t| serde_json::from_str::<Settings>(&t).ok())
         .map(|s| s.gate)
         .unwrap_or_default()

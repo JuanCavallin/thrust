@@ -11,8 +11,9 @@ starts with a sub-plan, not code:
    it lists and submit once more; a second rejection makes it one task you work yourself.
 
 A task that turns out too large: `plan apply` a plan for it without `--board`; it lands as a
-child board of your task. Trees are capped: depth 2, one live child board per task, 16 live
-boards under a root.
+child board of your task. Trees are capped, by default at depth 2, one live
+child board per task and 16 live boards under a root (`rails.maxDepth`, `maxChildren` and
+`maxDescendants` in `.thrust/settings.json`).
 
 Re-evaluation: after a task lands or verifies, the merge runner and `task verify` run `plan
 reeval` on their own. A planner may run `thrust plan reeval [--trigger <kind>:<task>]
@@ -46,5 +47,5 @@ subagent per part, then integrate and run the full checks yourself. Small parts:
 yourself; each subagent loads its own context. Parts that need their own verify, merge or
 retry belong in separate board tasks (`task propose`), not subagents.
 
-`THRUST_SUBAGENT_HINT=1` on `thrust run` lists a task's independent scope parts in the worker
+`THRUST_SUBAGENT_HINT=1` on `thrust run` (or `experiments.subagentHint`) lists a task's independent scope parts in the worker
 prompt.

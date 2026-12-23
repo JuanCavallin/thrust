@@ -89,7 +89,7 @@ checkpoint in a fresh session. Running work stays on its current CLI when the wi
     `thrust merge approve <taskId>` (or `thrust merge reject <taskId> <reason>`).
   - `task verify` does not apply: the merge queue's verify is the gate.
 - **`thrust run --board <id> [--workers N|auto|auto:N|unlimited] [--reserve <size>] [--turn-cap N] [--timeout 30m] [--mode default|overnight|thrifty|turbo] [--on-usage-limit ask|switch|wait]`** works a worktree-mode
-  board unattended: it starts headless Claude Code or Codex CLI sessions (2 workers without a mode or worker flag, 30 minutes
+  board unattended: it starts headless Claude Code or Codex CLI sessions (up to 8 by default, 30 minutes
   each), one task worktree per session, and drains the merge queue as tasks finish. It spends
   the assigned CLI’s subscription through its local login and never uses an API key: a session that
   reports API-key billing is killed and its task blocked. Exit 0 when the run ends, 1 when it

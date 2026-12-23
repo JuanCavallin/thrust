@@ -12,6 +12,7 @@ use thrust_core::state::{BoardStatus, TaskStatus, board_can_transition};
 use thrust_git::RepoId;
 use thrust_store::{Conn, EventType, Tx, rusqlite};
 
+use super::settings::BoardDefaults;
 use super::{
     Board, BoardError, Code, Result, Service, StatusOpts, Task, TaskPatch, err, list_boards,
     list_tasks, must_board, must_task,
@@ -162,11 +163,15 @@ impl<'s> Service<'s> {
         target: Option<&str>,
         session: Option<&str>,
     ) -> Result<BoardView> {
-        self.create_board_with_check(repo, plan, None, title, file_name, mode, target, session)
+        let defaults = BoardDefaults::default();
+        self.create_board_with_check(
+            repo, plan, None, title, file_name, mode, target, session, &defaults,
+        )
     }
 
     /// [`Service::create_board`] that also stores the plan's `check` argv
-    /// (`thrust_core::plan::parse_plan_check`) on the board, in the same transaction.
+    /// (`thrust_core::plan::parse_plan_check`) on the board, and the values `defaults` sets
+    /// (its approval on a worktree board only), in the same transaction.
     #[allow(clippy::too_many_arguments)]
     pub fn create_board_with_check(
         &self,
@@ -178,6 +183,7 @@ impl<'s> Service<'s> {
         mode: BoardMode,
         target: Option<&str>,
         session: Option<&str>,
+        defaults: &BoardDefaults,
     ) -> Result<BoardView> {
         if target.is_some() && mode != BoardMode::Worktree {
             return err(Code::Invalid, "--target needs --mode worktree");
@@ -190,12 +196,16 @@ impl<'s> Service<'s> {
             session,
             mode,
             target,
-            merge_approval: "auto",
+            merge_approval: match mode {
+                BoardMode::Worktree => defaults.approval.unwrap_or("auto"),
+                BoardMode::Shared => "auto",
+            },
             parent: None,
         };
         self.tx(|tx| {
             let board_id = self.insert_board(tx, plan, &row)?;
             set_check(tx, &board_id, check)?;
+            super::settings::save_defaults(tx, &board_id, defaults)?;
             self.view(tx, &board_id)
         })
     }
