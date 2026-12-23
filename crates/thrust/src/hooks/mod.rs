@@ -728,7 +728,11 @@ impl Hook<'_> {
             Path::new(cwd),
             &crate::service::grant::default_dir(),
         ) {
-            return Ok(Outcome::out(deny_json(&why)));
+            return Ok(if headless {
+                deny_headless(&why)
+            } else {
+                Outcome::out(deny_json(&why))
+            });
         }
         let Some(store) = open_store(&self.env.db)? else {
             return Ok(failure(self.event, self.env, "no board database"));
