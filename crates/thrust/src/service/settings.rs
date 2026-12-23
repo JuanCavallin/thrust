@@ -175,6 +175,16 @@ impl RepoSettings {
         })
     }
 
+    /// Paths of this repository the loop may not change unseen, besides the built-in ones.
+    pub fn loop_protected(&self) -> Read<Vec<String>> {
+        self.value("loop.protected", "a list of paths", |v| {
+            v.as_array()?
+                .iter()
+                .map(|p| p.as_str().map(str::to_owned))
+                .collect()
+        })
+    }
+
     pub fn fix_limit(&self) -> Read<u32> {
         let key = "rails.fixLimit";
         match self.count(key)? {

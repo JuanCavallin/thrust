@@ -955,7 +955,12 @@ impl Run<'_, '_, '_> {
                 self.svc.fold_case,
                 approved || hold_ok,
             )?;
-            if let Some(why) = found.hold {
+            let held = match found.hold {
+                Some(why) => Some(why),
+                None if approved || hold_ok => None,
+                None => holds::loop_paths(self.svc, &wg, &t0, &task.board_id)?,
+            };
+            if let Some(why) = held {
                 return Ok(End::Held(format!(
                     "{why}; review the branch, then thrust merge approve {}",
                     task.id

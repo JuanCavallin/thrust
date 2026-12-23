@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "studies": [
+    {
+      "name": "planner-rl",
+      "metric": "reward_delta",
+      "hypotheses": [
+        {
+          "id": "trained-planner-beats-prompt",
+          "text": "SFT, DPO and GRPO on the frozen data raise held-out plan reward over the untrained planner",
+          "direction": "up",
+          "threshold": 0.02
+        }
+      ],
+      "budget": { "gpus": 1, "hours": 72 },
+      "commands": {
+        "facts": ["python", "tools/planner-rl/study.py", "facts"],
+        "launch": ["python", "tools/planner-rl/study.py", "launch"],
+        "status": ["python", "tools/planner-rl/study.py", "status"],
+        "collect": ["python", "tools/planner-rl/study.py", "collect"]
+      },
+      "scripts": [
+        "tools/planner-rl/study.py",
+        "tools/planner-rl/eval.py",
+        "tools/planner-rl/reward.py",
+        "tools/planner-rl/slurm/pipeline.sh",
+        "tools/planner-rl/slurm/pipeline.sbatch",
+        "tools/planner-rl/slurm/gpu_capacity.sh",
+        "tools/planner-rl/slurm/gpu_gate.sh",
+        "tools/planner-rl/slurm/run_stage.sh"
+      ],
+      "launch_when": [
+        { "metric": "live_pairs", "op": ">=", "value": 6 },
+        { "metric": "live_spearman", "op": ">", "value": 0 },
+        { "metric": "live_landed_delta", "op": ">=", "value": 0 },
+        { "metric": "frozen", "op": "==", "value": 1 }
+      ],
+      "results": [
+        {
+          "when": [{ "metric": "valid_rate", "op": "<=", "value": 0.95 }],
+          "next": "fix the training data or the SFT stage: too many held-out plans are invalid",
+          "blocks_launch": true
+        },
+        {
+          "when": [{ "metric": "truncations", "op": ">", "value": 0 }],
+          "next": "fix the training data or the SFT stage: held-out plans are cut off",
+          "blocks_launch": true
+        },
+        {
+          "when": [{ "metric": "heldout_pass", "op": "==", "value": 1 }],
+          "next": "run the live gate against the baseline, then propose the promotion to the user",
+          "blocks_launch": true
+        }
+      ],
+      "params": {
+        "sft_steps": { "min": 1300, "max": 5200, "step": 650, "default": 2600 },
+        "dpo_steps": { "min": 650, "max": 2600, "step": 325, "default": 1300 },
+        "grpo_steps": { "min": 150, "max": 600, "step": 75, "default": 300 }
+      }
+    }
+  ]
+}

@@ -581,9 +581,9 @@ const COMMANDS: &[Cmd] = &[
     Cmd {
         usage: &[
             "loop [--once] [--interval <minutes>]   (learn from what landed and failed, and act on it)",
-            "loop status | stop | resume            (use against limits; `help loop` explains the modes)",
-            "loop allow [--tokens-per-day <n>] [--gpu-hours <n>] [--study-jobs <n>] [--boards-per-day <n>]",
-            "           [--max-failures <n>] [--verify <command>] [--study <names>] [--ssh-host <host>] [--off]",
+            "  loop status | stop | resume          (use against limits; `help loop` explains the modes)",
+            "  loop allow [--tokens-per-day <n>] [--gpu-hours <n>] [--study-jobs <n>] [--boards-per-day <n>]",
+            "             [--max-failures <n>] [--verify <command>] [--study <names>] [--ssh-host <host>] [--off]",
         ],
         values: &[
             "interval",

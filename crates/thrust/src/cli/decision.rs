@@ -126,15 +126,20 @@ impl Cx {
     /// stored options; a new one is spelled `other: <choice>` (the argv grammar refuses unknown
     /// flags, so there is no `--other`) and recorded with that prefix.
     pub(super) fn decision_answer(&self, e: &Emit) -> Out {
-        let sid = self.session()?;
         let id = self.a.need(2, "decision id")?.to_owned();
         let choice = self.a.rest(3);
         if choice.is_empty() {
             return Err(usage("missing choice"));
         }
-        let d = self
-            .svc()?
-            .decision_answer(&sid, &id, &choice, self.a.nonempty("why"))?;
+        let svc = self.svc()?;
+        // The loop planned the board, so its planner is no second opinion: a person answers.
+        let sid = if svc.decision_of_loop(&id)? {
+            self.person("answer a decision of the loop's board", "answer")?;
+            crate::service::looprun::LOOP_SESSION.to_owned()
+        } else {
+            self.session()?
+        };
+        let d = svc.decision_answer(&sid, &id, &choice, self.a.nonempty("why"))?;
         e.ok(&d, || decision_lines(std::slice::from_ref(&d)))
     }
 

@@ -381,6 +381,15 @@ impl Act<'_> {
         if !waiting || t.status.as_str() != "review" {
             return Err(stale());
         }
+        if service::looprun::is_loop_board(self.svc, &t.board_id) {
+            return service::err(
+                service::Code::Conflict,
+                format!(
+                    "the loop made this board; in a terminal run: thrust merge {cmd} {}",
+                    self.key
+                ),
+            );
+        }
         if cmd == "approve" {
             merge::approve(self.svc, self.key)?;
         } else {

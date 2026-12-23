@@ -239,6 +239,14 @@ impl<'s> Service<'s> {
     ) -> Result<String> {
         let at = tx.now();
         let board_id = format!("b_{}", uuid::Uuid::new_v4());
+        // Below a board of the loop, only the verify command the person approved runs.
+        let approved = match row.parent {
+            Some((t, _)) => {
+                super::looprun::approved_verify(tx, &super::must_task(tx, t)?.board_id)?
+            }
+            None => None,
+        };
+        let verify = approved.or_else(|| row.verify.clone());
         let (parent_task, depth) = row.parent.map_or((None, 0), |(t, d)| (Some(t), d));
         tx.execute(
             "INSERT INTO boards (id, repo_root, title, status, verify_json, remote_json,
@@ -249,7 +257,7 @@ impl<'s> Service<'s> {
                 board_id,
                 row.repo_key,
                 row.title,
-                row.verify,
+                verify,
                 row.session.filter(|s| !s.is_empty()),
                 at,
                 row.mode.as_str(),

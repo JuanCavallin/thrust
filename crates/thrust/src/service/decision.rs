@@ -574,6 +574,12 @@ impl Service<'_> {
         })
     }
 
+    /// Whether the decision is on a board the loop made.
+    pub fn decision_of_loop(&self, id: &str) -> Result<bool> {
+        let board = self.read(|c| Ok(must_decision(c, id)?.board_id))?;
+        Ok(super::looprun::is_loop_board(self, &board))
+    }
+
     /// Records the planner's answer, notes the task and messages its session. `choice` is one of
     /// the stored options, or `other: <choice>` for a new one (stored with that prefix).
     pub fn decision_answer(

@@ -808,7 +808,9 @@ impl Cx {
             A::MergeStatus => self.merge_status(&e),
             A::MergeApprove => {
                 let id = self.a.need(2, "task id")?.to_owned();
-                let it = crate::service::merge::approve(&self.svc()?, &id)?;
+                let svc = self.svc()?;
+                self.person_for(&svc, &id, "approve work of the loop", "approve")?;
+                let it = crate::service::merge::approve(&svc, &id)?;
                 e.ok(&it, || {
                     format!("{} re-queued for the merge gate", it.task_id)
                 })
@@ -819,7 +821,9 @@ impl Cx {
                 if reason.is_empty() {
                     return Err(usage("missing reason"));
                 }
-                let it = crate::service::merge::reject(&self.svc()?, &id, &reason)?;
+                let svc = self.svc()?;
+                self.person_for(&svc, &id, "reject work of the loop", "reject")?;
+                let it = crate::service::merge::reject(&svc, &id, &reason)?;
                 e.ok(&it, || format!("{} rejected; its task failed", it.task_id))
             }
             A::MemoryPropose => self.memory_propose(&e),

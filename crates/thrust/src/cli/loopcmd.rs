@@ -52,6 +52,21 @@ impl Cx {
         grant::confirm_person(self.a.has("session"), what, word).map_err(usage)
     }
 
+    /// [`Cx::person`], when the loop made the task's board. A task that is not there passes: the
+    /// command itself says so.
+    pub(in crate::cli) fn person_for(
+        &self,
+        svc: &crate::service::Service<'_>,
+        task: &str,
+        what: &str,
+        word: &str,
+    ) -> Result<(), CliError> {
+        match svc.get_task(task)? {
+            Some(t) if looprun::is_loop_board(svc, &t.board_id) => self.person(what, word),
+            _ => Ok(()),
+        }
+    }
+
     fn main_checkout(&self, repo: &str) -> Result<PathBuf, CliError> {
         unblock::main_worktree(repo).ok_or_else(|| usage("the main checkout was not found"))
     }

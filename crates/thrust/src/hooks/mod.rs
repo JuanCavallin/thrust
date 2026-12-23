@@ -722,6 +722,14 @@ impl Hook<'_> {
     /// PreToolUse for any tool but Agent/Task: the scope gate (spec §6).
     fn pre_tool(&self, session: &str, cwd: &str, input: &Value) -> R<Outcome> {
         let headless = self.env.headless;
+        if let Some(why) = crate::gate::owner::refused(
+            str_field(input, "tool_name").unwrap_or_default(),
+            input.get("tool_input").unwrap_or(&Value::Null),
+            Path::new(cwd),
+            &crate::service::grant::default_dir(),
+        ) {
+            return Ok(Outcome::out(deny_json(&why)));
+        }
         let Some(store) = open_store(&self.env.db)? else {
             return Ok(failure(self.event, self.env, "no board database"));
         };
