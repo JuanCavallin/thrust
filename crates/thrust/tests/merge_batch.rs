@@ -170,88 +170,93 @@ fn is_batch_dir(p: &Path) -> bool {
 fn adaptive_merge_uses_finish_order_and_only_promotes_when_it_unlocks_a_task() {
     use thrust_core::plan::PlanFile;
 
-    for (mode, finish, batch, aged, landing, changed) in [
-        ("shadow", ["b", "d", "a"], 1, false, ["b", "d", "a"], true),
-        ("on", ["a", "b", "d"], 1, false, ["a", "b", "d"], false),
-        ("on", ["b", "d", "a"], 1, false, ["a", "b", "d"], true),
-        ("on", ["b", "d", "a"], 2, false, ["b", "a", "d"], true),
-        ("on", ["b", "a", "d"], 1, true, ["b", "a", "d"], false),
-    ] {
-        let repo = Repo::new();
-        git(&repo.root, &["checkout", "-q", "--detach"]);
-        let f = setup();
-        let svc = f.svc();
-        let mut child = task_planned("c", "src/c/**");
-        child.depends_on_keys.push("a".into());
-        let plan = PlanFile {
-            request: None,
-            verify: Some(vec!["check".into()]),
-            workspace: None,
-            requirements: None,
-            constraints: None,
-            decisions: None,
-            tasks: vec![
-                task_planned("a", "src/a/**"),
-                task_planned("b", "src/b/**"),
-                task_planned("d", "src/d/**"),
-                child,
-            ],
-        };
-        let b = svc
-            .create_board(
-                &repo.id(),
-                &plan,
-                Some("adaptive"),
-                "plan.json",
-                BoardMode::Worktree,
-                Some("main"),
-                Some("planner"),
-            )
-            .unwrap()
-            .board
-            .id;
-        svc.start(&b).unwrap();
-        f.store
-            .write(|tx| {
-                tx.execute(
+    // Each case has its own repository and board: side by side.
+    std::thread::scope(|s| {
+        for (mode, finish, batch, aged, landing, changed) in [
+            ("shadow", ["b", "d", "a"], 1, false, ["b", "d", "a"], true),
+            ("on", ["a", "b", "d"], 1, false, ["a", "b", "d"], false),
+            ("on", ["b", "d", "a"], 1, false, ["a", "b", "d"], true),
+            ("on", ["b", "d", "a"], 2, false, ["b", "a", "d"], true),
+            ("on", ["b", "a", "d"], 1, true, ["b", "a", "d"], false),
+        ] {
+            s.spawn(move || {
+                let repo = Repo::new();
+                git(&repo.root, &["checkout", "-q", "--detach"]);
+                let f = setup();
+                let svc = f.svc();
+                let mut child = task_planned("c", "src/c/**");
+                child.depends_on_keys.push("a".into());
+                let plan = PlanFile {
+                    request: None,
+                    verify: Some(vec!["check".into()]),
+                    workspace: None,
+                    requirements: None,
+                    constraints: None,
+                    decisions: None,
+                    tasks: vec![
+                        task_planned("a", "src/a/**"),
+                        task_planned("b", "src/b/**"),
+                        task_planned("d", "src/d/**"),
+                        child,
+                    ],
+                };
+                let b = svc
+                    .create_board(
+                        &repo.id(),
+                        &plan,
+                        Some("adaptive"),
+                        "plan.json",
+                        BoardMode::Worktree,
+                        Some("main"),
+                        Some("planner"),
+                    )
+                    .unwrap()
+                    .board
+                    .id;
+                svc.start(&b).unwrap();
+                f.store
+                    .write(|tx| {
+                        tx.execute(
                     "INSERT INTO runs(id, board_id, pid, started_at, workers, adaptive_route)
                  VALUES ('live', ?1, ?2, ?3, 2, ?4)",
                     thrust_store::rusqlite::params![b, std::process::id(), tx.now(), mode],
                 )?;
-                Ok(())
-            })
-            .unwrap();
-        for (i, key) in finish.into_iter().enumerate() {
-            add(&svc, &repo, &b, key, false);
-            if i == 0 && aged {
-                f.advance(11 * 60 * 1000);
-            }
+                        Ok(())
+                    })
+                    .unwrap();
+                for (i, key) in finish.into_iter().enumerate() {
+                    add(&svc, &repo, &b, key, false);
+                    if i == 0 && aged {
+                        f.advance(11 * 60 * 1000);
+                    }
+                }
+                assert_eq!(task_by_key(&svc, &b, "c").status, TaskStatus::Pending);
+                let calls: Calls = Default::default();
+                let report = run(&svc, &f, opts(red_verify(&calls), Some(batch)));
+                assert_eq!(
+                    report
+                        .items
+                        .iter()
+                        .map(|i| i.key.as_str())
+                        .collect::<Vec<_>>(),
+                    landing
+                );
+                assert!(
+                    report.items.iter().all(|i| i.state == ItemState::Landed),
+                    "{report:?}"
+                );
+                assert_eq!(task_by_key(&svc, &b, "c").status, TaskStatus::Ready);
+                let decisions: Vec<_> = events(&f.store, &b)
+                    .into_iter()
+                    .filter(|(_, kind, _, _, _)| kind == "route.merge")
+                    .collect();
+                assert_eq!(!decisions.is_empty(), changed, "{mode} {finish:?}");
+                if let Some((_, _, _, _, data)) = decisions.first() {
+                    assert_eq!(data["applied"], mode == "on");
+                }
+            });
         }
-        assert_eq!(task_by_key(&svc, &b, "c").status, TaskStatus::Pending);
-        let calls: Calls = Default::default();
-        let report = run(&svc, &f, opts(red_verify(&calls), Some(batch)));
-        assert_eq!(
-            report
-                .items
-                .iter()
-                .map(|i| i.key.as_str())
-                .collect::<Vec<_>>(),
-            landing
-        );
-        assert!(
-            report.items.iter().all(|i| i.state == ItemState::Landed),
-            "{report:?}"
-        );
-        assert_eq!(task_by_key(&svc, &b, "c").status, TaskStatus::Ready);
-        let decisions: Vec<_> = events(&f.store, &b)
-            .into_iter()
-            .filter(|(_, kind, _, _, _)| kind == "route.merge")
-            .collect();
-        assert_eq!(!decisions.is_empty(), changed, "{mode} {finish:?}");
-        if let Some((_, _, _, _, data)) = decisions.first() {
-            assert_eq!(data["applied"], mode == "on");
-        }
-    }
+    });
 }
 
 #[test]

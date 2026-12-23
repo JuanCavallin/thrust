@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 use thrust_board::service::{BoardMode, Service, WorktreeInfo};
 use thrust_core::plan::{PlanFile, PlannedTask};
@@ -43,13 +44,15 @@ impl Repo {
         std::fs::create_dir_all(&root).unwrap();
         // A canonical path, so worktree paths git prints compare equal.
         let root = dunce(&root);
-        git(&root, &["init", "-q", "-b", "main"]);
-        git(&root, &["config", "user.name", "Test"]);
-        git(&root, &["config", "user.email", "test@example.com"]);
-        git(&root, &["config", "commit.gpgsign", "false"]);
-        write(&root, "README.md", "hello\n");
-        write(&root, "src/a/a.txt", "a1\nshared line\na3\n");
-        commit_all(&root, "init");
+        for (rel, content) in template() {
+            let path = root.join(rel);
+            match content {
+                Some(bytes) => std::fs::write(&path, bytes).unwrap(),
+                None => std::fs::create_dir_all(&path).unwrap(),
+            }
+        }
+        // The index holds the template files' times: read these instead.
+        git(&root, &["reset", "-q"]);
         Repo { dir, root }
     }
 
@@ -60,6 +63,38 @@ impl Repo {
     pub fn sha(&self, rev: &str) -> String {
         git(&self.root, &["rev-parse", rev])
     }
+}
+
+/// What a new [`Repo`] holds, made with git once per test program and written out for each test:
+/// seven git calls become one. Every directory comes before what is in it.
+fn template() -> &'static [(PathBuf, Option<Vec<u8>>)] {
+    static FILES: OnceLock<Vec<(PathBuf, Option<Vec<u8>>)>> = OnceLock::new();
+    FILES.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        git(root, &["config", "user.name", "Test"]);
+        git(root, &["config", "user.email", "test@example.com"]);
+        git(root, &["config", "commit.gpgsign", "false"]);
+        write(root, "README.md", "hello\n");
+        write(root, "src/a/a.txt", "a1\nshared line\na3\n");
+        commit_all(root, "init");
+        let mut files = Vec::new();
+        let mut dirs = vec![PathBuf::new()];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(root.join(&d)).unwrap() {
+                let e = e.unwrap();
+                let rel = d.join(e.file_name());
+                if e.file_type().unwrap().is_dir() {
+                    files.push((rel.clone(), None));
+                    dirs.push(rel);
+                } else if e.path().extension().is_none_or(|x| x != "sample") {
+                    files.push((rel, Some(std::fs::read(e.path()).unwrap())));
+                }
+            }
+        }
+        files
+    })
 }
 
 /// `canonicalize` without the `\\?\` prefix on Windows.

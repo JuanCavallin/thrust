@@ -612,7 +612,12 @@ fn golden_scenarios_match_the_ts_bundle() {
 
     let queue = Mutex::new(files.into_iter());
     let results: Mutex<Vec<(String, Result<&'static str, String>)>> = Mutex::new(Vec::new());
-    let workers = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
+    // `xtask suite` shares the cores between programs and says how many threads each may use.
+    let workers = std::env::var("RUST_TEST_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .or_else(|| std::thread::available_parallelism().ok().map(usize::from))
+        .map_or(4, |n| n.clamp(1, 8));
     std::thread::scope(|s| {
         for _ in 0..workers {
             s.spawn(|| {
