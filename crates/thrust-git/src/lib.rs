@@ -12,7 +12,7 @@ pub mod tree;
 pub mod worktree;
 
 pub use cmd::{Git, Output, cleanup};
-pub use repo::{RepoId, normalize_repo_path, repo_key};
+pub use repo::{RepoId, long_path, normalize_repo_path, repo_key};
 
 use std::time::Duration;
 

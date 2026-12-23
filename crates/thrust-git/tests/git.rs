@@ -115,6 +115,26 @@ fn repo_key_sees_a_changed_config_and_a_new_repository() {
     assert_ne!(repo_key(&sub).unwrap().unwrap().key, outer.key);
 }
 
+/// A temp dir can be reached by its short name, as `C:\Users\RUNNER~1` on GitHub's runners.
+#[cfg(windows)]
+#[test]
+fn repo_key_is_the_same_by_short_name_and_from_a_linked_worktree() {
+    let dir = init_repo();
+    let long = dir.path().join("a long directory name");
+    fs::create_dir(&long).unwrap();
+    git(&long, &["init", "-q", "-b", "main"]);
+    git(&long, &["commit", "-q", "--allow-empty", "-m", "one"]);
+    let short = dir.path().join("ALONGD~1");
+    if !short.is_dir() {
+        return; // This volume makes no short names.
+    }
+    let wt = dir.path().join("wt");
+    git(&short, &["worktree", "add", "-q", wt.to_str().unwrap()]);
+    let key = |p: &Path| repo_key(p).unwrap().unwrap().key;
+    assert_eq!(key(&short), key(&long));
+    assert_eq!(key(&short), key(&wt));
+}
+
 #[cfg(windows)]
 #[test]
 fn repo_key_lowercase_on_windows() {
