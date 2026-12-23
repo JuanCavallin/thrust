@@ -24,14 +24,13 @@ const COMMANDS: &str = r#"{
   "fullSuitePaths": ["schema/**"]
 }"#;
 
-/// Green unless the argv's first word is in `red`; every argv is recorded.
-fn verify(calls: &Calls, red: &'static [&'static str]) -> VerifyFn<'static> {
+/// Always green; every argv is recorded.
+fn verify(calls: &Calls) -> VerifyFn<'static> {
     let calls = calls.clone();
     Box::new(move |argv: &[String], _: &Path| {
         calls.borrow_mut().push(argv.to_vec());
-        let exit = i32::from(red.contains(&argv[0].as_str()));
         RunResult {
-            exit,
+            exit: 0,
             output_tail: format!("ran {}", argv[0]),
             timed_out: false,
         }
@@ -120,7 +119,7 @@ fn change_outside_full_suite_paths_runs_setup_and_related_then_verify() {
         commit_all(wt, "edit");
     });
     let calls: Calls = Default::default();
-    drain(&svc, &f, verify(&calls, &[]));
+    drain(&svc, &f, verify(&calls));
     let it = item(&svc, &a);
     assert_eq!(it.state, ItemState::Landed);
     assert_eq!(
@@ -145,15 +144,79 @@ fn change_touching_cargo_toml_runs_the_full_verify() {
         commit_all(wt, "edit");
     });
     let calls: Calls = Default::default();
-    drain(&svc, &f, verify(&calls, &[]));
+    drain(&svc, &f, verify(&calls));
     let it = item(&svc, &a);
     assert_eq!(it.state, ItemState::Landed);
     assert_eq!(*calls.borrow(), [words(&["fetch"]), words(&["check"])]);
     assert_eq!(step_names(&f, &it.id), ["setup", "verify"]);
 }
 
-#[test]
-fn red_related_tests_are_the_tasks_own_red() {
+/// A cargo run where `a::bad` in `-p x --lib` failed.
+const RELATED_RED: &str = "\
+     Running unittests src/lib.rs (target/debug/deps/x-0a1b)
+
+running 1 test
+test a::bad ... FAILED
+
+failures:
+    a::bad
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
+error: test failed, to rerun pass `-p x --lib`
+";
+
+/// What a rerun of `a::bad` alone says.
+#[derive(Clone, Copy)]
+enum Rerun {
+    Green,
+    Red,
+    /// The test is not there.
+    Absent,
+}
+
+impl Rerun {
+    /// Libtest's output, which `cargo nextest` reruns are read from as well.
+    fn result(self) -> RunResult {
+        let (exit, out) = match self {
+            Rerun::Green => (
+                0,
+                "running 1 test\ntest a::bad ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+            ),
+            Rerun::Red => (
+                101,
+                "running 1 test\ntest a::bad ... FAILED\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n",
+            ),
+            Rerun::Absent => (
+                0,
+                "running 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out\n",
+            ),
+        };
+        RunResult {
+            exit,
+            output_tail: out.to_owned(),
+            timed_out: false,
+        }
+    }
+}
+
+/// The gate of one task whose related step fails with `related`; its failing test rerun says
+/// `task` in the task's worktree and `base` at the target. Everything else is green.
+struct RedRelated {
+    state: ItemState,
+    calls: Vec<Vec<String>>,
+    steps: Vec<String>,
+    /// Whether a `merge` evidence of the task says `flaky: true`.
+    flaky: bool,
+    fix_task: bool,
+}
+
+impl RedRelated {
+    fn verify_ran(&self) -> bool {
+        self.calls.iter().any(|c| c[0] == "check")
+    }
+}
+
+fn red_related(related: &'static str, task: Rerun, base: Rerun) -> RedRelated {
     let repo = repo_with_commands();
     let f = setup();
     let svc = f.svc();
@@ -162,12 +225,96 @@ fn red_related_tests_are_the_tasks_own_red() {
         commit_all(wt, "edit");
     });
     let calls: Calls = Default::default();
-    drain(&svc, &f, verify(&calls, &["unit"]));
+    let seen = calls.clone();
+    let v: VerifyFn<'static> = Box::new(move |argv: &[String], cwd: &Path| {
+        seen.borrow_mut().push(argv.to_vec());
+        match argv[0].as_str() {
+            "unit" => RunResult {
+                exit: 101,
+                output_tail: related.to_owned(),
+                timed_out: false,
+            },
+            "cargo" if cwd.to_string_lossy().contains(".base-") => base.result(),
+            "cargo" => task.result(),
+            _ => RunResult {
+                exit: 0,
+                output_tail: "ok".into(),
+                timed_out: false,
+            },
+        }
+    });
+    drain(&svc, &f, v);
     let it = item(&svc, &a);
-    assert_eq!(it.state, ItemState::Red);
-    // The verify never ran: the related tests already said red.
-    assert!(calls.borrow().iter().all(|c| c[0] != "check"), "{calls:?}");
-    assert_eq!(step_names(&f, &it.id), ["setup", "related"]);
+    let flaky = svc
+        .list_evidence(&a)
+        .unwrap()
+        .iter()
+        .any(|e| e.data["flaky"] == serde_json::json!(true));
+    let fix_task = f
+        .store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM tasks WHERE key LIKE '%-fix-%')",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    let calls = calls.borrow().clone();
+    RedRelated {
+        state: it.state,
+        calls,
+        steps: step_names(&f, &it.id),
+        flaky,
+        fix_task,
+    }
+}
+
+#[test]
+fn related_flake_runs_the_full_verify() {
+    let r = red_related(RELATED_RED, Rerun::Green, Rerun::Green);
+    assert_eq!(r.state, ItemState::Landed);
+    assert!(r.flaky);
+    assert!(!r.fix_task);
+    assert_eq!(r.steps, ["setup", "related", "verify_rerun", "verify"]);
+}
+
+#[test]
+fn related_red_at_the_target_is_base_red() {
+    let r = red_related(RELATED_RED, Rerun::Red, Rerun::Red);
+    assert_eq!(r.state, ItemState::Held);
+    assert!(!r.fix_task);
+    assert!(!r.verify_ran(), "{:?}", r.calls);
+}
+
+#[test]
+fn related_build_error_leaves_it_to_the_verify() {
+    let r = red_related(
+        "src/a.rs:3:5: error[E0308]: mismatched types\n",
+        Rerun::Red,
+        Rerun::Green,
+    );
+    assert_eq!(r.state, ItemState::Landed);
+    assert!(!r.flaky);
+    assert!(!r.fix_task);
+    assert_eq!(r.steps, ["setup", "related", "verify"]);
+}
+
+#[test]
+fn related_red_absent_at_the_target_leaves_it_to_the_verify() {
+    let r = red_related(RELATED_RED, Rerun::Red, Rerun::Absent);
+    assert_eq!(r.state, ItemState::Landed);
+    assert!(!r.fix_task);
+    assert!(r.verify_ran(), "{:?}", r.calls);
+}
+
+#[test]
+fn related_owned_red_skips_the_full_verify() {
+    let r = red_related(RELATED_RED, Rerun::Red, Rerun::Green);
+    assert_eq!(r.state, ItemState::Red);
+    assert!(r.fix_task);
+    assert!(!r.flaky);
+    assert!(!r.verify_ran(), "{:?}", r.calls);
 }
 
 #[test]
@@ -191,7 +338,7 @@ fn setup_runs_once_per_gate_worktree() {
     svc.mark_review(&t.id, "s-a", Some(&info(&wt.path)))
         .unwrap();
     let calls: Calls = Default::default();
-    drain(&svc, &f, verify(&calls, &[]));
+    drain(&svc, &f, verify(&calls));
     assert_eq!(item(&svc, &t.id).state, ItemState::AwaitingApproval);
     assert_eq!(*calls.borrow(), [words(&["fetch"]), words(&["check"])]);
 
@@ -203,7 +350,7 @@ fn setup_runs_once_per_gate_worktree() {
         })
         .unwrap();
     merge::approve(&svc, &t.id).unwrap();
-    drain(&svc, &f, verify(&calls, &[]));
+    drain(&svc, &f, verify(&calls));
     assert_eq!(item(&svc, &t.id).state, ItemState::Landed);
     assert_eq!(
         *calls.borrow(),

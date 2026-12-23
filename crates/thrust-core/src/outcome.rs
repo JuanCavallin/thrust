@@ -71,6 +71,10 @@ pub struct Fingerprint {
     /// sorted; empty (and not written) when every section was on.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ctx_off: Vec<String>,
+    /// Opt-ins switched on (`THRUST_CTX_ON`) in the task's latest session, sorted; empty (and
+    /// not written) when there were none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ctx_on: Vec<String>,
 }
 
 /// One `task_outcomes` row. A task has at most one: a later outcome (a failed merge a person

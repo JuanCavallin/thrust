@@ -12,7 +12,7 @@ use std::process::Command;
 use anyhow::{Context, bail};
 use serde_json::{Value, json};
 
-const USAGE: &str = "usage: cargo xtask sim sweep [--history <dir>] [--workers 1,2,4,8] [--max-files 2,5,15] [--merge-gate-min 3.0] [--spinup-tokens 20000] [--json]";
+const USAGE: &str = "usage: cargo xtask sim sweep [--history <dir>] [--workers 1,2,4,8] [--max-files 2,5,15] [--merge-gate-min 3.0] [--merge-batch 1] [--spinup-tokens 20000] [--json]";
 
 const SPINUP_MIN: f64 = 0.5;
 const DEFAULT_SPINUP_TOKENS: f64 = 20_000.0;
@@ -24,6 +24,8 @@ const REWORK_FRAC: f64 = 0.5;
 struct SimParams {
     spinup_tokens: f64,
     merge_gate_min: f64,
+    /// The most tasks one gate lands together; 0 and 1 both mean serial.
+    merge_batch: usize,
 }
 
 impl Default for SimParams {
@@ -31,6 +33,7 @@ impl Default for SimParams {
         Self {
             spinup_tokens: DEFAULT_SPINUP_TOKENS,
             merge_gate_min: DEFAULT_MERGE_GATE_MIN,
+            merge_batch: 1,
         }
     }
 }
@@ -138,6 +141,10 @@ fn sweep(root: &Path, args: &[String]) -> anyhow::Result<()> {
                 let v = it.next().context("--merge-gate-min needs a number")?;
                 params.merge_gate_min = v.trim().parse().context("bad --merge-gate-min")?;
             }
+            "--merge-batch" => {
+                let v = it.next().context("--merge-batch needs a number")?;
+                params.merge_batch = v.trim().parse().context("bad --merge-batch")?;
+            }
             "--spinup-tokens" => {
                 let v = it.next().context("--spinup-tokens needs a number")?;
                 params.spinup_tokens = v.trim().parse().context("bad --spinup-tokens")?;
@@ -168,12 +175,13 @@ fn sweep(root: &Path, args: &[String]) -> anyhow::Result<()> {
         println!("{}", serde_json::to_string_pretty(&out)?);
     } else {
         println!(
-            "sim sweep over {} history plans (knee={} tok, spinup={} min / {} tok, gate={} min):",
+            "sim sweep over {} history plans (knee={} tok, spinup={} min / {} tok, gate={} min, batch={}):",
             report.history_tasks,
             rot.knee_tokens,
             SPINUP_MIN,
             params.spinup_tokens,
-            params.merge_gate_min
+            params.merge_gate_min,
+            params.merge_batch.max(1)
         );
         println!(
             "{:<10} {:<8} {:<7} {:<11} {:<9} {:<9} {:<11} {:<10}",
@@ -347,11 +355,14 @@ struct SimNode {
     dur_min: f64,
 }
 
-/// List-schedules `nodes` on `workers` with a serial merge queue (`merge_gate_min` each).
-fn schedule_makespan(nodes: &[SimNode], workers: u32, merge_gate_min: f64) -> f64 {
+/// List-schedules `nodes` on `workers` with one merge gate at a time (`merge_gate_min` each). A
+/// task that ends before the last gate starts joins it, up to `merge_batch` tasks.
+fn schedule_makespan(nodes: &[SimNode], workers: u32, params: SimParams) -> f64 {
     let mut worker_free = vec![0.0_f64; workers.max(1) as usize];
     let mut merged_at: BTreeMap<String, f64> = BTreeMap::new();
     let mut merge_free = 0.0_f64;
+    // The last gate's start and how many tasks it lands.
+    let mut gate = (0.0_f64, 0usize);
     let mut remaining: Vec<&SimNode> = nodes.iter().collect();
 
     while !remaining.is_empty() {
@@ -371,10 +382,14 @@ fn schedule_makespan(nodes: &[SimNode], workers: u32, merge_gate_min: f64) -> f6
                     .unwrap();
                 let start = w_free.max(dep_ready);
                 let end = start + SPINUP_MIN + n.dur_min;
-                let merged = end.max(merge_free) + merge_gate_min;
                 worker_free[wi] = end;
-                merge_free = merged;
-                merged_at.insert(n.key.clone(), merged);
+                if gate.1 > 0 && gate.1 < params.merge_batch && end <= gate.0 {
+                    gate.1 += 1;
+                } else {
+                    gate = (end.max(merge_free), 1);
+                    merge_free = gate.0 + params.merge_gate_min;
+                }
+                merged_at.insert(n.key.clone(), merge_free);
                 progressed = true;
             } else {
                 next_rem.push(n);
@@ -420,7 +435,7 @@ fn eval_point(
                 }
             })
             .collect();
-        total_single += schedule_makespan(&base_nodes, 1, params.merge_gate_min);
+        total_single += schedule_makespan(&base_nodes, 1, params);
 
         let mut sim_nodes = Vec::new();
         for t in &hp.tasks {
@@ -454,7 +469,7 @@ fn eval_point(
             }
         }
         total_tasks += sim_nodes.len();
-        total_makespan += schedule_makespan(&sim_nodes, workers, params.merge_gate_min);
+        total_makespan += schedule_makespan(&sim_nodes, workers, params);
     }
 
     let n = plans.len() as f64;
@@ -497,6 +512,28 @@ fn eval_point(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_batch_shares_one_gate() {
+        let nodes: Vec<SimNode> = (0..4)
+            .map(|i| SimNode {
+                key: format!("t{i}"),
+                deps: vec![],
+                dur_min: 10.0,
+            })
+            .collect();
+        let span = |merge_batch| {
+            let params = SimParams {
+                merge_gate_min: 5.0,
+                merge_batch,
+                ..SimParams::default()
+            };
+            schedule_makespan(&nodes, 4, params)
+        };
+        // All four end at 10.5 (with the spin-up).
+        assert_eq!([span(0), span(1)], [30.5, 30.5]);
+        assert_eq!([span(3), span(4)], [20.5, 15.5]);
+    }
 
     #[test]
     fn sweep_computes_speedup_and_inflection() {
@@ -546,6 +583,7 @@ mod tests {
         let params = SimParams {
             spinup_tokens: 10_000.0,
             merge_gate_min: 0.5,
+            ..SimParams::default()
         };
         let rep = run_sweep(&[hp], &[5], &[6], rot, params);
         let p = &rep.points[0];

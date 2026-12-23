@@ -346,8 +346,8 @@ fn check_argv(v: Option<&Value>) -> Result<Option<Vec<String>>, PlanError> {
     Ok(Some(argv))
 }
 
-/// `parse_plan_file` for `plan repair`: an empty `workflowId` parses (repair defaults it);
-/// every other rule is the same.
+/// `parse_plan_file` for `plan repair`: a missing or empty `workflowId` parses as empty (repair
+/// defaults it); every other rule is the same.
 pub fn parse_plan_file_lenient(json: &str) -> Result<PlanFile, PlanError> {
     parse_plan_file_with(json, 0)
 }
@@ -808,7 +808,10 @@ fn parse_planned_task_with(v: &Value, min_workflow: usize) -> Result<PlannedTask
     let write_scope = check_str_array("writeScope", o.get("writeScope"), (1, 50), (1, 500))?;
     let depends_on_keys =
         check_str_array("dependsOnKeys", o.get("dependsOnKeys"), (0, 32), (1, 150))?;
-    let workflow_id = check_str("workflowId", o.get("workflowId"), min_workflow, 64)?;
+    let workflow_id = match o.get("workflowId") {
+        None if min_workflow == 0 => String::new(),
+        v => check_str("workflowId", v, min_workflow, 64)?,
+    };
     let mut extra = Map::new();
     let mut criteria = None;
     // Schema order: tier, effort, skills, criteria, designRefs, agent, subagents, treatment;
@@ -1628,6 +1631,23 @@ mod tests {
             serde_json::to_value(&parsed).unwrap(),
             json!({"tasks": [base()]})
         );
+    }
+
+    #[test]
+    fn missing_workflow_id_repairs_to_default_and_stays_refused_strictly() {
+        let mut t = base();
+        t.as_object_mut().unwrap().remove("workflowId");
+        let text = json!([t]).to_string();
+        assert_eq!(
+            parse_plan_file(&text).unwrap_err().to_string(),
+            "task 1 is invalid: workflowId Invalid input: expected string, received undefined"
+        );
+        let mut plan = parse_plan_file_lenient(&text).unwrap();
+        crate::repair::repair(&mut plan, false);
+        assert_eq!(plan.tasks[0].workflow_id, "default");
+        // Only an absent field is defaulted; a wrong type is still refused.
+        let null = json!([with("workflowId", Value::Null)]).to_string();
+        assert!(parse_plan_file_lenient(&null).is_err());
     }
 
     #[test]

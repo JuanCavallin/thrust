@@ -126,6 +126,9 @@ pub const RERUN_MAX_TESTS: usize = 32;
 /// "N targets failed:") selectors. `None` when the output does not say exactly which tests
 /// failed where: no failures, a failing doctest, a count that does not pair up, an id or
 /// selector word that is not a plain name, or more than [`RERUN_MAX_TESTS`] tests.
+///
+/// cargo-nextest output has no `Running` blocks: there the `FAIL [..] binary test` lines name
+/// target and test themselves (see [`nextest_targets`]).
 pub fn rerun_targets(output: &str) -> Option<Vec<RerunTarget>> {
     // Each block: whether it is a doctest run, and its lines.
     let mut blocks: Vec<(bool, Vec<&str>)> = Vec::new();
@@ -162,6 +165,19 @@ pub fn rerun_targets(output: &str) -> Option<Vec<RerunTarget>> {
             lines.push(line);
         }
     }
+    if blocks.iter().all(|(doc, _)| *doc) {
+        let found = nextest_failures(output);
+        if !found.is_empty() {
+            // A failing doctest beside them stays with the full verify.
+            let doc_failed = blocks
+                .iter()
+                .any(|(_, lines)| !parse(&lines.join("\n")).failing.is_empty());
+            if doc_failed || !selectors.is_empty() {
+                return None;
+            }
+            return nextest_targets(output, &found);
+        }
+    }
     let mut failing: Vec<Vec<String>> = Vec::new();
     for (doc, lines) in &blocks {
         let ids = parse(&lines.join("\n")).failing;
@@ -173,23 +189,100 @@ pub fn rerun_targets(output: &str) -> Option<Vec<RerunTarget>> {
         }
         failing.push(ids);
     }
-    let total: usize = failing.iter().map(Vec::len).sum();
-    if failing.is_empty() || failing.len() != selectors.len() || total > RERUN_MAX_TESTS {
+    if failing.is_empty() || failing.len() != selectors.len() {
         return None;
     }
-    let plain_id = |id: &String| {
-        !id.starts_with('-') && !id.chars().any(|c| c.is_whitespace() || c.is_control())
-    };
-    if !failing.iter().flatten().all(plain_id) {
-        return None;
-    }
-    Some(
+    bounded(
         selectors
             .into_iter()
             .zip(failing)
             .map(|(selector, tests)| RerunTarget { selector, tests })
             .collect(),
     )
+}
+
+/// `targets`, unless they hold too many tests or an id that is not a plain name.
+fn bounded(targets: Vec<RerunTarget>) -> Option<Vec<RerunTarget>> {
+    let total: usize = targets.iter().map(|t| t.tests.len()).sum();
+    let plain_id = |id: &String| {
+        !id.starts_with('-') && !id.chars().any(|c| c.is_whitespace() || c.is_control())
+    };
+    let ok = total <= RERUN_MAX_TESTS && targets.iter().flat_map(|t| &t.tests).all(plain_id);
+    ok.then_some(targets)
+}
+
+/// A nextest result line, `FAIL [   0.012s] binary test` (with an optional `TRY n` before the
+/// status and `(n/m)` before the binary), as whether it failed, the binary id and the test.
+fn nextest_result(line: &str) -> Option<(bool, &str, &str)> {
+    let (head, rest) = line.trim().split_once('[')?;
+    let (duration, name) = rest.split_once(']')?;
+    duration.trim().strip_suffix('s')?.parse::<f64>().ok()?;
+    let mut status = head.trim();
+    if let Some(retry) = status.strip_prefix("TRY ") {
+        status = retry.split_once(' ')?.1.trim();
+    }
+    let failed = ["FAIL", "TIMEOUT", "ABORT", "SIG"]
+        .iter()
+        .any(|s| status.contains(s));
+    if !failed && !matches!(status, "PASS" | "LEAK") && !status.starts_with("FLAKY") {
+        return None;
+    }
+    let mut name = name.trim();
+    if name.starts_with('(') {
+        name = name.split_once(')')?.1;
+    }
+    let mut words = name.split_whitespace();
+    let (binary, test) = (words.next()?, words.next()?);
+    words.next().is_none().then_some((failed, binary, test))
+}
+
+/// `(binary id, test)` of every test whose last nextest result is a failure, once each (nextest
+/// repeats failures in its summary; a retry may pass).
+fn nextest_failures(output: &str) -> Vec<(&str, &str)> {
+    let mut failing: Vec<(&str, &str)> = Vec::new();
+    for (failed, binary, test) in output.lines().filter_map(nextest_result) {
+        let id = (binary, test);
+        if !failed {
+            failing.retain(|f| *f != id);
+        } else if !failing.contains(&id) {
+            failing.push(id);
+        }
+    }
+    failing
+}
+
+/// The targets of nextest's `failures`: a binary id is `pkg` (the library), `pkg::name` (an
+/// integration test) or `pkg::bin/name` (likewise `example/`, `bench/`). `None` when the
+/// `Summary` line counts another number of failures, or an id is not readable.
+fn nextest_targets(output: &str, failures: &[(&str, &str)]) -> Option<Vec<RerunTarget>> {
+    if nextest_summary(output).is_some_and(|(_, failed)| failed as usize != failures.len()) {
+        return None;
+    }
+    let mut targets: Vec<RerunTarget> = Vec::new();
+    for (binary, test) in failures {
+        let words = match binary.split_once("::") {
+            None => format!("-p {binary} --lib"),
+            Some((package, target)) => {
+                let (flag, name) = match target.split_once('/') {
+                    None => ("--test", target),
+                    Some(("bin", name)) => ("--bin", name),
+                    Some(("example", name)) => ("--example", name),
+                    Some(("bench", name)) => ("--bench", name),
+                    Some(_) => return None,
+                };
+                format!("-p {package} {flag} {name}")
+            }
+        };
+        let selector = selector(&words)?;
+        match targets.iter_mut().find(|t| t.selector == selector) {
+            Some(t) => t.tests.push((*test).to_owned()),
+            None => targets.push(RerunTarget {
+                selector,
+                tests: vec![(*test).to_owned()],
+            }),
+        }
+    }
+    bounded(targets)
 }
 
 /// A selector like `-p pkg --test name` as argv words; `None` for a doctest (`--doc`) or a word
@@ -223,6 +316,11 @@ pub fn run_counts(output: &str) -> Option<(u32, u32)> {
     if p.tally {
         return Some((p.passed.saturating_add(p.failed), p.failed));
     }
+    nextest_summary(output)
+}
+
+/// `(run, failed)` of nextest's last `Summary` line.
+fn nextest_summary(output: &str) -> Option<(u32, u32)> {
     let line = output
         .lines()
         .map(str::trim)
@@ -660,6 +758,55 @@ error: test failed, to rerun pass `-p x --doc`
         assert_eq!(rerun_targets(&extra), None);
         // Nothing failed.
         assert_eq!(rerun_targets("test result: ok. 1 passed; 0 failed"), None);
+    }
+
+    fn target(selector: &[&str], tests: &[&str]) -> RerunTarget {
+        let owned = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect();
+        RerunTarget {
+            selector: owned(selector),
+            tests: owned(tests),
+        }
+    }
+
+    #[test]
+    fn rerun_targets_digest_nextest_failures_once_each() {
+        let out = "\
+        PASS [   0.001s] thrust-core digest::tests::ok
+        FAIL [   0.012s] thrust-board::merge lands_twice
+        FAIL [   0.004s] ( 3/45) thrust-core digest::tests::x
+     Summary [   1.000s] 3 tests run: 1 passed, 2 failed, 0 skipped
+        FAIL [   0.012s] thrust-board::merge lands_twice
+        FAIL [   0.004s] thrust-core digest::tests::x
+error: test run failed
+   Doc-tests thrust_core
+test result: ok. 1 passed; 0 failed; 0 ignored
+";
+        assert_eq!(
+            rerun_targets(out).unwrap(),
+            vec![
+                target(&["-p", "thrust-board", "--test", "merge"], &["lands_twice"]),
+                target(&["-p", "thrust-core", "--lib"], &["digest::tests::x"]),
+            ]
+        );
+        let bin = "TRY 2 SIGSEGV [ 1.0s] xtask::bin/xtask a::b\n";
+        assert_eq!(
+            rerun_targets(bin).unwrap(),
+            vec![target(&["-p", "xtask", "--bin", "xtask"], &["a::b"])]
+        );
+    }
+
+    #[test]
+    fn nextest_reruns_refuse_what_they_cannot_pin() {
+        // A retry that passed leaves nothing to rerun.
+        let flaky = "TRY 1 FAIL [ 0.1s] p t\nTRY 2 PASS [ 0.1s] p t\n";
+        assert_eq!(rerun_targets(flaky), None);
+        // The summary counts a failure no line names.
+        let short = "FAIL [ 0.1s] p t\nSummary [ 1s] 3 tests run: 1 passed, 2 failed\n";
+        assert_eq!(rerun_targets(short), None);
+        // A doctest failed too.
+        let doc = "FAIL [ 0.1s] p t\n   Doc-tests p\ntest src/lib.rs - f (line 3) ... FAILED\n";
+        assert_eq!(rerun_targets(doc), None);
+        assert_eq!(rerun_targets("FAIL [ 0.1s] p;rm t\n"), None);
     }
 
     #[test]

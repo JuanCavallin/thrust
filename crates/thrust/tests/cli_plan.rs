@@ -365,6 +365,69 @@ fn route_sends_a_short_chain_to_one_session() {
     }
 }
 
+/// Six independent tasks of exactly 40 minutes: tasks started together finish together, so they
+/// meet at the merge gate.
+fn even_tasks() -> Vec<Value> {
+    (1..=6)
+        .map(|i| {
+            let extra = json!({
+                "estimate": {"low": 40, "mode": 40, "high": 40},
+                "criteria": [{"id": "c1", "text": "works", "test": "cargo test"}],
+            });
+            task(&format!("t{i}"), &[&format!("src/t{i}.rs")], &[], extra)
+        })
+        .collect()
+}
+
+#[test]
+fn route_forecasts_the_configured_merge_batch() {
+    let d = repo();
+    let r = d.path();
+    let db = r.join("board.sqlite");
+    let plan = write_plan(r, "plan.json", even_tasks());
+    let route = ["plan", "route", plan.as_str()];
+
+    // No settings file: the default batch.
+    let four = json_of(r, &db, &route, 0);
+    assert_eq!(four["mergeBatch"], 4, "{four}");
+    let (_, out, _) = thrust(r, &db, &route);
+    assert!(out.contains("\nmerges: up to 4 tasks per check\n"), "{out}");
+
+    std::fs::create_dir_all(r.join(".thrust")).unwrap();
+    std::fs::write(
+        r.join(".thrust/settings.json"),
+        r#"{"merge": {"batch": 1}}"#,
+    )
+    .unwrap();
+    let one = json_of(r, &db, &route, 0);
+    assert_eq!(one["mergeBatch"], 1, "{one}");
+    let p50 = |v: &Value| v["boards"][3]["p50"].as_f64().unwrap();
+    assert!(p50(&four) < p50(&one), "{four}\n{one}");
+}
+
+#[test]
+fn apply_forecasts_serial_merges_for_manual_approval() {
+    let p50 = |approval: &str| {
+        let d = repo();
+        let r = d.path();
+        let plan = write_plan(r, "plan.json", even_tasks());
+        let args = [
+            "plan",
+            "apply",
+            &plan,
+            "--mode",
+            "worktree",
+            "--approval",
+            approval,
+            "--yes",
+        ];
+        let v = json_of(r, &r.join("board.sqlite"), &args, 0);
+        assert_eq!(v["forecast"]["route"], "board", "{v}");
+        v["forecast"]["p50"].as_f64().unwrap()
+    };
+    assert!(p50("auto") < p50("manual"));
+}
+
 #[test]
 fn route_spreads_independent_work_over_a_board_and_refuses_an_invalid_plan() {
     let d = tempfile::tempdir().unwrap();

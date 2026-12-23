@@ -173,6 +173,20 @@ Linux CI binary. Stage your authorized dataset, GEPA prompt and rollout files
 under `/blue/<group>/$USER/thrust-rl`. Keep the binary there as `thrust`. All
 checkpoints, logs and model caches also stay under that directory.
 
+Once the inputs are staged, pin them with the commit the binary was built from:
+
+```sh
+python tools/planner-rl/freeze.py write --root "$THRUST_RL_ROOT" --commit <sha>
+python tools/planner-rl/freeze.py check --root "$THRUST_RL_ROOT"
+```
+
+`write` records the SHA-256 of `thrust`, `gepa-prompt.md` and every file under
+`dataset/` and, when present, `dataset-waves/` in `freeze.json`. It replaces an
+existing manifest only with `--force`. `run_stage.sh` runs `check` before every
+stage, which exits 2 and names each changed, missing or added file, or stops when
+there is no manifest. A dataset that `THRUST_RL_DATASET` places elsewhere is not
+covered, and neither are the rollout or baseline files.
+
 ```sh
 module load conda
 conda env create -f tools/planner-rl/environment.yml

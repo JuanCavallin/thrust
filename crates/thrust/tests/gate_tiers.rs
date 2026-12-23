@@ -241,6 +241,9 @@ fn tiered_allows_declared_commands_profiles_and_board_calls() {
     // Only the tiered gate: with the default settings the declared commands are unknown.
     std::fs::remove_file(env.repo.join(".thrust/settings.json")).unwrap();
     env.expect("Bash", "deny", &declared);
+    let (_, why) = env.shell("Bash", "cargo xtask verify");
+    assert!(!why.contains("run the declared command"), "{why}");
+    assert!(why.contains("leave this check to the merge gate"), "{why}");
     env.expect(
         "Bash",
         "deny",
@@ -310,15 +313,16 @@ fn tiered_still_denies_and_names_a_way_forward() {
         assert_eq!(d, "deny", "{cmd}: {why}");
         for part in [
             "`cargo xtask verify`",
-            "run_check",
             "Edit/Write",
             &format!("task propose --update {a} --scope"),
             &format!("task block {a} \"<why>\" --until needs:cargo"),
         ] {
             assert!(why.contains(part), "{cmd}: {part}: {why}");
         }
+        // This session is headless: it has no `run_check` tool to be sent to.
+        assert!(!why.contains("run_check"), "{cmd}: {why}");
     }
-    // A program nothing declares: the declared ones and `run_check`.
+    // A program nothing declares: the declared ones.
     let (d, why) = env.shell("Bash", "terraform apply");
     assert_eq!(d, "deny", "{why}");
     assert!(

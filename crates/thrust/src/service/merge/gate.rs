@@ -23,7 +23,9 @@
 //!
 //! The repo's `.thrust/commands.json`, read from the gate worktree, adds two steps before the
 //! verify: `setup` once per worktree (marked in its git dir) and `related`, the related tests,
-//! when [`commands::select`] picks them for the change. Without the file the gate is unchanged.
+//! when [`commands::select`] picks them for the change. A red `related` ends the gate only when
+//! its failing tests stay red on a rerun and the target answers for them; else the verify
+//! decides. Without the file the gate is unchanged.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -70,6 +72,8 @@ pub enum GateOutcome {
 pub struct GateCx<'a, 'v> {
     pub svc: &'a Service<'a>,
     pub argv: &'a [String],
+    /// `argv` is a check workers must not see: records leave out the command.
+    pub private: bool,
     pub worktree: &'a Path,
     /// The repo, for the scratch worktree.
     pub repo: &'a Git,
@@ -78,6 +82,17 @@ pub struct GateCx<'a, 'v> {
     pub verify: &'a mut (dyn FnMut(&[String], &Path) -> RunResult + 'v),
     /// Base results per target SHA, for this drain.
     pub base_cache: &'a mut HashMap<String, bool>,
+}
+
+impl GateCx<'_, '_> {
+    /// `argv` as a record may show it.
+    fn shown(&self, argv: &[String]) -> Value {
+        if self.private {
+            json!(["merge", "check"])
+        } else {
+            json!(argv)
+        }
+    }
 }
 
 /// What a verify result is cached under (`verify_cache`'s `tree` and `argv_json`).
@@ -137,7 +152,7 @@ pub fn run(cx: &mut GateCx<'_, '_>, item: &MergeItem) -> Result<GateOutcome> {
     }
     // A bad commands file is no gate of its own: the board verify still decides.
     if let Ok(Some(c)) = commands::load(cx.worktree)
-        && let Some(o) = repo_commands(cx, item, &c, &sha)?
+        && let Some(o) = repo_commands(cx, item, &repo_key, &c, &sha)?
     {
         return Ok(o);
     }
@@ -344,7 +359,7 @@ fn targeted_in(
                             "sha": sha,
                             "targeted": true,
                             "missing": at == Where::Base && ok && none_ran,
-                            "argv": argv,
+                            "argv": cx.shown(&argv),
                             "tests": t.tests,
                             "attempt": attempt,
                             "slot": s.slot,
@@ -475,11 +490,14 @@ fn targeted_base(
 const SETUP_MARKER: &str = "thrust-gate-setup";
 
 /// The repo's own steps before the verify: `setup` once per gate worktree, then the related
-/// tests when [`commands::select`] picks them for the change from `t0`. `Some` is the gate's
-/// outcome when a step failed; `None` lets the verify run.
+/// tests when [`commands::select`] picks them for the change from `t0`. A red related step gets
+/// the verify's care: its failing tests are rerun here, then run at the target. `Some` is the
+/// gate's outcome when that settles it; `None` lets the verify run, also when a red proves
+/// nothing (a flake, a build error, tests the target does not have).
 fn repo_commands(
     cx: &mut GateCx<'_, '_>,
     item: &MergeItem,
+    repo_key: &str,
     c: &Commands,
     sha: &str,
 ) -> Result<Option<GateOutcome>> {
@@ -516,14 +534,45 @@ fn repo_commands(
     if is_env_failure(r.exit) {
         return Ok(Some(GateOutcome::Env { exit: r.exit }));
     }
-    Ok(Some(GateOutcome::OwnedRed {
-        tail: tail_chars(&r.output_tail, VERIFY_OUTPUT_TAIL).to_owned(),
-    }))
+    // Without test ids (a build error, a runner that is not cargo) there is nothing to rerun.
+    let Some(targets) = rerun_targets(&r.output_tail) else {
+        return Ok(None);
+    };
+    match targeted(cx, item, sha, &targets)? {
+        Targeted::Red => {}
+        Targeted::Green => {
+            // `relatedSha`, not `sha`: the drift report reads a flaky `sha` as "the verify of
+            // this commit recovered", and that verify has not run yet.
+            let data = json!({
+                "flaky": true,
+                "step": "related",
+                "relatedSha": sha,
+                "firstExit": r.exit,
+                "tests": ids(&targets),
+            });
+            cx.svc.tx(|tx| {
+                Service::write_evidence(tx, &item.task_id, RUNNER_SESSION, "merge", true, &data)?;
+                Ok(())
+            })?;
+            return Ok(None);
+        }
+        Targeted::Env(exit) => return Ok(Some(GateOutcome::Env { exit })),
+        Targeted::Unusable => return Ok(None),
+    }
+    Ok(match targeted_base(cx, item, repo_key, &targets)? {
+        Base::Verdict(true) => Some(GateOutcome::OwnedRed {
+            tail: tail_chars(&r.output_tail, VERIFY_OUTPUT_TAIL).to_owned(),
+        }),
+        Base::Verdict(false) => Some(GateOutcome::BaseRed),
+        Base::Env(exit) => Some(GateOutcome::Env { exit }),
+        // The tests are not at the target: no verdict from here.
+        Base::Unusable => None,
+    })
 }
 
 /// The repo paths changed between the merge base with `t0` and HEAD; empty when git cannot
 /// say, which [`commands::select`] reads as the full suite.
-fn changed_files(git: &Git, t0: &str) -> Vec<String> {
+pub(crate) fn changed_files(git: &Git, t0: &str) -> Vec<String> {
     let range = format!("{t0}...HEAD");
     match git.run(&["diff", "--name-only", "-z", "--no-renames", &range, "--"]) {
         Ok(out) => out
@@ -559,7 +608,7 @@ fn repo_step(
                 detail: json!({
                     "exit": s.r.exit,
                     "sha": sha,
-                    "argv": argv,
+                    "argv": cx.shown(argv),
                     "slot": s.slot,
                     "slotWaitMs": s.wait_ms,
                 }),
@@ -736,7 +785,7 @@ fn cached_step(
             "verify",
             ok,
             &json!({
-                "argv": cx.argv,
+                "argv": cx.shown(cx.argv),
                 "exitCode": exit,
                 "gate": true,
                 "cached": true,
@@ -828,9 +877,14 @@ fn run_one(
             "verify",
             r.exit == 0,
             &json!({
-                "argv": cx.argv,
+                "argv": cx.shown(cx.argv),
                 "exitCode": r.exit,
-                "output": tail_chars(&r.output_tail, VERIFY_OUTPUT_TAIL),
+                // A green run's output only names the tests that ran.
+                "output": if cx.private && r.exit == 0 {
+                    ""
+                } else {
+                    tail_chars(&r.output_tail, VERIFY_OUTPUT_TAIL)
+                },
                 "gate": true,
                 "sha": sha,
                 "run": run,

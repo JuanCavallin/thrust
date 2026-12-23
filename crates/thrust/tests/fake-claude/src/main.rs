@@ -553,14 +553,18 @@ impl Fake {
             "await" => {
                 // `await <dir> <n> <ms>`: waits until <dir> holds n sessions, or <ms> pass, so
                 // a test does not depend on how long the runner takes to start the others.
+                // The first to see all n leaves <dir>.met<n>: it may be gone before the rest look.
                 let mut it = rest.rsplitn(3, ' ');
                 let ms: u64 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
                 let n: usize = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
                 let dir = it.next().unwrap_or("");
                 let end = std::time::Instant::now() + Duration::from_millis(ms);
-                while std::time::Instant::now() < end
-                    && std::fs::read_dir(dir).map(|d| d.count()).unwrap_or(0) < n
-                {
+                let met = format!("{dir}.met{n}");
+                while std::time::Instant::now() < end && !std::path::Path::new(&met).exists() {
+                    if std::fs::read_dir(dir).map(|d| d.count()).unwrap_or(0) >= n {
+                        write(&met, "");
+                        break;
+                    }
                     std::thread::sleep(Duration::from_millis(20));
                 }
             }

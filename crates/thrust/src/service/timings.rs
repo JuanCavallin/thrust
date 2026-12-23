@@ -4,8 +4,8 @@
 //!
 //! Nextest lines (`PASS [   0.012s] binary test::name`) give an outcome and a duration; without
 //! any, libtest lines (`test name ... ok`) give an outcome only. Output of `cargo xtask ci` also
-//! carries `xtask ci: step <fmt|clippy|test> <ok|failed> <ms>ms` lines, which become separate
-//! `gate_steps` rows.
+//! carries `xtask ci: step <fmt|clippy|build|test> <ok|failed> <ms>ms` lines, which become
+//! separate `gate_steps` rows.
 
 use thrust_store::rusqlite;
 
@@ -93,6 +93,7 @@ fn step_line(line: &str) -> Option<(&'static str, bool, u64)> {
     let name = match w.next()? {
         "fmt" => "fmt",
         "clippy" => "clippy",
+        "build" => "build",
         "test" => "test",
         _ => return None,
     };
@@ -201,6 +202,10 @@ mod tests {
         assert_eq!(
             step_line("xtask ci: step clippy failed 42ms"),
             Some(("clippy", false, 42))
+        );
+        assert_eq!(
+            step_line("xtask ci: step build ok 1234ms"),
+            Some(("build", true, 1234))
         );
         assert_eq!(step_line("xtask ci: cargo fmt --all"), None);
     }

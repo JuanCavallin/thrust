@@ -37,6 +37,18 @@
       "mode": "default",
       "description": "A thrust board run with auto:8 admission and continuation off."
     },
+    "thrust-history": {
+      "kind": "thrust",
+      "mode": "default",
+      "env": { "THRUST_CTX_ON": "history" },
+      "description": "thrust-default with the worker prompt listing up to 5 strongly matching finished tasks and the paths they changed. Pair it with thrust-default and thrust-history-tool."
+    },
+    "thrust-history-tool": {
+      "kind": "thrust",
+      "mode": "default",
+      "env": { "THRUST_CTX_ON": "history-tool" },
+      "description": "thrust-default with one worker prompt line naming `thrust task related`, and no matches listed."
+    },
     "thrust-adaptive-shadow": {
       "kind": "thrust",
       "mode": "default",

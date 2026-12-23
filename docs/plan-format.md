@@ -20,7 +20,8 @@ riskiest edge cases, each naming its criterion) and `decisions` (`{ "id", "quest
 "options", "default", "touches", "reversible", "blocks" }`; plan with the default).
 
 Each task: `key`, `title`, `acceptance` (checkable from tests and git), `writeScope` (narrow
-globs; concurrent tasks disjoint), `dependsOnKeys`, `criteria` (`{ "id", "text", "test" }`,
+globs; concurrent tasks disjoint), `dependsOnKeys`, `workflowId` (`default` unless the board has
+several workstreams), `criteria` (`{ "id", "text", "test" }`,
 each test a runnable command inside the task's scope), `covers`, `interfaces` (`{ "consumes",
 "produces", "spec", "needs" }`, exact signatures; contract writers run first), `estimate` (`{
 "low", "mode", "high" }` minutes; mode 5 to 120 and within the session cap, total under 8 hours),

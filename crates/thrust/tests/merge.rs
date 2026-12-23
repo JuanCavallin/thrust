@@ -318,6 +318,125 @@ fn merge_run_force_drains_a_paused_board_by_hand() {
     assert!(has_file(&repo, "main", "src/a/new.txt"));
 }
 
+/// Work a person merged by hand is recorded without a check, and says so; other queued work and
+/// agents' own sessions get nothing from it.
+#[test]
+fn merge_run_merged_records_only_hand_merged_work() {
+    let repo = Repo::new();
+    git(&repo.root, &["checkout", "-q", "--detach"]);
+    let f = setup();
+    let svc = f.svc();
+    // This check always fails: anything that lands did so without it.
+    let b = board(
+        &svc,
+        &repo,
+        BoardMode::Worktree,
+        Some("main"),
+        &[("a", "src/a/**"), ("b", "src/b/**")],
+        Some(&["git", "no-such-command"]),
+    );
+    let (a, wt) = done(&svc, &repo, &b, "a", "s1", |wt| {
+        add_commit(wt, "src/a/new.txt", "new\n");
+    });
+    let (other, _) = done(&svc, &repo, &b, "b", "s2", |wt| {
+        add_commit(wt, "src/b/new.txt", "new\n");
+    });
+    let tip = git(&wt, &["rev-parse", "HEAD"]);
+    git(&repo.root, &["update-ref", "refs/heads/main", &tip]);
+    let merge_run = |agent: bool| {
+        let mut c = assert_cmd::Command::cargo_bin("thrust").unwrap();
+        c.args(["merge", "run", "--merged", "--board", &b])
+            .current_dir(&repo.root)
+            .env("THRUST_BOARD_DB", f.path())
+            .env_remove("THRUST_SESSION")
+            .env_remove("THRUST_HEADLESS");
+        if agent {
+            c.env("THRUST_HEADLESS", "1");
+        }
+        c.output().unwrap().status.code()
+    };
+    assert_ne!(merge_run(true), Some(0));
+    assert_eq!(item(&svc, &a).state, ItemState::Queued);
+
+    assert_eq!(merge_run(false), Some(0));
+    let it = item(&svc, &a);
+    assert_eq!(it.state, ItemState::Landed);
+    assert_eq!(it.gate_sha.as_deref(), Some(tip.as_str()));
+    assert!(it.reason.unwrap().contains("ran no check"));
+    assert_eq!(status(&svc, &a).0, TaskStatus::Done);
+    assert_eq!(item(&svc, &other).state, ItemState::Queued);
+    assert_eq!(repo.sha("refs/heads/main"), tip);
+}
+
+#[test]
+fn a_related_check_runs_per_merge_is_hidden_and_the_last_merge_runs_the_full_one() {
+    let repo = Repo::new();
+    git(&repo.root, &["checkout", "-q", "--detach"]);
+    let f = setup();
+    let svc = f.svc();
+    let b = wboard(&svc, &repo, &[("a", "src/a/**"), ("b", "src/b/**")]);
+    let related: Vec<String> = ["secret-check", "{files}"].map(String::from).into();
+    merge::set_related_check(&svc, &b, Some(&related)).unwrap();
+    let argvs: Rc<RefCell<Vec<Vec<String>>>> = Default::default();
+    let verify = || -> VerifyFn<'static> {
+        let argvs = argvs.clone();
+        Box::new(move |argv, _| {
+            argvs.borrow_mut().push(argv.to_vec());
+            ran(0, "secret-output")
+        })
+    };
+
+    let (a, _) = done(&svc, &repo, &b, "a", "s1", |wt| {
+        add_commit(wt, "src/a/new.txt", "new\n");
+    });
+    run(&svc, &f, opts(verify()));
+    assert_eq!(item(&svc, &a).state, ItemState::Landed);
+    assert_eq!(*argvs.borrow(), [["secret-check", "src/a/new.txt"]]);
+    let seen = format!("{:?}", svc.list_evidence(&a).unwrap());
+    assert!(!seen.contains("secret"), "{seen}");
+    let steps: String = rusqlite::Connection::open(f.path())
+        .unwrap()
+        .query_row(
+            "SELECT coalesce(group_concat(detail), '') FROM gate_steps",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!steps.contains("secret"), "{steps}");
+
+    // The board's last merge: its whole verify, on the same tree the related check passed.
+    argvs.borrow_mut().clear();
+    let (c, _) = done(&svc, &repo, &b, "b", "s2", |wt| {
+        add_commit(wt, "src/b/new.txt", "new\n");
+    });
+    run(&svc, &f, opts(verify()));
+    assert_eq!(item(&svc, &c).state, ItemState::Landed);
+    assert_eq!(*argvs.borrow(), [["check"]]);
+}
+
+#[test]
+fn a_worker_cannot_change_the_related_check() {
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let b = wboard(&svc, &repo, &[("a", "src/a/**")]);
+    let set = |agent: bool| {
+        let mut c = assert_cmd::Command::cargo_bin("thrust").unwrap();
+        c.args(["merge", "check", "--board", &b, "--related"])
+            .arg(r#"["x","{files}"]"#)
+            .current_dir(&repo.root)
+            .env("THRUST_BOARD_DB", f.path())
+            .env_remove("THRUST_SESSION")
+            .env_remove("THRUST_HEADLESS");
+        if agent {
+            c.env("THRUST_HEADLESS", "1");
+        }
+        c.output().unwrap().status.code()
+    };
+    assert_ne!(set(true), Some(0));
+    assert_eq!(set(false), Some(0));
+}
+
 #[test]
 fn a_resumed_board_merges_again() {
     let repo = Repo::new();

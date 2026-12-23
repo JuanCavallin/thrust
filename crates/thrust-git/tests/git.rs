@@ -97,6 +97,24 @@ fn repo_key_same_for_worktrees() {
     assert!(main.toplevel.is_absolute());
 }
 
+#[test]
+fn repo_key_sees_a_changed_config_and_a_new_repository() {
+    let dir = init_repo();
+    let set = |v: &str| {
+        git(dir.path(), &["config", "core.ignorecase", v]);
+        repo_key(dir.path()).unwrap().unwrap().fold_case
+    };
+    assert!(set("true"));
+    assert!(!set("false"));
+
+    // A repository made inside the first one after its directory was looked up.
+    let sub = dir.path().join("sub");
+    fs::create_dir(&sub).unwrap();
+    let outer = repo_key(&sub).unwrap().unwrap();
+    git(&sub, &["init", "-q", "-b", "main"]);
+    assert_ne!(repo_key(&sub).unwrap().unwrap().key, outer.key);
+}
+
 #[cfg(windows)]
 #[test]
 fn repo_key_lowercase_on_windows() {
