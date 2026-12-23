@@ -134,7 +134,7 @@ pub struct Brief {
     pub passed: u64,
     pub failed: u64,
     pub ignored: u64,
-    /// `test name ... FAILED` names, for the summary.
+    /// `test name ... FAILED` names, or nextest's `binary test`, for the summary.
     pub failed_names: Vec<String>,
     /// The command's exit code and raw log, when the brief ran it.
     pub exit: Option<(i32, Option<PathBuf>)>,
@@ -158,7 +158,10 @@ impl Brief {
                 out.push('\n');
             }
         }
-        let ok = self.failed == 0 && self.exit.as_ref().is_none_or(|(c, _)| *c == 0);
+        // A nextest run cut short names failures but has no summary to count them.
+        let ok = self.failed == 0
+            && self.failed_names.is_empty()
+            && self.exit.as_ref().is_none_or(|(c, _)| *c == 0);
         out.push_str(if ok { "ok" } else { "FAILED" });
         // Steps that run no tests (fmt, clippy, build) get no count.
         if self.passed + self.failed + self.ignored > 0 {
@@ -210,9 +213,15 @@ pub fn filter(text: &str, max: usize, exit: Option<(i32, Option<&Path>)>) -> Bri
         }
         *hidden = 0;
     };
+    // Inside a nextest run libtest's own lines are captured output of a failing test, and the
+    // last `Summary` line has the counts. Doctests run by libtest may follow.
+    let mut in_nextest = false;
+    let mut summary = None;
     for raw in text.lines() {
         let line = raw.trim_end();
         let t = line.trim_start();
+        let result = nextest_result(t);
+        let totals = nextest_summary(t);
         // A section ends where the next starts or at libtest's trailing summary.
         let ends_test_output = t.starts_with("---- ")
             || t == "failures:"
@@ -225,7 +234,7 @@ pub fn filter(text: &str, max: usize, exit: Option<(i32, Option<&Path>)>) -> Bri
                 }
                 continue;
             }
-            State::Error if !t.is_empty() => {
+            State::Error if !t.is_empty() && result.is_none() && totals.is_none() => {
                 push_capped(&mut cur, &mut hidden, max, line.to_owned());
                 continue;
             }
@@ -235,7 +244,25 @@ pub fn filter(text: &str, max: usize, exit: Option<(i32, Option<&Path>)>) -> Bri
             }
             State::Skip => {}
         }
-        if let Some(rest) = t.strip_prefix("Running ") {
+        if let Some((failed, name)) = result {
+            in_nextest = true;
+            if !failed {
+                // A retry that passed.
+                b.failed_names.retain(|n| n != name);
+            } else if !b.failed_names.iter().any(|n| n == name) {
+                // nextest repeats its failures after the summary; one line each is enough.
+                b.failed_names.push(name.to_owned());
+                b.blocks.push(vec![t.to_owned()]);
+            }
+        } else if totals.is_some() {
+            in_nextest = true;
+            summary = totals;
+            b.blocks.push(vec![t.to_owned()]);
+        } else if t.starts_with("Doc-tests ") {
+            in_nextest = false;
+        } else if in_nextest && (t.starts_with("test ") || t.starts_with("test result:")) {
+            // Counted by the summary.
+        } else if let Some(rest) = t.strip_prefix("Running ") {
             // `Running unittests src/lib.rs (target/debug/deps/x-hash)` or `Running tests/a.rs (...)`.
             binary = rest
                 .split(" (")
@@ -276,6 +303,11 @@ pub fn filter(text: &str, max: usize, exit: Option<(i32, Option<&Path>)>) -> Bri
         }
     }
     flush(&mut b, &mut cur, &mut hidden);
+    if let Some((passed, failed, skipped)) = summary {
+        b.passed += passed;
+        b.failed += failed;
+        b.ignored += skipped;
+    }
     let failed_run = b.exit.as_ref().is_some_and(|(c, _)| *c != 0);
     if failed_run && b.blocks.is_empty() {
         let lines: Vec<&str> = text.lines().collect();
@@ -292,6 +324,49 @@ fn push_capped(cur: &mut Vec<String>, hidden: &mut usize, max: usize, line: Stri
     } else {
         *hidden += 1;
     }
+}
+
+/// A cargo-nextest result line, `FAIL [   0.012s] binary test` (with an optional `TRY n` before
+/// the status and `(n/m)` before the binary), as whether it failed and `binary test`.
+fn nextest_result(t: &str) -> Option<(bool, &str)> {
+    let (status, rest) = t.split_once('[')?;
+    let (duration, name) = rest.split_once(']')?;
+    duration.trim().strip_suffix('s')?.parse::<f64>().ok()?;
+    let mut status = status.trim();
+    if let Some(retry) = status.strip_prefix("TRY ") {
+        status = retry.split_once(' ')?.1.trim();
+    }
+    let failed = ["FAIL", "TIMEOUT", "ABORT", "SIG"]
+        .iter()
+        .any(|s| status.contains(s));
+    if !failed && !matches!(status, "PASS" | "LEAK") && !status.starts_with("FLAKY") {
+        return None;
+    }
+    let mut name = name.trim();
+    if name.starts_with('(') {
+        name = name.split_once(')')?.1.trim();
+    }
+    (name.split_whitespace().count() == 2).then_some((failed, name))
+}
+
+/// `(passed, failed, skipped)` of a cargo-nextest `Summary [..] N tests run: ...` line; tests
+/// that timed out or could not start count as failed.
+fn nextest_summary(t: &str) -> Option<(u64, u64, u64)> {
+    let (_, tail) = t.strip_prefix("Summary [")?.split_once(" run:")?;
+    let (mut passed, mut failed, mut skipped) = (0, 0, 0);
+    for part in tail.split(',') {
+        let mut w = part.split_whitespace();
+        let Some(n) = w.next().and_then(|n| n.parse::<u64>().ok()) else {
+            continue;
+        };
+        match w.next() {
+            Some("passed") => passed += n,
+            Some("failed" | "timed" | "exec") => failed += n,
+            Some("skipped") => skipped += n,
+            _ => {}
+        }
+    }
+    Some((passed, failed, skipped))
 }
 
 /// The number before `word` in a `test result:` tail, as `3 passed; 1 failed; 0 ignored`.
@@ -365,6 +440,57 @@ error: test failed, to rerun pass `-p foo --lib`
                     0 measured; 1 filtered out\n";
         let out = filter(text, 30, Some((0, None))).render();
         assert_eq!(out, "ok: 7 passed, 0 failed, 3 ignored (exit 0)\n");
+    }
+
+    #[test]
+    fn keeps_nextest_fail_and_summary_lines_and_counts_from_the_summary() {
+        let text = "\
+        PASS [   0.001s] foo a::ok
+        FAIL [   0.012s] (2/4) foo::merge lands
+  stdout ───
+
+    running 1 test
+    test lands ... FAILED
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out
+
+  stderr ───
+
+    thread 'lands' panicked at tests/merge.rs:10:5:
+    boom
+        PASS [   0.002s] foo b::ok
+     TIMEOUT [  60.000s] foo c::slow
+------------
+     Summary [  60.100s] 4 tests run: 2 passed (1 slow), 1 failed, 1 timed out, 5 skipped
+        FAIL [   0.012s] (2/4) foo::merge lands
+     TIMEOUT [  60.000s] foo c::slow
+error: test run failed
+";
+        let out = filter(text, 30, Some((100, None))).render();
+        assert_eq!(
+            out,
+            "FAIL [   0.012s] (2/4) foo::merge lands\n\
+             \x20   thread 'lands' panicked at tests/merge.rs:10:5:\n\
+             \x20   boom\n\
+             TIMEOUT [  60.000s] foo c::slow\n\
+             Summary [  60.100s] 4 tests run: 2 passed (1 slow), 1 failed, 1 timed out, 5 skipped\n\
+             error: test run failed\n\
+             FAILED: 2 passed, 2 failed, 5 ignored [foo::merge lands, foo c::slow] (exit 100)\n"
+        );
+    }
+
+    #[test]
+    fn nextest_retries_doctests_and_a_missing_summary() {
+        let text = "TRY 1 FAIL [ 0.1s] p t\nTRY 2 PASS [ 0.1s] p t\n\
+                    Summary [ 0.2s] 1 test run: 1 passed (1 flaky), 0 skipped\n\
+                    Doc-tests p\ntest result: ok. 2 passed; 0 failed; 1 ignored\n";
+        let out = filter(text, 30, None).render();
+        assert!(
+            out.ends_with("\nok: 3 passed, 0 failed, 1 ignored\n"),
+            "{out}"
+        );
+        let out = filter("FAIL [ 0.1s] p t\n", 30, None).render();
+        assert_eq!(out, "FAIL [ 0.1s] p t\nFAILED [p t]\n");
     }
 
     #[test]
