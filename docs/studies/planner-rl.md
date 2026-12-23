@@ -35,6 +35,12 @@ After a live run finishes, `eval.py live-pairs --cells <cells.jsonl> --deltas
 <live-inputs folder>/tier2-deltas.json --series <name>` appends its rows. It refuses a series
 recorded before, and deltas that another reward version scored.
 
+Each pair also needs one plain Claude session on the same request, the `native` arm of `cargo xtask
+eval`. `eval.py live-single --cells <cells.jsonl>` adds those runs to the recorded pairs as
+`"single": {"wall_sec": 3000, "landed": true}`. Training waits until six pairs have one and the
+candidate landed at least as many of them as the single agent did (`live_single_pairs`,
+`live_single_delta`). Correctness is gated, not speed: small tasks favor one agent.
+
 ## On the cluster, once
 
 `~/.config/thrust-rl.env`, which you write:

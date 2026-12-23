@@ -66,6 +66,42 @@ class StudyTest(unittest.TestCase):
         args.series = "s2"
         self.assertEqual(evaluate.record_pairs(args)["live_pairs"], 2)
 
+    def single_run(self, status="landed", task="t1"):
+        path = Path(tempfile.mkdtemp()) / "cells.jsonl"
+        cells = [{"task": task, "run": 1, "arm": arm, "final": True, "status": status, "wallSec": 40}
+                 for arm in ("native", "oracle")]
+        path.write_text("\n".join(map(json.dumps, cells)), encoding="utf-8")
+        return path
+
+    def test_a_single_agent_run_joins_its_pair_once(self):
+        args = self.live_run(status="failed")
+        evaluate.record_pairs(args)
+        single = argparse.Namespace(cells=self.single_run(), out=args.out)
+        got = evaluate.record_single(single)
+        self.assertEqual((got["recorded"], got["live_single_pairs"], got["live_single_delta"]), (1, 1, -1))
+        row = json.loads(args.out.read_text(encoding="utf-8"))
+        self.assertEqual(row["single"], {"wall_sec": 40, "landed": True})
+        with self.assertRaisesRegex(ValueError, "No pair"):
+            evaluate.record_single(single)
+
+    def test_a_single_agent_run_without_a_pair_or_a_result_changes_nothing(self):
+        args = self.live_run()
+        evaluate.record_pairs(args)
+        before = args.out.read_text(encoding="utf-8")
+        for cells, error in ((self.single_run(task="t2"), "No pair"), (self.single_run(status="infra"), "infra")):
+            with self.assertRaisesRegex(ValueError, error):
+                evaluate.record_single(argparse.Namespace(cells=cells, out=args.out))
+        self.assertEqual(args.out.read_text(encoding="utf-8"), before)
+
+    def test_training_waits_until_the_candidate_matches_a_single_agent(self):
+        rows = [{**self.row(i), "single": {"wall_sec": 50, "landed": True}} for i in range(6)]
+        self.assertTrue(study.ready(study.live_evidence(self.pairs(rows), "v1")))
+        lost = [{**r, "baseline": {**r["baseline"], "landed": i > 0}, "candidate": {**r["candidate"], "landed": i > 0}}
+                for i, r in enumerate(rows)]
+        self.assertFalse(study.ready(study.live_evidence(self.pairs(lost), "v1")))
+        unmeasured = [self.row(i) for i in range(6)]
+        self.assertFalse(study.ready(study.live_evidence(self.pairs(unmeasured), "v1")))
+
     def test_a_run_scored_by_another_reward_is_refused(self):
         args = self.live_run(version="old")
         with self.assertRaisesRegex(ValueError, "another reward"):
@@ -136,7 +172,9 @@ class StudyTest(unittest.TestCase):
 
     def test_facts_hash_the_manifest_and_the_heldout_set(self):
         manifest = json.dumps({"commit": "c", "files": {"dataset/heldout.jsonl": "1", "thrust": "2"}})
-        with mock.patch.object(study, "PAIRS", self.pairs([self.row(i, study.reward_version()) for i in range(6)])), \
+        alone = {"single": {"wall_sec": 50, "landed": True}}
+        rows = [{**self.row(i, study.reward_version()), **alone} for i in range(6)]
+        with mock.patch.object(study, "PAIRS", self.pairs(rows)), \
                 ran(out=f"Welcome\n===1 3\n{manifest}\n"):
             got = study.facts("")
         self.assertEqual((got["metrics"]["frozen"], got["series"]), (1, 3))

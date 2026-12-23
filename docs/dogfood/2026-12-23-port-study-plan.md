@@ -47,6 +47,11 @@ that it builds on Windows, and that every hidden test is independent of the orig
 
 The request must give workers the exact public names and types the tests use. TheWatcher
 (`eval/external/thewatcher-alerting`) belongs here and is the only one with a task written.
+Checked on this machine: its 188 hidden tests pass on the real port, three times out of three, and
+do not compile on the code from before it. A clean build with tests takes about 2 minutes.
+
+Run every task with one plain session as well as with a board (see
+[the live pairs](2026-12-23-live-planner-pairs.md#against-one-plain-session)).
 
 | pull request | from | lines | tests | licence | note |
 |---|---|---:|---:|---|---|

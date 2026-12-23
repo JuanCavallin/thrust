@@ -387,6 +387,27 @@ def record_pairs(args):
     return {"recorded": len(rows), **study.live_evidence(args.out, version)}
 
 
+def record_single(args):
+    """Add runs of one plain session (the `native` arm) to the recorded pairs of the same tasks."""
+    version = study.reward_version()
+    rows = read_jsonl(args.out)
+    recorded = 0
+    for cell in read_jsonl(args.cells):
+        if not cell.get("final") or cell["arm"] != "native":
+            continue
+        name = f"{cell['task']}/{cell['run']}"
+        if cell["status"] == "infra" or not cell["wallSec"] > 0:
+            raise ValueError(f"The single-agent run of {name} has no result (infra)")
+        pairs = [r for r in rows if r["reward"] == version and r["id"].endswith("/" + name) and "single" not in r]
+        if not pairs:
+            raise ValueError(f"No pair waits for a single-agent run of {name}")
+        for row in pairs:
+            row["single"] = {"wall_sec": cell["wallSec"], "landed": cell["status"] == "landed"}
+        recorded += 1
+    args.out.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8", newline="\n")
+    return {"recorded": recorded, **study.live_evidence(args.out, version)}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -432,6 +453,9 @@ def main():
     record.add_argument("--deltas", type=Path, required=True)
     record.add_argument("--series", required=True, help="A name for this live run, used once")
     record.add_argument("--out", type=Path, default=study.PAIRS)
+    single = sub.add_parser("live-single", help="Add single-agent runs to the recorded pairs of the same tasks")
+    single.add_argument("--cells", type=Path, required=True)
+    single.add_argument("--out", type=Path, default=study.PAIRS)
     live = sub.add_parser("live-gate")
     source = live.add_mutually_exclusive_group(required=True)
     source.add_argument("--pairs", type=Path)
@@ -448,6 +472,9 @@ def main():
         parser.error("--compare-prompts requires --baseline and --report-only")
     if args.command == "live-pairs":
         print(json.dumps(record_pairs(args), indent=2))
+        return
+    if args.command == "live-single":
+        print(json.dumps(record_single(args), indent=2))
         return
     if args.command == "live-inputs":
         live_inputs(args)

@@ -145,13 +145,21 @@ def live_evidence(path, version):
         except statistics.StatisticsError:
             pass
     landed = sum(int(r["candidate"]["landed"]) - int(r["baseline"]["landed"]) for r in rows)
-    return {"live_pairs": len(rows), "live_spearman": rho, "live_landed_delta": landed}
+    alone = [r for r in rows if "single" in r]
+    return {"live_pairs": len(rows), "live_spearman": rho, "live_landed_delta": landed,
+            "live_single_pairs": len(alone),
+            "live_single_delta": sum(int(r["candidate"]["landed"]) - int(r["single"]["landed"]) for r in alone)}
+
+
+def ready(metrics):
+    """Whether live runs support training: enough pairs, and no fewer landed than one agent alone."""
+    return min(metrics["live_pairs"], metrics["live_single_pairs"]) >= MIN_PAIRS and metrics["live_spearman"] > 0 \
+        and metrics["live_landed_delta"] >= 0 and metrics["live_single_delta"] >= 0
 
 
 def facts(_key):
     metrics = live_evidence(PAIRS, reward_version())
-    ready = metrics["live_pairs"] >= MIN_PAIRS and metrics["live_spearman"] > 0 and metrics["live_landed_delta"] >= 0
-    if not ready:
+    if not ready(metrics):
         # Nothing can launch: leave the cluster alone.
         return {"metrics": {**metrics, "frozen": 0}, "manifest": "unchecked"}
     head, _, manifest = remote(FACTS).partition("\n")

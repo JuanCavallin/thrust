@@ -5,7 +5,7 @@ fixture twice, with the current planner prompt (baseline) and with the optimized
 runs both plans with `thrust run`, and grades both with the fixture's hidden tests.
 
 Data: `eval/planner-live-pairs.jsonl` (ten rows), series `pairs-1223-*`, reward
-`32747728c68b4edf`. Spend for the day's runs: $11.12 of $50, planning included. One 16 GB Windows
+`32747728c68b4edf`. Spend for the day's runs: $12.16 of $50, planning included. One 16 GB Windows
 machine, one run per arm. The binary is `52c8579`, which has the lost-rules fix below and none of
 the later ones.
 
@@ -43,7 +43,40 @@ The correlation counts a failed run's wall time as if it had finished, so trap-f
 scores as a 1.29 times speedup and lowers it. The measure was not changed after seeing the data.
 
 In the nine pairs of `pairs-1223` every baseline plan is one task, so the baseline is already one agent, working
-through thrust from a written plan. No pair measures a plain session with the request alone.
+through thrust from a written plan. No pair measures a plain session with the request alone, so
+that was run as well.
+
+## Against one plain session
+
+One Claude session per fixture got only the request: no plan and no thrust, with the same hidden
+tests. **It landed 10 of 10** for $1.04.
+
+| fixture | plain s | baseline s | candidate s |
+|---|---|---|---|
+| board-w10 | 36 | 99 | 57 |
+| edge-coupling60 | 16 | 27 | 28 |
+| trap-shared-file | 21 | 40 | 89 (failed) |
+| trap-fanin | 24 | 63 | 49 (failed) |
+| long-refactor-a | 82 | 134 | 157 (failed) |
+| board-w4 | 26 | 40 | 28 |
+| board-w6 | 31 | 52 | 39 |
+| board-w8 | 37 | 56 | 36 |
+| edge-cp70 | 36 | 51 | 42 |
+| trap-slow-build | 56 | 137 | 188 |
+
+- **Speed:** thrust's one-task plan was slower on all ten, 1.9 times by geometric mean (1.4 to 2.7),
+  with a median of 20 more seconds. The candidate beat the plain session once, by one second.
+- **Money:** over the nine pairs of the day, $0.93 plain, $1.47 baseline, $1.88 candidate. Planning
+  is not in those numbers: writing both plans cost another $0.22 to $0.81 per fixture.
+- **Meaning:** the plain session did these tasks in 16 to 82 seconds, too short for a split to
+  repay its overhead. The set can show that a planner should not split. It cannot show when a
+  split pays; that needs tasks long enough to fill several sessions.
+
+One run each, and the plain runs came later in the day, when the machine was quieter. That may
+explain part of the gap; its direction was the same on all ten.
+
+The training gate now also needs six pairs with a plain run, and a candidate that lands at least as
+many of them (`live_single_delta`, now -3).
 
 ## The three losses
 
@@ -53,8 +86,9 @@ through thrust from a written plan. No pair measures a plain session with the re
   `--until needs:validator-modules`. `needs:` means a program on PATH, so that could never clear.
   `plan lint` had reported `INTERFACE_MISMATCH` for this plan and nothing acted on it.
 - **long-refactor-a: a reading of the request.** The candidate's `Money.from_legacy` rejects an int.
-  The request and both plans say "float or str"; one hidden test passes `3`. The plan is not clearly
-  at fault, and the hidden test asks for more than the request. It counts all the same.
+  The request and both plans say "float or str"; one hidden test passes `3`. The
+  baseline and the plain session both accepted it, so the loss is the candidate's, though its plan
+  did not ask for the mistake.
 
 ## What thrust got wrong
 
@@ -95,4 +129,7 @@ high.
 1. Fix the candidate prompt, or its choice of when to split, before more pairs: the losses are
    splits of coupled work. More pairs of the same prompt would not open the gate.
 2. Decide before the next series whether a failed run may count as a speedup in the correlation.
-3. Take the study to real repositories: [the port study plan](2026-12-23-port-study-plan.md).
+3. Change the reward before the freeze. It pays for parallel work by the planner's own estimates (5
+   to 7 minutes for baseline tasks that took 0.5 to 2.3), and has no term for how one agent would
+   do. The change starts a new reward version; the saved plans can be scored again without new runs.
+4. Take the study to real repositories: [the port study plan](2026-12-23-port-study-plan.md).
