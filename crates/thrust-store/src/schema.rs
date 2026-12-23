@@ -254,6 +254,34 @@ pub const MIGRATIONS: &[&str] = &[
     // v19: detached merge drains use the active board runner's routing policy too.
     "ALTER TABLE runs ADD COLUMN adaptive_route TEXT NOT NULL DEFAULT 'off'
        CHECK(adaptive_route IN ('off','shadow','on'));",
+    // v20: `landings`, one row per first-parent commit of the main branch, whoever landed it
+    // (`task_outcomes` is keyed by task and belongs to a board). `source = 'backfill'`: read
+    // from history by a first capture. A resolution may cite a landing instead of a task.
+    // `merge_items.base_sha`: the target's tip the item was gated on, so its landing is known to be
+    // `base_sha..gate_sha` even when the runner died before recording it.
+    r#"ALTER TABLE merge_items ADD COLUMN base_sha TEXT;
+   CREATE TABLE landings (
+     repo_root TEXT NOT NULL, sha TEXT NOT NULL, landed_at TEXT NOT NULL,
+     subject TEXT NOT NULL DEFAULT '', paths_json TEXT NOT NULL DEFAULT '[]',
+     task_id TEXT, board_id TEXT,
+     source TEXT NOT NULL CHECK(source IN ('board','direct','backfill')),
+     reverted_by TEXT, fixed_by TEXT, recorded_at TEXT NOT NULL,
+     PRIMARY KEY(repo_root, sha));
+   CREATE INDEX landings_at ON landings(repo_root, landed_at);
+   CREATE TABLE failure_resolutions_v20 (
+     id INTEGER PRIMARY KEY, repo_root TEXT NOT NULL, signature TEXT NOT NULL,
+     task_id TEXT, landing_sha TEXT, commit_sha TEXT NOT NULL, paths_json TEXT NOT NULL,
+     blobs_json TEXT NOT NULL DEFAULT '{}', tests_flipped_json TEXT NOT NULL DEFAULT '[]',
+     failed_reuse INTEGER NOT NULL DEFAULT 0, at TEXT NOT NULL,
+     CHECK(task_id IS NOT NULL OR landing_sha IS NOT NULL),
+     UNIQUE(repo_root, signature, task_id), UNIQUE(repo_root, signature, landing_sha));
+   INSERT INTO failure_resolutions_v20
+     (id, repo_root, signature, task_id, commit_sha, paths_json, blobs_json,
+      tests_flipped_json, failed_reuse, at)
+     SELECT id, repo_root, signature, task_id, commit_sha, paths_json, blobs_json,
+      tests_flipped_json, failed_reuse, at FROM failure_resolutions;
+   DROP TABLE failure_resolutions;
+   ALTER TABLE failure_resolutions_v20 RENAME TO failure_resolutions;"#,
 ];
 
 /// The schema version this binary writes.

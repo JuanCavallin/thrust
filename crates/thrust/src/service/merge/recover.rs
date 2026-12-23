@@ -88,6 +88,7 @@ pub fn recover_running(svc: &Service<'_>, it: &MergeItem) -> Result<Recovered> {
     if landed {
         let after = super::runner::record_landed(svc, it, None)?;
         super::runner::promote_landed(svc, &repo, &after);
+        crate::service::landings::after_item(svc, &board.repo_root);
         out.landed = true;
     } else if it.attempt >= MAX_ATTEMPTS {
         // Something kills the runner on this item every time: a person looks.

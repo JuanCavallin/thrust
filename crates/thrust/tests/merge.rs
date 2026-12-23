@@ -826,12 +826,24 @@ fn target_checked_out_clean_ff_in_place() {
     let (a, wt) = done(&svc, &repo, &b, "a", "s1", |wt| {
         add_commit(wt, "src/a/new.txt", "new\n");
     });
+    let before = repo.sha("HEAD");
     let calls: Calls = Default::default();
     run(&svc, &f, opts(red_file_verify(&calls)));
     let it = item(&svc, &a);
     assert_eq!(it.state, ItemState::Landed);
     let gate = it.gate_sha.unwrap();
     assert_eq!(repo.sha("HEAD"), gate);
+    let base: String = f
+        .store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT base_sha FROM merge_items WHERE id = ?1",
+                [&it.id],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(base, before);
     assert_eq!(
         git(&repo.root, &["symbolic-ref", "--short", "HEAD"]),
         "main"

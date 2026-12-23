@@ -697,6 +697,7 @@ impl Run<'_, '_, '_> {
                     "merge",
                     false,
                     &json!({
+                        "item": it.id,
                         "infra": infra.kind.as_str(),
                         "line": infra.line,
                         "cleanTargetDir": is_clean,
@@ -1020,8 +1021,10 @@ impl Run<'_, '_, '_> {
                     return Ok(End::Held(env_hold(exit, &task.id)));
                 }
             };
-            self.svc
-                .tx(|tx| queue::set_sha(tx, &it.id, "gate_sha", &gate))?;
+            self.svc.tx(|tx| {
+                queue::set_sha(tx, &it.id, "base_sha", &t0)?;
+                queue::set_sha(tx, &it.id, "gate_sha", &gate)
+            })?;
             if let Some(f) = self.o.after_gate.as_mut() {
                 f(it, &gate);
             }
@@ -1306,6 +1309,8 @@ impl Run<'_, '_, '_> {
                 }
             }
         };
+        // Outside the item's transaction: the ledgers never change how it ended.
+        crate::service::landings::after_item(self.svc, &self.board.repo_root);
         Ok((report(&after, task, fix_task), step))
     }
 
@@ -1457,7 +1462,7 @@ impl Run<'_, '_, '_> {
                     RUNNER_SESSION,
                     "merge",
                     false,
-                    &json!({ "redSignature": sig, "fixTask": fix_key, "testFiles": tests }),
+                    &json!({ "item": it.id, "redSignature": sig, "fixTask": fix_key, "testFiles": tests }),
                 )?;
             }
             let why = fix_reason(kind, &fix_key);

@@ -928,7 +928,8 @@ fn gotcha_linked(c: &Conn, item: &MemoryItem) -> Result<bool> {
            JOIN boards b ON b.id = t.board_id \
            WHERE b.repo_root = ?1 AND length(tr.test_id) >= 4 AND instr(?2, tr.test_id) > 0) \
          OR EXISTS (SELECT 1 FROM failure_signatures f WHERE f.repo_root = ?1 \
-           AND length(f.signature) >= 12 AND instr(?2, substr(f.signature, 1, 60)) > 0)",
+           AND length(f.signature) >= 12 AND f.signature <> 'unclassified' \
+           AND instr(?2, substr(f.signature, 1, 60)) > 0)",
         rusqlite::params![item.repo_root, text],
         |r| r.get(0),
     )?)
@@ -992,15 +993,19 @@ pub fn sync_failure_items(svc: &Service<'_>, repo_root: &str) -> Result<()> {
         let now = tx.now();
         let mut live: BTreeSet<String> = BTreeSet::new();
         for k in &known {
-            let Some(first) = k.resolutions.first() else {
+            // An item needs a task and board as its origin. A failure only direct commits
+            // resolved has neither; it stays in the ledger.
+            let Some((first, origin)) = k
+                .resolutions
+                .iter()
+                .find_map(|r| r.task_id.as_ref().map(|t| (r, t)))
+            else {
                 continue;
             };
             let Some(board) = tx
-                .query_row(
-                    "SELECT board_id FROM tasks WHERE id = ?1",
-                    [&first.task_id],
-                    |r| r.get::<_, String>(0),
-                )
+                .query_row("SELECT board_id FROM tasks WHERE id = ?1", [origin], |r| {
+                    r.get::<_, String>(0)
+                })
                 .optional()?
             else {
                 continue;
@@ -1009,8 +1014,9 @@ pub fn sync_failure_items(svc: &Service<'_>, repo_root: &str) -> Result<()> {
             for r in &k.resolutions {
                 let blobs: String = tx.query_row(
                     "SELECT blobs_json FROM failure_resolutions \
-                     WHERE repo_root = ?1 AND signature = ?2 AND task_id = ?3",
-                    rusqlite::params![repo_root, k.signature, r.task_id],
+                     WHERE repo_root = ?1 AND signature = ?2 AND task_id IS ?3 \
+                       AND commit_sha = ?4",
+                    rusqlite::params![repo_root, k.signature, r.task_id, r.commit],
                     |r| r.get(0),
                 )?;
                 let blobs: BTreeMap<String, String> =

@@ -5,7 +5,7 @@
 //! same signature, the commit, the paths it changed and the tests that flipped to passing.
 //! The service records and reads the rows; this module decides and renders.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -40,6 +40,184 @@ impl FailureKind {
             _ => None,
         }
     }
+
+    /// Whose failure it is: an infra failure says something about how thrust ran the gate,
+    /// the others about the repo.
+    pub fn subject(self) -> &'static str {
+        match self {
+            FailureKind::Infra => "thrust",
+            FailureKind::GateRed | FailureKind::Refusal => "repo",
+        }
+    }
+}
+
+/// The key of a red gate whose output names neither a test nor an error: counted, but never
+/// known and never shown, since two of them need not be the same failure.
+pub const UNCLASSIFIED: &str = "unclassified";
+/// Test names in one key.
+const KEY_TESTS: usize = 5;
+/// Output lines in one key.
+const KEY_LINES: usize = 6;
+/// Crates in one key.
+const KEY_CRATES: usize = 3;
+
+/// The ledger key of a red gate, from its signature (the telling output lines, hashes and
+/// numbers already taken out) and its failing tests. The first of these that says something:
+/// - the build errors with the crates they broke, when the output says a build broke (it then ran
+///   no tests, so `tests` is from an earlier gate). A lone `error:` line does not say so: it may
+///   be what a failing test's program printed;
+/// - the names of the failing tests;
+/// - the other lines that are not generic;
+/// - [`UNCLASSIFIED`].
+///
+/// Paths are taken out of the lines, so one failure in two worktrees has one key. A key maps to
+/// itself.
+pub fn failure_key(signature: &str, tests: &[String]) -> String {
+    let lines: Vec<&str> = signature.lines().filter(|l| !is_generic(l)).collect();
+    let build: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| is_build_error(l))
+        .collect();
+    let broken = broken_crates(signature);
+    if !build.is_empty() && (!broken.is_empty() || build.iter().any(|l| is_compilers_own(l))) {
+        let mut key = key_lines(&build);
+        // A linker fails for the machine's reasons, whichever crate it was at.
+        if !build.iter().any(|l| is_linker_error(l)) {
+            for c in broken.iter().take(KEY_CRATES) {
+                key.push_str(&format!("\nerror: could not compile `{c}`"));
+            }
+        }
+        return key;
+    }
+    let names: BTreeSet<&str> = tests
+        .iter()
+        .map(|t| t.trim())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if !names.is_empty() {
+        let shown: Vec<&str> = names.iter().copied().take(KEY_TESTS).collect();
+        let more = names.len() - shown.len();
+        let mut key = format!("failing tests: {}", shown.join(", "));
+        if more > 0 {
+            key.push_str(&format!(" (+{more} more)"));
+        }
+        return key;
+    }
+    if lines.is_empty() {
+        return UNCLASSIFIED.to_owned();
+    }
+    key_lines(&lines)
+}
+
+/// The crates cargo says it could not compile.
+fn broken_crates(signature: &str) -> BTreeSet<&str> {
+    signature
+        .lines()
+        .filter(|l| squeezed(l).starts_with("error:couldnotcompile"))
+        .filter_map(|l| l.split('`').nth(1))
+        .collect()
+}
+
+/// The lines without paths, in a fixed order (parallel tests print in any order).
+fn key_lines(lines: &[&str]) -> String {
+    let set: BTreeSet<String> = lines.iter().map(|l| without_paths(l)).collect();
+    set.into_iter()
+        .take(KEY_LINES)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// `line` lowercased without whitespace: signatures recorded before schema v20 lost some.
+fn squeezed(line: &str) -> String {
+    line.chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Whether a line says only that something failed: a runner's summary, or an assertion's two
+/// sides without the test they belong to.
+fn is_generic(line: &str) -> bool {
+    const STARTS: &[&str] = &[
+        "unclassified",
+        "error:testfailed",
+        "error:couldnotcompile",
+        "error:aborting",
+        "error:buildfailed",
+        "error:testrunfailed",
+        "error:processdidn'texitsuccessfully",
+        "processdidn'texitsuccessfully",
+        "testresult:",
+        "failures:",
+        "xtaskci:",
+        "error:cargo",
+        "error:commandfailed",
+        "npmerr!",
+        "npmerror",
+        "assertion`left==right`failed",
+        "assertion`left!=right`failed",
+        "assertionfailed",
+        "left:",
+        "right:",
+    ];
+    let s = squeezed(line);
+    // `error: 3 targets failed:`, digits already `N`.
+    let targets = s.starts_with("error:") && s.trim_end_matches(':').ends_with("targetsfailed");
+    // A bare `FAILED` or `error`, whatever its punctuation.
+    let bare = matches!(
+        s.trim_matches(|c: char| !c.is_alphanumeric()),
+        "" | "error" | "failed" | "fail" | "testfailed" | "testsfailed"
+    );
+    targets || bare || STARTS.iter().any(|p| s.starts_with(p))
+}
+
+/// Whether a line can be a compiler's or linker's error. `Error:` with a capital is what test
+/// frameworks and `main` print, so the case counts.
+fn is_build_error(line: &str) -> bool {
+    line.trim_start().starts_with("error:") || is_compilers_own(line)
+}
+
+/// Whether only a compiler or a linker prints such a line.
+fn is_compilers_own(line: &str) -> bool {
+    let s: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+    s.starts_with("error[")
+        || s.contains(":errorTS")
+        || s.contains(":errorC")
+        || s.contains(":fatalerrorC")
+        || is_linker_error(line)
+}
+
+fn is_linker_error(line: &str) -> bool {
+    let s = squeezed(line);
+    s.contains("fatalerrorlnk") || s.starts_with("error:linkingwith")
+}
+
+/// `line` with each path as `PATH`: a quoted text or a word with a `/` or `\\` inside it.
+fn without_paths(line: &str) -> String {
+    let is_path =
+        |s: &str| s.contains(['/', '\\']) && s.chars().filter(|c| c.is_alphanumeric()).count() >= 2;
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(c) = rest.chars().next() {
+        let len = if matches!(c, '\'' | '"' | '`') {
+            // The quoted text with its quotes, or the quote alone when nothing closes it.
+            rest[1..].find(c).map_or(1, |i| i + 2)
+        } else if c.is_whitespace() {
+            c.len_utf8()
+        } else {
+            rest.find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '`'))
+                .unwrap_or(rest.len())
+        };
+        let (part, tail) = rest.split_at(len);
+        if is_path(part) {
+            out.push_str("PATH");
+        } else {
+            out.push_str(part);
+        }
+        rest = tail;
+    }
+    out.trim().to_owned()
 }
 
 /// One failure a task hit: its normalized signature and the failing test ids, if any.
@@ -55,11 +233,13 @@ pub struct FailureEvent {
     pub flaky: bool,
 }
 
-/// A task that hit a signature and then landed: the evidence of what fixed it.
+/// What fixed a signature: a task that hit it and then landed, or (with no task) a commit made
+/// straight on the main branch after which its tests passed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Resolution {
-    pub task_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
     pub commit: String,
     pub paths: Vec<String>,
     pub tests_flipped: Vec<String>,
@@ -114,11 +294,11 @@ pub fn render_known(k: &KnownFailure, max_chars: usize) -> String {
     );
     for r in &k.resolutions {
         let short = r.commit.get(..12).unwrap_or(&r.commit);
-        s.push_str(&format!(
-            "  resolved by task {} at {short}: changed {}",
-            r.task_id,
-            list(&r.paths)
-        ));
+        let by = match &r.task_id {
+            Some(t) => format!("task {t} at {short}"),
+            None => format!("commit {short}"),
+        };
+        s.push_str(&format!("  resolved by {by}: changed {}", list(&r.paths)));
         if !r.tests_flipped.is_empty() {
             s.push_str(&format!("; tests now passing: {}", list(&r.tests_flipped)));
         }
@@ -167,7 +347,7 @@ mod tests {
             kind: FailureKind::GateRed,
             seen_tasks: 2,
             resolutions: vec![Resolution {
-                task_id: "t1".into(),
+                task_id: Some("t1".into()),
                 commit: "0123456789abcdef".into(),
                 paths: vec!["src/a.rs".into()],
                 tests_flipped: vec!["foo::bar".into()],
