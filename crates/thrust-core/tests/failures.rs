@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use thrust_core::failures::{
-    FailureKind, KnownFailure, Resolution, UNCLASSIFIED, failure_key, is_known, render_known,
-    resolution_holds,
+    FailureKind, KnownFailure, Resolution, UNCLASSIFIED, failure_key, is_known, lesson_state,
+    render_known, resolution_holds,
 };
 
 fn blobs(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
@@ -29,12 +29,12 @@ fn a_resolution_holds_only_while_its_paths_are_unchanged() {
     assert!(!resolution_holds(&BTreeMap::new(), &head), "no evidence");
 }
 
-/// C4: two failed reuses stop the failure being shown.
+/// C4: three failed reuses stop the failure being shown.
 #[test]
-fn two_failed_reuses_end_a_known_failure() {
+fn three_failed_reuses_end_a_known_failure() {
     assert!(is_known(2, 1, 0));
-    assert!(is_known(2, 1, 1));
-    assert!(!is_known(2, 1, 2));
+    assert!(is_known(2, 1, 2));
+    assert!(!is_known(2, 1, 3));
     assert!(!is_known(5, 3, 7));
 }
 
@@ -153,4 +153,25 @@ fn a_key_is_its_own_key() {
 fn infra_failures_are_thrusts_own() {
     assert_eq!(FailureKind::Infra.subject(), "thrust");
     assert_eq!(FailureKind::GateRed.subject(), "repo");
+}
+
+/// A retired lesson returns only on a resolution by someone who had not just failed with it.
+#[test]
+fn a_retired_lesson_needs_new_evidence() {
+    let ev = |v: &[(&str, &str)]| -> Vec<(String, String)> {
+        v.iter().map(|(t, a)| ((*t).into(), (*a).into())).collect()
+    };
+    let res = |v: &[(Option<&str>, &str)]| -> Vec<(Option<String>, String)> {
+        v.iter()
+            .map(|(t, a)| (t.map(Into::into), (*a).into()))
+            .collect()
+    };
+    let reuses = ev(&[("b", "2"), ("c", "3"), ("d", "4")]);
+    let two = lesson_state(&reuses[..2], &res(&[(Some("a"), "1")]));
+    assert_eq!((two.failed_reuse, two.retired), (2, false));
+    let gone = lesson_state(&reuses, &res(&[(Some("a"), "1"), (Some("d"), "5")]));
+    assert!(gone.retired, "d only recovered from the bad lesson");
+    let back = lesson_state(&reuses, &res(&[(Some("a"), "1"), (None, "6")]));
+    assert_eq!((back.failed_reuse, back.retired), (0, false));
+    assert_eq!(back.live, [false, true]);
 }

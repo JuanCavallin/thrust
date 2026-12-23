@@ -1,18 +1,22 @@
 //! thrust-core: pure board logic with no I/O.
 
 pub mod archmap;
+pub mod causes;
 pub mod clarify;
 pub mod commands;
 pub mod continuation;
 pub mod coupling;
 pub mod digest;
 pub mod edit;
+pub mod evlog;
 pub mod execmode;
 pub mod executor;
 pub mod failures;
 pub mod glob;
 pub mod handoff;
 pub mod learned;
+pub mod limits;
+pub mod looptick;
 pub mod map;
 pub mod mask;
 pub mod memguard;
@@ -35,6 +39,7 @@ pub mod scoperoute;
 pub mod setup;
 pub mod sim;
 pub mod state;
+pub mod study;
 pub mod subplan;
 pub mod treecaps;
 pub mod tune;

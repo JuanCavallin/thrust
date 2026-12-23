@@ -260,13 +260,73 @@ pub struct KnownFailure {
 /// Tasks that must have hit a signature before it is known.
 pub const MIN_SEEN_TASKS: u32 = 2;
 /// Failed reuses after which a known failure is no longer shown.
-pub const MAX_FAILED_REUSE: u32 = 2;
+pub const MAX_FAILED_REUSE: u32 = 3;
 
 /// Whether a signature counts as known: seen in two or more tasks, resolved at least once and
 /// shown without success fewer than two times. Flaky signatures and resolutions whose paths
 /// changed since are filtered out before this is asked.
 pub fn is_known(seen_tasks: u32, resolutions: usize, failed_reuse: u32) -> bool {
     seen_tasks >= MIN_SEEN_TASKS && resolutions >= 1 && failed_reuse < MAX_FAILED_REUSE
+}
+
+/// Where a lesson stands after its reuses and resolutions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LessonState {
+    /// Tasks shown the lesson as it is now that hit the failure again.
+    pub failed_reuse: u32,
+    /// Retired: it failed [`MAX_FAILED_REUSE`] tasks and nothing new has been learned since.
+    pub retired: bool,
+    /// Per resolution, whether it is evidence for the lesson as it is now.
+    pub live: Vec<bool>,
+}
+
+/// Replays a lesson's life. `reuses` are the tasks that were shown it and failed again, with
+/// when; `resolutions` the tasks (or direct commits, `None`) that resolved it. The lesson
+/// retires at the third failed reuse. A later resolution by a task that was not one of those
+/// reusers is new evidence: the lesson returns with that resolution and later ones only, and
+/// the count starts over.
+pub fn lesson_state(
+    reuses: &[(String, String)],
+    resolutions: &[(Option<String>, String)],
+) -> LessonState {
+    // At the same time a failure comes first, so a tie never brings a lesson back early.
+    let mut events: Vec<(&str, bool, usize)> = reuses
+        .iter()
+        .enumerate()
+        .map(|(i, (_, at))| (at.as_str(), false, i))
+        .chain(
+            resolutions
+                .iter()
+                .enumerate()
+                .map(|(i, (_, at))| (at.as_str(), true, i)),
+        )
+        .collect();
+    events.sort_unstable();
+    let mut st = LessonState {
+        failed_reuse: 0,
+        retired: false,
+        live: vec![false; resolutions.len()],
+    };
+    let mut reusers: Vec<&str> = Vec::new();
+    for (_, resolved, i) in events {
+        if resolved {
+            let task = resolutions[i].0.as_deref();
+            if st.retired {
+                if task.is_some_and(|t| reusers.contains(&t)) {
+                    continue;
+                }
+                st.retired = false;
+                st.failed_reuse = 0;
+                st.live.fill(false);
+            }
+            st.live[i] = true;
+        } else {
+            reusers.push(&reuses[i].0);
+            st.failed_reuse += 1;
+            st.retired |= st.failed_reuse >= MAX_FAILED_REUSE;
+        }
+    }
+    st
 }
 
 /// Whether a resolution still describes the code: every path it changed has the same blob at
@@ -362,7 +422,7 @@ mod tests {
         assert!(is_known(3, 2, 1));
         assert!(!is_known(1, 1, 0));
         assert!(!is_known(2, 0, 0));
-        assert!(!is_known(2, 1, 2));
+        assert!(!is_known(2, 1, 3));
     }
 
     #[test]

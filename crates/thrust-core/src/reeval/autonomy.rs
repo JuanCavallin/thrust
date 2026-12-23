@@ -14,6 +14,9 @@ pub enum Autonomy {
     #[default]
     Manual,
     Bounded,
+    /// Within the limits of `thrust loop allow`, and only on boards the loop made. Never a
+    /// value of `settings.json`.
+    Full,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
