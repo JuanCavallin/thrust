@@ -1,0 +1,1 @@
+{"id": "fixture-w10-split-1/fixtures/board-w10/0", "tier2_delta": 0.2392151652050689, "baseline": {"collision": false, "first_pass": 1.0, "wall_sec": 98.6083047, "landed": true}, "candidate": {"collision": false, "first_pass": 1.0, "wall_sec": 56.6814874, "landed": true}, "reward": "32747728c68b4edf"}
