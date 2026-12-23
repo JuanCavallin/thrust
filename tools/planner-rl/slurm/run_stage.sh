@@ -8,6 +8,8 @@ revision=${THRUST_RL_REVISION:-main}
 run="$root/runs/${model##*/}"
 code=${THRUST_RL_CODE:?Set THRUST_RL_CODE to tools/planner-rl on HiPerGator}
 python=${THRUST_RL_PYTHON:-$root/venv/bin/python}
+# Stop before any stage if a pinned input changed or the manifest is missing.
+"$python" "$code/freeze.py" check --root "$root"
 mkdir -p "$run"
 export THRUST_HPG=1
 export HF_HOME="${HF_HOME:-$root/cache/huggingface}"
