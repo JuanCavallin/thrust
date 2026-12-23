@@ -10,7 +10,7 @@ use crate::plan::{check_plan, parse_plan_file};
 use crate::planlint::{Analysis, LintCode, LintContext, lint_analysis, literal_path};
 use crate::planscore::{self, ReplayFacts};
 use crate::scope::{overlaps, to_repo_path};
-use crate::sim::{self, CostModel, Estimate, SimTask};
+use crate::sim::{self, Estimate, SimTask};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -22,6 +22,16 @@ pub struct Facts {
     pub churn: ChurnStats,
     pub tests_for: BTreeMap<String, Vec<String>>,
 }
+
+/// Raise this with any change to [`SPINUP_MIN`] or [`REWORK_FRAC`]: scores under different
+/// costs do not compare, so both sides of a comparison are rescored under one version.
+/// Version 1 took both from [`CostModel::default`](crate::sim::CostModel), at 0.5 each.
+pub const COST_VERSION: u32 = 2;
+/// Minutes a session spends before its work starts: the median of 11 sessions, 2026-12-22.
+/// Fixed here, so that a new simulator default does not move the training signal.
+const SPINUP_MIN: f64 = 0.68;
+/// Share of a conflicting task's minutes that is redone. An assumption; not measured yet.
+const REWORK_FRAC: f64 = 0.5;
 
 /// All terms maximize. After a gate failure every term is zero.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
@@ -54,12 +64,15 @@ pub fn mode_weights(mode: ExecMode) -> Terms {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Reward {
+    pub cost_version: u32,
     pub mode: ExecMode,
     pub valid: bool,
     pub tasks: usize,
     pub fake_edges: usize,
     pub collisions: usize,
     pub tax_minutes: Option<f64>,
+    /// The part of `tax_minutes` that is expected rework; the rest is spin-up.
+    pub rework_minutes: Option<f64>,
     pub critical_minutes: Option<f64>,
     pub solo_minutes: Option<f64>,
     pub vector: Terms,
@@ -71,12 +84,14 @@ pub struct Reward {
 impl Reward {
     pub fn invalid(mode: ExecMode, diagnostics: Vec<String>) -> Self {
         Self {
+            cost_version: COST_VERSION,
             mode,
             valid: false,
             tasks: 0,
             fake_edges: 0,
             collisions: 0,
             tax_minutes: None,
+            rework_minutes: None,
             critical_minutes: None,
             solo_minutes: None,
             vector: Terms::default(),
@@ -227,12 +242,11 @@ pub fn score(completion: &str, changed: &[String], facts: &Facts, mode: ExecMode
         Err(err) => return Reward::invalid(mode, vec![err.to_string()]),
     };
     let solo: f64 = tasks.iter().map(|t| t.est.mode).sum();
-    let cost = CostModel::default();
-    let tax = cost.spinup_min * n as f64
-        + tasks
-            .iter()
-            .map(|t| t.est.mode * t.conflict_p * cost.rework_frac)
-            .sum::<f64>();
+    let rework = tasks
+        .iter()
+        .map(|t| t.est.mode * t.conflict_p * REWORK_FRAC)
+        .sum::<f64>();
+    let tax = SPINUP_MIN * n as f64 + rework;
 
     let recall = replay.recall.unwrap_or_default();
     // A fictional new path is absent from both the base tree and the landing, so the
@@ -304,12 +318,14 @@ pub fn score(completion: &str, changed: &[String], facts: &Facts, mode: ExecMode
         + vector.crit * weights.crit
         + vector.tax * weights.tax;
     Reward {
+        cost_version: COST_VERSION,
         mode,
         valid: true,
         tasks: n,
         fake_edges,
         collisions: replay.collisions.len(),
         tax_minutes: Some(tax),
+        rework_minutes: Some(rework),
         critical_minutes: Some(critical),
         solo_minutes: Some(solo),
         vector,
@@ -359,6 +375,24 @@ mod tests {
         assert_eq!(invalid.vector, Terms::default());
         assert_eq!(invalid.tax_minutes, None);
         assert!(!invalid.diagnostics.is_empty());
+    }
+
+    /// Pinned numbers: a changed simulator default must not move them, and a deliberate
+    /// change to a cost must raise the version with them.
+    #[test]
+    fn costs_are_the_rewards_own_and_carry_their_version() {
+        let a = task("a", &["src/a.ts"], &[]);
+        let clean = fixture(&[a.clone(), task("b", &["src/b.ts"], &[])]);
+        assert_eq!(clean.cost_version, 2);
+        assert_eq!(clean.rework_minutes, Some(0.0));
+        assert!((clean.tax_minutes.unwrap() - 2.0 * 0.68).abs() < 1e-9);
+        let collision = fixture(&[a, task("b", &["src/b.ts", "src/a.ts"], &[])]);
+        let rework = collision.rework_minutes.unwrap();
+        assert!(rework > 0.0);
+        assert!((collision.tax_minutes.unwrap() - 2.0 * 0.68 - rework).abs() < 1e-9);
+        let invalid = serde_json::to_value(Reward::invalid(ExecMode::Default, vec![])).unwrap();
+        assert_eq!(invalid["costVersion"], 2);
+        assert_eq!(invalid["reworkMinutes"], Value::Null);
     }
 
     #[test]

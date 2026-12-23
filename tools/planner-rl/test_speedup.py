@@ -3,7 +3,7 @@
 import json
 import unittest
 
-from speedup import price_factor
+from speedup import price_factor, rework_minutes
 
 TIERS = {"cheap": {"model": "claude-sonnet-5-6"}}
 
@@ -28,6 +28,16 @@ class PriceFactor(unittest.TestCase):
     def test_unknown_model_is_an_error_not_a_free_task(self):
         with self.assertRaises(KeyError):
             price_factor(plan(("cheap", 5)), {"cheap": {"model": "mystery"}}, "opus")
+
+
+class Rework(unittest.TestCase):
+    def test_reported_rework_is_used_as_is(self):
+        self.assertEqual(rework_minutes({"costVersion": 2, "taxMinutes": 4.36, "reworkMinutes": 3.0}, 2), 3.0)
+        self.assertEqual(rework_minutes({"costVersion": 2, "taxMinutes": 1.36, "reworkMinutes": 0.0}, 2), 0.0)
+
+    def test_older_rows_take_off_the_spin_up_they_were_scored_with(self):
+        self.assertEqual(rework_minutes({"taxMinutes": 4.0}, 2), 3.0)
+        self.assertEqual(rework_minutes({"taxMinutes": 1.0}, 2), 0.0)
 
 
 if __name__ == "__main__":

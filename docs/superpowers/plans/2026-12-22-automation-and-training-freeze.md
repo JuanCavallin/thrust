@@ -305,6 +305,8 @@ Published work found that commit history helps locate files overall but hurt in 
 
 ### H2: Refit the reward's costs
 
+**Done 2026-12-23, before the freeze, at the user's request.** Spin-up is now 0.68 min; the rework share stays at 0.5 because it is still not measured. `speedup.py` defaults to the measured merge check and spin-up tokens. Task 8 Step 5 runs under version 2.
+
 - **Files:** `crates/thrust-core/src/planreward.rs`
 - **Change:** replace `CostModel::default()` with a `reward_cost()` holding the measured spin-up and rework values, and add `costVersion: 2` to the reward output so rows scored under different costs cannot be mixed silently.
 - **Tests:** output carries `costVersion`; changing `CostModel::default()` no longer changes a score.
