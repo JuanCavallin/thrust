@@ -4705,6 +4705,10 @@ mod tests {
         let declared = vec![
             vec!["cargo".to_owned(), "xtask".into(), "verify".into()],
             vec!["make".to_owned(), "test-gate".into()],
+            "python -m unittest discover -s tools/rl -p test_freeze.py"
+                .split(' ')
+                .map(str::to_owned)
+                .collect(),
             vec![
                 "cargo".to_owned(),
                 "test".into(),
@@ -4743,6 +4747,16 @@ mod tests {
                 inside(&["."]),
             ),
             ("& cargo xtask verify", P, inside(&["."])),
+            (
+                "python -m unittest discover -s tools/rl -p test_freeze.py",
+                B,
+                inside(&["."]),
+            ),
+            (
+                "cd src && python -m unittest discover -s tools/rl -p test_freeze.py",
+                B,
+                inside(&["src", "src/."]),
+            ),
             ("node --test tests/", B, inside(&[".", "tests/"])),
             (
                 "node --test --test-reporter=dot --test-name-pattern=gate",
