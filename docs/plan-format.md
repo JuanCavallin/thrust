@@ -87,9 +87,10 @@ and every field in full: `docs/plan-format.md`.
     and commits them on the target before the board starts. Rust only; other kinds are checked,
     not generated.
   - `needs`: consume signature -> `compile` (the default) or `behavior`. A `compile` consume
-    codes against the stub and needs no dependency (`plan repair` drops the edge); a consume
-    whose tests run the producer's code is `behavior`, keeps the edge, and its producer must
-    have a test.
+    codes against the stub and needs no dependency (`plan repair` drops the edge) when every
+    `spec` entry is in a `.rs` file; without Rust stubs it needs the dependency like any other,
+    and `plan repair` adds it when one task produces the signature. A consume whose tests run
+    the producer's code is `behavior`, keeps the edge, and its producer must have a test.
 - `estimate`: `{ "low", "mode", "high" }` in minutes of agent work, `0 <= low <= mode <= high`.
   `plan route` uses these, else the repo's history.
 - `tier`: `local`, `cheap`, `standard` or `frontier`; `.thrust/settings.json` `tiers` maps each

@@ -405,3 +405,65 @@ fn scopes_a_background_worker_may_not_edit_are_warned() {
     assert_eq!(hit(&["plugins/x/skills/**"], &[skill]), 1);
     assert_eq!(hit(&["plugins/**"], &[skill, "plugins/x/a.md"]), 0);
 }
+
+/// `check` consumes what `rules` produces; `spec_at` puts a stub of it in that file.
+fn producer_plan(deps: &[&str], needs: &str, spec_at: Option<&str>) -> PlanFile {
+    let mut rules = json!({"consumes": [], "produces": ["def ok(s: str) -> bool"]});
+    if let Some(at) = spec_at {
+        rules["spec"] = json!([{"kind": "fn", "name": "ok", "at": at,
+            "sig": "def ok(s: str) -> bool", "implementer": "rules"}]);
+    }
+    plan(vec![
+        with(
+            task("check", &["src/check.py"], deps),
+            "interfaces",
+            json!({"consumes": ["def ok(s: str)  -> bool"], "produces": [],
+                "needs": {"def ok(s: str)  -> bool": needs}}),
+        ),
+        with(task("rules", &["src/rules.py"], &[]), "interfaces", rules),
+        // Shares the first wave, so the two above are no foundation chain to fold.
+        task("docs", &["docs/**"], &[]),
+    ])
+}
+
+#[test]
+fn repair_adds_the_dependency_on_a_consumed_signatures_only_producer() {
+    for (needs, at) in [
+        ("compile", None),
+        ("behavior", None),
+        ("compile", Some("src/rules.py")),
+        ("behavior", Some("src/rules.rs")),
+    ] {
+        let p = producer_plan(&[], needs, at);
+        assert_eq!(codes(&p, LintCode::InterfaceMismatch).len(), 1);
+        let r = repaired(&p);
+        assert_eq!(deps(&r, "check"), vec!["rules"], "{needs} {at:?}");
+        assert!(codes(&r, LintCode::InterfaceMismatch).is_empty());
+    }
+}
+
+#[test]
+fn repair_adds_no_producer_edge_that_is_stubbed_ambiguous_or_cyclic() {
+    // A Rust stub stands in for the producer.
+    let stubbed = producer_plan(&[], "compile", Some("src/rules.rs"));
+    assert!(deps(&repaired(&stubbed), "check").is_empty());
+    // Two producers: the plan does not say which one is meant.
+    let mut two = producer_plan(&[], "behavior", None);
+    let mut other = two.tasks[1].clone();
+    other.key = "other".into();
+    other.write_scope = vec!["src/other.py".into()];
+    two.tasks.push(other);
+    assert!(deps(&repaired(&two), "check").is_empty());
+    // The producer already waits for the consumer.
+    let mut cyclic = producer_plan(&[], "behavior", None);
+    cyclic.tasks[1].depends_on_keys = vec!["check".into()];
+    assert!(deps(&repaired(&cyclic), "check").is_empty());
+}
+
+#[test]
+fn repair_keeps_a_compile_edge_no_rust_stub_can_replace() {
+    let py = producer_plan(&["rules"], "compile", Some("src/rules.py"));
+    assert_eq!(deps(&repaired(&py), "check"), vec!["rules"]);
+    let rs = producer_plan(&["rules"], "compile", Some("src/rules.rs"));
+    assert!(deps(&repaired(&rs), "check").is_empty());
+}

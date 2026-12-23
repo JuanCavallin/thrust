@@ -414,7 +414,7 @@ fn declared_name(sig: &str) -> Option<&str> {
 }
 
 /// A signature with whitespace runs collapsed to one space, for exact comparison.
-fn norm_sig(s: &str) -> String {
+pub(crate) fn norm_sig(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -1329,6 +1329,15 @@ pub const FANOUT_SHARE: f64 = 0.6;
 /// them before any task runs.
 pub fn scaffold_mode(plan: &PlanFile) -> bool {
     plan.tasks.iter().any(|t| !t.interface_spec().is_empty())
+}
+
+/// Whether a scaffold can stand in for the plan's producers: it has `interfaces.spec` entries and
+/// each is in a Rust file. The scaffold writes Rust stubs only, and one bad entry fails it whole.
+pub(crate) fn stubs_can_land(plan: &PlanFile) -> bool {
+    scaffold_mode(plan)
+        && stubs(plan)
+            .iter()
+            .all(|s| s.spec.at.as_deref().is_some_and(|at| at.ends_with(".rs")))
 }
 
 /// One `interfaces.spec` entry: the task declaring it, and the key of the task that owns it (its
