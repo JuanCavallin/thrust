@@ -347,7 +347,7 @@ pub const MIGRATIONS: &[&str] = &[
     r#"CREATE TABLE study_runs (
      repo_root TEXT NOT NULL, run_key TEXT NOT NULL, study TEXT NOT NULL,
      hypothesis TEXT NOT NULL, params_json TEXT NOT NULL, manifest TEXT NOT NULL,
-     series INTEGER NOT NULL, heldout TEXT NOT NULL,
+     config TEXT NOT NULL DEFAULT '', series INTEGER NOT NULL, heldout TEXT NOT NULL,
      state TEXT NOT NULL CHECK(state IN
        ('launching','running','done','collected','infra_failed','failed','unknown')),
      attempt INTEGER NOT NULL DEFAULT 1, unknown_checks INTEGER NOT NULL DEFAULT 0,

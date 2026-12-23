@@ -98,15 +98,19 @@ def matched_rows(path, tasks, thrust):
     return keyed
 
 
-def interval(deltas):
+def interval(deltas, nth=1):
+    """The bootstrap interval of the mean: 95 percent, or 1 - 0.05/nth for the nth try of one
+    hypothesis on this held-out set (the loop sets THRUST_STUDY_TRY)."""
     if len(deltas) < 2:
         return None
+    cut = 50 // max(1, nth)
     rng = random.Random(42)
     samples = sorted(statistics.mean(rng.choices(deltas, k=len(deltas))) for _ in range(2000))
-    return [samples[50], samples[1949]]
+    return [samples[cut], samples[1999 - cut]]
 
 
 def compare(args):
+    nth = int(os.environ.get("THRUST_STUDY_TRY") or 1)
     tasks = {task["id"]: task for task in corpus(args.dataset, "heldout")}
     train_repos = {task["repo"] for task in corpus(args.dataset, "train")}
     if train_repos.intersection(task["repo"] for task in tasks.values()):
@@ -155,12 +159,12 @@ def compare(args):
                 k: [statistics.mean(d[k] for d in ds) for ds in per_repo.values()]
                 for k in (*TERMS, "scalar", "collision")
             }
-            ci = interval(means["scalar"])
+            ci = interval(means["scalar"], nth)
             report["comparisons"].append({
                 "mode": mode, "variant": variant, "repos": len(per_repo),
                 "pairs": sum(len(ds) for ds in per_repo.values()),
                 "mean_deltas": {k: statistics.mean(v) for k, v in means.items()},
-                "pareto_wins": wins, "pareto_losses": losses, "scalar_95_ci": ci,
+                "pareto_wins": wins, "pareto_losses": losses, "scalar_95_ci": ci, "try": nth,
                 "pass": bool(ci and ci[0] > 0 and wins > losses and statistics.mean(means["validity"]) >= 0),
             })
     report["pass"] = all(point["pass"] for point in report["comparisons"])

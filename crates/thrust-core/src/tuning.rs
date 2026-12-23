@@ -357,8 +357,56 @@ fn t975(df: usize) -> f64 {
     }
 }
 
+/// P(-t < T < t) of Student's t for `df` degrees of freedom, by its finite series.
+fn t_mass(t: f64, df: usize) -> f64 {
+    let theta = (t / (df as f64).sqrt()).atan();
+    let (sin, cos) = theta.sin_cos();
+    let odd = df % 2 == 1;
+    // Terms cos^k with k = 1, 3, ... (odd) or 0, 2, ... (even), up to df - 2.
+    let (mut k, mut term) = if odd { (1, cos) } else { (0, 1.0) };
+    let mut sum = 0.0;
+    while k + 2 <= df {
+        sum += term;
+        term *= cos * cos * (k + 1) as f64 / (k + 2) as f64;
+        k += 2;
+    }
+    if odd {
+        (theta + sin * sum) * std::f64::consts::FRAC_2_PI
+    } else {
+        sin * sum
+    }
+}
+
+/// The half-width factor of the interval the `nth` try needs: 1 - 0.05/nth, so trying more
+/// candidates makes no false win likelier. The first is the plain 95 percent of [`t975`].
+fn t_try(df: usize, nth: u32) -> f64 {
+    if nth <= 1 || df == 0 {
+        return t975(df);
+    }
+    let want = 1.0 - 0.05 / f64::from(nth);
+    let (mut lo, mut hi) = (0.0, 1.0);
+    while t_mass(hi, df) < want && hi < 1e12 {
+        hi *= 2.0;
+    }
+    for _ in 0..100 {
+        let mid = (lo + hi) / 2.0;
+        if t_mass(mid, df) < want {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    // Never narrower than the first try's: its table is rounded, and 1.96 past 30.
+    hi.max(t975(df))
+}
+
 /// Mean, t interval and exact sign-flip p-value of the paired differences.
 pub fn paired_stats(pairs: &[(f64, f64)]) -> PairedStats {
+    paired_stats_try(pairs, 1)
+}
+
+/// [`paired_stats`] with the interval of the `nth` candidate tried.
+pub fn paired_stats_try(pairs: &[(f64, f64)], nth: u32) -> PairedStats {
     let d: Vec<f64> = pairs.iter().map(|(b, c)| c - b).collect();
     let n = d.len();
     if n == 0 {
@@ -374,7 +422,7 @@ pub fn paired_stats(pairs: &[(f64, f64)]) -> PairedStats {
         f64::INFINITY
     } else {
         let var = d.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1) as f64;
-        t975(n - 1) * (var / n as f64).sqrt()
+        t_try(n - 1, nth) * (var / n as f64).sqrt()
     };
     let p_value = (n <= EXACT_MAX_PAIRS).then(|| {
         let total = 1u64 << n;
@@ -418,7 +466,7 @@ impl std::fmt::Display for Refusal {
             }
             Refusal::TooFewPairs { n } => write!(f, "{n} pairs; at least {MIN_PAIRS} are needed"),
             Refusal::IntervalIncludesZero => {
-                f.write_str("the 95% interval of the paired difference does not exclude zero")
+                f.write_str("the 95% interval of the paired difference (wider for each candidate tried before) does not exclude zero")
             }
             Refusal::LandedLoss {
                 baseline,
@@ -442,6 +490,16 @@ pub fn check_promotion(
     ev: &EvidenceFile,
     current: &Manifest,
 ) -> Result<PairedStats, Refusal> {
+    check_promotion_try(param, ev, current, 1)
+}
+
+/// [`check_promotion`] of the `nth` candidate tried for the parameter.
+pub fn check_promotion_try(
+    param: &Param,
+    ev: &EvidenceFile,
+    current: &Manifest,
+    nth: u32,
+) -> Result<PairedStats, Refusal> {
     if param.read_only {
         return Err(Refusal::ReadOnly);
     }
@@ -451,7 +509,7 @@ pub fn check_promotion(
     if ev.pairs.len() < MIN_PAIRS {
         return Err(Refusal::TooFewPairs { n: ev.pairs.len() });
     }
-    let s = paired_stats(&ev.pairs);
+    let s = paired_stats_try(&ev.pairs, nth);
     // NaN (no spread to judge) is refused too.
     if s.interval.0.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
         return Err(Refusal::IntervalIncludesZero);
@@ -495,5 +553,30 @@ pub fn reverted(param: &Param) -> Param {
         evidence: None,
         active: false,
         ..param.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn later_tries_need_a_wider_interval() {
+        // The series agrees with the table, so its other quantiles can be trusted.
+        for df in 1..=30 {
+            assert!((t_mass(t975(df), df) - 0.95).abs() < 2e-4, "df {df}");
+        }
+        assert_eq!(t_try(5, 1), t975(5));
+        // t(0.9875, 5) and t(0.995, 5) from the standard tables.
+        assert!((t_try(5, 2) - 3.163).abs() < 0.01);
+        assert!((t_try(5, 5) - 4.032).abs() < 0.01);
+        assert!((1..20).all(|n| t_try(40, n) <= t_try(40, n + 1)));
+        let pairs: Vec<(f64, f64)> = [0.1, 0.2, 0.3, 0.1, 0.2, 0.5]
+            .iter()
+            .map(|d| (0.0, *d))
+            .collect();
+        assert_eq!(paired_stats_try(&pairs, 1), paired_stats(&pairs));
+        assert!(paired_stats_try(&pairs, 1).interval.0 > 0.0);
+        assert!(paired_stats_try(&pairs, 9).interval.0 < 0.0);
     }
 }

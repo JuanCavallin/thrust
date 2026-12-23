@@ -7,17 +7,20 @@ use std::path::Path;
 
 use serde::Serialize;
 use serde_json::{Value, json};
+use thrust_core::evlog::{EntryKind, Prediction, Subject};
+use thrust_core::failures::clip;
 use thrust_core::outcome::hash_hex;
 use thrust_core::sim::rot::RotCurve;
 use thrust_core::sim::{CostModel, RouteThresholds};
 use thrust_core::tuning::{
-    EvidenceFile, FrozenRef, Manifest, PairedStats, Param, Registry, accepts, check_promotion,
+    EvidenceFile, FrozenRef, Manifest, PairedStats, Param, Registry, accepts, check_promotion_try,
     knee_model, promoted, reverted,
 };
+use thrust_store::rusqlite::OptionalExtension;
 use thrust_store::{Conn, EventType, rusqlite};
 
 use crate::service::backtest::{POLICY_FILE, read_policy};
-use crate::service::{BoardError, Code, Result, Service};
+use crate::service::{BoardError, Code, Result, Service, log};
 
 /// The registry file, relative to the repo root.
 pub const TUNING_FILE: &str = ".thrust/tuning.json";
@@ -242,6 +245,17 @@ pub struct Promotion {
     pub fingerprint_after: String,
 }
 
+/// How a log entry names the eval run a promotion used, and the parameter it changed.
+pub const EVAL_REF: &str = "eval-run:";
+pub const TUNED_REF: &str = "tuned:";
+
+/// The evidence of one recorded eval run, and which try of the parameter it was.
+struct Recorded {
+    run: String,
+    nth: u32,
+    evidence: EvidenceFile,
+}
+
 impl Service<'_> {
     /// The manifest of `boards` frozen at `through` (`None`: each board's last event now),
     /// under `root`'s registry as it is now.
@@ -279,6 +293,16 @@ impl Service<'_> {
     /// Promotes `name` on `ev` when `check_promotion` allows it: writes the registry and
     /// records a `tune.changed` event on the manifest's first board.
     pub fn tune_promote(&self, root: &Path, name: &str, ev: &EvidenceFile) -> Result<Promotion> {
+        self.promote_try(root, name, ev, 1)
+    }
+
+    fn promote_try(
+        &self,
+        root: &Path,
+        name: &str,
+        ev: &EvidenceFile,
+        nth: u32,
+    ) -> Result<Promotion> {
         let mut registry = load(root)?;
         let Some(param) = registry.param(name) else {
             return Err(BoardError::new(
@@ -296,14 +320,14 @@ impl Service<'_> {
             return Err(invalid("the evidence manifest names no board".into()));
         }
         let current = self.tuning_manifest(root, &boards)?;
-        let stats = check_promotion(&param, ev, &current)
+        let stats = check_promotion_try(&param, ev, &current, nth)
             .map_err(|r| invalid(format!("cannot promote {name}: {r}")))?;
         let before = registry.fingerprint();
         let next = promoted(&param, ev, &stats);
         registry.params.insert(name.to_owned(), next.clone());
         let after = registry.fingerprint();
         save(root, &registry)?;
-        self.tune_event(&boards[0].0, &param, &next, &before, &after)?;
+        self.tune_event(&boards[0].0, &param, &next, &before, &after, false)?;
         Ok(Promotion {
             param: next,
             stats,
@@ -317,9 +341,230 @@ impl Service<'_> {
     pub fn tune_revert(&self, root: &Path, name: &str, board: Option<&str>) -> Result<Param> {
         let (from, next, before, after) = revert_param(root, name)?;
         if let Some(b) = board {
-            self.tune_event(b, &from, &next, &before, &after)?;
+            self.tune_event(b, &from, &next, &before, &after, true)?;
         }
         Ok(next)
+    }
+
+    /// Undoes the last recorded change of `name`: back to the value it replaced, or to the
+    /// default when that is not known. The event goes on the same board.
+    pub fn tune_undo(&self, root: &Path, repo_root: &str, name: &str) -> Result<Param> {
+        let last: Option<(String, String)> = self.read(|c| {
+            Ok(c.query_row(
+                "SELECT e.board_id, e.data_json FROM events e JOIN boards b ON b.id = e.board_id
+                 WHERE b.repo_root = ?1 AND e.type = 'tune.changed'
+                   AND json_extract(e.data_json, '$.param') = ?2
+                 ORDER BY e.at DESC, e.seq DESC LIMIT 1",
+                [repo_root, name],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+        })?;
+        let board = last.as_ref().map(|(b, _)| b.as_str());
+        let previous = last
+            .as_ref()
+            .and_then(|(_, d)| serde_json::from_str::<Value>(d).ok())
+            .filter(|d| d["reverted"] != true)
+            .and_then(|d| serde_json::from_value::<Param>(d["previous"].clone()).ok())
+            .filter(|p| p.name == name && !p.read_only && p.evidence.is_some())
+            .filter(|p| accepts(name, &p.value));
+        let Some(previous) = previous else {
+            return self.tune_revert(root, name, board);
+        };
+        let mut registry = load(root)?;
+        let Some(from) = registry.param(name) else {
+            return Err(BoardError::new(
+                Code::NotFound,
+                format!("no tuning parameter {name}"),
+            ));
+        };
+        let before = registry.fingerprint();
+        registry.params.insert(name.to_owned(), previous.clone());
+        let after = registry.fingerprint();
+        save(root, &registry)?;
+        if let Some(b) = board {
+            self.tune_event(b, &from, &previous, &before, &after, true)?;
+        }
+        Ok(previous)
+    }
+
+    /// The parameters of `repo_root` whose last recorded eval run may be promoted now.
+    pub fn tune_ready(&self, root: &Path, repo_root: &str) -> Result<Vec<String>> {
+        let names: Vec<String> = self.read(|c| {
+            let mut q = c.prepare(
+                "SELECT DISTINCT param FROM eval_runs WHERE repo_root = ?1 ORDER BY param",
+            )?;
+            let v = q
+                .query_map([repo_root], |r| r.get(0))?
+                .collect::<std::result::Result<_, _>>()?;
+            Ok(v)
+        })?;
+        let registry = load(root)?;
+        let mut ready = Vec::new();
+        for name in names {
+            let (Some(param), Ok(r)) =
+                (registry.param(&name), self.recorded(root, repo_root, &name))
+            else {
+                continue;
+            };
+            if check_promotion_try(&param, &r.evidence, &r.evidence.manifest, r.nth).is_ok() {
+                ready.push(name);
+            }
+        }
+        Ok(ready)
+    }
+
+    /// The evidence for `name` from its last full eval run. Every earlier run of the parameter
+    /// counts as a try, whatever came of it. A screened fixture is not evidence for the
+    /// candidate it screened, and a run is used once and only against the config it ran under.
+    fn recorded(&self, root: &Path, repo_root: &str, name: &str) -> Result<Recorded> {
+        let config = load(root)?.fingerprint();
+        type Row = (String, String, f64, u32);
+        let (run, value, nth, ran_under, board, rows) = self.read(|c| {
+            let last: Option<(String, String)> = c
+                .query_row(
+                    "SELECT run_key, candidate_json FROM eval_runs
+                     WHERE repo_root = ?1 AND param = ?2 AND screen = 0
+                     ORDER BY id DESC LIMIT 1",
+                    [repo_root, name],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((run, value)) = last else {
+                return Err(invalid(format!("no eval run of {name} is recorded")));
+            };
+            let nth: u32 = c.query_row(
+                "SELECT count(*) FROM (SELECT DISTINCT run_key, candidate_json FROM eval_runs
+                 WHERE repo_root = ?1 AND param = ?2 AND screen = 0)",
+                [repo_root, name],
+                |r| r.get(0),
+            )?;
+            let ran_under: Option<String> = c
+                .query_row(
+                    "SELECT config FROM study_runs WHERE repo_root = ?1 AND run_key = ?2",
+                    [repo_root, run.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let board: Option<String> = c
+                .query_row(
+                    "SELECT id FROM boards WHERE repo_root = ?1 AND parent_task_id IS NULL
+                     ORDER BY created_at DESC, id DESC LIMIT 1",
+                    [repo_root],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let mut q = c.prepare(
+                "SELECT fixture, arm, score, landed FROM eval_runs e
+                 WHERE repo_root = ?1 AND param = ?2 AND run_key = ?3 AND candidate_json = ?4
+                   AND screen = 0
+                   AND NOT EXISTS (SELECT 1 FROM eval_runs s WHERE s.repo_root = e.repo_root
+                     AND s.param = e.param AND s.candidate_json = e.candidate_json
+                     AND s.fixture = e.fixture AND s.screen <> 0)
+                 ORDER BY fixture, arm",
+            )?;
+            let rows: Vec<Row> = q
+                .query_map([repo_root, name, run.as_str(), value.as_str()], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?
+                .collect::<std::result::Result<_, _>>()?;
+            Ok((run, value, nth, ran_under, board, rows))
+        })?;
+        if ran_under.as_deref() != Some(config.as_str()) {
+            return Err(invalid(format!(
+                "eval run {run} of {name} ran under another config; its baseline is not the \
+                 value in use now"
+            )));
+        }
+        let tag = format!("{EVAL_REF}{run}");
+        if log::list(self, repo_root, None, usize::MAX)?
+            .iter()
+            .any(|e| e.evidence.contains(&tag))
+        {
+            return Err(invalid(format!("eval run {run} was already used")));
+        }
+        let Some(board) = board else {
+            return Err(invalid("no board to record the change on".into()));
+        };
+        let mut pairs = Vec::new();
+        let (mut landed_baseline, mut landed_candidate) = (0, 0);
+        // `baseline` sorts before `candidate`; a fixture with one arm is no pair.
+        for w in rows.windows(2) {
+            let [(f0, a0, s0, l0), (f1, a1, s1, l1)] = w else {
+                continue;
+            };
+            if f0 == f1 && a0 == "baseline" && a1 == "candidate" {
+                pairs.push((*s0, *s1));
+                landed_baseline += l0;
+                landed_candidate += l1;
+            }
+        }
+        let manifest = self.tuning_manifest(root, &[(board, None)])?;
+        Ok(Recorded {
+            run,
+            nth,
+            evidence: EvidenceFile {
+                value: serde_json::from_str(&value)
+                    .map_err(|e| invalid(format!("eval run value: {e}")))?,
+                kind: "recorded".into(),
+                pairs,
+                landed_baseline,
+                landed_candidate,
+                manifest_hash: manifest.hash(),
+                manifest,
+            },
+        })
+    }
+
+    /// Promotes `name` on its last recorded eval run. The prediction is logged first, naming the
+    /// run, so a crash in between can lose the promotion but never repeat it.
+    pub fn tune_promote_recorded(
+        &self,
+        root: &Path,
+        repo_root: &str,
+        name: &str,
+        by: &str,
+        prediction: Prediction,
+    ) -> Result<Promotion> {
+        let r = self.recorded(root, repo_root, name)?;
+        let registry = load(root)?;
+        let Some(param) = registry.param(name) else {
+            return Err(BoardError::new(
+                Code::NotFound,
+                format!("no tuning parameter {name}"),
+            ));
+        };
+        check_promotion_try(&param, &r.evidence, &r.evidence.manifest, r.nth)
+            .map_err(|e| invalid(format!("cannot promote {name}: {e}")))?;
+        let entry = log::record(
+            self,
+            repo_root,
+            &log::NewEntry {
+                // The registry is this repository's own file.
+                subject: Subject::Repo,
+                kind: EntryKind::Tune,
+                choice: clip(
+                    &format!("Set {name} to {}", r.evidence.value),
+                    log::MAX_CHOICE_CHARS,
+                ),
+                rejected: vec![clip(
+                    &format!("keep {}", param.effective()),
+                    log::MAX_REF_CHARS,
+                )],
+                evidence: vec![format!("{EVAL_REF}{}", r.run), format!("{TUNED_REF}{name}")],
+                board_id: None,
+                task_id: None,
+                prediction: Some(prediction),
+                by: by.to_owned(),
+            },
+        )?;
+        match self.promote_try(root, name, &r.evidence, r.nth) {
+            Ok(p) => Ok(p),
+            Err(e) => {
+                log::settle(self, &entry, None, None)?;
+                Err(e)
+            }
+        }
     }
 
     fn tune_event(
@@ -329,6 +574,7 @@ impl Service<'_> {
         to: &Param,
         before: &str,
         after: &str,
+        reverted: bool,
     ) -> Result<()> {
         self.tx(|tx| {
             Self::event(
@@ -342,6 +588,8 @@ impl Service<'_> {
                     "source": to.source,
                     "active": to.active,
                     "evidence": to.evidence,
+                    "previous": from,
+                    "reverted": reverted,
                     "fingerprintBefore": before,
                     "fingerprintAfter": after,
                 }),

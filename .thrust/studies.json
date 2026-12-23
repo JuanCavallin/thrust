@@ -8,7 +8,7 @@
         {
           "id": "trained-planner-beats-prompt",
           "text": "SFT, DPO and GRPO on the frozen data raise held-out plan reward over the untrained planner",
-          "direction": "up",
+          "direction": "at_least",
           "threshold": 0.02
         }
       ],

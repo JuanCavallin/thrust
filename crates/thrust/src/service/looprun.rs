@@ -37,7 +37,7 @@ pub const PLANNER_SESSION: &str = "loop-planner-";
 /// The metric of `tune` entries: 1 when the parameter's change made tasks land less often.
 pub const TUNE_METRIC: &str = "tune_regressed";
 /// Evidence of an entry that promoted a parameter.
-pub const TUNED_REF: &str = "tuned:";
+pub use super::calibrate::tuning::TUNED_REF;
 /// Tokens a board may take before any loop board has finished.
 const FIRST_FORECAST: u64 = 3_000_000;
 const MAX_PLAN_TASKS: usize = 5;
@@ -325,6 +325,16 @@ pub fn settle_due(svc: &Service<'_>, repo_root: &str) -> Result<usize> {
     Ok(n)
 }
 
+/// What a promotion is expected to do: no regression by the time enough tasks landed after it.
+pub fn promotion_prediction() -> Prediction {
+    Prediction {
+        metric: TUNE_METRIC.into(),
+        direction: Direction::AtMost,
+        threshold: 0.0,
+        check: Check::Landings(PREDICT_LANDINGS),
+    }
+}
+
 enum Base {
     /// The work the entry is about failed, so there is nothing to measure.
     Never,
@@ -608,6 +618,7 @@ impl<'a, 's> Loop<'a, 's> {
             is_thrust: log::is_thrust_checkout(&self.repo_root),
             causes: ranked,
             regressions: causes::regressed(self.svc, &self.repo_root)?,
+            promotions: self.svc.tune_ready(&self.root, &self.repo_root)?,
             studies: views,
             forecast: forecast(self.svc, &self.repo_root)?,
             new_build: self.new_build.borrow().clone(),
@@ -862,6 +873,17 @@ impl<'a, 's> Loop<'a, 's> {
                 Ok(format!("board {board} takes no new task"))
             }
             Action::RevertTune { param } => self.revert(param).map_err(broke),
+            Action::PromoteTune { param } => self
+                .svc
+                .tune_promote_recorded(
+                    &self.root,
+                    &self.repo_root,
+                    param,
+                    LOOP_SESSION,
+                    promotion_prediction(),
+                )
+                .map(|p| format!("{param} is now {}", p.param.value))
+                .map_err(broke),
             Action::CheckRun { study, key }
             | Action::CollectRun { study, key }
             | Action::LaunchRun { study, key, .. } => self.study(state, action, study, key),
@@ -934,7 +956,7 @@ impl<'a, 's> Loop<'a, 's> {
     }
 
     fn revert(&self, param: &str) -> Result<String> {
-        let to = self.svc.tune_revert(&self.root, param, None)?;
+        let to = self.svc.tune_undo(&self.root, &self.repo_root, param)?;
         let tag = format!("{TUNED_REF}{param}");
         let lesson = format!("Changing {param} made tasks land less often, so it was put back.");
         for e in log::unsettled(self.svc, &self.repo_root)? {

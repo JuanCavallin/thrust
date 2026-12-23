@@ -30,3 +30,11 @@ budget, and four commands (`facts`, `launch`, `status`, `collect`). Each prints 
 as its last line. Exit 75 means no capacity and 77 means you must log in; both are waits. Approve
 one with `thrust loop allow --study <name> [--ssh-host <host>]`. The approval ends when its entry
 or one of its scripts changes. `thrust study ls` and `thrust study show <name>` print the runs.
+
+Protected files are held for you even when the loop's checks pass: its own rules and limits, the
+gate, CI, settings and study files. Add your own in `.thrust/settings.json`:
+
+    {"loop": {"protected": ["migrations/", "docs/adr/"]}}
+
+The list can only grow; the built-in ones cannot be taken off. `thrust doctor` shows the loop's
+mode and limits and where they come from.

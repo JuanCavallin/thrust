@@ -6,7 +6,8 @@
 //! and values are the registry's own words and print as they are.
 
 use crate::cli::*;
-use crate::service::calibrate::tuning::{TUNING_FILE, load, revert_param};
+use crate::service::calibrate::tuning::{Promotion, TUNING_FILE, load, revert_param};
+use crate::service::looprun::promotion_prediction;
 use crate::service::tune::{Results, live_regressions, run_results};
 use thrust_core::tune::Candidate;
 use thrust_core::tuning::{EvidenceFile, Param};
@@ -31,6 +32,21 @@ fn param_line(p: &Param) -> String {
         p.value,
         p.source,
         p.min_samples
+    )
+}
+
+fn promotion_line(p: &Promotion) -> String {
+    format!(
+        "promoted {}; mean paired gain {:.4}, interval [{:.4}, {:.4}], p {}\n  config fingerprint {} -> {}",
+        param_line(&p.param),
+        p.stats.mean,
+        p.stats.interval.0,
+        p.stats.interval.1,
+        p.stats
+            .p_value
+            .map_or("-".to_owned(), |v| format!("{v:.4}")),
+        p.fingerprint_before,
+        p.fingerprint_after
     )
 }
 
@@ -68,10 +84,21 @@ impl Cx {
             }
             "promote" => {
                 let name = self.a.need(2, "parameter")?.to_owned();
+                if self.a.has("recorded") {
+                    let key = self.need_repo()?.key.clone();
+                    let p = self.svc()?.tune_promote_recorded(
+                        &root,
+                        &key,
+                        &name,
+                        "user",
+                        promotion_prediction(),
+                    )?;
+                    return e.ok(&p, || promotion_line(&p));
+                }
                 let file = self
                     .a
                     .nonempty("evidence")
-                    .ok_or_else(|| usage("tune promote needs --evidence <file>"))?;
+                    .ok_or_else(|| usage("tune promote needs --evidence <file> or --recorded"))?;
                 let path = resolve(&self.cwd, file);
                 let text = std::fs::read_to_string(&path).map_err(|err| {
                     board_err(
@@ -89,18 +116,7 @@ impl Cx {
                     ));
                 }
                 let p = self.svc()?.tune_promote(&root, &name, &ev)?;
-                e.ok(&p, || {
-                    format!(
-                        "promoted {}; mean paired gain {:.4}, interval [{:.4}, {:.4}], p {}\n  config fingerprint {} -> {}",
-                        param_line(&p.param),
-                        p.stats.mean,
-                        p.stats.interval.0,
-                        p.stats.interval.1,
-                        p.stats.p_value.map_or("-".to_owned(), |v| format!("{v:.4}")),
-                        p.fingerprint_before,
-                        p.fingerprint_after
-                    )
-                })
+                e.ok(&p, || promotion_line(&p))
             }
             "revert" => {
                 let name = self.a.need(2, "parameter")?.to_owned();

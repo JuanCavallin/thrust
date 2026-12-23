@@ -541,8 +541,11 @@ const COMMANDS: &[Cmd] = &[
         usage: &[
             "tune promote <param> --evidence <file>   (refused without 6+ pairs, an interval above zero,",
             "                                          no landed loss and a matching manifest)",
+            "tune promote <param> --recorded          (on its last eval run in the ledger; each earlier",
+            "                                          candidate tried widens the interval)",
         ],
         values: &["evidence"],
+        bools: &["recorded"],
         ..Cmd::NONE
     },
     Cmd {

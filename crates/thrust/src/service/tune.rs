@@ -247,12 +247,15 @@ pub fn live_regressions(svc: &Service<'_>, repo_root: &str) -> Result<Vec<Regres
         let mut out = Vec::new();
         for (board_id, at, data) in rows {
             let v: Value = serde_json::from_str(&data).unwrap_or_default();
-            if v["from"] == v["to"] {
+            // Putting a value back is the answer to a regression, never one itself.
+            let reverted = v["reverted"] == true;
+            if v["from"] == v["to"] && !reverted {
                 continue;
             }
             let before = side("<", &at)?;
             let after = side(">", &at)?;
-            let regressed = before.0 >= REGRESSION_MIN
+            let regressed = !reverted
+                && before.0 >= REGRESSION_MIN
                 && after.0 >= REGRESSION_MIN
                 && after.1 <= before.1 - REGRESSION_DROP;
             out.push(Regression {

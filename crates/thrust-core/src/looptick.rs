@@ -62,6 +62,8 @@ pub struct State {
     pub causes: Vec<(Cause, Option<u32>)>,
     /// Tuned parameters whose promotion regressed.
     pub regressions: Vec<String>,
+    /// Parameters whose recorded eval run passes the promotion rule.
+    pub promotions: Vec<String>,
     pub studies: Vec<StudyView>,
     /// Tokens a loop board is expected to need.
     pub forecast: u64,
@@ -89,6 +91,10 @@ pub enum Action {
         board: String,
     },
     RevertTune {
+        param: String,
+    },
+    /// Promotes on the eval runs in the ledger, never on a file.
+    PromoteTune {
         param: String,
     },
     CheckRun {
@@ -161,6 +167,11 @@ pub fn tick(s: &State) -> Tick {
         for p in &s.regressions {
             t.waiting
                 .push(format!("{p} regressed; `thrust tune revert {p}`"));
+        }
+        for p in &s.promotions {
+            t.waiting.push(format!(
+                "{p} has a better value measured; `thrust tune promote {p} --recorded`"
+            ));
         }
         for v in &s.studies {
             if let Some(Plan::Launch { hypothesis, .. }) = &v.plan {
@@ -237,6 +248,14 @@ fn act(s: &State, t: &mut Tick) {
     }
     for param in &s.regressions {
         t.actions.push(Action::RevertTune {
+            param: param.clone(),
+        });
+    }
+    // One change at a time: a later regression can then be put down to it.
+    if s.regressions.is_empty()
+        && let Some(param) = s.promotions.first()
+    {
+        t.actions.push(Action::PromoteTune {
             param: param.clone(),
         });
     }
@@ -501,10 +520,20 @@ mod tests {
             param: "knee".into(),
         };
         assert_eq!(tick(&s).actions, [revert]);
+        // Nothing is promoted while something regressed, and then one at a time.
+        s.promotions = vec!["a".into(), "b".into()];
+        assert_eq!(tick(&s).actions.len(), 1);
+        s.regressions.clear();
+        let promote = Action::PromoteTune { param: "a".into() };
+        assert_eq!(tick(&s).actions, [promote]);
+        s.judged = 0;
+        assert_eq!(tick(&s).actions, []);
         s.mode = Autonomy::Manual;
+        s.regressions = vec!["knee".into()];
         let t = tick(&s);
         assert_eq!(t.actions, []);
         assert!(t.waiting[0].contains("tune revert knee"));
+        assert!(t.waiting[1].contains("tune promote a --recorded"));
     }
 
     #[test]

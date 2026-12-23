@@ -328,6 +328,11 @@ impl RepoSettings {
             text(self.count("rails.maxDescendants")),
             &d.max_descendants.to_string(),
         );
+        e.row(
+            "loop.protected",
+            self.loop_protected().map(|v| v.map(|p| p.join(", "))),
+            "built-in paths only",
+        );
         let run_mode = self.run_mode();
         let preset = run_mode
             .as_ref()

@@ -171,7 +171,8 @@ def launch(key):
         raise Miss(1, f"unknown parameters: {sorted(unknown)}")
     steps = {STEPS[k]: int(v) for k, v in params.items()}
     out = remote(LAUNCH, key=key, stages=STAGES, driver_time="2-00:00:00", THRUST_RL_ATTEMPTS=2,
-                 THRUST_RL_WALLTIME="1-00:00:00", **steps)
+                 THRUST_RL_WALLTIME="1-00:00:00",
+                 THRUST_STUDY_TRY=int(os.environ.get("THRUST_STUDY_TRY") or 1), **steps)
     job = out[3:].strip()
     if not job.isdigit():
         raise Miss(1, f"unexpected sbatch reply: {job[:100]}")
@@ -220,6 +221,10 @@ def results(text):
         metrics.update(valid_rate=arm["valid_rate"], truncations=arm["truncations"])
         if stage == "grpo":
             deltas = [c["mean_deltas"]["scalar"] for c in report["comparisons"]]
+            # A cluster checkout that ignores the try number would let a later try pass too easily.
+            nth = int(os.environ.get("THRUST_STUDY_TRY") or 1)
+            if any(c.get("try", 1) < nth for c in report["comparisons"]):
+                raise Miss(1, "the cluster's eval.py is older than this study.py")
             metrics.update(reward_delta=statistics.mean(deltas), heldout_pass=int(report["pass"]))
     if stage is None:
         raise Miss(1, "the run left no held-out gate")

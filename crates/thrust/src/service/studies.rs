@@ -202,17 +202,20 @@ pub fn launch(
             },
         )?,
     };
+    // The tuning values the run's baseline arm uses.
+    let config = super::calibrate::tuning::load(root)?.fingerprint();
     let params_json = serde_json::to_string(l.params).unwrap_or_default();
     // Tries of this hypothesis on this held-out set, this one included: the adapter widens its
     // interval by it.
     let nth: u32 = svc.tx(|tx| {
         let at = tx.now();
         let n = tx.execute(
-            "INSERT INTO study_runs(repo_root, run_key, study, hypothesis, params_json, manifest,
+            "INSERT INTO study_runs(repo_root, run_key, study, hypothesis, params_json, manifest, config,
                series, heldout, state, attempt, gpu_hours, log_id, launched_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'launching', ?9, ?10, ?11, ?12, ?12)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?13, ?7, ?8, 'launching', ?9, ?10, ?11, ?12, ?12)
              ON CONFLICT(repo_root, run_key) DO UPDATE SET state = 'launching', attempt = ?9,
-               unknown_checks = 0, job_id = NULL, log_id = ?11, launched_at = ?12, updated_at = ?12
+               unknown_checks = 0, job_id = NULL, log_id = ?11, launched_at = ?12, updated_at = ?12,
+               config = ?13
              WHERE state = 'infra_failed' AND attempt = ?9 - 1",
             params![
                 repo_root,
@@ -226,7 +229,8 @@ pub fn launch(
                 l.attempt,
                 s.budget.gpu_hours(),
                 log_id,
-                at
+                at,
+                config
             ],
         )?;
         if n == 0 {
