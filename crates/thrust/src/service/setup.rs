@@ -704,7 +704,7 @@ fn hash(text: &str) -> String {
 }
 
 /// Writes through a temp file beside `path` and a rename, so a reader never sees half a file.
-fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".tmp-{}", std::process::id()));
     let tmp = path.with_file_name(name);

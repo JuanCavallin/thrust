@@ -157,6 +157,22 @@ pub(crate) fn result_cost(out: &str) -> Option<f64> {
     last_result(out)?["total_cost_usd"].as_f64()
 }
 
+/// The tokens of the run, counted as the loop's limits count them; 0 when the output says none.
+pub(crate) fn result_tokens(out: &str) -> u64 {
+    let n = |k: &str| {
+        last_result(out)
+            .and_then(|v| v["usage"][k].as_u64())
+            .unwrap_or(0)
+    };
+    thrust_core::limits::Tokens {
+        input: n("input_tokens"),
+        cache_write: n("cache_creation_input_tokens"),
+        cache_read: n("cache_read_input_tokens"),
+        output: n("output_tokens"),
+    }
+    .counted()
+}
+
 /// The answer object in a `claude -p --output-format json` (or stream-json) output: the last
 /// result object's `structured_output`, else its `result` text read as JSON.
 pub(crate) fn answer_object(out: &str) -> std::result::Result<Map<String, Value>, String> {

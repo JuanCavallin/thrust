@@ -6,7 +6,7 @@ use serde::Serialize;
 
 use crate::causes::{Cause, may_file};
 use crate::evlog::Subject;
-use crate::limits::{Limits, Room, Spend, board_room, may_act};
+use crate::limits::{Limits, Room, Spend, board_room, may_act, tokens_room};
 use crate::reeval::autonomy::Autonomy;
 use crate::study::{MAX_UNKNOWN, Plan, RunState};
 
@@ -17,12 +17,14 @@ pub const MAX_FILED: usize = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoopBoard {
-    /// Written and checked, not started.
+    /// Written and checked, or its runner ended with work left.
     Ready,
     Running,
+    /// Nothing can go on until the person decides (an approval, a question, their own pause).
+    Held,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct StudyView {
     pub name: String,
     /// The study file and its scripts are the ones the person approved.
@@ -48,6 +50,8 @@ pub struct State {
     /// Loop proposals the person judged, and those judged worth doing.
     pub judged: u32,
     pub worth: u32,
+    /// Loop proposals nobody judged yet.
+    pub unjudged: usize,
     /// The open board the person made, if any.
     pub user_board: Option<String>,
     /// The open board the loop made, if any.
@@ -78,6 +82,10 @@ pub enum Action {
         cause: String,
     },
     RunBoard {
+        board: String,
+    },
+    /// The board spent past the daily tokens: it admits nothing more until they are back.
+    PauseBoard {
         board: String,
     },
     RevertTune {
@@ -192,14 +200,29 @@ fn file(s: &State, t: &mut Tick) {
             "{elsewhere} causes in thrust itself are recorded for its own checkout"
         ));
     }
+    // A task needs files to work on; without them only a planner can turn it into one.
+    let unscoped = fileable(s).filter(|c| c.paths.is_empty()).count();
+    let mut ready = fileable(s).filter(|c| !c.paths.is_empty()).peekable();
     let Some(board) = &s.user_board else {
+        if s.loop_board.is_none() && ready.peek().is_some() {
+            t.waiting
+                .push("no open board of yours to file proposals on".into());
+        }
         return;
     };
-    t.actions
-        .extend(fileable(s).take(MAX_FILED).map(|c| Action::File {
-            cause: c.key.clone(),
-            board: board.clone(),
-        }));
+    if unscoped > 0 {
+        t.waiting.push(format!(
+            "{unscoped} causes name no files, so they are listed but not filed"
+        ));
+    }
+    t.actions.extend(
+        ready
+            .take(MAX_FILED.saturating_sub(s.unjudged))
+            .map(|c| Action::File {
+                cause: c.key.clone(),
+                board: board.clone(),
+            }),
+    );
 }
 
 /// What only `full` does, once every limit is set.
@@ -227,11 +250,27 @@ fn act(s: &State, t: &mut Tick) {
         return;
     }
     match &s.loop_board {
-        Some((board, LoopBoard::Running)) => t.waiting.push(format!("board {board} is running")),
-        // Its tokens were reserved when it was planned.
-        Some((board, LoopBoard::Ready)) => t.actions.push(Action::RunBoard {
-            board: board.clone(),
-        }),
+        // Its tokens were reserved when it was planned, so only an overrun is short of room.
+        Some((board, LoopBoard::Running)) => match tokens_room(&s.limits, &s.spend, 0) {
+            Room::Fits => t.waiting.push(format!("board {board} is running")),
+            Room::Wait(w) | Room::Stop(w) => {
+                t.waiting.push(format!("board {board} pauses: {w}"));
+                t.actions.push(Action::PauseBoard {
+                    board: board.clone(),
+                });
+            }
+        },
+        Some((board, LoopBoard::Ready)) => match tokens_room(&s.limits, &s.spend, 0) {
+            Room::Fits => t.actions.push(Action::RunBoard {
+                board: board.clone(),
+            }),
+            Room::Wait(w) | Room::Stop(w) => {
+                t.waiting.push(format!("board {board} waits: {w}"));
+            }
+        },
+        Some((board, LoopBoard::Held)) => t.waiting.push(format!(
+            "board {board} waits for you; `thrust board show --board {board}`"
+        )),
         None if s.user_board.is_some() => t
             .waiting
             .push("a board of yours is open, so causes go to it as proposals".into()),
@@ -310,7 +349,7 @@ mod tests {
             minutes: 1.0,
             summary: String::new(),
             evidence: Vec::new(),
-            paths: Vec::new(),
+            paths: vec!["src/a.rs".into()],
         }
     }
 
@@ -466,5 +505,32 @@ mod tests {
         let t = tick(&s);
         assert_eq!(t.actions, []);
         assert!(t.waiting[0].contains("tune revert knee"));
+    }
+
+    #[test]
+    fn a_loop_board_past_the_tokens_pauses_and_a_held_one_is_left_alone() {
+        let mut s = full();
+        s.spend.tokens = 1_001;
+        s.loop_board = Some(("lb".into(), LoopBoard::Running));
+        assert_eq!(
+            tick(&s).actions,
+            [Action::PauseBoard { board: "lb".into() }]
+        );
+        s.loop_board = Some(("lb".into(), LoopBoard::Ready));
+        assert_eq!(tick(&s).actions, []);
+        s.spend.tokens = 0;
+        s.loop_board = Some(("lb".into(), LoopBoard::Held));
+        assert_eq!(tick(&s).actions, []);
+    }
+
+    #[test]
+    fn a_cause_without_files_and_a_full_inbox_file_nothing() {
+        let mut s = full();
+        s.user_board = Some("b".into());
+        s.unjudged = MAX_FILED;
+        assert_eq!(tick(&s).actions, []);
+        s.unjudged = 0;
+        s.causes[0].0.paths.clear();
+        assert_eq!(tick(&s).actions, []);
     }
 }

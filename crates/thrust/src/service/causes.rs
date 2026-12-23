@@ -52,6 +52,7 @@ pub fn collect(svc: &Service<'_>, repo_root: &str) -> Result<Vec<Cause>> {
     out.extend(infra(svc, repo_root, &days_ago(svc, INFRA_DAYS))?);
     out.extend(landings(svc, repo_root, &recent)?);
     out.extend(missed(svc, repo_root)?);
+    out.extend(super::studies::causes(svc, repo_root)?);
     for param in regressed(svc, repo_root)? {
         out.push(Cause {
             key: cause_key(CauseKind::Tuned, &param),

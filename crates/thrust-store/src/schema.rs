@@ -332,6 +332,8 @@ pub const MIGRATIONS: &[&str] = &[
      log_id TEXT NOT NULL, verify TEXT NOT NULL,
      state TEXT NOT NULL DEFAULT 'ready' CHECK(state IN ('ready','running','done','failed')),
      tokens_reserved INTEGER NOT NULL, tokens INTEGER NOT NULL DEFAULT 0,
+     paused INTEGER NOT NULL DEFAULT 0, -- by the loop, so a pause of the person stays theirs
+     starts INTEGER NOT NULL DEFAULT 0,
      created_at TEXT NOT NULL, started_at TEXT, finished_at TEXT);
    CREATE INDEX loop_boards_repo ON loop_boards(repo_root, created_at);
    CREATE TABLE loop_actions (
@@ -350,7 +352,7 @@ pub const MIGRATIONS: &[&str] = &[
        ('launching','running','done','collected','infra_failed','failed','unknown')),
      attempt INTEGER NOT NULL DEFAULT 1, unknown_checks INTEGER NOT NULL DEFAULT 0,
      job_id TEXT, gpu_hours REAL NOT NULL, log_id TEXT NOT NULL, metrics_json TEXT,
-     artifacts_json TEXT, value REAL, blocked_by TEXT, launched_at TEXT NOT NULL,
+     artifacts_json TEXT, value REAL, next_step TEXT, blocked_by TEXT, launched_at TEXT NOT NULL,
      updated_at TEXT NOT NULL, collected_at TEXT, PRIMARY KEY(repo_root, run_key));
    CREATE INDEX study_runs_study ON study_runs(repo_root, study, launched_at);
    CREATE TABLE eval_runs (
