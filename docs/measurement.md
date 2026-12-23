@@ -77,7 +77,15 @@ cost.
   steps per session, so in a session with 40 kept steps the first one may be gone and the session
   is left out. **startupSessions** of **sessions** were measured; startup and work sum over those
   only.
-- **costUsd**: the sum of the known session costs.
+- **costUsd**: the sum of the costs the sessions reported. A session reports its cost only when it
+  finishes, so one that was stopped (low memory, a limit, a kill) has tokens and no cost.
+- **costEstimatedUsd**: the likely cost of those ended sessions, over **costEstimatedSessions** of
+  them; it is never part of costUsd. Each one's tokens, weighted by relative price (output 5x,
+  cache writes 1.25x, cache reads 0.1x), times the median cost per weighted token of the same
+  model's costed sessions on this machine (at least 3). A stopped session's last output may be
+  uncounted, so it can run low.
+- **costUnknownSessions**: ended sessions with tokens and neither: no recorded model or cache
+  split, or too few costed sessions of that model.
 
 ## Fix share
 

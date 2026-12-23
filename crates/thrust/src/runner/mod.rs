@@ -15,7 +15,7 @@
 //! the DB): a runner that finds it taken skips its tick. A `Wait` reason is logged once per
 //! change. A `StepDown` (memory critically low) stops this run's newest session like a
 //! signalled stop of that one session: kill, checkpoint-reset, task back to ready without counting
-//! an attempt; claiming then waits [`STEP_DOWN_WAIT`]. Each ended session's tree memory feeds
+//! an attempt; claiming then waits [`STEP_DOWN_WAIT`], longer after each repeat ([`admit::StepDownWait`]). Each ended session's tree memory feeds
 //! the [`SessionMem`] estimate kept in `meta`. Blocked tasks whose `--until` condition holds are
 //! released at start and every [`UNBLOCK_EVERY`].
 //!
@@ -145,7 +145,8 @@ const MERGE_RETRY: Duration = Duration::from_secs(2);
 const KILL_WAIT: Duration = Duration::from_secs(5);
 /// How long an ending runner waits for its merge drain.
 const MERGE_JOIN_WAIT: Duration = Duration::from_secs(10);
-/// How long claiming waits after a low-memory step-down.
+/// How long claiming waits after a first low-memory step-down; repeats wait longer
+/// ([`admit::StepDownWait`]).
 pub const STEP_DOWN_WAIT: Duration = Duration::from_secs(60);
 /// How often blocked tasks' `--until` conditions are re-checked.
 pub const UNBLOCK_EVERY: Duration = Duration::from_secs(60);
@@ -220,7 +221,7 @@ pub struct RunOptions {
     /// Set to stop the run: sessions are killed and their tasks released.
     pub stop: Arc<AtomicBool>,
     pub machine: Machine,
-    /// How long claiming waits after a step-down ([`STEP_DOWN_WAIT`]).
+    /// How long claiming waits after a first step-down ([`STEP_DOWN_WAIT`]).
     pub step_down_wait: Duration,
     /// How often `--until` conditions are re-checked ([`UNBLOCK_EVERY`]).
     pub unblock_every: Duration,
@@ -689,8 +690,8 @@ struct Runner<'s> {
     charge: u64,
     /// The last machine-load (or admit lock) failure logged, so it is logged once per change.
     last_load_error: Option<String>,
-    /// No claims before this (set by a step-down).
-    claim_after: Option<Instant>,
+    /// Holds claims after a step-down.
+    step_down_wait: admit::StepDownWait,
     /// The repo's estimate priors, read once per run, for [`task_budget`].
     priors: Priors,
     route_tuning: crate::service::calibrate::tuning::RouteTuning,
@@ -900,7 +901,7 @@ pub fn run(
         workers: start_workers,
         charge: start_charge,
         last_load_error: None,
-        claim_after: None,
+        step_down_wait: admit::StepDownWait::default(),
         priors,
         route_tuning,
         route_merge_batch,
@@ -1307,7 +1308,7 @@ impl Runner<'_> {
             });
         }
         let claiming = !self.stop_claiming
-            && self.claim_after.is_none_or(|t| Instant::now() >= t)
+            && !self.step_down_wait.holds(Instant::now(), self.active.len())
             && status == BoardStatus::Running;
         if !claiming && self.active.len() < 2 {
             return Ok(());
@@ -1503,7 +1504,7 @@ impl Runner<'_> {
     }
 
     /// Stops the newest session because memory is critically low: its task goes back to ready
-    /// without counting an attempt, and claiming waits [`RunOptions::step_down_wait`].
+    /// without counting an attempt, and claiming waits ([`admit::StepDownWait`]).
     fn step_down(&mut self, reason: &str, mem: Option<MemInfo>, log: &mut dyn FnMut(&str)) {
         let Some(s) = self.active.pop() else {
             return;
@@ -1512,9 +1513,12 @@ impl Runner<'_> {
         let available = mem.map(|m| m.available);
         self.observe_memory(&s, log);
         self.end_session(s, "stepped_down", "low memory", log);
+        let now = Instant::now();
+        let wait = self.step_down_wait.record(now, self.opts.step_down_wait);
         log(&format!(
-            "low memory: stopped {key} ({} free)",
-            available.map_or_else(|| "unknown".to_owned(), human_size)
+            "low memory: stopped {key} ({} free); no new session for {} s",
+            available.map_or_else(|| "unknown".to_owned(), human_size),
+            wait.as_secs()
         ));
         self.report.step_downs.push(StepDownReport {
             session_id: sid,
@@ -1523,7 +1527,6 @@ impl Runner<'_> {
             available,
             reason: reason.to_owned(),
         });
-        self.claim_after = Some(Instant::now() + self.opts.step_down_wait);
         // The reading predates the stop: decide nothing more on it.
         self.mem = None;
         self.mem_at = Some(Instant::now());

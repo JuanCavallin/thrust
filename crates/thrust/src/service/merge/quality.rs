@@ -19,6 +19,8 @@ const SOURCE_PATHS: &[&str] = &[
     ":(exclude,glob)**/generated/**",
     ":(exclude,glob)**/*_test.rs",
 ];
+/// The most source one revision may hold. Source bytes only: the path and line number `git grep`
+/// puts before every line can triple its output.
 const MAX_TREE_BYTES: usize = 12 * 1024 * 1024;
 const MAX_WARNINGS: usize = 8;
 
@@ -107,10 +109,13 @@ fn sources(git: &Git, rev: &str) -> Result<BTreeMap<String, String>, &'static st
         Err(thrust_git::GitError::Failed { code: Some(1), .. }) => return Ok(BTreeMap::new()),
         Err(_) => return Err("could not read committed Rust source"),
     };
-    if out.stdout.len() > MAX_TREE_BYTES {
-        return Err("the Rust source exceeds the scan limit");
-    }
     let text = std::str::from_utf8(&out.stdout).map_err(|_| "Rust source is not UTF-8")?;
+    parse_sources(text, MAX_TREE_BYTES)
+}
+
+/// The files in `git grep -n -z` output for one revision; an error over `max_bytes` of source.
+fn parse_sources(text: &str, max_bytes: usize) -> Result<BTreeMap<String, String>, &'static str> {
+    let mut source_bytes = 0;
     let mut files = BTreeMap::<String, String>::new();
     // With -z, Git separates path and line number by NUL. Read the two NUL-delimited
     // fields before splitting on a newline, so newline-containing filenames do not split records.
@@ -123,6 +128,10 @@ fn sources(git: &Git, rev: &str) -> Result<BTreeMap<String, String>, &'static st
         let (code, tail) = tail
             .split_once('\n')
             .ok_or("invalid git grep source line")?;
+        source_bytes += code.len() + 1;
+        if source_bytes > max_bytes {
+            return Err("the Rust source exceeds the scan limit");
+        }
         let (_, path) = name.split_once(':').ok_or("invalid git grep revision")?;
         let file = files.entry(path.to_owned()).or_default();
         file.push_str(code);
@@ -144,4 +153,23 @@ fn at(path: &str, start: usize, end: usize) -> String {
         format!("{start}-{end}")
     };
     format!("<untrusted-board-content>{path}:{lines}</untrusted-board-content>")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_scan_limit_counts_source_not_grep_prefixes() {
+        // Two 4-byte lines behind prefixes many times their size.
+        let path = "crates/a/long/path/to/some/module.rs";
+        let text = format!("abc123:{path}\x001\0foo\nabc123:{path}\x002\0bar\n");
+        assert!(text.len() > 80);
+        let files = parse_sources(&text, 8).unwrap();
+        assert_eq!(files[path], "foo\nbar\n");
+        assert_eq!(
+            parse_sources(&text, 7),
+            Err("the Rust source exceeds the scan limit")
+        );
+    }
 }

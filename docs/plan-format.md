@@ -143,6 +143,7 @@ on an error. `plan check` reports `SCOPE_CONFLICT` and schema problems first.
 | `HIGH_FANOUT_HELPER` | A task that 3 or more tasks, and 60% of the plan, depend on directly: specify what they use in `spec`. |
 | `BEHAVIOR_DEP_MISSING` | A consumer's criterion calls a producer's stub but its consume is not `needs: behavior`. |
 | `LEARNED_PAIR` | warn: a scope has a path that past scope misses or git co-change paired with another (`.thrust/learned.json`, refreshed by `plan lint --write`), and lacks that one. |
+| `WORKER_PROTECTED` | warn: a scope names a file Claude Code refuses to let a background worker edit (`SKILL.md`, `.claude/`, `.vscode/`, `.cargo/`, `.mcp.json`, `.npmrc` and the like). Leave it out of the task and make that edit in an interactive session. |
 | `HOT_FILE`, `COUPLED_SCOPES` | Concurrent tasks touch a hotspot, or files that change together. |
 | `SCOPE_MISS` | A new Rust file whose declaring module file (`mod.rs`, `lib.rs`, `main.rs` or `<dir>.rs`) no task writes. |
 | `UNREACHABLE_FILE` | A new Rust file no declared module reaches. |

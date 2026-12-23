@@ -14,11 +14,14 @@
 //!   nothing running anywhere the first session is always allowed, so a board makes progress.
 //! - `StepDown` when `available < critical` and at least two of this run's sessions run.
 //!
+//! After a step-down claiming waits ([`StepDownWait`]): longer each time while memory stays
+//! short, so a machine that cannot hold the sessions does not start and kill them in a loop.
+//!
 //! What starts first ([`order_ready`]): setup tasks, then the ready task with the longest
 //! remaining chain of estimated minutes, so the critical path is never left for last.
 
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::proc::MemInfo;
 
@@ -35,6 +38,43 @@ const UNKNOWN_MEM_WORKERS: usize = 2;
 /// How long a new session's memory is charged up front: until then free memory does not show
 /// it yet.
 pub const WARMUP: Duration = Duration::from_secs(90);
+
+/// The step-down wait doubles at most this many times (60 s grows to 16 minutes).
+const STEP_DOWN_DOUBLINGS: u32 = 4;
+/// A step-down this long after the last wait ended starts over at the base wait.
+pub const STEP_DOWN_CALM: Duration = Duration::from_secs(30 * 60);
+
+/// How long claiming waits after low-memory step-downs: the base wait after the first, doubled
+/// for each one that follows within [`STEP_DOWN_CALM`] of the last wait's end, up to 16 times
+/// the base.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StepDownWait {
+    streak: u32,
+    until: Option<Instant>,
+}
+
+impl StepDownWait {
+    /// Records a step-down at `now` and returns the wait it starts.
+    pub fn record(&mut self, now: Instant, base: Duration) -> Duration {
+        let calm = self
+            .until
+            .is_none_or(|t| now.saturating_duration_since(t) >= STEP_DOWN_CALM);
+        self.streak = if calm {
+            0
+        } else {
+            (self.streak + 1).min(STEP_DOWN_DOUBLINGS)
+        };
+        let wait = base.saturating_mul(1 << self.streak);
+        self.until = now.checked_add(wait);
+        wait
+    }
+
+    /// Whether claiming must still wait at `now`. With no session `running` it never does: the
+    /// pressure this run added is gone, and one session is always allowed.
+    pub fn holds(&self, now: Instant, running: usize) -> bool {
+        running > 0 && self.until.is_some_and(|t| now < t)
+    }
+}
 
 /// `--workers N | auto | auto:N | unlimited`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -869,6 +909,37 @@ mod tests {
         );
         let s = SessionMem::from_meta(Some("1610612736"));
         assert_eq!(SessionMem::from_meta(Some(&s.to_meta())), s);
+    }
+
+    #[test]
+    fn step_down_wait_grows_while_memory_stays_short() {
+        let base = Duration::from_secs(60);
+        let mut w = StepDownWait::default();
+        let mut now = Instant::now();
+        assert!(!w.holds(now, 2), "no step-down yet");
+        // A session stopped again about four minutes after each restart.
+        let mut waits = Vec::new();
+        for _ in 0..6 {
+            let wait = w.record(now, base);
+            waits.push(wait.as_secs() / 60);
+            assert!(w.holds(now + wait - Duration::from_secs(1), 1));
+            assert!(!w.holds(now + wait, 1));
+            now += wait + Duration::from_secs(240);
+        }
+        assert_eq!(waits, [1, 2, 4, 8, 16, 16]);
+    }
+
+    #[test]
+    fn step_down_wait_starts_over_after_calm_and_never_holds_an_idle_run() {
+        let base = Duration::from_secs(60);
+        let mut w = StepDownWait::default();
+        let t0 = Instant::now();
+        w.record(t0, base);
+        assert_eq!(w.record(t0 + base, base), base * 2);
+        assert!(w.holds(t0 + base, 1));
+        assert!(!w.holds(t0 + base, 0), "nothing runs: start one session");
+        let calm = t0 + base * 3 + STEP_DOWN_CALM;
+        assert_eq!(w.record(calm, base), base);
     }
 
     #[test]
