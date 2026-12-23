@@ -1,7 +1,7 @@
 //! Recovery when `thrust run` starts (spec §10.5). Holding the runner lock proves the previous
 //! runner of the board is gone, so its open `run_sessions` rows are interrupted sessions.
 //!
-//! A session still alive is killed first when it is provably that session (Linux: it leads its
+//! A session still alive is killed first when it is provably that session (Linux, macOS: it leads its
 //! own process group and its environment holds `THRUST_SESSION=<id>`; see
 //! [`kill_orphan_group`]), then waited for. Any other live pid (a reused one, or a session on a
 //! system without that proof) is left alone. For each dead one: the worktree's leftovers become a

@@ -475,7 +475,7 @@ fn previous_settings(root: &Path) -> Value {
 }
 
 /// The settings `--write` would write: each answer given, else the one already in
-/// `.thrust/settings.json`, else its default; verify from the report. Existing `merge`,
+/// `.thrust/settings.json`, else its default; verify from the report. Existing `merge`, `tiers`,
 /// `worktrees`, and `usage` settings are kept.
 pub fn settings(root: &Path, report: &SetupReport, answers: &IntakeAnswers) -> Settings {
     let prev = previous_settings(root);
@@ -498,6 +498,7 @@ pub fn settings(root: &Path, report: &SetupReport, answers: &IntakeAnswers) -> S
     };
     let mut out = core::render_settings(report, &answers);
     keep(&mut out.merge, field("merge"));
+    keep(&mut out.tiers, field("tiers"));
     keep(&mut out.worktrees, field("worktrees"));
     keep(&mut out.usage, field("usage"));
     keep(&mut out.rails, field("rails"));
@@ -937,5 +938,19 @@ mod tests {
         assert_eq!(v["verifier"]["mode"], "shadow");
         assert_eq!(v["verifier"]["model"], "opus");
         assert_eq!(v["run"]["mode"], "overnight");
+    }
+
+    #[test]
+    fn write_keeps_the_tier_models() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join(".thrust")).unwrap();
+        std::fs::write(
+            d.path().join(SETTINGS_FILE),
+            r#"{"tiers":{"cheap":{"model":"claude-sonnet-5-6"}}}"#,
+        )
+        .unwrap();
+        let s = settings(d.path(), &SetupReport::default(), &IntakeAnswers::default());
+        let v: Value = serde_json::from_str(&settings_json(d.path(), &s)).unwrap();
+        assert_eq!(v["tiers"]["cheap"]["model"], "claude-sonnet-5-6");
     }
 }

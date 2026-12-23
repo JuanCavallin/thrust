@@ -33,7 +33,8 @@ use super::tools;
 use crate::cli::output::json_line;
 use crate::cli::{CliError, db_path};
 use crate::service::calibrate::{
-    MAX_RUNS, MAX_WORKERS, RepoFacts, RouteOpts, RouteTuning, lint_out, repair_out, route_out,
+    MAX_RUNS, MAX_WORKERS, RepoFacts, RouteOpts, RouteTuning, lint_out, merge_batch, repair_out,
+    route_out,
 };
 use crate::service::nest::{Nesting, SubplanOutcome};
 use crate::service::{BoardAction, BoardError, BoardView, Code, Counts, Service, Task, authorize};
@@ -331,6 +332,7 @@ impl<'a> Cx<'a> {
             Ok(plan) => plan,
             Err(error) => return Ok(invalid_plan("plan_route", args, error)),
         };
+        opts.merge_batch = merge_batch(self.repo()?.map(|r| r.toplevel.as_path()));
         let (repo, priors) = self.plan_context(true)?;
         let tuning = match self.repo()?.cloned() {
             Some(r) if db_path().exists() => {

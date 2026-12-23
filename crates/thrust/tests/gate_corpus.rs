@@ -328,7 +328,8 @@ fn tiered_corpus_resolves_declared_commands_without_false_allows() {
         .collect();
     let silent: Vec<String> = pairs()
         .filter(|(_, g)| g.0 == "deny" && g.1.contains("cannot tell"))
-        .filter(|(_, g)| !(g.1.contains("Ways forward") && g.1.contains("run_check")))
+        // Headless workers have no `run_check` tool, so a refusal must not send them there.
+        .filter(|(_, g)| !g.1.contains("Ways forward") || g.1.contains("run_check"))
         .map(|(e, g)| line(e, "deny with a way forward", g))
         .collect();
     assert!(entries.iter().filter(|e| e.declared).count() >= 8);

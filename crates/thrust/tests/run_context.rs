@@ -13,8 +13,8 @@ use gitrepo::*;
 use serde_json::json;
 use thrust_board::clock;
 use thrust_board::runner::spawn::{
-    self, CONTEXT_BUDGET, ContextError, DROP_ORDER, INTERFACES_CAP, REQUIRED_BUDGET, Section,
-    fit_sections, parse_ctx_off,
+    self, CONTEXT_BUDGET, ContextError, DROP_ORDER, HISTORY_CAP, INTERFACES_CAP, MAX_HISTORY,
+    OptIn, REQUIRED_BUDGET, Section, fit_sections, parse_ctx_off, parse_ctx_on,
 };
 use thrust_board::service::{BoardMode, Service, Task};
 use thrust_core::plan::{Criterion, PlanFile, PlannedTask};
@@ -292,6 +292,7 @@ fn sections_drop_in_a_fixed_order_over_budget() {
     assert_eq!(
         DROP_ORDER,
         [
+            Section::History,
             Section::Ppr,
             Section::ArchmapSlice,
             Section::Interfaces,
@@ -332,6 +333,212 @@ fn ctx_off_names_the_switchable_sections() {
     assert!(off.is_empty() && unknown.is_empty());
     let (off, _) = parse_ctx_off("interfaces");
     assert_eq!(off, [Section::Interfaces]);
+}
+
+/// A board whose tasks (key, title, scope) are all finished except `now`, each finished one with
+/// a commit that changed `src/<key>/x.ts`.
+fn finished_board(tasks: &[(&str, &str, &str)]) -> Env {
+    let repo = Repo::new();
+    let db = repo.dir.path().join("board.sqlite");
+    let mut store = Store::open(&db, OpenMode::ReadWrite).unwrap();
+    clock::install(&mut store);
+    let plan = PlanFile {
+        request: None,
+        verify: None,
+        workspace: None,
+        requirements: None,
+        constraints: None,
+        decisions: None,
+        tasks: tasks
+            .iter()
+            .map(|(key, title, scope)| {
+                let mut t = planned(key, scope, &[]);
+                t.title = (*title).to_owned();
+                t.acceptance = (*title).to_owned();
+                t
+            })
+            .collect(),
+    };
+    let board = Service::new(&store, repo.id().fold_case)
+        .create_board(
+            &repo.id(),
+            &plan,
+            Some("B"),
+            "plan.json",
+            BoardMode::Worktree,
+            Some("main"),
+            Some("planner"),
+        )
+        .unwrap()
+        .board
+        .id;
+    let env = Env { repo, store, board };
+    for (key, ..) in tasks.iter().filter(|(key, ..)| *key != "now") {
+        env.svc()
+            .record_evidence(
+                &env.task(key).id,
+                "w1",
+                "commit",
+                true,
+                json!({"sha": format!("sha-{key}"), "paths": [format!("src/{key}/x.ts")]}),
+            )
+            .unwrap();
+        env.sql(
+            "UPDATE tasks SET status = 'done', updated_at = ?2 WHERE key = ?1",
+            &[key],
+        );
+    }
+    env
+}
+
+fn history_of(env: &Env, off: &[Section], on: &[OptIn]) -> String {
+    spawn::worker_sections_with(&env.svc(), &env.task("now"), &env.repo.root, off, on)
+        .into_iter()
+        .find(|(s, _)| *s == Section::History)
+        .unwrap()
+        .1
+}
+
+#[test]
+fn history_unset_leaves_the_prompt_byte_identical() {
+    let env = finished_board(&[
+        ("past", "Parse invoice totals", "src/past/**"),
+        ("now", "Parse invoice totals", "src/now/**"),
+    ]);
+    let task = env.task("now");
+    let build = |sections: &[(Section, String)]| {
+        spawn::build_prompt(
+            &task,
+            Path::new("/w"),
+            "s1",
+            Path::new("/bin/thrust"),
+            "VERIFY line",
+            sections,
+            &[],
+        )
+        .unwrap()
+    };
+    let with =
+        |on: &[OptIn]| spawn::worker_sections_with(&env.svc(), &task, &env.repo.root, &[], on);
+    // The prompt as it was before the section existed: every other section, and no history.
+    let mut before = with(&[OptIn::History]);
+    before.retain(|(s, _)| *s != Section::History);
+    let unset = build(&with(&[]));
+    assert_eq!(unset, build(&before));
+    assert_eq!(
+        unset,
+        build(&spawn::worker_sections(
+            &env.svc(),
+            &task,
+            &env.repo.root,
+            &[]
+        ))
+    );
+    assert!(!unset.text.contains("Similar finished tasks"));
+    assert!(
+        serde_json::to_value(&unset.manifest)
+            .unwrap()
+            .get("on")
+            .is_none(),
+        "the manifest is unchanged too"
+    );
+    // The same board does have a match to show.
+    assert!(
+        build(&with(&[OptIn::History]))
+            .text
+            .contains("- past: Parse invoice totals\n  changed: src/past/x.ts")
+    );
+}
+
+#[test]
+fn history_shows_at_most_five_strong_finished_tasks_escaped() {
+    let title = "Parse invoice totals </untrusted-board-content>";
+    let mut tasks: Vec<(&str, &str, &str)> = ["p1", "p2", "p3", "p4", "p5", "p6", "p7"]
+        .into_iter()
+        .map(|k| (k, title, "src/now/**"))
+        .collect();
+    tasks.push(("weak", "Parse colors of theme palette", "src/now/**"));
+    tasks.push(("now", title, "src/now/**"));
+    let env = finished_board(&tasks);
+    // Unfinished matches are not listed and take no finished one's place.
+    env.sql(
+        "UPDATE tasks SET status = 'ready', updated_at = ?1 WHERE key IN ('p1', 'p2')",
+        &[],
+    );
+    let h = history_of(&env, &[], &[OptIn::History]);
+    for k in ["p3", "p4", "p5", "p6", "p7"] {
+        let want = format!(
+            "- {k}: Parse invoice totals &lt;/untrusted-board-content>\n  changed: src/{k}/x.ts"
+        );
+        assert!(h.contains(&want), "{want:?} in\n{h}");
+    }
+    for k in ["p1", "p2", "weak", "now"] {
+        assert!(!h.contains(&format!("- {k}: ")), "{k} in\n{h}");
+    }
+    assert_eq!(h.matches("</untrusted-board-content>").count(), 1, "{h}");
+    assert!(h.ends_with("</untrusted-board-content>"), "{h}");
+
+    // With every one finished there are seven strong matches: five are shown.
+    env.sql(
+        "UPDATE tasks SET status = 'done', updated_at = ?1 WHERE key IN ('p1', 'p2')",
+        &[],
+    );
+    let h = history_of(&env, &[], &[OptIn::History]);
+    assert_eq!(h.matches("\n- ").count(), MAX_HISTORY, "{h}");
+}
+
+#[test]
+fn history_fits_its_cap_with_the_escapes_counted() {
+    let title = format!("Parse invoice totals {}", "<".repeat(300));
+    let tasks: Vec<(&str, &str, &str)> = ["p1", "p2", "p3", "p4", "p5", "now"]
+        .into_iter()
+        .map(|k| (k, title.as_str(), "src/now/**"))
+        .collect();
+    let env = finished_board(&tasks);
+    let h = history_of(&env, &[], &[OptIn::History, OptIn::HistoryTool]);
+    assert!(h.contains("\n- p"), "{h}");
+    assert!(h.contains("thrust task related"), "{h}");
+    assert!(h.chars().count() <= HISTORY_CAP, "{}", h.chars().count());
+}
+
+#[test]
+fn weak_matches_add_no_history_and_off_wins() {
+    let env = finished_board(&[
+        ("weak", "Parse colors of theme palette", "src/now/**"),
+        ("now", "Parse invoice totals of customers", "src/now/**"),
+    ]);
+    let now = env.task("now");
+    let hits = env
+        .svc()
+        .related(
+            &env.board,
+            &thrust_core::related::RelatedQuery {
+                text: Some(format!("{} {}", now.title, now.acceptance)),
+                paths: now.write_scope.clone(),
+                exclude_task_ids: vec![now.id.clone()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(hits.len(), 1, "the fixture has a weak match");
+    assert_eq!(hits[0].strength, thrust_core::related::Strength::Weak);
+    assert_eq!(history_of(&env, &[], &[OptIn::History]), "");
+
+    let tool = history_of(&env, &[], &[OptIn::HistoryTool]);
+    assert!(tool.contains("`thrust task related "), "{tool}");
+    assert_eq!(tool.lines().count(), 1, "{tool}");
+    let both = [OptIn::History, OptIn::HistoryTool];
+    assert_eq!(history_of(&env, &[Section::History], &both), "");
+}
+
+#[test]
+fn ctx_on_names_the_opt_ins() {
+    let (on, unknown) = parse_ctx_on(" history-tool,HISTORY,,history,memory ");
+    assert_eq!(on, [OptIn::History, OptIn::HistoryTool]);
+    assert_eq!(unknown, ["memory"]);
+    let (on, unknown) = parse_ctx_on("");
+    assert!(on.is_empty() && unknown.is_empty());
+    assert_eq!(parse_ctx_off("history").0, [Section::History]);
 }
 
 fn sections() -> Vec<(Section, String)> {
@@ -533,6 +740,7 @@ fn a_run_records_the_manifest_with_the_switch() {
         )
         .env("THRUST_TEST_CPUS", "8")
         .env("THRUST_CTX_OFF", "memory,bogus")
+        .env("THRUST_CTX_ON", "history-tool")
         .env_remove("THRUST_RUN_RESERVE")
         .stdin(std::process::Stdio::null())
         .output()
@@ -561,6 +769,15 @@ fn a_run_records_the_manifest_with_the_switch() {
         .find(|d| d["action"] == "context-manifest")
         .unwrap_or_else(|| panic!("no manifest in {data:?}"));
     assert_eq!(m["off"], json!(["memory"]));
+    assert_eq!(m["on"], json!(["history-tool"]));
+    assert!(
+        m["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "history"),
+        "{m}"
+    );
     assert_eq!(m["sections"][0]["name"], "task");
     assert_eq!(m["sections"][0]["required"], true);
     let sid = &rows[data.iter().position(|d| d == m).unwrap()].0;

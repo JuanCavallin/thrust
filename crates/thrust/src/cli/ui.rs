@@ -738,7 +738,8 @@ fn snapshot(
         "proposals": props,
         "paused": merge::paused_at(c, &b.id)?,
         "state": b.status.as_str(),
-        "windows": cfg!(windows),
+        // Whether a second window can open here (`ui viewer`, `ui session`).
+        "windows": session_window::available(),
         // The database this read opened: the mod skips a re-read while it is unchanged.
         "db": db,
     });

@@ -121,7 +121,19 @@ fn shown(argv: &[String]) -> String {
 /// T3: the ways forward for a shell command the gate refuses. Names the declared command that
 /// runs the same program (or the declared ones, or `run_check`), Edit/Write, `task propose
 /// --scope` and `task block --until needs:<program>`.
-pub fn reroute(cmd: &str, dialect: Dialect, declared: &[Vec<String>], task: &str) -> String {
+pub fn reroute(
+    cmd: &str,
+    dialect: Dialect,
+    declared: &[Vec<String>],
+    task: &str,
+    headless: bool,
+) -> String {
+    // A headless worker has no `run_check` tool (`mcp::WORKER_TOOLS`).
+    let or_check = if headless {
+        ""
+    } else {
+        ", or call the `run_check` MCP tool"
+    };
     let progs = shell::programs(cmd, dialect);
     let base = |p: &str| {
         let p = p.rsplit(['/', '\\']).next().unwrap_or(p);
@@ -133,11 +145,17 @@ pub fn reroute(cmd: &str, dialect: Dialect, declared: &[Vec<String>], task: &str
         .collect();
     let check = if let Some(d) = same.first() {
         format!(
-            "run the declared command `{}` as declared (extra filter arguments allowed, no redirections, from inside the worktree; pipe its output instead of writing a file), or call the `run_check` MCP tool",
+            "run the declared command `{}` as declared (extra filter arguments allowed, no redirections, from inside the worktree; pipe its output instead of writing a file){or_check}",
             shown(d)
         )
     } else if declared.is_empty() {
-        "run the repo's checks with the `run_check` MCP tool".to_owned()
+        if headless {
+            "leave this check to the merge gate: commit, run task done, and say in your last line \
+             what you could not run"
+                .to_owned()
+        } else {
+            "run the repo's checks with the `run_check` MCP tool".to_owned()
+        }
     } else {
         let list: Vec<String> = declared
             .iter()
@@ -145,7 +163,7 @@ pub fn reroute(cmd: &str, dialect: Dialect, declared: &[Vec<String>], task: &str
             .map(|d| format!("`{}`", shown(d)))
             .collect();
         format!(
-            "run a declared command ({}; extra filter arguments allowed, no redirections) or call the `run_check` MCP tool",
+            "run a declared command ({}; extra filter arguments allowed, no redirections){or_check}",
             list.join(", ")
         )
     };
@@ -1076,18 +1094,29 @@ mod tests {
     #[test]
     fn reroute_names_the_matching_declared_command() {
         let d = vec![v(&["cargo", "xtask", "ci"]), v(&["npm", "test"])];
-        let r = reroute("cargo xtask ci > out.log", Dialect::Bash, &d, "t1");
+        let r = reroute("cargo xtask ci > out.log", Dialect::Bash, &d, "t1", false);
         assert!(r.contains("`cargo xtask ci`"), "{r}");
         assert!(r.contains("run_check"), "{r}");
         assert!(r.contains("Edit/Write"), "{r}");
         assert!(r.contains("task propose --update t1 --scope"), "{r}");
         assert!(r.contains("--until needs:cargo"), "{r}");
-        let r = reroute("make lint", Dialect::Bash, &d, "t1");
+        let r = reroute("make lint", Dialect::Bash, &d, "t1", false);
         assert!(r.contains("`npm test`") && r.contains("needs:make"), "{r}");
-        let r = reroute("$(x)", Dialect::Bash, &[], "t1");
+        let r = reroute("$(x)", Dialect::Bash, &[], "t1", false);
         assert!(
             r.contains("needs:<program>") && r.contains("run_check"),
             "{r}"
         );
+        // A headless worker has no `run_check` tool: never point it there.
+        for (cmd, declared) in [
+            ("cargo xtask ci > out.log", &d[..]),
+            ("make lint", &d[..]),
+            ("make lint", &[]),
+        ] {
+            let r = reroute(cmd, Dialect::Bash, declared, "t1", true);
+            assert!(!r.contains("run_check"), "{r}");
+        }
+        let r = reroute("make lint", Dialect::Bash, &[], "t1", true);
+        assert!(r.contains("leave this check to the merge gate"), "{r}");
     }
 }

@@ -80,11 +80,15 @@ checkpoint in a fresh session. Running work stays on its current CLI when the wi
     branch `thrust/<board>/<key>` from the target's tip). Work and commit there, then run
     `thrust task done <id>` from inside it: that enqueues a merge item. `task done` in the main
     checkout is refused, since the queue commits, rebases and resets the recorded worktree.
-  - `thrust merge run [--board <id>] [--once] [--force]` drains the queue: rebase onto the target,
+  - `thrust merge run [--board <id>] [--once] [--force | --merged]` drains the queue: rebase onto the target,
     run the board's verify, then fast-forward the target. Conflicts and red verifies become fix
     tasks. `TaskCompleted` and `Stop` hooks start it in the background; it is safe to run by hand.
     A board you paused with `board pause` keeps its items queued until `board resume`; `--force`
-    gates them anyway, for draining the queue by hand.
+    gates them anyway, for draining the queue by hand. `--merged` only records items you already
+    merged into the target yourself, and notes that no check ran.
+  - `thrust merge check --board <id> --related '["cmd","{files}"]'` checks each merge with that
+    command on its changed files, and runs the full verify once, on the board's last merge;
+    `--full` turns it off.
   - `thrust merge status` lists items. With `--approval manual`, a green item waits for
     `thrust merge approve <taskId>` (or `thrust merge reject <taskId> <reason>`).
   - `task verify` does not apply: the merge queue's verify is the gate.

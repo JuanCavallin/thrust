@@ -177,7 +177,12 @@ fn line_kind(
     // Rust's allocator: "memory allocation of 123 bytes failed"; link.exe: LNK1102; cargo, when
     // the OOM killer took rustc: "(signal: 9, SIGKILL: kill)"; cargo on Windows, when rustc
     // died of STATUS_COMMITMENT_LIMIT or STATUS_NO_MEMORY: "(exit code: 0xc000012d)".
+    // Windows with no commit or kernel pool left: "Insufficient system resources exist to complete
+    // the requested service. (os error 1450)", or rustc's "could not write output to x.rcgu.o:
+    // unknown error" with nothing wrong with the disk.
     if line.contains("(os error 1455)")
+        || line.contains("(os error 1450)")
+        || (line.contains("could not write output to ") && line.contains("unknown error"))
         || line.contains("(exit code: 0xc000012d)")
         || line.contains("(exit code: 0xc0000017)")
         || (line.contains("memory allocation of ") && line.contains(" failed"))

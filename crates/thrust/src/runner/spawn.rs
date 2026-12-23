@@ -716,7 +716,21 @@ fn start(
                 ),
             });
         }
-        let sections = worker_sections_at(&cfg.db, task, worktree, &off);
+        let (mut on, unknown) = ctx_on();
+        if !unknown.is_empty() {
+            warnings.push(OptionWarning {
+                option: "context",
+                detail: format!(
+                    "{CTX_ON_ENV} names no opt-in {}; it takes {}",
+                    unknown.join(", "),
+                    OPT_INS.map(OptIn::name).join(", ")
+                ),
+            });
+        }
+        if off.contains(&Section::History) {
+            on.clear();
+        }
+        let sections = worker_sections_at(&cfg.db, task, worktree, &off, &on);
         let mut effective = task.clone();
         effective.executor = executor;
         match build_prompt(
@@ -728,7 +742,8 @@ fn start(
             &sections,
             &off,
         ) {
-            Ok(b) => {
+            Ok(mut b) => {
+                b.manifest.on = on.iter().map(|o| o.name().to_owned()).collect();
                 let mut prompt = b.text;
                 if sub_scope_hint_on(worktree) {
                     prompt.push_str(&sub_scope_hint(task));
@@ -1349,9 +1364,21 @@ const MARKER_ROOM: usize = 120;
 /// and the fixed instructions) is never cut; past this many characters no session starts.
 pub const REQUIRED_BUDGET: usize = 40_000;
 /// The variable naming optional sections to leave out, comma-separated: `archmap`, `ppr`,
-/// `interfaces`, `observations`, `memory`. For paired ablation runs; recorded in each session's
-/// context manifest and in the task's config fingerprint.
+/// `interfaces`, `observations`, `memory`, `history`. For paired ablation runs; recorded in each
+/// session's context manifest and in the task's config fingerprint.
 pub const CTX_OFF_ENV: &str = "THRUST_CTX_OFF";
+/// The variable naming opt-in parts of the history section, comma-separated: `history`,
+/// `history-tool`. Unset means neither; `history` in [`CTX_OFF_ENV`] wins over both. Recorded in
+/// each session's context manifest.
+pub const CTX_ON_ENV: &str = "THRUST_CTX_ON";
+/// Most finished tasks the history section lists.
+pub const MAX_HISTORY: usize = 5;
+/// The history section's cap, escapes included.
+pub const HISTORY_CAP: usize = 2_000;
+/// The most of one finished task's key, title and changed paths the history section carries.
+const HISTORY_KEY_CHARS: usize = 60;
+const HISTORY_TITLE_CHARS: usize = 120;
+const HISTORY_PATHS_CHARS: usize = 200;
 
 /// A section of the worker context.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1365,6 +1392,8 @@ pub enum Section {
     Ppr,
     /// The task's scaffold stubs, placeholders and the stubs it codes against: never dropped.
     Scaffold,
+    /// Finished tasks that strongly match this one: opt-in ([`CTX_ON_ENV`]).
+    History,
 }
 
 /// The scaffold section's cap.
@@ -1381,22 +1410,68 @@ impl Section {
             Section::Memory => "memory",
             Section::Ppr => "ppr",
             Section::Scaffold => "scaffold",
+            Section::History => "history",
         }
     }
 }
 
+/// An opt-in part of the history section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum OptIn {
+    /// The strongly matching finished tasks.
+    History,
+    /// One line naming `thrust task related`.
+    HistoryTool,
+}
+
+impl OptIn {
+    /// The name in [`CTX_ON_ENV`] and in the manifest.
+    pub fn name(self) -> &'static str {
+        match self {
+            OptIn::History => "history",
+            OptIn::HistoryTool => "history-tool",
+        }
+    }
+}
+
+/// What [`CTX_ON_ENV`] can switch on.
+pub const OPT_INS: [OptIn; 2] = [OptIn::History, OptIn::HistoryTool];
+
+/// The opt-ins a [`CTX_ON_ENV`] value names (sorted, once each), and the names it holds that are
+/// none.
+pub fn parse_ctx_on(v: &str) -> (Vec<OptIn>, Vec<String>) {
+    let mut on = Vec::new();
+    let mut unknown = Vec::new();
+    for name in v.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        match OPT_INS.iter().find(|o| o.name().eq_ignore_ascii_case(name)) {
+            Some(o) => on.push(*o),
+            None => unknown.push(name.to_owned()),
+        }
+    }
+    on.sort();
+    on.dedup();
+    (on, unknown)
+}
+
+/// [`parse_ctx_on`] of this process's [`CTX_ON_ENV`].
+pub fn ctx_on() -> (Vec<OptIn>, Vec<String>) {
+    parse_ctx_on(&std::env::var(CTX_ON_ENV).unwrap_or_default())
+}
+
 /// The sections [`CTX_OFF_ENV`] can switch off.
-pub const SWITCHABLE: [Section; 5] = [
+pub const SWITCHABLE: [Section; 6] = [
     Section::ArchmapSlice,
     Section::Ppr,
     Section::Interfaces,
     Section::Observations,
     Section::Memory,
+    Section::History,
 ];
 
-/// The order sections are dropped in when the context is over budget: the graph neighbours and
-/// the map slice first (the worker can read the files), the observations last.
-pub const DROP_ORDER: [Section; 6] = [
+/// The order sections are dropped in when the context is over budget: the opt-in history, then
+/// the graph neighbours and the map slice (the worker can read the files), the observations last.
+pub const DROP_ORDER: [Section; 7] = [
+    Section::History,
     Section::Ppr,
     Section::ArchmapSlice,
     Section::Interfaces,
@@ -1535,6 +1610,9 @@ pub struct ContextManifest {
     pub omitted: Vec<OmittedEntry>,
     /// The switched-off section names, sorted.
     pub off: Vec<String>,
+    /// The opt-ins in effect ([`CTX_ON_ENV`]), sorted; absent when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on: Vec<String>,
 }
 
 /// A first prompt and its manifest.
@@ -1598,6 +1676,7 @@ pub fn build_prompt(
         sections: vec![entry("task", &required, true)],
         omitted,
         off: off.iter().map(|s| s.name().to_owned()).collect(),
+        on: Vec::new(),
     };
     if !runner.is_empty() {
         manifest.sections.push(entry("runner", runner, false));
@@ -1692,6 +1771,114 @@ struct Dep {
     paths: Vec<String>,
 }
 
+/// The paths `task_id`'s commit evidence names, once each, oldest commit first.
+fn changed_paths(svc: &Service<'_>, task_id: &str) -> crate::service::Result<Vec<String>> {
+    let rows: Vec<String> = svc.read(|c| {
+        let mut st = c.prepare(
+            "SELECT data_json FROM evidence WHERE task_id = ?1 AND kind = 'commit' AND ok = 1
+             ORDER BY id",
+        )?;
+        let rows = st
+            .query_map([task_id], |r| r.get(0))?
+            .collect::<std::result::Result<Vec<String>, _>>()?;
+        Ok(rows)
+    })?;
+    let mut paths: Vec<String> = Vec::new();
+    for r in rows {
+        let Ok(v) = serde_json::from_str::<Value>(&r) else {
+            continue;
+        };
+        for p in v
+            .get("paths")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            if !paths.iter().any(|x| x == p) {
+                paths.push(p.to_owned());
+            }
+        }
+    }
+    Ok(paths)
+}
+
+/// `s` on one line, at most `max` characters.
+fn one_line(s: &str, max: usize) -> String {
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if s.chars().count() <= max {
+        return s;
+    }
+    let cut: String = s.chars().take(max.saturating_sub(3)).collect();
+    format!("{cut}...")
+}
+
+/// The opt-in history section: with [`OptIn::History`] the finished tasks of the board that
+/// strongly match `task` (at most [`MAX_HISTORY`], best first) with the paths they changed, with
+/// [`OptIn::HistoryTool`] the command that searches them. At most [`HISTORY_CAP`] characters;
+/// empty when nothing is on or matches.
+fn history_section(svc: &Service<'_>, task: &Task, on: &[OptIn]) -> crate::service::Result<String> {
+    use thrust_core::related::{RelatedQuery, Strength};
+    use thrust_core::state::TaskStatus;
+    const HEAD: &str = "## Similar finished tasks\nTasks that already landed on this board and \
+                        strongly match yours, with the paths they changed:";
+    const TOOL: &str = "To find finished work like yours, run `thrust task related --text <words> \
+                        --paths <a,b>` (the same binary as for task done).";
+    let tool = on.contains(&OptIn::HistoryTool);
+    let mut entries: Vec<String> = Vec::new();
+    if on.contains(&OptIn::History) {
+        let tasks = svc.show(&task.board_id)?.tasks;
+        // Unfinished tasks are excluded up front: the matcher returns only its best few hits.
+        let query = RelatedQuery {
+            text: Some(format!("{} {}", task.title, task.acceptance)),
+            paths: task.write_scope.clone(),
+            exclude_task_ids: tasks
+                .iter()
+                .filter(|t| t.id == task.id || t.status != TaskStatus::Done)
+                .map(|t| t.id.clone())
+                .collect(),
+            ..Default::default()
+        };
+        for hit in svc
+            .related(&task.board_id, &query)?
+            .into_iter()
+            .filter(|h| h.strength == Strength::Strong)
+            .take(MAX_HISTORY)
+        {
+            let Some(t) = tasks.iter().find(|t| t.id == hit.task_id) else {
+                continue;
+            };
+            let mut e = format!(
+                "- {}: {}",
+                one_line(&t.key, HISTORY_KEY_CHARS),
+                one_line(&t.title, HISTORY_TITLE_CHARS)
+            );
+            let paths = changed_paths(svc, &t.id)?;
+            if !paths.is_empty() {
+                e.push_str(&format!(
+                    "\n  changed: {}",
+                    one_line(&paths.join(", "), HISTORY_PATHS_CHARS)
+                ));
+            }
+            entries.push(e);
+        }
+    }
+    // Whole entries go, weakest first, until the escaped text fits.
+    loop {
+        let mut parts = Vec::new();
+        if !entries.is_empty() {
+            parts.push(format!("{HEAD}\n{}", untrusted(&entries.join("\n"))));
+        }
+        if tool {
+            parts.push(TOOL.to_owned());
+        }
+        let text = parts.join("\n\n");
+        if text.chars().count() <= HISTORY_CAP || entries.pop().is_none() {
+            return Ok(text);
+        }
+    }
+}
+
 /// Up to [`MAX_DEPS`] of `task`'s dependencies with the paths their commit evidence names.
 fn dependencies(svc: &Service<'_>, task: &Task) -> crate::service::Result<Vec<Dep>> {
     let mut out = Vec::new();
@@ -1699,33 +1886,7 @@ fn dependencies(svc: &Service<'_>, task: &Task) -> crate::service::Result<Vec<De
         let Some(t) = svc.get_task(id)? else {
             continue;
         };
-        let rows: Vec<String> = svc.read(|c| {
-            let mut st = c.prepare(
-                "SELECT data_json FROM evidence WHERE task_id = ?1 AND kind = 'commit' AND ok = 1
-                 ORDER BY id",
-            )?;
-            let rows = st
-                .query_map([&t.id], |r| r.get(0))?
-                .collect::<std::result::Result<Vec<String>, _>>()?;
-            Ok(rows)
-        })?;
-        let mut paths: Vec<String> = Vec::new();
-        for r in rows {
-            let Ok(v) = serde_json::from_str::<Value>(&r) else {
-                continue;
-            };
-            for p in v
-                .get("paths")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-            {
-                if !paths.iter().any(|x| x == p) {
-                    paths.push(p.to_owned());
-                }
-            }
-        }
+        let paths = changed_paths(svc, &t.id)?;
         out.push(Dep {
             key: t.key,
             title: t.title,
@@ -2001,6 +2162,17 @@ pub fn worker_sections(
     worktree: &Path,
     off: &[Section],
 ) -> Vec<(Section, String)> {
+    worker_sections_with(svc, task, worktree, off, &[])
+}
+
+/// [`worker_sections`] with the history section's `opt_ins`; `off` wins over them.
+pub fn worker_sections_with(
+    svc: &Service<'_>,
+    task: &Task,
+    worktree: &Path,
+    off: &[Section],
+    opt_ins: &[OptIn],
+) -> Vec<(Section, String)> {
     let on = |s: Section| !off.contains(&s);
     let memory = if on(Section::Memory) {
         match crate::service::memory_for_task(svc, &Git::new(worktree), task) {
@@ -2062,6 +2234,14 @@ pub fn worker_sections(
     )
     .unwrap_or_default();
     let consumed = consumed_stubs(svc, task).unwrap_or_default();
+    let history = if on(Section::History) && !opt_ins.is_empty() {
+        history_section(svc, task, opt_ins).unwrap_or_else(|e| {
+            crate::hooks::log_error(svc.store().path(), "history", &e.to_string());
+            String::new()
+        })
+    } else {
+        String::new()
+    };
     vec![
         (Section::Scaffold, scaffold_section(&mine, &consumed)),
         (Section::Memory, memory),
@@ -2069,6 +2249,7 @@ pub fn worker_sections(
         (Section::Interfaces, interfaces),
         (Section::ArchmapSlice, slice),
         (Section::Ppr, ppr),
+        (Section::History, history),
         (Section::Observations, observations),
     ]
 }
@@ -2087,19 +2268,20 @@ pub fn worker_context(svc: &Service<'_>, task: &Task, worktree: &Path) -> String
         .join("\n\n")
 }
 
-/// [`worker_sections`] over the board at `db`; none when it cannot be opened.
+/// [`worker_sections_with`] over the board at `db`; none when it cannot be opened.
 fn worker_sections_at(
     db: &Path,
     task: &Task,
     worktree: &Path,
     off: &[Section],
+    opt_ins: &[OptIn],
 ) -> Vec<(Section, String)> {
     let Ok(mut store) = Store::open(db, OpenMode::NoCreate) else {
         return Vec::new();
     };
     crate::clock::install(&mut store);
     let svc = Service::new(&store, false);
-    worker_sections(&svc, task, worktree, off)
+    worker_sections_with(&svc, task, worktree, off, opt_ins)
 }
 
 /// Names the gate's command so a worker leaves it to the gate: workers that ran the full suite

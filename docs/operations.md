@@ -61,12 +61,13 @@ build-dir lock, which blocks every later build. Per-worker target dirs run to se
 - Sessions the runner spawns get `CARGO_INCREMENTAL=0` (a value the run already sets is kept):
   incremental artifacts double a build's disk use.
 - The cargo calls the runner makes before a session (`cargo metadata`, `cargo clean -p`) are
-  killed, process tree and all, after 5 minutes; the merge gate's verify has its own 20 minute
+  killed, process tree and all, after 5 minutes; the merge gate's verify has its own 45 minute
   timeout. A timeout counts as infrastructure, not as a failing task.
 - A gate verify that fails on build infrastructure (link.exe out of memory, disk or PDB limits,
   a full disk, rustc killed for memory, rustc's `linking with link.exe failed: exit code: N`
   for N in 1102, 1104, 1108, 1140, 1180 or 1318, the stale Git Bash `/tmp` mount, a timeout) is retried
   twice in a clean target dir, after 15 s and then 30 s, and the item is then held as `infra:`.
+  Only a timeout with no build lock held keeps its target dir, so the retry goes on from there.
   It never becomes a `*-fix-N` task. `thrust merge approve <task>` runs it again once the
   environment is fixed. `thrust board report` counts these reds as `infra`.
 - `cargo bench -p thrust-board --bench hook` warns, and marks its results unreliable, when the
@@ -110,6 +111,63 @@ test-reruns path still confirms a green rerun with one whole verify when the ver
 command that may stop at its first failure. A failing test the task added is not at the target's
 tip: the targeted base run then runs nothing, which counts as no verdict (it is rerun in the task's
 worktree only), and the whole base check, cached per tip, says whether the base itself is red.
+
+## A related check per merge, the full verify at the end
+
+`thrust merge check --board <id> --related '["cargo","xtask","affected","--merge","--","{files}"]'`
+gives a board a cheaper check for its merges: `{files}` becomes the files the merge changes. The
+merge that finishes the board runs the board's whole verify instead, so the full suite runs once,
+over everything. `--full` goes back to the whole verify for every merge. Only a person or the
+planner can set it, and a worker does not see the command: gate steps and evidence name it
+`merge check` and leave out a green run's output. A red one shows its failing output, because the
+fix needs it.
+
+## Build time and nextest
+
+`cargo xtask ci` builds the tests (`cargo test --workspace --no-run`) as its own `build` step before
+it runs them, so `gate_steps` records compile and test time apart.
+
+The test step is `cargo xtask suite`, then the doctests. It starts the workspace's test programs
+itself, a quarter of the cores at a time and at most 4 (`THRUST_TEST_JOBS` overrides it), because
+`cargo test` runs them one after another. Programs that passed are noted in the target dir until the
+run ends: when a run is killed at its time limit, the next one on the same clean tree runs only the
+rest.
+
+`THRUST_NEXTEST=1` replaces the test step with `cargo nextest run --workspace --no-fail-fast`, which
+runs test binaries in parallel, then `cargo test --workspace --doc` (nextest runs no doctests).
+cargo-nextest is a developer tool you install yourself; with the variable set and the tool missing,
+`ci` fails at once and says so. The merge gate
+reads nextest's `FAIL` lines to rerun just the failing tests. `ci --brief` drops those lines, so a
+red run there is rerun whole.
+
+## Affected tests
+
+`cargo xtask affected -- <files...>` runs only the test targets that the changed files map to, in one
+`cargo test --workspace --no-fail-fast` command. It makes a red change fail sooner; it does not
+replace `cargo xtask ci`.
+
+| Changed path | Runs |
+| --- | --- |
+| `crates/*/src/**` | `--lib` |
+| `xtask/src/**` | `--bins` |
+| `crates/*/tests/<name>.rs` that still exists | `--test <name>` |
+| anything else (docs, test helpers, manifests, deleted tests) | nothing; the full check covers it |
+
+When nothing is selected it prints `affected: nothing quick to run` and exits 0. The merge gate does
+not call it by default: a repo opts in with `testRelated` in `.thrust/commands.json`, for example
+`["cargo", "xtask", "affected", "--", "{files}"]`.
+
+## Opt-in history context
+
+`THRUST_CTX_ON` adds parts to the worker context that are off by default. It takes a
+comma-separated list:
+
+- `history`: a section listing finished tasks that strongly match this one.
+- `history-tool`: one line naming `thrust task related`.
+
+Unset means neither. `THRUST_CTX_OFF=history` wins over both. Unknown names are reported as a
+warning. The opt-ins in effect are recorded as `on` in each session's context manifest, and the
+latest manifest's list as `ctxOn` in the task's config fingerprint (left out when empty).
 
 ## Execution modes
 

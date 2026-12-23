@@ -110,6 +110,7 @@ actions! {
     MsgSend => "msg.send" [any],
     MsgInbox => "msg.inbox" [any],
     MergeRun => "merge.run",
+    MergeCheck => "merge.check",
     MergeStatus => "merge.status" [any],
     MergeApprove => "merge.approve",
     MergeReject => "merge.reject",

@@ -157,16 +157,22 @@ pub fn current_branch(dir: &Path) -> Option<String> {
 pub fn worktree_info(dir: &Path) -> Option<WorktreeInfo> {
     let git = Git::new(dir);
     let top = git.run(&["rev-parse", "--show-toplevel"]).ok()?.text();
-    let head = git
-        .run(&["rev-parse", "HEAD"])
-        .ok()
-        .map(|o| o.text().trim().to_owned());
     let top = PathBuf::from(top.trim());
-    Some(WorktreeInfo {
-        main: is_main_worktree(&top),
-        worktree: top.display().to_string(),
-        branch: current_branch(dir),
-        head,
+    // Three reads that do not need each other's answer: asked at the same time.
+    std::thread::scope(|s| {
+        let main = s.spawn(|| is_main_worktree(&top));
+        let branch = s.spawn(|| current_branch(dir));
+        let head = git
+            .run(&["rev-parse", "HEAD"])
+            .ok()
+            .map(|o| o.text().trim().to_owned());
+        Some(WorktreeInfo {
+            // Fails closed, as `is_main_worktree` does.
+            main: main.join().unwrap_or(true),
+            worktree: top.display().to_string(),
+            branch: branch.join().unwrap_or_default(),
+            head,
+        })
     })
 }
 
@@ -437,6 +443,42 @@ pub(crate) fn record_gate_step(
 }
 
 // ---- pause, approve, reject ---------------------------------------------------------------------
+
+fn check_key(board_id: &str) -> String {
+    format!("merge_check:{board_id}")
+}
+
+/// The command a person set to check merges with before the board's last one
+/// (`merge check --related`): an argv with a `{files}` word. `None`: every merge runs the
+/// board's verify. Kept in the DB and out of every prompt and evidence row, so a worker cannot
+/// aim its work at the tests a merge runs.
+pub(crate) fn related_check(c: &thrust_store::Conn, board_id: &str) -> Result<Option<Vec<String>>> {
+    use rusqlite::OptionalExtension;
+    let v: Option<String> = c
+        .query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            [check_key(board_id)],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(v.and_then(|v| serde_json::from_str(&v).ok()))
+}
+
+/// Sets (or with `None` clears) the board's [`related_check`].
+pub fn set_related_check(svc: &Service<'_>, board_id: &str, argv: Option<&[String]>) -> Result<()> {
+    svc.tx(|tx| {
+        crate::service::must_board(tx, board_id)?;
+        match argv {
+            Some(a) => tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![check_key(board_id), serde_json::json!(a).to_string()],
+            )?,
+            None => tx.execute("DELETE FROM meta WHERE key = ?1", [check_key(board_id)])?,
+        };
+        Ok(())
+    })
+}
 
 fn pause_key(board_id: &str) -> String {
     format!("merge_paused:{board_id}")

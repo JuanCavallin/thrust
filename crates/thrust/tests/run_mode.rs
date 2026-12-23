@@ -251,43 +251,48 @@ fn a_workers_flag_beats_the_preset() {
 
 #[test]
 fn adaptive_admission_can_observe_or_apply_a_lower_cap() {
-    for (policy, peak) in [("shadow", 2), ("on", 1)] {
-        let env = Env::new(
-            &[("a", "src/a/**"), ("b", "src/b/**"), ("c", "src/c/**")],
-            None,
-        );
-        let signal = env.p("b-started");
-        let wait = if policy == "shadow" {
-            format!("when a waitfile {signal} 20000\n")
-        } else {
-            String::new()
-        };
-        let script = format!("init\n{wait}when b count {signal}\n{WORK}done\nresult\n");
-        let out = env.run(
-            &script,
-            &[
-                "--workers",
-                "2",
-                "--adaptive-route",
-                policy,
-                "--route-token-budget",
-                "1",
-                "--json",
-            ],
-            None,
-        );
-        assert!(out.status.success(), "{}", text(&out));
-        let run: Value = serde_json::from_slice(&out.stdout).unwrap();
-        let first = &run["routeDecisions"][0];
-        assert_eq!(first["availableCap"], 2, "{run}");
-        assert_eq!(first["suggestedCap"], 1, "{run}");
-        assert_eq!(first["applied"], policy == "on", "{run}");
-        assert_eq!(first["overTokenBudget"], true, "{run}");
-        assert_eq!(env.peak_sessions(), peak, "{}", text(&out));
-        for key in ["a", "b", "c"] {
-            assert_eq!(env.status(key), TaskStatus::Done, "{}", text(&out));
+    // Each case has its own repository and board: side by side.
+    std::thread::scope(|s| {
+        for (policy, peak) in [("shadow", 2), ("on", 1)] {
+            s.spawn(move || {
+                let env = Env::new(
+                    &[("a", "src/a/**"), ("b", "src/b/**"), ("c", "src/c/**")],
+                    None,
+                );
+                let signal = env.p("b-started");
+                let wait = if policy == "shadow" {
+                    format!("when a waitfile {signal} 120000\n")
+                } else {
+                    String::new()
+                };
+                let script = format!("init\n{wait}when b count {signal}\n{WORK}done\nresult\n");
+                let out = env.run(
+                    &script,
+                    &[
+                        "--workers",
+                        "2",
+                        "--adaptive-route",
+                        policy,
+                        "--route-token-budget",
+                        "1",
+                        "--json",
+                    ],
+                    None,
+                );
+                assert!(out.status.success(), "{}", text(&out));
+                let run: Value = serde_json::from_slice(&out.stdout).unwrap();
+                let first = &run["routeDecisions"][0];
+                assert_eq!(first["availableCap"], 2, "{run}");
+                assert_eq!(first["suggestedCap"], 1, "{run}");
+                assert_eq!(first["applied"], policy == "on", "{run}");
+                assert_eq!(first["overTokenBudget"], true, "{run}");
+                assert_eq!(env.peak_sessions(), peak, "{}", text(&out));
+                for key in ["a", "b", "c"] {
+                    assert_eq!(env.status(key), TaskStatus::Done, "{}", text(&out));
+                }
+            });
         }
-    }
+    });
 }
 
 #[test]
@@ -298,7 +303,7 @@ fn adaptive_admission_reuses_the_first_free_lane_without_waiting_for_the_other_w
     );
     let signal = env.p("c-started");
     let script = format!(
-        "init\nwhen b waitfile {signal} 20000\nwhen c count {signal}\n{WORK}done\nresult\n"
+        "init\nwhen b waitfile {signal} 120000\nwhen c count {signal}\n{WORK}done\nresult\n"
     );
     let out = env.run(
         &script,
@@ -379,47 +384,60 @@ fn default_uses_at_most_eight_ready_tasks_at_a_time() {
         .zip(&scopes)
         .map(|(&key, scope)| (key, scope.as_str()))
         .collect();
-    for (ready, expected) in [(3, 3), (12, 8)] {
-        let env = Env::new(&tasks[..ready], None);
-        let out = env.run_on_machine(QUICK, &["--mode", "default"], None, 32, 64 * GIB);
-        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
-        assert_eq!(env.peak_sessions(), expected, "{}", text(&out));
-    }
+    let tasks = &tasks;
+    // Each case has its own repository and board: side by side.
+    std::thread::scope(|s| {
+        for (ready, expected) in [(3, 3), (12, 8)] {
+            s.spawn(move || {
+                let env = Env::new(&tasks[..ready], None);
+                let out = env.run_on_machine(QUICK, &["--mode", "default"], None, 32, 64 * GIB);
+                assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+                assert_eq!(env.peak_sessions(), expected, "{}", text(&out));
+            });
+        }
+    });
 }
 
 #[test]
 fn turbo_claims_ready_tasks_up_to_available_memory_and_reports_no_cap() {
     let tasks = [("a", "src/a/**"), ("b", "src/b/**"), ("c", "src/c/**")];
-    for (free, expected) in [(4 * GIB, 2), (64 * GIB, 3)] {
-        let env = Env::new(&tasks, None);
-        let args = [
-            "--mode",
-            "turbo",
-            "--reserve",
-            "2G",
-            "--session-mem",
-            "1G",
-            "--json",
-        ];
-        // One CPU would make auto serial. Turbo can use all the memory that fits.
-        let script = "init\nsleep 500\ncommit src\ndone\nresult\n";
-        let out = env.run_on_machine(script, &args, None, 1, free);
-        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
-        let log = stderr(&out);
-        assert!(
-            log.contains("mode turbo: workers unlimited (preset), continuation off (preset)"),
-            "{log}"
-        );
-        assert_eq!(env.peak_sessions(), expected, "{}", text(&out));
+    // Each case has its own repository and board: side by side.
+    std::thread::scope(|s| {
+        for (free, expected) in [(4 * GIB, 2), (64 * GIB, 3)] {
+            s.spawn(move || {
+                let env = Env::new(&tasks, None);
+                let args = [
+                    "--mode",
+                    "turbo",
+                    "--reserve",
+                    "2G",
+                    "--session-mem",
+                    "1G",
+                    "--json",
+                ];
+                // One CPU would make auto serial. Turbo can use all the memory that fits.
+                let script = "init\nsleep 500\ncommit src\ndone\nresult\n";
+                let out = env.run_on_machine(script, &args, None, 1, free);
+                assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+                let log = stderr(&out);
+                assert!(
+                    log.contains(
+                        "mode turbo: workers unlimited (preset), continuation off (preset)"
+                    ),
+                    "{log}"
+                );
+                assert_eq!(env.peak_sessions(), expected, "{}", text(&out));
 
-        let run: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(run.get("workersMax"), Some(&Value::Null));
-        assert_eq!(run["sessions"].as_array().unwrap().len(), tasks.len());
-        let svc = Service::new(&env.store, env.repo.id().fold_case);
-        let report = svc.report(&env.board).unwrap();
-        assert!(report.idle.is_none());
-        assert_eq!(report.counterfactuals.unwrap().workers, expected);
-    }
+                let run: Value = serde_json::from_slice(&out.stdout).unwrap();
+                assert_eq!(run.get("workersMax"), Some(&Value::Null));
+                assert_eq!(run["sessions"].as_array().unwrap().len(), tasks.len());
+                let svc = Service::new(&env.store, env.repo.id().fold_case);
+                let report = svc.report(&env.board).unwrap();
+                assert!(report.idle.is_none());
+                assert_eq!(report.counterfactuals.unwrap().workers, expected);
+            });
+        }
+    });
 }
 
 #[test]

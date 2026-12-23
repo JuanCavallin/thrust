@@ -492,10 +492,10 @@ impl TreeKiller {
 /// Kills the process group of `pid` when it is provably session `session` an earlier runner
 /// left behind; `true` when the group was signalled.
 ///
-/// Proof (Linux): `pid` leads its own group, as every runner session does, and its
-/// `/proc/<pid>/environ` holds exactly `THRUST_SESSION=<session>` (readable only for our own
-/// processes). Anything else is a reused pid and is left alone. Other unix systems have no
-/// such proof, and Windows needs none (the dead runner's Job Object already ended its
+/// Proof (Linux, macOS): `pid` leads its own group, as every runner session does, and its
+/// environment (`/proc/<pid>/environ`, `KERN_PROCARGS2`) holds exactly
+/// `THRUST_SESSION=<session>` (readable only for our own processes). Anything else is a reused
+/// pid and is left alone. Other unix systems have no such proof, and Windows needs none (the dead runner's Job Object already ended its
 /// sessions): both return `false`.
 pub fn kill_orphan_group(pid: u32, session: &str) -> bool {
     sys::kill_orphan_group(pid, session)

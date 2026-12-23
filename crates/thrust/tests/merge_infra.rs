@@ -277,7 +277,10 @@ fn classify_real_failures_are_red() {
 
 #[test]
 fn classify_memory_and_disk_exhaustion_are_infra() {
-    for out in [OOM_PAGING, OOM_ALLOC, OOM_KILLED] {
+    const NO_RESOURCES: &str = "error: could not compile `x` (lib)\n\nCaused by:\n  Insufficient system resources exist to complete the requested service. (os error 1450)\n";
+    const NO_WRITE: &str =
+        "error: could not write output to target/debug/deps/x-1.x.00-cgu.0.rcgu.o: unknown error\n";
+    for out in [OOM_PAGING, OOM_ALLOC, OOM_KILLED, NO_RESOURCES, NO_WRITE] {
         assert_eq!(kind(out, GATE_WT), Some(InfraKind::OutOfMemory), "{out}");
     }
     for out in [DISK_FULL, DISK_FULL_WINDOWS] {
@@ -764,21 +767,25 @@ fn retry_then_hold_real_red_is_unchanged() {
 }
 
 #[test]
-fn env_failure_retries_clean_then_lands() {
+fn a_plain_timeout_goes_on_in_the_same_target_dir() {
     let repo = Repo::new();
     let f = setup();
     let svc = f.svc();
     let (b, a, _) = one_task(&svc, &repo);
-    let calls = Rc::new(RefCell::new(Vec::new()));
+    let calls = Rc::new(RefCell::new(Vec::<PathBuf>::new()));
     let env_calls: EnvCalls = Default::default();
-    // The verify timed out (exit 124): it could not run, so it runs again in a clean dir.
+    // Killed at its time limit, with no build lock held: what it built is good, and the retry
+    // goes on from there.
+    let mut results = vec![ran(0, "ok"), ran(124, "timed out after 1200000ms")];
+    let seen = calls.clone();
+    let verify: VerifyFn<'static> = Box::new(move |_, cwd| {
+        seen.borrow_mut().push(cwd.to_path_buf());
+        results.pop().expect("one run and one retry")
+    });
     let r = run(
         &svc,
         &f,
-        opts(
-            plain(&calls, ran(124, "timed out after 1200000ms"), ran(0, "ok")),
-            with_env(&env_calls, ran(0, "ok"), ran(0, "ok")),
-        ),
+        opts(verify, with_env(&env_calls, ran(0, "ok"), ran(0, "ok"))),
     );
     let it = item(&svc, &a);
     assert_eq!(it.state, ItemState::Landed, "{r:?}");
@@ -786,16 +793,12 @@ fn env_failure_retries_clean_then_lands() {
         it.reason
             .as_deref()
             .unwrap_or("")
-            .contains("clean target dir"),
+            .contains("green on the retry"),
         "{:?}",
         it.reason
     );
-    assert_eq!(
-        calls.borrow().len(),
-        1,
-        "an env failure is not rerun as red"
-    );
-    assert_eq!(env_calls.borrow().len(), 1);
+    assert_eq!(calls.borrow().len(), 2, "one run and its retry");
+    assert!(env_calls.borrow().is_empty(), "no clean target dir");
     assert!(no_fix_tasks(&svc, &b));
     assert!(
         svc.list_evidence(&a)

@@ -169,6 +169,19 @@ pub fn select(c: &Commands, changed: &[String]) -> Selection {
             _ => return Selection::Full,
         }
     }
+    expand(related, changed).map_or(Selection::Full, Selection::Related)
+}
+
+/// `related` with [`FILES_PLACEHOLDER`] replaced by `changed`; `None` when nothing changed or a
+/// path is not a plain repo path.
+pub fn expand(related: &[String], changed: &[String]) -> Option<Vec<String>> {
+    if changed.is_empty()
+        || changed
+            .iter()
+            .any(|p| crate::scope::to_repo_path(p).is_err())
+    {
+        return None;
+    }
     let mut argv = Vec::with_capacity(related.len() + changed.len());
     for w in related {
         if w == FILES_PLACEHOLDER {
@@ -179,7 +192,7 @@ pub fn select(c: &Commands, changed: &[String]) -> Selection {
             argv.push(w.clone());
         }
     }
-    Selection::Related(argv)
+    Some(argv)
 }
 
 #[cfg(test)]

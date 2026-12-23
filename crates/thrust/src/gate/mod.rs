@@ -129,6 +129,14 @@ struct Touched {
     staged: Vec<String>,
 }
 
+impl GateCtx {
+    /// The declared commands a refusal may name. Only the tiers allow one: without them, naming
+    /// it sends the worker back to a call that is refused again.
+    fn allowed_declared(&self) -> &[Vec<String>] {
+        if self.tiered { &self.declared } else { &[] }
+    }
+}
+
 /// What a call touches; `Err` when the gate cannot tell, with the T3 ways forward. The held
 /// tasks' own board commands (`<thrust> task done|note|... <id>`) write only the board DB.
 /// `bound`: the tiered gate's T1 for the task the call is bound to ([`tiers`]).
@@ -199,8 +207,9 @@ fn targets(input: &PreToolUse<'_>, ctx: &GateCtx, bound: Option<&str>) -> Result
                     tiers::reroute(
                         &cmd,
                         d,
-                        &ctx.declared,
-                        bound.or(ids.first().copied()).unwrap_or("<id>")
+                        ctx.allowed_declared(),
+                        bound.or(ids.first().copied()).unwrap_or("<id>"),
+                        ctx.headless,
                     ),
                 )),
             }
@@ -309,7 +318,7 @@ fn learned(input: &PreToolUse<'_>, ctx: &GateCtx) -> Option<Decision> {
         "deny" => Some(Decision::Deny(format!(
             "thrust gate: learned rule {id} denies commands shaped `{shape}`: contained runs of it wrote outside the writeScope.{t3}",
             id = rule.id,
-            t3 = tiers::reroute(cmd, d, &ctx.declared, &task.task.id)
+            t3 = tiers::reroute(cmd, d, ctx.allowed_declared(), &task.task.id, ctx.headless)
         ))),
         "allow" if ctx.headless || rule.pinned => containable(input, ctx).ok().map(|_| {
             let how = if rule.pinned {
@@ -652,7 +661,7 @@ pub fn decide(input: &PreToolUse<'_>, ctx: &GateCtx) -> Decision {
                         } else {
                             Dialect::PowerShell
                         };
-                        tiers::reroute(cmd, d, &ctx.declared, id)
+                        tiers::reroute(cmd, d, ctx.allowed_declared(), id, ctx.headless)
                     })
                     .unwrap_or_default();
                 return Decision::Deny(format!(

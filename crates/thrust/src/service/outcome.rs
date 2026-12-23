@@ -121,6 +121,7 @@ pub fn fingerprint(scope: &[String]) -> String {
 
 /// The task's [`Config`] from the repo's `.thrust` settings and skills and the task's plan.
 fn config(c: &Conn, task: &Task) -> Config {
+    let (ctx_off, ctx_on) = ctx_switches(c, &task.id);
     use thrust_core::setup::skill::{REPO_ARCHITECTURE, SELF_TEST};
     let root: Option<String> = c
         .query_row(
@@ -179,7 +180,8 @@ fn config(c: &Conn, task: &Task) -> Config {
         profile_hash,
         scaffold: !skills.is_empty(),
         plan_scaffold: plan_scaffold(c, &task.board_id),
-        ctx_off: ctx_off(c, &task.id),
+        ctx_off,
+        ctx_on,
     }
 }
 
@@ -193,9 +195,9 @@ fn plan_scaffold(c: &Conn, board_id: &str) -> bool {
     .is_ok()
 }
 
-/// The switched-off context sections of the task's latest session with a context manifest
-/// (`runner::spawn::record_manifest`); empty when none was recorded or it cannot be read.
-fn ctx_off(c: &Conn, task_id: &str) -> Vec<String> {
+/// The `off` and `on` lists of the task's latest session with a context manifest
+/// (`runner::spawn::record_manifest`); each empty when none was recorded or it cannot be read.
+fn ctx_switches(c: &Conn, task_id: &str) -> (Vec<String>, Vec<String>) {
     let data: Option<String> = c
         .query_row(
             "SELECT data_json FROM events WHERE task_id = ?1 AND type = 'observed'
@@ -205,9 +207,14 @@ fn ctx_off(c: &Conn, task_id: &str) -> Vec<String> {
             |r| r.get(0),
         )
         .ok();
-    data.and_then(|d| serde_json::from_str::<serde_json::Value>(&d).ok())
-        .and_then(|v| serde_json::from_value(v.get("off")?.clone()).ok())
-        .unwrap_or_default()
+    let manifest = data.and_then(|d| serde_json::from_str::<serde_json::Value>(&d).ok());
+    let list = |key: &str| -> Vec<String> {
+        manifest
+            .as_ref()
+            .and_then(|v| serde_json::from_value(v.get(key)?.clone()).ok())
+            .unwrap_or_default()
+    };
+    (list("off"), list("on"))
 }
 
 fn count(n: i64) -> u32 {
@@ -442,14 +449,14 @@ mod tests {
     }
 
     #[test]
-    fn ctx_off_comes_from_the_latest_context_manifest() {
+    fn ctx_switches_come_from_the_latest_context_manifest() {
         use thrust_store::{EventType, OpenMode, Store};
 
         let dir = tempfile::tempdir().unwrap();
         let mut db = Store::open(&dir.path().join("b.sqlite"), OpenMode::ReadWrite).unwrap();
         crate::clock::install(&mut db);
-        let off = |db: &Store| db.read(|c| Ok(ctx_off(c, "t"))).unwrap();
-        assert!(off(&db).is_empty(), "no manifest: every section on");
+        let switches = |db: &Store| db.read(|c| Ok(ctx_switches(c, "t"))).unwrap();
+        assert_eq!(switches(&db), Default::default(), "no manifest");
         for (sid, data) in [
             (
                 "s0",
@@ -457,11 +464,15 @@ mod tests {
             ),
             (
                 "s1",
-                serde_json::json!({"action": "context-manifest", "off": ["memory"]}),
+                serde_json::json!({"action": "context-manifest", "off": ["memory"], "on": ["history"]}),
             ),
             (
                 "s2",
-                serde_json::json!({"action": "context-manifest", "off": ["archmap", "memory"]}),
+                serde_json::json!({
+                    "action": "context-manifest",
+                    "off": ["archmap", "memory"],
+                    "on": ["history-tool"],
+                }),
             ),
         ] {
             db.write(|tx| {
@@ -470,15 +481,28 @@ mod tests {
             })
             .unwrap();
         }
-        assert_eq!(off(&db), ["archmap", "memory"]);
+        let (ctx_off, ctx_on) = switches(&db);
+        assert_eq!(ctx_off, ["archmap", "memory"]);
+        assert_eq!(ctx_on, ["history-tool"]);
         let config = Config {
-            ctx_off: off(&db),
+            ctx_off,
+            ctx_on,
             ..Config::default()
         };
         let v = serde_json::to_value(&config).unwrap();
         assert_eq!(v["ctxOff"], serde_json::json!(["archmap", "memory"]));
+        assert_eq!(v["ctxOn"], serde_json::json!(["history-tool"]));
         let none = serde_json::to_value(Config::default()).unwrap();
         assert!(none.get("ctxOff").is_none(), "{none}");
+        assert!(none.get("ctxOn").is_none(), "{none}");
+        // A later manifest without `on` (none in effect) leaves the fingerprint without it.
+        db.write(|tx| {
+            let data = serde_json::json!({"action": "context-manifest", "off": []});
+            tx.append_event("b", EventType::Observed, Some("t"), Some("s3"), data)?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(switches(&db), Default::default());
     }
 
     #[test]
