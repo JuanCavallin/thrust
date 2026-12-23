@@ -1,6 +1,10 @@
 //! `cargo xtask affected -- <files...>`: runs only the test targets a change maps to, so a red
 //! change fails before the full check. It is a quick first look, never a replacement for
 //! `cargo xtask ci`: a path with no quick target selects nothing.
+//!
+//! `cargo xtask affected --merge -- <files...>` is what a merge can run while the full check
+//! waits for the last one: formatting, clippy over every target (so all tests still compile),
+//! then the selection widened by [`related_tests`]. It does not print what it selected.
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
@@ -62,18 +66,97 @@ pub fn select(root: &Path, files: &[String]) -> Affected {
     out
 }
 
+/// Integration tests to run for a source file no test name matches: broad and quick to read.
+const FALLBACK_TESTS: [&str; 3] = ["cli_contracts", "golden", "hooks"];
+
+/// The integration tests a merge of `files` runs: those whose file name shares a word with a
+/// changed source path (`src/service/merge/gate.rs` selects `merge*` and `gate*`), and
+/// [`FALLBACK_TESTS`] for a source file or test helper that matches none.
+pub fn related_tests(files: &[String], tests: &[String]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for file in files {
+        let file = file.replace('\\', "/");
+        let Some(rest) = file.strip_prefix("crates/") else {
+            continue;
+        };
+        let parts: Vec<&str> = rest.split('/').skip(1).collect();
+        let words: Vec<&str> = match parts.as_slice() {
+            ["src", "runner", rest @ ..] => std::iter::once("run").chain(words_of(rest)).collect(),
+            ["src", rest @ ..] => words_of(rest).collect(),
+            ["tests", "common", ..] => Vec::new(),
+            _ => continue,
+        };
+        let hits: Vec<&String> = tests
+            .iter()
+            .filter(|t| t.split('_').any(|w| words.contains(&w)))
+            .collect();
+        if hits.is_empty() {
+            let known = |f: &&str| tests.iter().any(|t| t == f);
+            out.extend(
+                FALLBACK_TESTS
+                    .iter()
+                    .copied()
+                    .filter(known)
+                    .map(str::to_owned),
+            );
+        }
+        out.extend(hits.into_iter().cloned());
+    }
+    out
+}
+
+/// The words of a source path that can name a test; layer names such as `service` do not.
+fn words_of<'a>(parts: &'a [&'a str]) -> impl Iterator<Item = &'a str> {
+    parts
+        .iter()
+        .flat_map(|p| p.trim_end_matches(".rs").split('_'))
+        .filter(|w| !matches!(*w, "mod" | "lib" | "main" | "service" | "cli" | "runner"))
+}
+
+/// The names of the integration test files in `root`'s crates.
+fn test_names(root: &Path) -> Vec<String> {
+    let crates = std::fs::read_dir(root.join("crates")).into_iter().flatten();
+    crates
+        .flatten()
+        .flat_map(|c| {
+            std::fs::read_dir(c.path().join("tests"))
+                .into_iter()
+                .flatten()
+        })
+        .flatten()
+        .filter_map(|f| Some(f.file_name().to_str()?.strip_suffix(".rs")?.to_owned()))
+        .collect()
+}
+
 pub fn run(root: &Path, args: &[String]) -> anyhow::Result<()> {
-    let files = match args {
-        [sep, files @ ..] if sep == "--" => files,
-        _ => anyhow::bail!("usage: cargo xtask affected -- <files...>"),
+    let (merge, files) = match args {
+        [sep, files @ ..] if sep == "--" => (false, files),
+        [flag, sep, files @ ..] if flag == "--merge" && sep == "--" => (true, files),
+        _ => anyhow::bail!("usage: cargo xtask affected [--merge] -- <files...>"),
     };
-    let Some(args) = select(root, files).cargo_args() else {
+    let mut selected = select(root, files);
+    if merge {
+        selected
+            .tests
+            .extend(related_tests(files, &test_names(root)));
+        cargo(root, &["fmt", "--all", "--check"])?;
+        #[rustfmt::skip]
+        cargo(root, &["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"])?;
+    }
+    let Some(args) = selected.cargo_args() else {
         println!("affected: nothing quick to run");
         return Ok(());
     };
-    eprintln!("xtask affected: cargo {}", args.join(" "));
+    if !merge {
+        eprintln!("xtask affected: cargo {}", args.join(" "));
+    }
+    cargo(root, &args)
+}
+
+/// Runs cargo in `root` and exits with its code when it fails.
+fn cargo<S: AsRef<std::ffi::OsStr>>(root: &Path, args: &[S]) -> anyhow::Result<()> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
-    let status = Command::new(cargo).args(&args).current_dir(root).status()?;
+    let status = Command::new(cargo).args(args).current_dir(root).status()?;
     if !status.success() {
         std::process::exit(status.code().unwrap_or(1));
     }
@@ -132,6 +215,32 @@ mod tests {
         ]);
         assert_eq!(got, Affected::default());
         assert_eq!(got.cargo_args(), None);
+    }
+
+    #[test]
+    fn a_merge_widens_a_source_change_to_the_tests_named_like_it() {
+        let names = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let tests = names(&[
+            "merge",
+            "merge_batch",
+            "gate",
+            "golden",
+            "run_mode",
+            "cli_plan",
+        ]);
+        let pick = |f: &str| {
+            related_tests(&names(&[f]), &tests)
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            pick("crates/thrust/src/service/merge/gate.rs"),
+            ["gate", "merge", "merge_batch"]
+        );
+        assert_eq!(pick("crates\\thrust\\src\\runner\\mod.rs"), ["run_mode"]);
+        assert_eq!(pick("crates/thrust/src/cli/mod.rs"), ["golden"]);
+        assert_eq!(pick("crates/thrust/tests/common/mod.rs"), ["golden"]);
+        assert!(pick("docs/merge.md").is_empty());
     }
 
     #[test]

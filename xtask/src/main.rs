@@ -6,6 +6,7 @@
 //! orchestration benchmark on the fake `claude` (`--check`: against the stored thresholds); `eval`
 //! runs paired arms on the eval set and the bench fixtures (docs/eval.md); `brief` runs cargo and
 //! prints only errors, failing tests and a count (`ci --brief` does it for each step);
+//! `suite` runs every test program, several at a time, and goes on where a killed run stopped;
 //! `affected` runs only the test targets the named changed files map to.
 mod affected;
 mod bench_orch;
@@ -15,6 +16,7 @@ mod eval;
 mod golden;
 mod sim_sweep;
 mod size;
+mod suite;
 mod sync_skills;
 
 use std::path::{Path, PathBuf};
@@ -24,6 +26,7 @@ fn main() -> anyhow::Result<()> {
     let root = workspace_root();
     let root = root.as_path();
     match args.first().map(String::as_str) {
+        Some("suite") => suite::run(root),
         Some("sync-skills") => sync_skills::run(root, &args[1..]).map_err(anyhow::Error::msg),
         Some("cards") => cards::run(root, &args[1..]),
         Some("ci") => ci(root, args.get(1).map(String::as_str) == Some("--brief")),
@@ -35,7 +38,7 @@ fn main() -> anyhow::Result<()> {
         Some("sim") => sim_sweep::run(root, &args[1..]),
         _ => anyhow::bail!(
             "usage: cargo xtask sync-skills [--check] | cargo xtask cards [--check] \
-             | cargo xtask ci [--brief] | cargo xtask affected -- <files...> | cargo xtask size \
+             | cargo xtask ci [--brief] | cargo xtask affected [--merge] -- <files...> | cargo xtask suite | cargo xtask size \
              | cargo xtask bench orch [--check] [--thresholds <file>] \
              | cargo xtask eval --fingerprint A,B --runs N --budget <usd> [--dry-run] \
              | cargo xtask sim sweep [--history <dir>] [--workers 1,2,4,8] [--max-files 2,5,15] [--json] \
@@ -121,7 +124,7 @@ fn ci(root: &Path, brief: bool) -> anyhow::Result<()> {
 }
 
 /// The cargo commands of the test step. Every test binary runs, so one red binary does not hide
-/// the next. nextest runs no doctests, so they follow on their own.
+/// the next. Neither [`suite`] nor nextest runs doctests, so they follow on their own.
 fn test_steps(nextest: bool) -> Vec<Vec<&'static str>> {
     if nextest {
         vec![
@@ -129,7 +132,7 @@ fn test_steps(nextest: bool) -> Vec<Vec<&'static str>> {
             vec!["test", "--workspace", "--doc"],
         ]
     } else {
-        vec![vec!["test", "--workspace", "--no-fail-fast"]]
+        vec![vec!["xtask", "suite"], vec!["test", "--workspace", "--doc"]]
     }
 }
 
@@ -166,7 +169,7 @@ mod tests {
     fn nextest_replaces_the_test_step_only_when_asked() {
         assert_eq!(
             test_steps(false),
-            [["test", "--workspace", "--no-fail-fast"]]
+            [&["xtask", "suite"][..], &["test", "--workspace", "--doc"]]
         );
         assert_eq!(
             test_steps(true),
