@@ -5,7 +5,9 @@
 //! `size` builds the release binary and checks it against the 6 MiB budget; `bench orch` runs the
 //! orchestration benchmark on the fake `claude` (`--check`: against the stored thresholds); `eval`
 //! runs paired arms on the eval set and the bench fixtures (docs/eval.md); `brief` runs cargo and
-//! prints only errors, failing tests and a count (`ci --brief` does it for each step).
+//! prints only errors, failing tests and a count (`ci --brief` does it for each step);
+//! `affected` runs only the test targets the named changed files map to.
+mod affected;
 mod bench_orch;
 mod brief;
 mod cards;
@@ -26,13 +28,14 @@ fn main() -> anyhow::Result<()> {
         Some("cards") => cards::run(root, &args[1..]),
         Some("ci") => ci(root, args.get(1).map(String::as_str) == Some("--brief")),
         Some("brief") => brief::run(root, &args[1..]),
+        Some("affected") => affected::run(root, &args[1..]),
         Some("size") => size::run(root, &args[1..]),
         Some("bench") => bench_orch::run(root, &args[1..]),
         Some("eval") => eval::run(root, &args[1..]),
         Some("sim") => sim_sweep::run(root, &args[1..]),
         _ => anyhow::bail!(
             "usage: cargo xtask sync-skills [--check] | cargo xtask cards [--check] \
-             | cargo xtask ci [--brief] | cargo xtask size \
+             | cargo xtask ci [--brief] | cargo xtask affected -- <files...> | cargo xtask size \
              | cargo xtask bench orch [--check] [--thresholds <file>] \
              | cargo xtask eval --fingerprint A,B --runs N --budget <usd> [--dry-run] \
              | cargo xtask sim sweep [--history <dir>] [--workers 1,2,4,8] [--max-files 2,5,15] [--json] \
