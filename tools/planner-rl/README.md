@@ -67,6 +67,9 @@ its own generation and evaluation example. Session concurrency affects launcher
 wall time and rate-limit pressure. Worker startup, critical path and merge costs
 belong to the planned execution and can be estimated offline with `speedup.py`.
 Its `cost×` column prices tokens by the models in `.thrust/settings.json` `tiers`.
+Each score carries `costVersion`. Version 2 charges 0.68 minutes of spin-up per
+task (measured) and half of a conflicting task's minutes as rework (assumed).
+Scalars from different versions do not compare: rescore both sides first.
 
 `--max-evals` is cumulative and GEPA checks it at iteration boundaries.
 `--max-claude-calls` is a separate cumulative cap that includes reflections and

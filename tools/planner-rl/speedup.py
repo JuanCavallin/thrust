@@ -46,6 +46,16 @@ def price_factor(completion, tiers, solo_model):
     return weighted / (total * price(solo_model)) if total else 1.0
 
 
+# Spin-up minutes in `taxMinutes` before the reward carried `costVersion` and `reworkMinutes`.
+V1_SPINUP_MIN = 0.5
+
+
+def rework_minutes(reward, tasks):
+    if reward.get("reworkMinutes") is not None:
+        return reward["reworkMinutes"]
+    return max(0.0, (reward.get("taxMinutes") or 0.0) - V1_SPINUP_MIN * tasks)
+
+
 def metrics(reward, cost):
     if not reward.get("valid"):
         return None
@@ -54,7 +64,7 @@ def metrics(reward, cost):
     tasks = reward.get("tasks") or 1
     if solo <= 0 or critical <= 0:
         return None
-    rework = max(0.0, (reward.get("taxMinutes") or 0.0) - cost.spinup_min * tasks)
+    rework = rework_minutes(reward, tasks)
     single_tokens = solo * cost.tokens_per_min + cost.spinup_tokens
     tokens = solo * cost.tokens_per_min + tasks * cost.spinup_tokens + rework * cost.tokens_per_min
     single_wall = solo + cost.spinup_min + cost.merge_gate_min
@@ -72,14 +82,15 @@ def metrics(reward, cost):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("rows", type=Path, nargs="+")
-    parser.add_argument("--spinup-min", type=float, default=0.5)
-    parser.add_argument("--spinup-tokens", type=float, default=20_000)
+    # Measured on this repo's board runs, 2026-12-22: 11 sessions and 79 merges.
+    parser.add_argument("--spinup-min", type=float, default=0.68)
+    parser.add_argument("--spinup-tokens", type=float, default=85_027)
     parser.add_argument("--tokens-per-min", type=float, default=6_000)
     parser.add_argument("--settings", type=Path, default=SETTINGS,
                         help="settings file whose `tiers` price cost_ratio")
     parser.add_argument("--solo-model", default="claude-opus-5-6",
                         help="model of the single-agent baseline and of unmapped tiers")
-    parser.add_argument("--merge-gate-min", type=float, default=3.0,
+    parser.add_argument("--merge-gate-min", type=float, default=4.7,
                         help="minutes per merge gate run")
     parser.add_argument("--merge-batch", type=int, default=1, help="tasks landed per merge gate run")
     parser.add_argument("--target-speedup", type=float, default=10.0)
