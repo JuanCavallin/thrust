@@ -117,6 +117,25 @@ impl Git {
         Ok(common)
     }
 
+    /// Starts `git maintenance run --auto` and does not wait for it. Best effort: git decides
+    /// whether there is anything to do, and a failure only leaves it for the next time.
+    pub fn maintain(&self) {
+        let Ok(hooks) = hooks_path_option() else {
+            return;
+        };
+        let mut cmd = Command::new(git_program());
+        cmd.args(["-c", &hooks, "maintenance", "run", "--auto", "--quiet"])
+            .current_dir(&self.cwd)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        hide_window(&mut cmd);
+        if let Ok(mut child) = cmd.spawn() {
+            thread::spawn(move || child.wait());
+        }
+    }
+
     fn run_once(&self, args: &[&str]) -> Result<Output, GitError> {
         let mut cmd = Command::new(git_program());
         cmd.arg("-c").arg(hooks_path_option()?).args([
@@ -124,6 +143,10 @@ impl Git {
             "core.autocrlf=false",
             "-c",
             "core.quotepath=false",
+            // Housekeeping after a commit or merge is a process each time: a merge run starts it
+            // once at its end instead ([`Git::maintain`]).
+            "-c",
+            "maintenance.auto=false",
         ]);
         if cfg!(windows) {
             cmd.args(["-c", "core.longpaths=true"]);

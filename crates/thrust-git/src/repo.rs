@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::{Git, GitError};
@@ -82,8 +83,69 @@ fn is_not_a_repo(stderr: &str) -> bool {
     stderr.contains("not a git repository") || stderr.contains("must be run in a work tree")
 }
 
-/// The board key for `cwd`, or `None` outside a repository (or in a bare one).
+/// What the answer for a directory depends on, read without git: the nearest `.git` above it
+/// (and, for a linked worktree, where that file points).
+type Marker = (PathBuf, Option<Vec<u8>>);
+
+fn marker(cwd: &Path) -> Option<Marker> {
+    cwd.ancestors().find_map(|d| {
+        let dot = d.join(".git");
+        let meta = std::fs::metadata(&dot).ok()?;
+        let content = if meta.is_dir() {
+            None
+        } else {
+            Some(std::fs::read(&dot).ok()?)
+        };
+        Some((dot, content))
+    })
+}
+
+/// When the repository's config was last written, and its size.
+fn config_stamp(common: &Path) -> Option<(std::time::SystemTime, u64)> {
+    let m = std::fs::metadata(common.join("config")).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
+struct Known {
+    cwd: PathBuf,
+    marker: Marker,
+    common: PathBuf,
+    config: Option<(std::time::SystemTime, u64)>,
+    id: RepoId,
+}
+
+/// The board key for `cwd`, or `None` outside a repository (or in a bare one). Asked of git once
+/// per directory and process, and again when its `.git` or the repository's config changed.
 pub fn repo_key(cwd: &Path) -> Result<Option<RepoId>, GitError> {
+    static CACHE: Mutex<Vec<Known>> = Mutex::new(Vec::new());
+    let cache = || CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    // A relative directory means another place once the process moves.
+    let Some(marker) = Some(cwd).filter(|c| c.is_absolute()).and_then(marker) else {
+        return Ok(ask_repo_key(cwd)?.map(|(id, _)| id));
+    };
+    let known = cache()
+        .iter()
+        .find(|k| k.cwd == cwd && k.marker == marker && k.config == config_stamp(&k.common))
+        .map(|k| k.id.clone());
+    if known.is_some() {
+        return Ok(known);
+    }
+    let Some((id, common)) = ask_repo_key(cwd)? else {
+        return Ok(None);
+    };
+    let mut c = cache();
+    c.retain(|k| k.cwd != cwd);
+    c.push(Known {
+        cwd: cwd.to_path_buf(),
+        marker,
+        config: config_stamp(&common),
+        common,
+        id: id.clone(),
+    });
+    Ok(Some(id))
+}
+
+fn ask_repo_key(cwd: &Path) -> Result<Option<(RepoId, PathBuf)>, GitError> {
     let git = Git::new(cwd).with_timeout(REPO_KEY_TIMEOUT);
     // One spawn for both paths: hooks pay for every process start.
     let out = match git.run(&[
@@ -111,11 +173,12 @@ pub fn repo_key(cwd: &Path) -> Result<Option<RepoId>, GitError> {
         Err(e) => return Err(e),
     };
     let common = std::path::absolute(common)?;
-    Ok(Some(RepoId {
+    let id = RepoId {
         key: normalize_repo_path(&common.to_string_lossy(), cfg!(windows)),
         toplevel: std::path::absolute(top)?,
         fold_case,
-    }))
+    };
+    Ok(Some((id, common)))
 }
 
 #[cfg(test)]
