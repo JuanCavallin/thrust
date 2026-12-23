@@ -23,7 +23,9 @@
 //!
 //! The repo's `.thrust/commands.json`, read from the gate worktree, adds two steps before the
 //! verify: `setup` once per worktree (marked in its git dir) and `related`, the related tests,
-//! when [`commands::select`] picks them for the change. Without the file the gate is unchanged.
+//! when [`commands::select`] picks them for the change. A red `related` ends the gate only when
+//! its failing tests stay red on a rerun and the target answers for them; else the verify
+//! decides. Without the file the gate is unchanged.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -137,7 +139,7 @@ pub fn run(cx: &mut GateCx<'_, '_>, item: &MergeItem) -> Result<GateOutcome> {
     }
     // A bad commands file is no gate of its own: the board verify still decides.
     if let Ok(Some(c)) = commands::load(cx.worktree)
-        && let Some(o) = repo_commands(cx, item, &c, &sha)?
+        && let Some(o) = repo_commands(cx, item, &repo_key, &c, &sha)?
     {
         return Ok(o);
     }
@@ -475,11 +477,14 @@ fn targeted_base(
 const SETUP_MARKER: &str = "thrust-gate-setup";
 
 /// The repo's own steps before the verify: `setup` once per gate worktree, then the related
-/// tests when [`commands::select`] picks them for the change from `t0`. `Some` is the gate's
-/// outcome when a step failed; `None` lets the verify run.
+/// tests when [`commands::select`] picks them for the change from `t0`. A red related step gets
+/// the verify's care: its failing tests are rerun here, then run at the target. `Some` is the
+/// gate's outcome when that settles it; `None` lets the verify run, also when a red proves
+/// nothing (a flake, a build error, tests the target does not have).
 fn repo_commands(
     cx: &mut GateCx<'_, '_>,
     item: &MergeItem,
+    repo_key: &str,
     c: &Commands,
     sha: &str,
 ) -> Result<Option<GateOutcome>> {
@@ -516,9 +521,40 @@ fn repo_commands(
     if is_env_failure(r.exit) {
         return Ok(Some(GateOutcome::Env { exit: r.exit }));
     }
-    Ok(Some(GateOutcome::OwnedRed {
-        tail: tail_chars(&r.output_tail, VERIFY_OUTPUT_TAIL).to_owned(),
-    }))
+    // Without test ids (a build error, a runner that is not cargo) there is nothing to rerun.
+    let Some(targets) = rerun_targets(&r.output_tail) else {
+        return Ok(None);
+    };
+    match targeted(cx, item, sha, &targets)? {
+        Targeted::Red => {}
+        Targeted::Green => {
+            // `relatedSha`, not `sha`: the drift report reads a flaky `sha` as "the verify of
+            // this commit recovered", and that verify has not run yet.
+            let data = json!({
+                "flaky": true,
+                "step": "related",
+                "relatedSha": sha,
+                "firstExit": r.exit,
+                "tests": ids(&targets),
+            });
+            cx.svc.tx(|tx| {
+                Service::write_evidence(tx, &item.task_id, RUNNER_SESSION, "merge", true, &data)?;
+                Ok(())
+            })?;
+            return Ok(None);
+        }
+        Targeted::Env(exit) => return Ok(Some(GateOutcome::Env { exit })),
+        Targeted::Unusable => return Ok(None),
+    }
+    Ok(match targeted_base(cx, item, repo_key, &targets)? {
+        Base::Verdict(true) => Some(GateOutcome::OwnedRed {
+            tail: tail_chars(&r.output_tail, VERIFY_OUTPUT_TAIL).to_owned(),
+        }),
+        Base::Verdict(false) => Some(GateOutcome::BaseRed),
+        Base::Env(exit) => Some(GateOutcome::Env { exit }),
+        // The tests are not at the target: no verdict from here.
+        Base::Unusable => None,
+    })
 }
 
 /// The repo paths changed between the merge base with `t0` and HEAD; empty when git cannot
