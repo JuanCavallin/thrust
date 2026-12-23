@@ -111,6 +111,18 @@ command that may stop at its first failure. A failing test the task added is not
 tip: the targeted base run then runs nothing, which counts as no verdict (it is rerun in the task's
 worktree only), and the whole base check, cached per tip, says whether the base itself is red.
 
+## Build time and nextest
+
+`cargo xtask ci` builds the tests (`cargo test --workspace --no-run`) as its own `build` step before
+it runs them, so `gate_steps` records compile and test time apart.
+
+`THRUST_NEXTEST=1` replaces the test step with `cargo nextest run --workspace --no-fail-fast`, which
+runs test binaries in parallel, then `cargo test --workspace --doc` (nextest runs no doctests).
+cargo-nextest is a developer tool you install yourself; with the variable set and the tool missing,
+`ci` fails at once and says so. Unset, the tests run under `cargo test` as before. The merge gate
+reads nextest's `FAIL` lines to rerun just the failing tests. `ci --brief` drops those lines, so a
+red run there is rerun whole.
+
 ## Affected tests
 
 `cargo xtask affected -- <files...>` runs only the test targets that the changed files map to, in one
