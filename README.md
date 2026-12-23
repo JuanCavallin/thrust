@@ -86,6 +86,9 @@ checkpoint in a fresh session. Running work stays on its current CLI when the wi
     A board you paused with `board pause` keeps its items queued until `board resume`; `--force`
     gates them anyway, for draining the queue by hand. `--merged` only records items you already
     merged into the target yourself, and notes that no check ran.
+  - `thrust merge check --board <id> --related '["cmd","{files}"]'` checks each merge with that
+    command on its changed files, and runs the full verify once, on the board's last merge;
+    `--full` turns it off.
   - `thrust merge status` lists items. With `--approval manual`, a green item waits for
     `thrust merge approve <taskId>` (or `thrust merge reject <taskId> <reason>`).
   - `task verify` does not apply: the merge queue's verify is the gate.

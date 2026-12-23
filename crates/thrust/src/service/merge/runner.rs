@@ -76,7 +76,7 @@ pub const INFRA_RETRIES: u32 = 2;
 /// The wait before the first infra retry; each later retry waits twice as long.
 pub const INFRA_BACKOFF: Duration = Duration::from_secs(15);
 /// The landed note of an item that was green only on an infra retry.
-const INFRA_GREEN_NOTE: &str = "infra: green on the retry in a clean target dir after a build-infrastructure or environment failure";
+const INFRA_GREEN_NOTE: &str = "infra: green on the retry (in a clean target dir, or the same one after a timeout) after a build-infrastructure or environment failure";
 /// The subject of thrust's conflict-staging commit; recovery recognizes it.
 pub const STAGE_SUBJECT: &str = "thrust: stage merge conflict";
 /// How often an idle drain looks at the queue while a shadow verifier is still running.
@@ -289,6 +289,8 @@ pub fn drain_with(
     for it in &running {
         rep.recovered.push(recover_running(svc, it)?);
     }
+    // The repository the last landed item is in: git's housekeeping runs there at the end.
+    let mut landed_in: Option<String> = None;
     let mut base_cache: HashMap<String, bool> = HashMap::new();
     let mut skip: Vec<String> = Vec::new();
     let mut pending: Option<prefetch::Pending> = None;
@@ -374,7 +376,11 @@ pub fn drain_with(
             }
         }
         // A batch is verified as one: nothing to prefetch behind it.
-        if o.prefetch && group.len() == 1 {
+        // Neither does a related check: the item's command depends on what lands before it.
+        if o.prefetch
+            && group.len() == 1
+            && svc.read(|c| super::related_check(c, &board.id))?.is_none()
+        {
             pending = start_prefetch(svc, &board, &repo, gated)?;
         }
         let mut run = Run {
@@ -386,6 +392,7 @@ pub fn drain_with(
             base_cache: &mut base_cache,
             fresh: Vec::new(),
             prepare_only: false,
+            together: group.iter().map(|i| i.task_id.clone()).collect(),
             verifying: &mut verifying,
         };
         let done = if group.len() == 1 {
@@ -397,6 +404,9 @@ pub fn drain_with(
             batching = false;
         }
         for (report, step) in done.items {
+            if report.state == ItemState::Landed {
+                landed_in = Some(board.repo_root.clone());
+            }
             rep.items.push(report);
             match step {
                 Step::Next => {}
@@ -424,6 +434,9 @@ pub fn drain_with(
     }
     // Only a stopped drain gets here with verifiers running: a stop is not waited out.
     verifier::reap(svc, &mut verifying, false);
+    if let Some(root) = landed_in {
+        Git::new(root).maintain();
+    }
     Ok(rep)
 }
 
@@ -542,6 +555,8 @@ struct Run<'r, 'a, 's> {
     fresh: Vec<PathBuf>,
     /// Steps 2-4 only: [`Run::steps`] ends with [`End::Ready`] once the item has passed its holds.
     prepare_only: bool,
+    /// The tasks the check now running covers: a batch's, or the one item's.
+    together: Vec<String>,
     /// Shadow verifier runs in flight (see [`drain_with`]).
     verifying: &'r mut Vec<verifier::Pending>,
 }
@@ -587,7 +602,8 @@ impl Run<'_, '_, '_> {
     /// the base check behind a base red) is infra, or a check the runner killed at its timeout,
     /// runs the whole gate again with CARGO_TARGET_DIR off the shared dir, after a backoff, up
     /// to [`INFRA_RETRIES`] times (`retries` counts them over the item's life); from the first
-    /// retry on this item's gates stay clean, and infra after the last is final. A gate that
+    /// retry on this item's gates stay clean, and infra after the last is final. Only a plain
+    /// timeout, with no build lock held, goes on in the same target dir. A gate that
     /// could not start (missing program, signal) gets one retry. A cached base result is only
     /// ever a real one.
     fn verify(
@@ -598,8 +614,13 @@ impl Run<'_, '_, '_> {
         t0: &str,
         retries: &mut u32,
     ) -> Result<Gate> {
+        let related = self.related_argv(wt, t0)?;
+        let private = related.is_some();
+        let argv = related.as_deref().unwrap_or(argv);
+        // Set by a plain timeout: the next run goes on from the same build.
+        let mut warm = false;
         loop {
-            let is_clean = *retries > 0;
+            let is_clean = *retries > 0 && !warm;
             let main = if is_clean {
                 Some(main_worktree(&self.repo)?)
             } else {
@@ -626,18 +647,27 @@ impl Run<'_, '_, '_> {
                     runs.push((cwd.to_path_buf(), r.clone()));
                     r
                 };
+                if private {
+                    // Keyed by commit alone: another item's related tests say nothing here.
+                    self.base_cache.remove(t0);
+                }
                 let mut cx = GateCx {
                     svc: self.svc,
                     argv,
+                    private,
                     worktree: wt,
                     repo: &self.repo,
                     t0,
                     verify: &mut rec,
                     base_cache: &mut *self.base_cache,
                 };
-                super::gate::run(&mut cx, it)?
+                let r = super::gate::run(&mut cx, it);
+                if private {
+                    self.base_cache.remove(t0);
+                }
+                r?
             };
-            if is_clean && self.stopped() {
+            if *retries > 0 && self.stopped() {
                 return Ok(Gate::Stopped);
             }
             let infra = match &outcome {
@@ -658,13 +688,15 @@ impl Run<'_, '_, '_> {
                     }
                     v
                 }
-                // Killed at its timeout: cargo may have waited on a lock a hung build held.
+                // Killed at its timeout. Unless cargo waited on a lock a hung build held, what
+                // it built so far is good: the retry keeps it.
                 GateOutcome::Env { exit } if *exit == EXIT_TIMEOUT => {
                     let out = runs
                         .iter()
                         .rev()
                         .find(|(_, r)| r.exit == EXIT_TIMEOUT)
                         .map_or("", |(_, r)| r.output_tail.as_str());
+                    warm = !is_clean && !out.contains("waiting for file lock");
                     Some(timeout_infra(out))
                 }
                 _ => None,
@@ -714,6 +746,28 @@ impl Run<'_, '_, '_> {
             }
             *retries += 1;
         }
+    }
+
+    /// The related check for the change in `wt` since `t0`, when a person set one and other
+    /// tasks of the board are still open. `None` means the board's verify: always for the
+    /// board's last merge, so the whole suite runs before the board ends.
+    fn related_argv(&self, wt: &Path, t0: &str) -> Result<Option<Vec<String>>> {
+        let Some(related) = self.svc.read(|c| super::related_check(c, &self.board.id))? else {
+            return Ok(None);
+        };
+        let open = self
+            .svc
+            .read(|c| crate::service::list_tasks(c, &self.board.id))?
+            .into_iter()
+            .any(|t| {
+                !matches!(t.status, TaskStatus::Done | TaskStatus::Cancelled)
+                    && !self.together.contains(&t.id)
+            });
+        if !open {
+            return Ok(None);
+        }
+        let changed = super::gate::changed_files(&Git::new(wt), t0);
+        Ok(thrust_core::commands::expand(&related, &changed))
     }
 
     /// Waits before infra retry number `used + 1`: [`DrainOptions::infra_backoff`] doubled for

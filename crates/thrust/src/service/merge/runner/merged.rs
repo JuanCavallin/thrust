@@ -28,6 +28,7 @@ pub fn land_merged(svc: &Service<'_>, lock: &MergeLock, board: &str) -> Result<D
         base_cache: &mut base_cache,
         fresh: Vec::new(),
         prepare_only: false,
+        together: Vec::new(),
         verifying: &mut verifying,
     };
     for it in svc.read(|c| queue::list_in(c, Some(&board.id), Some(ItemState::Queued)))? {

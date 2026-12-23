@@ -393,9 +393,10 @@ const COMMANDS: &[Cmd] = &[
     },
     Cmd {
         usage: &[
-            "merge run [--board <id>] [--once] [--force | --merged] | status [--json] | approve <taskId> | reject <taskId> <reason>",
+            "merge run [--board <id>] [--once] [--force | --merged] | check --board <id> (--related <json> | --full) | status [--json] | approve <taskId> | reject <taskId> <reason>",
         ],
-        bools: &["once", "force", "merged"],
+        values: &["related"],
+        bools: &["once", "force", "merged", "full"],
         ..Cmd::NONE
     },
     Cmd {

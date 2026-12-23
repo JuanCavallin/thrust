@@ -793,6 +793,7 @@ impl Cx {
                 e.ok(&t, || task_line(&t))
             }
             A::MergeRun => self.merge_run(&e),
+            A::MergeCheck => self.merge_check(&e),
             A::MergeStatus => self.merge_status(&e),
             A::MergeApprove => {
                 let id = self.a.need(2, "task id")?.to_owned();
@@ -1578,12 +1579,8 @@ impl Cx {
     fn merge_run(&self, e: &Emit) -> Out {
         use crate::service::merge::lock::{Acquire, MergeLock};
         let merged = self.a.has("merged");
-        if merged
-            && ["THRUST_HEADLESS", "THRUST_SESSION"]
-                .iter()
-                .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
-        {
-            return Err(usage("only a user can record hand-merged work"));
+        if merged {
+            self.person_only("only a user can record hand-merged work")?;
         }
         if merged && self.a.nonempty("board").is_none() {
             return Err(usage("merge run --merged needs --board <id>"));
@@ -1617,6 +1614,49 @@ impl Cx {
         o.force = self.a.has("force");
         let r = crate::service::merge::runner::drain_with(&svc, &lock, o)?;
         e.ok(&r, || merge_report_text(&r))
+    }
+
+    /// `merge check`: what the board's merges run before the last one. A person's alone, and
+    /// never shown to a worker.
+    fn merge_check(&self, e: &Emit) -> Out {
+        self.person_only("only a user can choose the merge check")?;
+        let Some(id) = self.a.nonempty("board") else {
+            return Err(usage("merge check needs --board <id>"));
+        };
+        let svc = self.svc()?;
+        let id = svc.resolve_board("", Some(id))?.id;
+        let argv: Option<Vec<String>> = match (self.a.value("related"), self.a.has("full")) {
+            (Some(j), false) => Some(
+                serde_json::from_str(j)
+                    .ok()
+                    .filter(|a: &Vec<String>| {
+                        a.first().is_some_and(|p| !p.is_empty())
+                            && a.iter()
+                                .any(|w| w == thrust_core::commands::FILES_PLACEHOLDER)
+                    })
+                    .ok_or_else(|| {
+                        usage("--related takes a JSON array of strings with a \"{files}\" item")
+                    })?,
+            ),
+            (None, true) => None,
+            _ => return Err(usage("merge check needs --related <json> or --full")),
+        };
+        crate::service::merge::set_related_check(&svc, &id, argv.as_deref())?;
+        e.ok(&json!({ "related": argv.is_some() }), || {
+            if argv.is_some() {
+                "merges run the related check; the last one runs the board's verify".to_owned()
+            } else {
+                "every merge runs the board's verify".to_owned()
+            }
+        })
+    }
+
+    /// Refuses a worker session.
+    fn person_only(&self, why: &str) -> std::result::Result<(), CliError> {
+        let worker = ["THRUST_HEADLESS", "THRUST_SESSION"]
+            .iter()
+            .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()));
+        if worker { Err(usage(why)) } else { Ok(()) }
     }
 
     fn merge_status(&self, e: &Emit) -> Out {

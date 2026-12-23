@@ -72,6 +72,8 @@ pub enum GateOutcome {
 pub struct GateCx<'a, 'v> {
     pub svc: &'a Service<'a>,
     pub argv: &'a [String],
+    /// `argv` is a check workers must not see: records leave out the command.
+    pub private: bool,
     pub worktree: &'a Path,
     /// The repo, for the scratch worktree.
     pub repo: &'a Git,
@@ -80,6 +82,17 @@ pub struct GateCx<'a, 'v> {
     pub verify: &'a mut (dyn FnMut(&[String], &Path) -> RunResult + 'v),
     /// Base results per target SHA, for this drain.
     pub base_cache: &'a mut HashMap<String, bool>,
+}
+
+impl GateCx<'_, '_> {
+    /// `argv` as a record may show it.
+    fn shown(&self, argv: &[String]) -> Value {
+        if self.private {
+            json!(["merge", "check"])
+        } else {
+            json!(argv)
+        }
+    }
 }
 
 /// What a verify result is cached under (`verify_cache`'s `tree` and `argv_json`).
@@ -346,7 +359,7 @@ fn targeted_in(
                             "sha": sha,
                             "targeted": true,
                             "missing": at == Where::Base && ok && none_ran,
-                            "argv": argv,
+                            "argv": cx.shown(&argv),
                             "tests": t.tests,
                             "attempt": attempt,
                             "slot": s.slot,
@@ -559,7 +572,7 @@ fn repo_commands(
 
 /// The repo paths changed between the merge base with `t0` and HEAD; empty when git cannot
 /// say, which [`commands::select`] reads as the full suite.
-fn changed_files(git: &Git, t0: &str) -> Vec<String> {
+pub(crate) fn changed_files(git: &Git, t0: &str) -> Vec<String> {
     let range = format!("{t0}...HEAD");
     match git.run(&["diff", "--name-only", "-z", "--no-renames", &range, "--"]) {
         Ok(out) => out
@@ -595,7 +608,7 @@ fn repo_step(
                 detail: json!({
                     "exit": s.r.exit,
                     "sha": sha,
-                    "argv": argv,
+                    "argv": cx.shown(argv),
                     "slot": s.slot,
                     "slotWaitMs": s.wait_ms,
                 }),
@@ -772,7 +785,7 @@ fn cached_step(
             "verify",
             ok,
             &json!({
-                "argv": cx.argv,
+                "argv": cx.shown(cx.argv),
                 "exitCode": exit,
                 "gate": true,
                 "cached": true,
@@ -864,9 +877,14 @@ fn run_one(
             "verify",
             r.exit == 0,
             &json!({
-                "argv": cx.argv,
+                "argv": cx.shown(cx.argv),
                 "exitCode": r.exit,
-                "output": tail_chars(&r.output_tail, VERIFY_OUTPUT_TAIL),
+                // A green run's output only names the tests that ran.
+                "output": if cx.private && r.exit == 0 {
+                    ""
+                } else {
+                    tail_chars(&r.output_tail, VERIFY_OUTPUT_TAIL)
+                },
                 "gate": true,
                 "sha": sha,
                 "run": run,
