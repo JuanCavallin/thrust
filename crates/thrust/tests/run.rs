@@ -640,11 +640,9 @@ fn switch_policy_hands_off_without_asking() {
 #[test]
 fn wait_policy_keeps_the_task_on_its_cli() {
     let env = Env::new(&[("a", "src/a/**")]);
-    // Slack for a loaded machine, as in plan_limit_pauses_provider_until_reset.
-    let reset = jiff::Timestamp::now().as_second() + 8;
     let marker = env.p("first");
     let script = format!(
-        "init\nenv dirty.json\nfirst {marker} limit Claude AI usage limit reached|{reset}\ndone\nresult\n"
+        "init\nenv dirty.json\nfirst {marker} limit Claude AI usage limit reached|{{in:8}}\ndone\nresult\n"
     );
     let out = env.run(&script, &["--on-usage-limit", "wait"]);
     assert!(out.status.success(), "{}", text(&out));
@@ -691,11 +689,10 @@ fn only_a_person_sets_the_usage_policy() {
 #[test]
 fn plan_limit_pauses_provider_until_reset() {
     let env = Env::new(&[("a", "src/a/**")]);
-    // Slack for a loaded machine: a reset already past when the limit lands records no pause.
-    let reset = jiff::Timestamp::now().as_second() + 8;
+    // The reset counts from the limit itself: one already past when it lands records no pause.
     let marker = env.p("first");
     let script = format!(
-        "init\nenv dirty.json\nfirst {marker} limit Claude AI usage limit reached|{reset}\ndone\nresult\n"
+        "init\nenv dirty.json\nfirst {marker} limit Claude AI usage limit reached|{{in:8}}\ndone\nresult\n"
     );
     let started = Instant::now();
     let out = env.run(&script, &[]);

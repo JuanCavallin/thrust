@@ -18,7 +18,8 @@
 //!   output, where plan-limit text appears).
 //! - `ratelimit <resetsAt>`: a rejected `rate_limit_event`.
 //! - `limit <text>`: an error result with subtype `success` and that text (how the CLI reports
-//!   an API-level limit), then exit 1.
+//!   an API-level limit), then exit 1. `{in:N}` in the text becomes the Unix time N seconds after
+//!   the step runs, so a slow start cannot put a reset in the past.
 //! - `result [subtype] [text]`: the final result (`success` by default, usage 100 in, 20 out,
 //!   cost $0.0125); exits 0 on success, 1 otherwise.
 //! - `ctx <tokens>`: an assistant turn (a new message id) whose usage puts the session's context
@@ -484,7 +485,7 @@ impl Fake {
                     "resetsAt": rest.parse::<i64>().unwrap_or(0)},
             })),
             "limit" => {
-                self.result("success", true, rest);
+                self.result("success", true, &resets(rest));
                 return Some(ExitCode::from(1));
             }
             "result" => {
@@ -881,4 +882,20 @@ fn write(path: &str, content: &str) {
 
 fn flush() {
     let _ = std::io::stdout().flush();
+}
+
+/// `text` with the first `{in:N}` replaced by the Unix time N seconds from now.
+fn resets(text: &str) -> String {
+    let Some((before, rest)) = text.split_once("{in:") else {
+        return text.to_owned();
+    };
+    let (secs, after) = rest.split_once('}').expect("{in:N}");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("a clock after 1970")
+        .as_secs();
+    format!(
+        "{before}{}{after}",
+        now + secs.parse::<u64>().expect("{in:N}")
+    )
 }

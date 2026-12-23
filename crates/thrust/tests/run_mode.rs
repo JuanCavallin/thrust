@@ -239,16 +239,14 @@ fn overnight_works_one_task_at_a_time() {
 #[test]
 fn a_workers_flag_beats_the_preset() {
     let env = Env::new(&[("a", "src/a/**"), ("b", "src/b/**")], None);
-    let dir = env.p("live");
-    let script = format!("init\nenter {dir}\nsleep 2500\nleave {dir}\n{WORK}done\nresult\n");
-    let out = env.run(&script, &["--mode", "turbo", "--workers", "2"], None);
+    let out = env.run(QUICK, &["--mode", "turbo", "--workers", "2"], None);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
     let log = stderr(&out);
     assert!(
         log.contains("mode turbo: workers 2 (flag), continuation off (preset)"),
         "{log}"
     );
-    assert_eq!(env.counts("live").iter().max(), Some(&2), "{log}");
+    assert_eq!(env.peak_sessions(), 2, "{log}");
 }
 
 #[test]

@@ -96,6 +96,10 @@ impl Env {
     /// Runs the board in process with `script` and `--timeout` [`BUDGET`]; returns the report,
     /// the run log and how long the run took.
     fn run(&self, script: &str) -> (RunReport, String, Duration) {
+        self.run_with(BUDGET, script)
+    }
+
+    fn run_with(&self, timeout: Duration, script: &str) -> (RunReport, String, Duration) {
         let script_path = self.repo.dir.path().join("script.txt");
         std::fs::write(&script_path, script).unwrap();
         let cfg = SessionConfig {
@@ -103,7 +107,7 @@ impl Env {
             thrust: PathBuf::from(env!("CARGO_BIN_EXE_thrust")),
             db: self.db.clone(),
             turn_cap: None,
-            timeout: BUDGET,
+            timeout,
             env: vec![("FAKE_CLAUDE_SCRIPT".into(), script_path.into())],
         };
         let mut o = RunOptions::new(self.board.clone(), cfg, self.repo.root.clone());
@@ -153,7 +157,12 @@ fn a_tool_call_longer_than_the_budget_does_not_time_out() {
 #[test]
 fn an_api_retry_wait_longer_than_the_budget_does_not_time_out() {
     let env = Env::new(None);
-    let (rep, log, _) = env.run("init\nretry 4000\ntext back\ncommit src/a\ndone\nresult\n");
+    // Startup and commits count as active time: 8 s leaves a loaded machine room for them.
+    let budget = Duration::from_secs(8);
+    let (rep, log, _) = env.run_with(
+        budget,
+        "init\nretry 9000\ntext back\ncommit src/a\ndone\nresult\n",
+    );
     let s = only_session(&rep, &log);
     assert_eq!(s.outcome, "done", "{s:?}\n{log}");
 }
