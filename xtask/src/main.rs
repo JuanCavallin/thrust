@@ -5,7 +5,9 @@
 //! `size` builds the release binary and checks it against the 6 MiB budget; `bench orch` runs the
 //! orchestration benchmark on the fake `claude` (`--check`: against the stored thresholds); `eval`
 //! runs paired arms on the eval set and the bench fixtures (docs/eval.md); `brief` runs cargo and
-//! prints only errors, failing tests and a count (`ci --brief` does it for each step).
+//! prints only errors, failing tests and a count (`ci --brief` does it for each step);
+//! `affected` runs only the test targets the named changed files map to.
+mod affected;
 mod bench_orch;
 mod brief;
 mod cards;
@@ -26,13 +28,14 @@ fn main() -> anyhow::Result<()> {
         Some("cards") => cards::run(root, &args[1..]),
         Some("ci") => ci(root, args.get(1).map(String::as_str) == Some("--brief")),
         Some("brief") => brief::run(root, &args[1..]),
+        Some("affected") => affected::run(root, &args[1..]),
         Some("size") => size::run(root, &args[1..]),
         Some("bench") => bench_orch::run(root, &args[1..]),
         Some("eval") => eval::run(root, &args[1..]),
         Some("sim") => sim_sweep::run(root, &args[1..]),
         _ => anyhow::bail!(
             "usage: cargo xtask sync-skills [--check] | cargo xtask cards [--check] \
-             | cargo xtask ci [--brief] | cargo xtask size \
+             | cargo xtask ci [--brief] | cargo xtask affected -- <files...> | cargo xtask size \
              | cargo xtask bench orch [--check] [--thresholds <file>] \
              | cargo xtask eval --fingerprint A,B --runs N --budget <usd> [--dry-run] \
              | cargo xtask sim sweep [--history <dir>] [--workers 1,2,4,8] [--max-files 2,5,15] [--json] \
@@ -42,11 +45,24 @@ fn main() -> anyhow::Result<()> {
 }
 
 /// The checks every commit must pass (CLAUDE.md), as one command a board can verify with:
-/// `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and
-/// `cargo test --workspace --no-fail-fast`; first, without a build, that no copy of the
-/// session card is stale (`cards --check`). `brief` prints each cargo step through
-/// [`brief::run_cargo`] instead of cargo's whole output.
+/// `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, a build of the tests
+/// (`cargo test --no-run`, so compile and test time are recorded apart) and the tests
+/// ([`test_steps`]); first, without a build, that no copy of the session card is stale
+/// (`cards --check`). `brief` prints each cargo step through [`brief::run_cargo`] instead of
+/// cargo's whole output. `THRUST_NEXTEST=1` runs the tests with cargo-nextest.
 fn ci(root: &Path, brief: bool) -> anyhow::Result<()> {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let nextest = std::env::var("THRUST_NEXTEST").is_ok_and(|v| v == "1");
+    if nextest
+        && !std::process::Command::new(&cargo)
+            .args(["nextest", "--version"])
+            .current_dir(root)
+            .output()?
+            .status
+            .success()
+    {
+        anyhow::bail!("THRUST_NEXTEST=1 needs cargo-nextest, which is not installed");
+    }
     eprintln!("xtask ci: cards --check");
     let started = std::time::Instant::now();
     let cards = cards::run(root, &["--check".to_owned()]);
@@ -56,44 +72,65 @@ fn ci(root: &Path, brief: bool) -> anyhow::Result<()> {
         started.elapsed().as_millis()
     );
     cards?;
-    let steps: [&[&str]; 3] = [
-        &["fmt", "--all", "--check"],
-        &[
+    let steps: [(&str, Vec<Vec<&str>>); 4] = [
+        ("fmt", vec![vec!["fmt", "--all", "--check"]]),
+        (
             "clippy",
-            "--workspace",
-            "--all-targets",
-            "--",
-            "-D",
-            "warnings",
-        ],
-        // Every test binary runs, so one red binary does not hide the next.
-        &["test", "--workspace", "--no-fail-fast"],
+            vec![vec![
+                "clippy",
+                "--workspace",
+                "--all-targets",
+                "--",
+                "-D",
+                "warnings",
+            ]],
+        ),
+        ("build", vec![vec!["test", "--workspace", "--no-run"]]),
+        ("test", test_steps(nextest)),
     ];
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
-    for args in steps {
-        eprintln!("xtask ci: cargo {}", args.join(" "));
+    for (name, commands) in steps {
         let started = std::time::Instant::now();
-        let ok = if brief {
-            brief::run_cargo(root, args, 30)? == 0
-        } else {
-            std::process::Command::new(&cargo)
-                .args(args)
-                .current_dir(root)
-                .status()?
-                .success()
-        };
+        // Every command of a step runs, so red tests do not hide red doctests.
+        let mut failed = None;
+        for args in commands {
+            eprintln!("xtask ci: cargo {}", args.join(" "));
+            let ok = if brief {
+                brief::run_cargo(root, &args, 30)? == 0
+            } else {
+                std::process::Command::new(&cargo)
+                    .args(&args)
+                    .current_dir(root)
+                    .status()?
+                    .success()
+            };
+            if !ok {
+                failed.get_or_insert_with(|| args.join(" "));
+            }
+        }
         // One timing line per step, read back by the merge gate's ledger.
         eprintln!(
-            "xtask ci: step {} {} {}ms",
-            args[0],
-            if ok { "ok" } else { "failed" },
+            "xtask ci: step {name} {} {}ms",
+            if failed.is_none() { "ok" } else { "failed" },
             started.elapsed().as_millis()
         );
-        if !ok {
-            anyhow::bail!("cargo {} failed", args.join(" "));
+        if let Some(args) = failed {
+            anyhow::bail!("cargo {args} failed");
         }
     }
     Ok(())
+}
+
+/// The cargo commands of the test step. Every test binary runs, so one red binary does not hide
+/// the next. nextest runs no doctests, so they follow on their own.
+fn test_steps(nextest: bool) -> Vec<Vec<&'static str>> {
+    if nextest {
+        vec![
+            vec!["nextest", "run", "--workspace", "--no-fail-fast"],
+            vec!["test", "--workspace", "--doc"],
+        ]
+    } else {
+        vec![vec!["test", "--workspace", "--no-fail-fast"]]
+    }
 }
 
 /// The workspace root, found from the current directory so a cached xtask binary built in another
@@ -123,7 +160,22 @@ fn find_root(start: &Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::find_root;
+    use super::{find_root, test_steps};
+
+    #[test]
+    fn nextest_replaces_the_test_step_only_when_asked() {
+        assert_eq!(
+            test_steps(false),
+            [["test", "--workspace", "--no-fail-fast"]]
+        );
+        assert_eq!(
+            test_steps(true),
+            [
+                vec!["nextest", "run", "--workspace", "--no-fail-fast"],
+                vec!["test", "--workspace", "--doc"]
+            ]
+        );
+    }
 
     #[test]
     fn finds_nearest_workspace_manifest_upwards() {

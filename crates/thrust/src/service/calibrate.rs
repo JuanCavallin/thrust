@@ -27,6 +27,7 @@
 pub mod tuning;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use serde::Serialize;
 use serde_json::Value;
@@ -38,13 +39,16 @@ use thrust_core::planlint::{self, Lint, LintContext, Severity};
 use thrust_core::reeval::knee::CtxBin;
 use thrust_core::repair::{self, Fix};
 use thrust_core::router::{self, PastTask, Shape, TierAdvice};
+use thrust_core::setup::DEFAULT_MERGE_BATCH;
 use thrust_core::sim::estimate::{self, Priors, SessionSample, TaskFacts};
 use thrust_core::sim::rot::RotCurve;
 use thrust_core::sim::{self, Estimate, Route, RouteInput, RouteReport, RouteRot, SimTask};
+use thrust_git::Git;
 use thrust_store::rusqlite;
 
 pub use self::tuning::RouteTuning;
 use super::activity::CTX_BINS_KEY;
+use super::merge::{main_worktree, runner::configured_batch};
 use super::{BoardError, Code, Result, Service};
 use crate::clock;
 
@@ -802,6 +806,8 @@ pub struct RouteOpts {
     pub max_workers: u32,
     pub runs: u32,
     pub seed: u64,
+    /// The most tasks one merge gate lands together ([`merge_batch`]); 0 and 1 both mean serial.
+    pub merge_batch: usize,
 }
 
 impl Default for RouteOpts {
@@ -810,7 +816,18 @@ impl Default for RouteOpts {
             max_workers: WORKERS_FROM_ADMISSION,
             runs: DEFAULT_RUNS,
             seed: DEFAULT_SEED,
+            merge_batch: 1,
         }
+    }
+}
+
+/// How many tasks one merge gate lands together on an automatic-approval board of the repo at
+/// `toplevel`: its main worktree's `merge.batch`, the default outside a repository, and 1 when git
+/// cannot list the worktrees (as in the merge queue). A manual-approval board merges one by one.
+pub(crate) fn merge_batch(toplevel: Option<&Path>) -> usize {
+    match toplevel {
+        Some(top) => main_worktree(&Git::new(top)).map_or(1, |m| configured_batch(&m)),
+        None => DEFAULT_MERGE_BATCH as usize,
     }
 }
 
@@ -833,6 +850,9 @@ pub struct RouteOut {
     pub workers_cap: u32,
     /// Where `workers_cap` came from.
     pub workers_cap_source: WorkersCapSource,
+    /// The most tasks the forecast lands per merge gate (1: a serial queue).
+    #[serde(rename = "mergeBatch")]
+    pub merge_batch: usize,
     /// The tier router's suggestions that differ from the plan (absent while it is inactive).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tier_suggestions: Vec<TierAdvice>,
@@ -949,6 +969,7 @@ pub fn route_out(
             curve,
             ctx_tokens: &tuning.ctx_tokens,
         }),
+        merge_batch: opts.merge_batch,
     })
     .map_err(|e| BoardError::new(Code::Invalid, format!("cannot simulate the plan: {e}")))?;
     let workers = match &report.route {
@@ -979,6 +1000,7 @@ pub fn route_out(
         tuned: tuning.tuned.clone(),
         workers_cap: cap,
         workers_cap_source: source,
+        merge_batch: opts.merge_batch.max(1),
         tier_suggestions: Vec::new(),
     })
 }

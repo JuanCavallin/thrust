@@ -111,6 +111,35 @@ command that may stop at its first failure. A failing test the task added is not
 tip: the targeted base run then runs nothing, which counts as no verdict (it is rerun in the task's
 worktree only), and the whole base check, cached per tip, says whether the base itself is red.
 
+## Build time and nextest
+
+`cargo xtask ci` builds the tests (`cargo test --workspace --no-run`) as its own `build` step before
+it runs them, so `gate_steps` records compile and test time apart.
+
+`THRUST_NEXTEST=1` replaces the test step with `cargo nextest run --workspace --no-fail-fast`, which
+runs test binaries in parallel, then `cargo test --workspace --doc` (nextest runs no doctests).
+cargo-nextest is a developer tool you install yourself; with the variable set and the tool missing,
+`ci` fails at once and says so. Unset, the tests run under `cargo test` as before. The merge gate
+reads nextest's `FAIL` lines to rerun just the failing tests. `ci --brief` drops those lines, so a
+red run there is rerun whole.
+
+## Affected tests
+
+`cargo xtask affected -- <files...>` runs only the test targets that the changed files map to, in one
+`cargo test --workspace --no-fail-fast` command. It makes a red change fail sooner; it does not
+replace `cargo xtask ci`.
+
+| Changed path | Runs |
+| --- | --- |
+| `crates/*/src/**` | `--lib` |
+| `xtask/src/**` | `--bins` |
+| `crates/*/tests/<name>.rs` that still exists | `--test <name>` |
+| anything else (docs, test helpers, manifests, deleted tests) | nothing; the full check covers it |
+
+When nothing is selected it prints `affected: nothing quick to run` and exits 0. The merge gate does
+not call it by default: a repo opts in with `testRelated` in `.thrust/commands.json`, for example
+`["cargo", "xtask", "affected", "--", "{files}"]`.
+
 ## Execution modes
 
 `thrust run --mode default|overnight|thrifty|turbo`, or `run.mode` in `.thrust/settings.json`, is a preset over

@@ -179,6 +179,7 @@ fn cycles_and_unknown_deps_are_errors() {
         seed: 1,
         thresholds: RouteThresholds::default(),
         rot: None,
+        merge_batch: 1,
     };
     assert!(route(&input).is_err());
 }
@@ -347,6 +348,7 @@ fn route_of(tasks: &[SimTask], deferred: &[String], coupling: u32) -> RouteRepor
         seed: 11,
         thresholds: RouteThresholds::default(),
         rot: None,
+        merge_batch: 1,
     })
     .unwrap()
 }
@@ -437,8 +439,62 @@ fn route_with(
         seed: 11,
         thresholds,
         rot,
+        merge_batch: 1,
     })
     .unwrap()
+}
+
+fn route_batched(tasks: &[SimTask], cost: CostModel, merge_batch: usize) -> RouteReport {
+    route(&RouteInput {
+        tasks,
+        deferred: &[],
+        max_workers: 4,
+        max_coupling: 0,
+        cost,
+        runs: 200,
+        seed: 11,
+        thresholds: RouteThresholds::default(),
+        rot: None,
+        merge_batch,
+    })
+    .unwrap()
+}
+
+#[test]
+fn route_with_batch_one_matches_serial() {
+    let mut t = independent(6);
+    t[5].deps = vec!["t0".into()];
+    let cost = CostModel::default();
+    let one = route_batched(&t, cost, 1);
+    assert_eq!(route_batched(&t, cost, 0), one, "0 and 1 are both serial");
+    // `monte_carlo` always merges one task per gate.
+    for f in &one.boards {
+        assert_eq!(&monte_carlo(&t, f.workers, &cost, 200, 11).unwrap(), f);
+    }
+}
+
+#[test]
+fn route_batches_merges() {
+    let t: Vec<SimTask> = (0..4).map(|i| task(&format!("t{i}"), &[], 10.0)).collect();
+    let cost = CostModel {
+        merge_gate_min: 5.0,
+        ..bare()
+    };
+    let serial = route_batched(&t, cost, 1);
+    let batched = route_batched(&t, cost, 4);
+    // Four tasks end at 10 and wait for four gates, or share one.
+    assert_eq!(serial.boards[3].p50, 30.0);
+    assert_eq!(batched.boards[3].p50, 15.0);
+    assert_eq!(serial.boards[3].bottleneck, Some(Bottleneck::MergeGate));
+    assert_eq!(
+        batched.boards[3].bottleneck,
+        Some(Bottleneck::CriticalPath),
+        "one gate no longer sets the finish time"
+    );
+    // A batch of 3 leaves the fourth task a gate of its own.
+    assert_eq!(route_batched(&t, cost, 3).boards[3].p50, 20.0);
+    // One session merges once either way.
+    assert_eq!(batched.single, serial.single);
 }
 
 #[test]
@@ -632,6 +688,7 @@ fn route_startup_floor_follows_the_calibrated_spinup() {
             seed: 3,
             thresholds: RouteThresholds::default(),
             rot: None,
+            merge_batch: 1,
         })
         .unwrap();
         r.reasons
@@ -811,6 +868,7 @@ proptest! {
             seed: 5,
             thresholds: RouteThresholds::default(),
             rot: None,
+            merge_batch: 1,
         })
         .unwrap();
         prop_assert!(!r.reasons.is_empty());

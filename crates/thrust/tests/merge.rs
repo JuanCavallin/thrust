@@ -318,6 +318,56 @@ fn merge_run_force_drains_a_paused_board_by_hand() {
     assert!(has_file(&repo, "main", "src/a/new.txt"));
 }
 
+/// Work a person merged by hand is recorded without a check, and says so; other queued work and
+/// agents' own sessions get nothing from it.
+#[test]
+fn merge_run_merged_records_only_hand_merged_work() {
+    let repo = Repo::new();
+    git(&repo.root, &["checkout", "-q", "--detach"]);
+    let f = setup();
+    let svc = f.svc();
+    // This check always fails: anything that lands did so without it.
+    let b = board(
+        &svc,
+        &repo,
+        BoardMode::Worktree,
+        Some("main"),
+        &[("a", "src/a/**"), ("b", "src/b/**")],
+        Some(&["git", "no-such-command"]),
+    );
+    let (a, wt) = done(&svc, &repo, &b, "a", "s1", |wt| {
+        add_commit(wt, "src/a/new.txt", "new\n");
+    });
+    let (other, _) = done(&svc, &repo, &b, "b", "s2", |wt| {
+        add_commit(wt, "src/b/new.txt", "new\n");
+    });
+    let tip = git(&wt, &["rev-parse", "HEAD"]);
+    git(&repo.root, &["update-ref", "refs/heads/main", &tip]);
+    let merge_run = |agent: bool| {
+        let mut c = assert_cmd::Command::cargo_bin("thrust").unwrap();
+        c.args(["merge", "run", "--merged", "--board", &b])
+            .current_dir(&repo.root)
+            .env("THRUST_BOARD_DB", f.path())
+            .env_remove("THRUST_SESSION")
+            .env_remove("THRUST_HEADLESS");
+        if agent {
+            c.env("THRUST_HEADLESS", "1");
+        }
+        c.output().unwrap().status.code()
+    };
+    assert_ne!(merge_run(true), Some(0));
+    assert_eq!(item(&svc, &a).state, ItemState::Queued);
+
+    assert_eq!(merge_run(false), Some(0));
+    let it = item(&svc, &a);
+    assert_eq!(it.state, ItemState::Landed);
+    assert_eq!(it.gate_sha.as_deref(), Some(tip.as_str()));
+    assert!(it.reason.unwrap().contains("ran no check"));
+    assert_eq!(status(&svc, &a).0, TaskStatus::Done);
+    assert_eq!(item(&svc, &other).state, ItemState::Queued);
+    assert_eq!(repo.sha("refs/heads/main"), tip);
+}
+
 #[test]
 fn a_resumed_board_merges_again() {
     let repo = Repo::new();
