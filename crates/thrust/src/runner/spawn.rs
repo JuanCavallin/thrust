@@ -1157,8 +1157,32 @@ pub fn sub_scope_hint(task: &Task) -> String {
     )
 }
 
+/// The most characters each list of the plan's rules takes in a prompt, so long ones cannot push
+/// the required part over [`REQUIRED_BUDGET`] and keep the session from starting.
+const RULES_CAP: usize = 8_000;
+
+/// `title` and as many whole `rules` as fit [`RULES_CAP`]; it says how many it left out. Empty
+/// without rules.
+fn rule_lines(title: &str, rules: &[String]) -> String {
+    if rules.is_empty() {
+        return String::new();
+    }
+    let mut out = format!("{title}:\n");
+    let mut used = 0;
+    for (i, r) in rules.iter().enumerate() {
+        used += r.chars().count() + 1;
+        if used > RULES_CAP {
+            out.push_str(&format!("[{} more left out]\n", rules.len() - i));
+            break;
+        }
+        out.push_str(r);
+        out.push('\n');
+    }
+    out
+}
+
 /// The task as the session's prompt: what done means (acceptance, the criteria's tests, the
-/// exact interfaces), the scope, why a fix task exists (its note: the gate's failure or the
+/// plan's requirements and constraints, the exact interfaces), the scope, why a fix task exists (its note: the gate's failure or the
 /// conflict, as untrusted data), and `context` (the gate's verify line and the memory block).
 pub fn prompt(
     task: &Task,
@@ -1182,6 +1206,18 @@ pub fn prompt(
         if !tests.is_empty() {
             spec.push_str(&format!("Criteria:\n{}\n", tests.join("\n")));
         }
+        let rules: Vec<String> = plan
+            .requirements()
+            .iter()
+            .map(|r| format!("- {}: {}", r.id, r.text))
+            .collect();
+        spec.push_str(&rule_lines("Requirements this task covers", &rules));
+        let rules: Vec<String> = plan
+            .constraints()
+            .iter()
+            .map(|c| format!("- {c}"))
+            .collect();
+        spec.push_str(&rule_lines("Constraints every task obeys", &rules));
         let (consumes, produces) = plan.interfaces();
         if !consumes.is_empty() {
             spec.push_str(&format!(

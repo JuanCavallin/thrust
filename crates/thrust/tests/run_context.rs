@@ -17,7 +17,7 @@ use thrust_board::runner::spawn::{
     OptIn, REQUIRED_BUDGET, Section, fit_sections, parse_ctx_off, parse_ctx_on,
 };
 use thrust_board::service::{BoardMode, Service, Task};
-use thrust_core::plan::{Criterion, PlanFile, PlannedTask};
+use thrust_core::plan::{Criterion, PlanFile, PlannedTask, Requirement};
 use thrust_store::rusqlite::params;
 use thrust_store::{OpenMode, Store};
 
@@ -68,7 +68,7 @@ impl Env {
             test: Some("npm test -- app".into()),
             manual: None,
         }]);
-        main.extra = json!({"interfaces": {
+        main.extra = json!({"covers": ["R1"], "interfaces": {
             "consumes": ["src/dep/lib.ts: export function helper(s: string): string"],
         }})
         .as_object()
@@ -78,8 +78,17 @@ impl Env {
             request: None,
             verify: None,
             workspace: None,
-            requirements: None,
-            constraints: None,
+            requirements: Some(vec![
+                Requirement {
+                    id: "R1".into(),
+                    text: "Trim before calling run.".into(),
+                },
+                Requirement {
+                    id: "R2".into(),
+                    text: "Not covered by main.".into(),
+                },
+            ]),
+            constraints: Some(vec!["No new packages.".into()]),
             decisions: None,
             tasks: vec![
                 planned("dep", "src/dep/**", &[]),
@@ -186,6 +195,8 @@ fn the_prompt_carries_interfaces_criteria_and_dependency_notes() {
     let p = prompt_of(&main, &ctx);
     for want in [
         "Criteria:\n- C1: runs (test: npm test -- app)\n",
+        "Requirements this task covers:\n- R1: Trim before calling run.\n",
+        "Constraints every task obeys:\n- No new packages.\n",
         "Consumes (exact, from tasks already landed): src/dep/lib.ts: export function helper(s: string): string\n",
         "keep run() pure",
         "## Dependencies\n",
@@ -195,6 +206,7 @@ fn the_prompt_carries_interfaces_criteria_and_dependency_notes() {
     ] {
         assert!(p.contains(want), "{want:?} in\n{p}");
     }
+    assert!(!p.contains("Not covered by main."), "{p}");
     // Dependency text sits inside an untrusted block.
     let at = p.find("note: helper trims").unwrap();
     let open = p[..at].rfind("<untrusted-board-content>").unwrap();

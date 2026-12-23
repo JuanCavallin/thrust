@@ -1135,7 +1135,7 @@ impl Cx {
         let bid = self.board_id(&svc)?;
         let before = svc.show(&bid)?;
         let dry = self.a.has("dry-run");
-        let r = svc.replan(&bid, &plan.tasks, dry)?;
+        let r = svc.replan(&bid, &plan.tasks_with_rules(), dry)?;
         let key_of = |id: &str| {
             before
                 .tasks
