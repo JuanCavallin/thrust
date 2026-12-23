@@ -1574,8 +1574,20 @@ impl Cx {
     /// `merge run`: takes the merge lock (a held lock names its holder and exits 0) and drains
     /// the queue: one board with `--board`, else every board in the DB. `--force` also gates the
     /// items of a board a person paused, which the automatic drains leave queued.
+    /// `--merged` only records the items a person already merged into the target by hand.
     fn merge_run(&self, e: &Emit) -> Out {
         use crate::service::merge::lock::{Acquire, MergeLock};
+        let merged = self.a.has("merged");
+        if merged
+            && ["THRUST_HEADLESS", "THRUST_SESSION"]
+                .iter()
+                .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
+        {
+            return Err(usage("only a user can record hand-merged work"));
+        }
+        if merged && self.a.nonempty("board").is_none() {
+            return Err(usage("merge run --merged needs --board <id>"));
+        }
         let db = db_path();
         let svc = self.svc()?;
         let board = match self.a.nonempty("board") {
@@ -1595,6 +1607,10 @@ impl Cx {
                 });
             }
         };
+        if let (true, Some(id)) = (merged, &board) {
+            let r = crate::service::merge::runner::merged::land_merged(&svc, &lock, id)?;
+            return e.ok(&r, || merge_report_text(&r));
+        }
         let mut o = crate::service::merge::runner::DrainOptions::new(self.a.has("once"));
         o.board = board;
         o.prefetch = true;

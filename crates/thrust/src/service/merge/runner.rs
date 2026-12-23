@@ -59,6 +59,7 @@ use crate::service::{
 };
 
 mod batch;
+pub mod merged;
 mod priority;
 pub(crate) use batch::configured as configured_batch;
 
