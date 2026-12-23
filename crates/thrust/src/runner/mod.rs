@@ -26,7 +26,8 @@
 //!
 //! A board a person pauses (`board pause`): the sessions running finish, but no new session and no
 //! merge gate starts ([`crate::service::merge::held_by_pause`]), and the run ends once idle. The
-//! runner's own plan-limit pause (above) only waits for the reset and still merges.
+//! runner's own plan-limit pause (above) only waits for the reset and still merges. A run also
+//! ends once idle when a red base holds its queued merges and the target has not moved.
 //!
 //! Checkpoints ([`recover::checkpoint`]): whenever the runner ends a session itself (kill, plan
 //! limit, interruption, startup recovery) the worktree's leftovers become a WIP commit on
@@ -1027,14 +1028,24 @@ impl Runner<'_> {
                 last_merge = Some(Instant::now());
             }
 
-            if self.active.is_empty() && merge_idle && !in_flight {
+            if self.active.is_empty() && merge_idle {
                 let status = self.board()?.status;
                 let waiting_reset = status == BoardStatus::Paused && paused_until.is_some();
                 let claimable = status == BoardStatus::Running
                     && !self.stop_claiming
                     && !self.ready_tasks(false)?.is_empty();
                 if !waiting_reset && !claimable {
-                    return Ok(());
+                    if !in_flight {
+                        return Ok(());
+                    }
+                    if let Some(sha) = self.red_base()? {
+                        log(&format!(
+                            "merges paused: the target is red at {}; the queued merges wait \
+                             until it moves (or `thrust merge approve`)",
+                            sha.get(..12).unwrap_or(&sha)
+                        ));
+                        return Ok(());
+                    }
                 }
             }
             std::thread::sleep(if self.active.is_empty() {
@@ -1055,6 +1066,30 @@ impl Runner<'_> {
         if let Err(e) = crate::service::record_activity(&self.svc, &s.id, &delta) {
             crate::hooks::log_error(self.svc.store().path(), "activity", &e.to_string());
         }
+    }
+
+    /// The target tip whose red base holds every queued merge of the board, when no gate is
+    /// running and the target has not moved since: nothing an idle run does can change that, so
+    /// it must not wait for those merges.
+    fn red_base(&self) -> Result<Option<String>, RunError> {
+        use crate::service::merge::{paused_at, target_still_at};
+        let (paused, running) = self
+            .svc
+            .read(|c| {
+                let running: bool = c.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM merge_items
+                       WHERE board_id = ?1 AND state = 'running')",
+                    params![self.board_id],
+                    |r| r.get(0),
+                )?;
+                Ok((paused_at(c, &self.board_id)?, running))
+            })
+            .map_err(failed)?;
+        let Some(sha) = paused else {
+            return Ok(None);
+        };
+        let still = !running && target_still_at(&self.board()?, &sha).map_err(failed)?;
+        Ok(still.then_some(sha))
     }
 
     fn board(&self) -> Result<crate::service::Board, RunError> {

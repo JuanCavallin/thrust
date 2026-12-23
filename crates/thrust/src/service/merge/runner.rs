@@ -45,7 +45,7 @@ use super::recover::{Recovered, recover_running};
 use super::{
     APPROVED, ItemState, MergeItem, WORKTREES_DIR, branch_sha, commit_of, conflict, current_branch,
     ensure_excluded, git_err, is_thrust_branch, main_worktree, paused_at, recorded_base, run_ident,
-    set_paused, unmerged_paths,
+    set_paused, target_still_at, unmerged_paths,
 };
 use crate::proc::{
     DiskGuard, EXIT_CANCELLED, EXIT_TIMEOUT, EnvPolicy, RunResult, RunSpec, build_volume,
@@ -336,13 +336,7 @@ pub fn drain_with(
         }
         let repo = Git::new(&board.repo_root);
         if let Some(p) = svc.read(|c| paused_at(c, &board.id))? {
-            let now = board
-                .target_ref
-                .as_deref()
-                .map(|t| branch_sha(&repo, t))
-                .transpose()?
-                .flatten();
-            if now.as_deref() == Some(p.as_str()) {
+            if target_still_at(&board, &p)? {
                 rep.paused.push(Paused {
                     board_id: board.id.clone(),
                     target_sha: p,

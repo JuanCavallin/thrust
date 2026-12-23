@@ -1697,6 +1697,57 @@ fn a_paused_board_starts_nothing_new_and_the_run_ends() {
     }
 }
 
+/// Merges paused by a base that is red at the target's current tip: nothing the run does can move
+/// the target, so it ends once idle and the finished task's merge waits in the queue. After the
+/// target moves, a later run checks the base again and lands it.
+#[test]
+fn a_run_ends_when_its_merges_wait_for_a_red_base() {
+    let env = Env::new(&[("a", "src/a/**")]);
+    let key = format!("merge_paused:{}", env.board);
+    env.store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)",
+                params![key, env.repo.sha("main")],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let script = env.path("script.txt");
+    std::fs::write(&script, format!("init\n{WORK}done\nresult\n")).unwrap();
+    let opts = env.run_options(&script);
+    // Stops a run that would wait forever, so the test fails instead of hanging.
+    let stop = opts.stop.clone();
+    let (over, ended) = std::sync::mpsc::channel::<()>();
+    let watchdog = std::thread::spawn(move || {
+        let hung = ended.recv_timeout(Duration::from_secs(60)).is_err();
+        if hung {
+            stop.store(true, Ordering::SeqCst);
+        }
+        hung
+    });
+    let mut lines = Vec::new();
+    let mut log = |l: &str| lines.push(l.to_owned());
+    let _ = run(&env.store, env.repo.id().fold_case, opts, &mut log);
+    let _ = over.send(());
+    let log = lines.join("\n");
+    assert!(!watchdog.join().unwrap(), "the run never ended\n{log}");
+    assert_eq!(env.task("a").status, TaskStatus::Review, "{log}");
+    assert_eq!(
+        log.matches("merges paused: the target is red").count(),
+        1,
+        "says why the merge waits\n{log}"
+    );
+    assert_eq!(env.open_runs(), 0, "the run ended once idle");
+
+    // The target moved, perhaps with a fix: the queued merge is gated and lands.
+    write(&env.repo.root, "fix.txt", "fixed\n");
+    commit_all(&env.repo.root, "fix the base");
+    let out = env.run("init\nresult\n", &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert_eq!(env.task("a").status, TaskStatus::Done, "{}", text(&out));
+}
+
 #[test]
 fn until_task_is_released_during_a_run() {
     let env = Env::new(&[("a", "src/a/**"), ("b", "src/b/**")]);

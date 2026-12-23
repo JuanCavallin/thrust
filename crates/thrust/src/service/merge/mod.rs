@@ -495,6 +495,18 @@ pub(crate) fn paused_at(c: &thrust_store::Conn, board_id: &str) -> Result<Option
     .optional()?)
 }
 
+/// Whether the board's target is still at `sha`, the tip a base-red gate paused its merges at
+/// ([`paused_at`]). Once it moved, someone may have fixed the base and merges are gated again.
+pub(crate) fn target_still_at(board: &super::Board, sha: &str) -> Result<bool> {
+    let now = board
+        .target_ref
+        .as_deref()
+        .map(|t| branch_sha(&Git::new(&board.repo_root), t))
+        .transpose()?
+        .flatten();
+    Ok(now.as_deref() == Some(sha))
+}
+
 pub(crate) fn set_paused(tx: &thrust_store::Tx, board_id: &str, t0: Option<&str>) -> Result<()> {
     match t0 {
         Some(t) => tx.execute(
