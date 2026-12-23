@@ -674,6 +674,9 @@ struct Runner<'s> {
     /// Tasks that failed to start in this run; not retried until the next run.
     skip: HashSet<String>,
     stop_claiming: bool,
+    /// Tasks (id, key) their own worker blocked in this run and that may get one more session
+    /// once the target has moved ([`Runner::retry_blocked`]).
+    blocked: Vec<(String, String)>,
     /// Expected memory of one session, persisted in `meta`.
     session_mem: SessionMem,
     /// The last memory reading and when it was taken.
@@ -894,6 +897,7 @@ pub fn run(
         opts,
         skip: HashSet::new(),
         stop_claiming: false,
+        blocked: Vec::new(),
         session_mem,
         mem: None,
         mem_at: None,
@@ -988,6 +992,7 @@ impl Runner<'_> {
             }
             if last_unblock.is_none_or(|t| t.elapsed() >= self.opts.unblock_every) {
                 self.release_satisfied(log);
+                self.retry_blocked(log);
                 self.regulate(log);
                 last_unblock = Some(Instant::now());
             }
@@ -1029,6 +1034,8 @@ impl Runner<'_> {
             }
 
             if self.active.is_empty() && merge_idle {
+                // What just landed may be what a blocked worker missed.
+                self.retry_blocked(log);
                 let status = self.board()?.status;
                 let waiting_reset = status == BoardStatus::Paused && paused_until.is_some();
                 let claimable = status == BoardStatus::Running
@@ -1292,6 +1299,36 @@ impl Runner<'_> {
             Ok(_) => {}
             Err(e) => log(&format!("could not re-check blocked tasks: {e}")),
         }
+    }
+
+    /// Gives the tasks this run's workers blocked themselves one more session on top of the
+    /// target, once it has moved past their branch ([`Service::retry_on_target`]). A failure is
+    /// logged, never fatal: the task stays blocked.
+    fn retry_blocked(&mut self, log: &mut dyn FnMut(&str)) {
+        use crate::service::unblock::Retry;
+        if self.stop_claiming {
+            return;
+        }
+        let svc = &self.svc;
+        self.blocked
+            .retain(|(id, key)| match svc.retry_on_target(id) {
+                Ok(Retry::NotYet) => true,
+                Ok(Retry::Released) => {
+                    log(&format!(
+                        "{key}: its worker blocked it on an older target; one more session \
+                         continues it on the current one"
+                    ));
+                    false
+                }
+                Ok(Retry::Never(why)) => {
+                    log(&format!("{key}: stays blocked: {why}"));
+                    false
+                }
+                Err(e) => {
+                    log(&format!("{key}: could not retry the blocked task: {e}"));
+                    false
+                }
+            });
     }
 
     /// The regulation tick (docs/autonomy.md): stall triggers and, on a Bounded board, its
@@ -1657,9 +1694,22 @@ impl Runner<'_> {
             .and_then(|h| thrust_core::handoff::render(&h, HANDOFF_CHARS).ok())
             .map(|h| format!("## Previous attempt\n{h}"))
             .unwrap_or_default();
+        let retried = self
+            .svc
+            .retried_block(&task.id)
+            .map_err(failed)?
+            .map(|why| {
+                format!(
+                    "An earlier session blocked this task: {}\nOther work has landed since and \
+                     this branch now sits on top of it: check whether that still holds.",
+                    quote_untrusted(&why)
+                )
+            })
+            .unwrap_or_default();
         let context = [
             spawn::verify_line(verify.as_deref()),
             files,
+            retried,
             previous,
             clean_handoff,
         ]
@@ -2017,7 +2067,12 @@ impl Runner<'_> {
                     )
                 }
             }
-            End::Done if claim == Claim::Gone => ("done".to_owned(), String::new(), 0),
+            End::Done if claim == Claim::Gone => {
+                if self.svc.blocked_by(&s.task_id, &s.id).map_err(failed)? {
+                    self.blocked.push((s.task_id.clone(), s.task_key.clone()));
+                }
+                ("done".to_owned(), String::new(), 0)
+            }
             End::Done
                 if self.opts.continuation
                     && recover::knee_restarted(self.store, &s.id).map_err(RunError::Failed)? =>

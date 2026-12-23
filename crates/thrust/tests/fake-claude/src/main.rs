@@ -37,6 +37,8 @@
 //!   `<dir>.count` (peak concurrency) / unregister.
 //! - `done`: run the `task done` command line the prompt ends with (what a worker does when its
 //!   acceptance is met), in the session's cwd.
+//! - `block <reason> [--until <cond>]`: run that command line as `task block` with `reason` instead (a worker that
+//!   cannot go on).
 //! - `commit <dir>`: write `<dir>/fake-<pid>.txt` under the cwd and commit it (progress: HEAD
 //!   moves).
 //! - `mcp <path>`: start every server of `--mcp-config` as Claude would (its env on top of this
@@ -336,7 +338,8 @@ impl Fake {
 
     /// `done`: the `task done` command in the prompt's `..., then <command>, chained with &&.`
     /// finish line, run without a shell.
-    fn done(&self) {
+    /// With `block` set the same task is blocked for that reason instead.
+    fn done(&self, block: Option<&str>) {
         let Some(cmd) = self.prompt.lines().find_map(|l| {
             let (_, rest) = l.split_once(" task done ")?;
             let start = l[..l.len() - rest.len()].rfind(", then ")? + ", then ".len();
@@ -346,7 +349,20 @@ impl Fake {
             eprintln!("fake-claude: no task done command in the prompt");
             return;
         };
-        let argv = split_command(cmd);
+        let mut argv = split_command(cmd);
+        if let Some(reason) = block
+            && let Some(at) = argv.iter().position(|a| a == "done")
+        {
+            argv[at] = "block".into();
+            let (reason, until) = match reason.split_once(" --until ") {
+                Some((r, u)) => (r, Some(u)),
+                None => (reason, None),
+            };
+            argv.insert(at + 2, reason.into());
+            if let Some(u) = until {
+                argv.extend(["--until".into(), u.into()]);
+            }
+        }
         let Some((prog, args)) = argv.split_first() else {
             return;
         };
@@ -640,7 +656,8 @@ impl Fake {
                 write(path, &format!("{text}\n"));
                 self.commit_paths(&[path]);
             }
-            "done" => self.done(),
+            "done" => self.done(None),
+            "block" => self.done(Some(rest)),
             "commit" => self.commit(rest),
             "mcp" => self.mcp(rest),
             "stdin" => write(rest, &self.prompt),

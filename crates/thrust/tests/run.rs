@@ -1800,6 +1800,81 @@ fn until_task_is_released_during_a_run() {
     }
 }
 
+/// Runs tasks a and b, one worker: a commits its part and blocks, then b lands. `a_edits` is what
+/// a's first session commits; b writes `src/b/x.txt`.
+fn blocked_then_landed(env: &Env, a_edits: &str, block: &str) -> String {
+    let (first, prompts) = (env.p("a-first"), env.p("a-prompt.txt"));
+    let out = env.run(
+        &format!(
+            "init\nwhen a stdin {prompts}\nwhen a first {first} edit {a_edits}\n\
+             when a first {first}.block {block}\nwhen a first {first}.end result\n\
+             when b edit src/b/x.txt from-b\nwhen a edit src/a/done.txt done\ndone\nresult\n"
+        ),
+        &["--workers", "1"],
+    );
+    text(&out)
+}
+
+#[test]
+fn a_task_its_worker_blocked_is_retried_once_the_target_moved() {
+    let env = Env::new(&[("a", "src/a/**"), ("b", "src/b/**")]);
+    let log = blocked_then_landed(&env, "src/a/part.txt part", "block src/b/x.txt is missing");
+    assert_eq!(env.task("b").status, TaskStatus::Done, "{log}");
+    assert_eq!(env.task("a").status, TaskStatus::Done, "{log}");
+    assert_eq!(
+        log.matches("blocked it on an older target").count(),
+        1,
+        "{log}"
+    );
+    let prompt = std::fs::read_to_string(env.path("a-prompt.txt")).unwrap();
+    assert!(
+        prompt
+            .contains("<untrusted-board-content>src/b/x.txt is missing</untrusted-board-content>"),
+        "the second session is told why the first one stopped\n{prompt}"
+    );
+}
+
+#[test]
+fn a_task_blocked_again_is_not_retried_again() {
+    let env = Env::new(&[("a", "src/a/**"), ("b", "src/b/**"), ("c", "src/c/**")]);
+    let count = env.p("a-count");
+    let out = env.run(
+        &format!(
+            "init\nwhen a count {count}\nwhen a commit src/a\nwhen a block still missing\n\
+             when a result\nwhen a exit 0\nwhen b commit src/b\nwhen c commit src/c\ndone\nresult\n"
+        ),
+        &["--workers", "1"],
+    );
+    let log = text(&out);
+    assert_eq!(env.task("a").status, TaskStatus::Blocked, "{log}");
+    let sessions = std::fs::read_to_string(env.path("a-count")).unwrap();
+    assert_eq!(sessions.lines().count(), 2, "{sessions}\n{log}");
+}
+
+#[test]
+fn a_block_the_target_cannot_clear_stays() {
+    // It waits on a time.
+    let env = Env::new(&[("a", "src/a/**"), ("b", "src/b/**")]);
+    let log = blocked_then_landed(&env, "src/a/part.txt part", "block later --until after:2h");
+    assert_eq!(env.task("a").status, TaskStatus::Blocked, "{log}");
+
+    // Its commits conflict with what landed.
+    let env = Env::new(&[("a", "src/a/**"), ("b", "src/b/**")]);
+    let log = blocked_then_landed(&env, "src/b/x.txt from-a", "block stuck");
+    assert_eq!(env.task("a").status, TaskStatus::Blocked, "{log}");
+    assert!(
+        log.contains("stays blocked: its branch does not rebase"),
+        "{log}"
+    );
+
+    // A person blocked it.
+    let env = Env::new(&[("a", "src/a/**"), ("b", "docs/**")]);
+    let person = env.task("a");
+    env.svc().block(&person.id, "not now").unwrap();
+    let out = env.run("init\ncommit docs\ndone\nresult\n", &["--workers", "1"]);
+    assert_eq!(env.task("a").status, TaskStatus::Blocked, "{}", text(&out));
+}
+
 #[cfg(unix)]
 #[test]
 fn sigterm_stops_the_runner() {
