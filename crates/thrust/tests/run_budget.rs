@@ -141,14 +141,16 @@ fn only_session(rep: &RunReport, log: &str) -> SessionReport {
 #[test]
 fn a_tool_call_longer_than_the_budget_does_not_time_out() {
     let env = Env::new(None);
-    // 3 s: over the 2 s budget, under the 6 s wall cap with room for startup and hooks.
-    let (rep, log, took) = env.run(
-        "init\ntext building\nslowtool 3000 Bash {\"command\":\"cargo build\"}\ncommit src/a\ndone\nresult\n",
+    // Startup and commits count as active time: 8 s leaves a loaded machine room for them. The
+    // tool's 9 s is over that and under the 24 s wall cap.
+    let (rep, log, took) = env.run_with(
+        Duration::from_secs(8),
+        "init\ntext building\nslowtool 9000 Bash {\"command\":\"cargo build\"}\ncommit src/a\ndone\nresult\n",
     );
     let s = only_session(&rep, &log);
     assert_eq!(s.outcome, "done", "{s:?}\n{log}");
     assert!(
-        took >= Duration::from_secs(3),
+        took >= Duration::from_secs(9),
         "the tool really ran: {took:?}"
     );
     assert_ne!(env.task().status, TaskStatus::Blocked);
@@ -217,16 +219,16 @@ fn a_hung_tool_hits_the_wall_cap() {
 
 #[test]
 fn a_high_estimate_over_the_timeout_gets_the_larger_budget() {
-    // High estimate 0.1 min = 6 s, over the 2 s `--timeout`.
-    let env = Env::new(Some(json!({"low": 0.02, "mode": 0.05, "high": 0.1})));
+    // High estimate 0.2 min = 12 s, over the 2 s `--timeout`.
+    let env = Env::new(Some(json!({"low": 0.02, "mode": 0.05, "high": 0.2})));
     assert_eq!(
         task_budget(BUDGET, &env.task(), &Priors::default()),
-        Duration::from_secs(6)
+        Duration::from_secs(12)
     );
     let (rep, log, _) = env.run("init\ntext thinking\nsleep 3500\ncommit src/a\ndone\nresult\n");
     let s = only_session(&rep, &log);
     assert_eq!(s.outcome, "done", "{s:?}\n{log}");
-    assert!(log.contains("(budget 6s active, 18s wall)"), "{log}");
+    assert!(log.contains("(budget 12s active, 36s wall)"), "{log}");
 }
 
 #[test]

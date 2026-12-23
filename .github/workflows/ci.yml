@@ -20,7 +20,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - run: cargo test --workspace --no-fail-fast
       # Release binary under 6 MiB on every target (CLAUDE.md).
       - run: cargo xtask size
       # Orchestration overhead on the fake claude, against tests/bench/orch/thresholds.txt.
