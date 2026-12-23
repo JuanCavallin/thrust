@@ -31,6 +31,10 @@ count. Print the current one from `tools/planner-rl`:
 
     python -c "import study; print(study.reward_version())"
 
+After a live run finishes, `eval.py live-pairs --cells <cells.jsonl> --deltas
+<live-inputs folder>/tier2-deltas.json --series <name>` appends its rows. It refuses a series
+recorded before, and deltas that another reward version scored.
+
 ## On the cluster, once
 
 `~/.config/thrust-rl.env`, which you write:

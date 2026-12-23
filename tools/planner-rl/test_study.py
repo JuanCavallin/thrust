@@ -1,3 +1,4 @@
+import argparse
 import json
 import os
 import subprocess
@@ -38,6 +39,38 @@ class StudyTest(unittest.TestCase):
         self.assertEqual((got["live_pairs"], got["live_landed_delta"]), (6, 0))
         self.assertAlmostEqual(got["live_spearman"], 1.0)
         self.assertEqual(study.live_evidence(path, "v2")["live_pairs"], 0)
+
+    def live_run(self, version=None, status="landed"):
+        root = Path(tempfile.mkdtemp())
+        cells = [
+            {"task": "t1", "run": 1, "arm": arm, "final": True, "status": status if arm == "candidate" else "landed",
+             "wallSec": wall, "live": {"first_pass": 1.0, "collision": False}}
+            for arm, wall in (("baseline", 100), ("candidate", 80))
+        ]
+        (root / "cells.jsonl").write_text("\n".join(map(json.dumps, cells)), encoding="utf-8")
+        (root / "tier2-deltas.json").write_text('{"t1": 0.1}', encoding="utf-8")
+        (root / "reward-version").write_text(version or study.reward_version(), encoding="utf-8")
+        return argparse.Namespace(
+            cells=root / "cells.jsonl", deltas=root / "tier2-deltas.json", series="s1", out=root / "pairs.jsonl")
+
+    def test_a_live_run_becomes_study_evidence_once(self):
+        args = self.live_run(status="failed")
+        args.out.write_text(json.dumps(self.row(1, reward="old")), encoding="utf-8")
+        got = evaluate.record_pairs(args)
+        self.assertEqual((got["recorded"], got["live_pairs"], got["live_landed_delta"]), (1, 1, -1))
+        before = args.out.read_text(encoding="utf-8")
+        self.assertEqual(json.loads(before.splitlines()[1])["id"], "s1/t1/1")
+        with self.assertRaisesRegex(ValueError, "already recorded"):
+            evaluate.record_pairs(args)
+        self.assertEqual(args.out.read_text(encoding="utf-8"), before)
+        args.series = "s2"
+        self.assertEqual(evaluate.record_pairs(args)["live_pairs"], 2)
+
+    def test_a_run_scored_by_another_reward_is_refused(self):
+        args = self.live_run(version="old")
+        with self.assertRaisesRegex(ValueError, "another reward"):
+            evaluate.record_pairs(args)
+        self.assertFalse(args.out.exists())
 
     def test_no_evidence_leaves_the_cluster_alone(self):
         with mock.patch.object(study, "PAIRS", Path("absent.jsonl")), ran() as run:

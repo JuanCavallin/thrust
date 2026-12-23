@@ -8,6 +8,7 @@ from pathlib import Path
 import random
 import statistics
 
+import study
 from reward import MODES, TERMS, completion_text, corpus, prompt_for, read_jsonl, reward_input, score_batch
 from train import add_model_options, load_model, render_prompt
 
@@ -232,6 +233,7 @@ def live_inputs(args):
     for name, data in plans.items():
         (args.out / f"{name}-plans.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
     (args.out / "tier2-deltas.json").write_text(json.dumps(deltas, indent=2), encoding="utf-8")
+    (args.out / "reward-version").write_text(study.reward_version(), encoding="utf-8")
     arms = {name: {"kind": "thrust", "mode": args.mode, "plansFile": f"{name}-plans.json"} for name in plans}
     (args.out / "arms.json").write_text(json.dumps({"arms": arms}, indent=2), encoding="utf-8")
 
@@ -259,6 +261,25 @@ def live_cells(args):
     if set(deltas) != {task for task, _ in by_pair}:
         raise ValueError("Live run did not measure every selected task")
     return result
+
+
+def record_pairs(args):
+    """Append a finished live run to the study's evidence, one row per pair."""
+    version = args.deltas.with_name("reward-version").read_text(encoding="utf-8").strip()
+    if version != study.reward_version():
+        raise ValueError("These deltas were scored by another reward: run live-inputs again")
+    rows = [{**row, "id": f"{args.series}/{row['id']}", "reward": version} for row in live_cells(args)]
+    if not all(row[arm]["wall_sec"] > 0 for row in rows for arm in ("baseline", "candidate")):
+        raise ValueError("Live wall times must be positive")
+    old = args.out.read_text(encoding="utf-8") if args.out.is_file() else ""
+    seen = {(row["id"], row["reward"]) for row in map(json.loads, filter(str.strip, old.splitlines()))}
+    if any((row["id"], version) in seen for row in rows):
+        raise ValueError(f"Series {args.series} is already recorded")
+    if old and not old.endswith("\n"):
+        old += "\n"
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(old + "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8", newline="\n")
+    return {"recorded": len(rows), **study.live_evidence(args.out, version)}
 
 
 def main():
@@ -291,6 +312,11 @@ def main():
     inputs.add_argument("--mapping", type=Path, required=True)
     inputs.add_argument("--mode", choices=MODES, required=True)
     inputs.add_argument("--out", type=Path, required=True)
+    record = sub.add_parser("live-pairs", help="Append a finished live run to the study's evidence")
+    record.add_argument("--cells", type=Path, required=True)
+    record.add_argument("--deltas", type=Path, required=True)
+    record.add_argument("--series", required=True, help="A name for this live run, used once")
+    record.add_argument("--out", type=Path, default=study.PAIRS)
     live = sub.add_parser("live-gate")
     source = live.add_mutually_exclusive_group(required=True)
     source.add_argument("--pairs", type=Path)
@@ -305,6 +331,9 @@ def main():
         return
     if args.command == "compare" and args.compare_prompts and not (args.report_only and args.baseline):
         parser.error("--compare-prompts requires --baseline and --report-only")
+    if args.command == "live-pairs":
+        print(json.dumps(record_pairs(args), indent=2))
+        return
     if args.command == "live-inputs":
         live_inputs(args)
         return
