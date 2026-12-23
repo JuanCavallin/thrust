@@ -36,6 +36,8 @@ def claude(prompt, model, timeout=None, *, effort=None, record_usage=None):
         raise RuntimeError("Set CLAUDE_BIN to the native Claude Code executable")
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(API_ENV_PREFIXES) and key not in {"CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"}}
+    # One turn in a new directory: no later call reads the cache, so don't pay to write it.
+    env["DISABLE_PROMPT_CACHING"] = "1"
     command = [str(Path(executable).resolve()), "-p", "--model", model, "--tools", "", "--setting-sources", "",
                "--mcp-config", '{"mcpServers":{}}', "--strict-mcp-config",
                "--output-format", "json", "--max-turns", "1"]
