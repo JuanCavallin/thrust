@@ -4,7 +4,9 @@
 //! (`claude --resume <id> --fork-session`), so the fork gets a new session id and its own
 //! transcript, in plan mode so it reads and answers but does not edit the task's worktree. It is
 //! started in its own console, outside the pane's job when the job allows it, and outlives the
-//! pane: it is the person's session from then on.
+//! pane: it is the person's session from then on. On macOS and Linux the console is a terminal
+//! window running `thrust ui session-window`, which cleans the environment the terminal gave it
+//! (its server's or login shell's, not ours) and becomes `claude`.
 use super::*;
 use crate::proc::{self, EnvPolicy};
 use crate::service::{self, BoardError};
@@ -82,7 +84,7 @@ fn claude() -> Result<(PathBuf, Vec<OsString>), String> {
 
 /// The child's environment: no billing keys, no Claude nesting markers, and none of the
 /// headless session's Thrust identity, so the fork is a session of its own.
-fn env() -> Vec<(OsString, OsString)> {
+pub(super) fn env() -> Vec<(OsString, OsString)> {
     proc::env_for(&EnvPolicy::StripBilling.with_overrides(
         Vec::new(),
         vec!["THRUST_SESSION".into(), "THRUST_HEADLESS".into()],
@@ -109,9 +111,44 @@ fn spawn(argv: &[OsString], cwd: &Path, env: &[(OsString, OsString)]) -> Result<
     win::spawn(argv, cwd, env).map_err(|e| e.to_string())
 }
 
-#[cfg(not(windows))]
-fn spawn(_: &[OsString], _: &Path, _: &[(OsString, OsString)]) -> Result<(), String> {
-    Err("Opening a session window is Windows-only for now.".into())
+/// Whether a window can open here.
+pub(super) fn available() -> bool {
+    #[cfg(windows)]
+    {
+        true
+    }
+    #[cfg(unix)]
+    {
+        terminal::available()
+    }
+}
+
+#[cfg(unix)]
+fn spawn(argv: &[OsString], cwd: &Path, env: &[(OsString, OsString)]) -> Result<(), String> {
+    let mut args: Vec<OsString> = vec!["ui".into(), "session-window".into(), cwd.into()];
+    args.extend_from_slice(argv);
+    terminal::open(&args, cwd, env)
+}
+
+/// `thrust ui session-window <dir> <claude> [args]`, inside the new window: becomes the command,
+/// in `dir`, with [`env()`]. Returns only when that fails, after a key so the reason can be read.
+#[cfg(unix)]
+pub(super) fn window() -> i32 {
+    use std::os::unix::process::CommandExt;
+    // Read here, not from the UTF-8 argv: a path may hold any bytes.
+    let mut words = std::env::args_os().skip(3);
+    let (Some(dir), Some(program)) = (words.next(), words.next()) else {
+        return 2;
+    };
+    let e = std::process::Command::new(&program)
+        .args(words)
+        .current_dir(&dir)
+        .env_clear()
+        .envs(env())
+        .exec();
+    eprintln!("{}: {e}\nPress Enter to close.", program.to_string_lossy());
+    let _ = std::io::stdin().read_line(&mut String::new());
+    1
 }
 
 #[cfg(windows)]

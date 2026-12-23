@@ -167,12 +167,15 @@ impl Shim {
             cmd.env(k, v);
         }
         let mut child = cmd.spawn().unwrap();
-        child
+        let sent = child
             .stdin
             .take()
             .unwrap()
-            .write_all(b"{\"hook\":\"input\"}")
-            .unwrap();
+            .write_all(b"{\"hook\":\"input\"}");
+        // A shim with no binary to call exits without reading its input.
+        if let Err(e) = sent {
+            assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
+        }
         child.wait_with_output().unwrap()
     }
 }

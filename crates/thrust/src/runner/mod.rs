@@ -56,8 +56,7 @@
 //! ([`LAUNCH_FAILED`]).
 //!
 //! Ready tasks start setup first, then by longest remaining chain ([`admit::order_ready`]).
-//! While sessions are live the run keeps Windows awake (`SetThreadExecutionState`; a no-op
-//! elsewhere).
+//! While sessions are live the run keeps an idle machine awake (`KeepAwake`).
 //!
 //! An execution mode ([`mode`], docs/operations.md), from `--mode` or `run.mode` in
 //! `.thrust/settings.json`, is a preset over the worker count and the continuation decisions
@@ -706,11 +705,44 @@ struct Runner<'s> {
     awake: KeepAwake,
 }
 
-/// Keeps Windows from sleeping while sessions are live (`SetThreadExecutionState` on the
-/// runner's thread); a no-op elsewhere. Dropping it lets the machine sleep again.
+/// Keeps an idle machine from sleeping while sessions are live: `SetThreadExecutionState` on the
+/// runner's thread on Windows, a helper process on macOS (`caffeinate`) and Linux
+/// (`systemd-inhibit`). Best effort: without the helper the machine sleeps as usual. Dropping it
+/// lets the machine sleep again.
 #[derive(Debug, Default)]
 struct KeepAwake {
     on: bool,
+    /// The helper that holds the machine awake while it runs.
+    #[cfg(unix)]
+    helper: Option<std::process::Child>,
+}
+
+/// The helper command. Both end by themselves when the runner dies without stopping them:
+/// `caffeinate` watches its pid, `cat` reads the end of the pipe the runner held.
+#[cfg(unix)]
+fn awake_helper() -> std::process::Command {
+    use std::os::unix::process::CommandExt;
+    let mut cmd;
+    if cfg!(target_os = "macos") {
+        cmd = std::process::Command::new("/usr/bin/caffeinate");
+        cmd.args(["-i", "-w", &std::process::id().to_string()]);
+    } else {
+        cmd = std::process::Command::new("systemd-inhibit");
+        // Idle only, as on the other systems; blocking a sleep the person asks for would also
+        // need a password on some machines.
+        cmd.args([
+            "--what=idle",
+            "--who=thrust",
+            "--why=Board sessions are running",
+            "cat",
+        ]);
+    }
+    // Its own group: a Ctrl+C is the runner's to handle.
+    cmd.process_group(0)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    cmd
 }
 
 impl KeepAwake {
@@ -731,6 +763,16 @@ impl KeepAwake {
             };
             // SAFETY: takes flags only; the state belongs to this thread, which runs the loop.
             unsafe { SetThreadExecutionState(flags) };
+        }
+        #[cfg(unix)]
+        if on {
+            self.helper = awake_helper().spawn().ok();
+        } else if let Some(mut c) = self.helper.take() {
+            // End of input first: it ends `cat`, the inhibitor's child, which a kill of the
+            // inhibitor alone would leave running.
+            drop(c.stdin.take());
+            let _ = c.kill();
+            let _ = c.wait();
         }
     }
 }
@@ -2400,6 +2442,25 @@ pub fn cli(argv: &[String]) -> i32 {
 mod tests {
     use super::*;
     use limits::{LimitScope, LimitSource};
+
+    #[cfg(unix)]
+    #[test]
+    fn the_awake_helper_lives_only_while_on() {
+        let mut k = KeepAwake::default();
+        k.set(true);
+        // Best effort: a machine without the helper has nothing to check.
+        let Some(pid) = k.helper.as_ref().map(|c| c.id()) else {
+            return;
+        };
+        k.set(true);
+        assert_eq!(k.helper.as_ref().map(|c| c.id()), Some(pid), "one helper");
+        k.set(false);
+        assert!(k.helper.is_none() && !crate::proc::pid_alive(pid));
+        k.set(true);
+        let pid = k.helper.as_ref().map(|c| c.id()).unwrap();
+        drop(k);
+        assert!(!crate::proc::pid_alive(pid));
+    }
 
     #[test]
     fn the_standing_policy_comes_from_settings_else_ask() {

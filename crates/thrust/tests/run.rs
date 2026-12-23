@@ -1210,7 +1210,7 @@ fn auto_workers_wait_below_the_floor_and_claim_above_it() {
     assert_eq!(rep["stepDowns"], serde_json::json!([]), "{rep}");
     assert_eq!(high.run_workers(), 3, "runs.workers stores the max");
     // Each ended session's tree memory moved the estimate off its 1 GiB seed.
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     {
         let est = high.session_mem_meta().expect("estimate saved");
         let est: u64 = est.parse().unwrap();
@@ -1517,7 +1517,7 @@ fn step_down_requeues_the_newest_without_an_attempt() {
     );
     assert!(msg.starts_with("WIP: b attempt 1 (low memory"), "{msg}");
     assert_eq!(git(&env.repo.root, &["stash", "list"]), "", "no stash");
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     assert!(env.session_mem_meta().is_some(), "measured");
 }
 
@@ -1780,7 +1780,8 @@ fn sigterm_stops_the_runner() {
     assert_eq!(env.open_runs(), 0, "the run is closed");
 }
 
-/// Starts `sleep 60` leading its own process group, with `THRUST_SESSION=<session>` when given,
+/// Starts a hanging fake claude (macOS hides the environment of its own tools, such as `sleep`)
+/// leading its own process group, with `THRUST_SESSION=<session>` when given,
 /// and records it as `sid`'s open session of a dead runner. A thread reaps it.
 #[cfg(unix)]
 fn orphan_session(
@@ -1792,8 +1793,12 @@ fn orphan_session(
     let svc = env.svc();
     let a = env.task("a");
     let (_, wt) = svc.start_task(&a.id, sid, None, &env.repo.root).unwrap();
-    let mut c = Command::new("sleep");
-    c.arg("60").process_group(0);
+    let script = env.path("hang.txt");
+    std::fs::write(&script, "hang\n").unwrap();
+    let mut c = Command::new(fake_claude::fake_claude());
+    c.env("FAKE_CLAUDE_SCRIPT", script)
+        .stdin(std::process::Stdio::null())
+        .process_group(0);
     if let Some(s) = session {
         c.env("THRUST_SESSION", s);
     }
@@ -1812,7 +1817,7 @@ fn orphan_session(
     (pid, std::thread::spawn(move || orphan.wait().unwrap()))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn recovery_kills_a_live_session_group() {
     let env = Env::new(&[("a", "src/a/**")]);

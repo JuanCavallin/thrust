@@ -22,9 +22,11 @@ mod session_window;
 mod setup;
 mod skill;
 mod stats;
+#[cfg(unix)]
+mod terminal;
 mod tune;
 mod ui;
-#[cfg(windows)]
+#[cfg_attr(unix, path = "viewer_unix.rs")]
 mod viewer;
 mod wait;
 mod watch;
@@ -122,9 +124,15 @@ pub fn run(argv: &[String]) -> i32 {
         print_out(&help::text(&topic));
         return 0;
     }
-    #[cfg(windows)]
-    if argv.first().is_some_and(|s| s == "ui") && argv.get(1).is_some_and(|s| s == "viewer") {
-        return viewer::run(argv);
+    if argv.first().is_some_and(|s| s == "ui") {
+        match argv.get(1).map(String::as_str) {
+            Some("viewer") => return viewer::run(argv),
+            #[cfg(unix)]
+            Some("viewer-window") => return viewer::window(argv),
+            #[cfg(unix)]
+            Some("session-window") => return session_window::window(),
+            _ => {}
+        }
     }
     match argv.first().map(String::as_str) {
         Some("mcp") => return crate::mcp::run(&argv[1..]),

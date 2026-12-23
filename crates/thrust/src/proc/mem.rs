@@ -29,7 +29,7 @@ pub fn system_memory() -> Option<MemInfo> {
 
 impl TreeChild {
     /// Memory of the child's whole tree: the current resident total where the OS gives one
-    /// (Linux), else the tree's peak (Windows: the job's peak commit). `None` when unknown.
+    /// (Linux, macOS), else the tree's peak (Windows: the job's peak commit). `None` when unknown.
     pub fn memory_bytes(&self) -> Option<u64> {
         self.tree.memory_bytes()
     }
@@ -294,7 +294,7 @@ mod tests {
         assert_eq!(parse_meminfo("MemTotal: 1 kB\nMemAvailable: 2 kB\n"), None);
     }
 
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[test]
     fn system_memory_is_sane() {
         let m = sys_memory().expect("memory probe");
@@ -304,7 +304,7 @@ mod tests {
         }
     }
 
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[test]
     fn spawned_child_memory_is_measured() {
         let words: &[&str] = if cfg!(windows) {

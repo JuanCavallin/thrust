@@ -64,8 +64,8 @@ their own. Tasks with neither show `—`.
 | Native subagent activity and chat | Yes (`Open chat`, `Main chat`) | No |
 | Message to a headless `thrust run` worker | Yes (board inbox) | No, delivery waits for the worker's next pickup |
 | Private decision discussion | Yes (a small model call per question, shown first) | No |
-| Second window on an agent or decision | Optional, Windows only (`↗ Open in new window`, `↗ Fork decision`) | Yes: `thrust ui viewer`, a console the mod opens and owns. macOS and Linux open the same pages inside the board (TODO: platform adapters) |
-| Talk to a headless task's session | Optional, Windows only (`↗ Open in new window` on a `thrust run` task) | Yes: `thrust ui session` opens `claude --resume <run session> --fork-session --permission-mode plan` in the task's worktree, in its own console. The fork has its own id and transcript, so the running task is untouched; it outlives the pane |
+| Second window on an agent or decision | Optional (`↗ Open in new window`, `↗ Fork decision`) | Yes: `thrust ui viewer`, a console the mod opens and owns. macOS opens Terminal (or iTerm when Claude runs in it); Linux needs a graphical session and a terminal emulator (`$TERMINAL`, else a common one on `PATH`). Without one, or over ssh to a Mac, the same pages open inside the board |
+| Talk to a headless task's session | Optional, same platforms (`↗ Open in new window` on a `thrust run` task) | Yes: `thrust ui session` opens `claude --resume <run session> --fork-session --permission-mode plan` in the task's worktree, in its own console. The fork has its own id and transcript, so the running task is untouched; it outlives the pane |
 
 A second window never attaches a second Claude to the same session. Claude Code allows one
 interactive attachment per background session (a second `claude attach` takes the session over),

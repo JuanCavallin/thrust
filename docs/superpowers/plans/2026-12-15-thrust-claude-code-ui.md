@@ -37,6 +37,10 @@ Feasibility results:
   exchanges line-framed text over the inherited pipes only (no socket, no daemon, no second
   Claude). Verified open/close through a local pipe. Not yet exercised during a permission dialog
   or a mod reload; it is behind an explicit `↗ New window` press and Windows-only.
+- On macOS (Terminal/iTerm) and Linux (the user's terminal emulator) the window is a second
+  process, `thrust ui viewer-window`, joined by a one-client Unix socket in a private directory
+  whose unguessable path is the launch ticket. `ui.windows` in the snapshot is false where no
+  window can open, and the same pages then open inside the board.
 - Fixed top placement remains unavailable; the band and pane are the native surfaces.
 
 Delivered: sections 1 (`thrust ui snapshot`, with per-board counts), 2 (band, Sessions, Map, Inbox,
@@ -58,10 +62,6 @@ tool-result summaries (`service::activity`).
 
 TODO:
 
-- **Window adapters.** `↗ Open in new window` and `↗ Fork decision` open a second console on
-  Windows only (`thrust ui viewer`). Build adapters for macOS (Terminal/iTerm via a launch ticket
-  and a Unix domain socket) and Linux (the user's terminal emulator, same socket), following the
-  security rules in section 6. Until then those platforms open the same pages inside the board.
 - **Spend wiring for headless workers.** `service::Activity` collects steps, tokens and cost from
   the stream; the runner still has to feed it: a `Session` field (`Activity::new(Some(&worktree))`),
   `activity.observe(&ev, Clock::now())` per event, and `record_activity(&svc, &run_session_id,

@@ -145,7 +145,8 @@ impl Env {
             }),
             cpus: 8,
         };
-        o.unblock_every = Duration::from_millis(200);
+        // Every loop turn: an ended session is decided before its task is launched again.
+        o.unblock_every = Duration::ZERO;
         o.continuation = continuation;
         let mut lines = Vec::new();
         let mut log = |l: &str| lines.push(l.to_owned());

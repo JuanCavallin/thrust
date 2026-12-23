@@ -22,6 +22,7 @@
 //! The DB is opened read-only and never created or migrated.
 
 use std::collections::HashMap;
+#[cfg(windows)]
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -761,6 +762,7 @@ fn dev_drive_advice(d: &DevDrive) -> Vec<String> {
 }
 
 /// The nearest existing ancestor of `p` (itself when it exists).
+#[cfg(windows)]
 fn existing(p: &Path) -> Option<PathBuf> {
     p.ancestors().find(|a| a.exists()).map(Path::to_path_buf)
 }
@@ -925,6 +927,7 @@ fn checkout_of(file: &Path, key: &str) -> Option<PathBuf> {
 
 /// The paths doctor checks: the repo's `.thrust/worktrees`, the cargo target dir
 /// (`CARGO_TARGET_DIR`, else `<repo>/target`) and `CARGO_HOME` (else `~/.cargo`).
+#[cfg(windows)]
 fn dev_drive_paths(cwd: &Path) -> Vec<(&'static str, PathBuf)> {
     let root = thrust_git::repo_key(cwd)
         .ok()

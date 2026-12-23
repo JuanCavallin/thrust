@@ -2,7 +2,7 @@
 //! PreToolUse timings measured 17 ms idle and 93 ms next to parallel builds (dogfood finding
 //! 10), so the bench says when its numbers cannot be trusted. Memory is the runner's own
 //! admission probe ([`super::system_memory`]); the CPU reading is sampled over a short window
-//! (Windows `GetSystemTimes`, Linux `/proc/stat`; unknown elsewhere, and unknown never warns).
+//! (Windows `GetSystemTimes`, Linux `/proc/stat`, macOS `host_statistics`; unknown elsewhere, and unknown never warns).
 
 use std::time::Duration;
 
@@ -94,7 +94,27 @@ fn ticks() -> Option<Ticks> {
     parse_proc_stat(&std::fs::read_to_string("/proc/stat").ok()?)
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+fn ticks() -> Option<Ticks> {
+    let mut ticks: [libc::natural_t; libc::CPU_STATE_MAX as usize] = Default::default();
+    let mut count = libc::HOST_CPU_LOAD_INFO_COUNT;
+    // SAFETY: HOST_CPU_LOAD_INFO writes at most `count` 32-bit counters, the length of `ticks`.
+    #[allow(deprecated)] // The mach2 crate would be a new dependency for one call.
+    let rc = unsafe {
+        libc::host_statistics(
+            libc::mach_host_self(),
+            libc::HOST_CPU_LOAD_INFO,
+            ticks.as_mut_ptr().cast(),
+            &mut count,
+        )
+    };
+    (rc == libc::KERN_SUCCESS).then(|| Ticks {
+        idle: u64::from(ticks[libc::CPU_STATE_IDLE as usize]),
+        total: ticks.iter().copied().map(u64::from).sum(),
+    })
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn ticks() -> Option<Ticks> {
     None
 }
@@ -234,7 +254,7 @@ mod tests {
         assert!(w.contains("CPU 90% busy, 1.0 GiB memory available"), "{w}");
     }
 
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[test]
     fn the_live_cpu_reading_is_a_share() {
         let load = sample(Duration::from_millis(100));
