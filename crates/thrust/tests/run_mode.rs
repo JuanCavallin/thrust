@@ -463,7 +463,8 @@ fn an_unknown_mode_is_refused_before_anything_runs() {
     let out = env.run(QUICK, &[], None);
     assert_eq!(out.status.code(), Some(1), "{}", text(&out));
     assert!(
-        stderr(&out).contains(".thrust/settings.json run.mode: unknown mode `fast`"),
+        stderr(&out)
+            .contains(".thrust/settings.json run.mode: takes default, overnight, thrifty or turbo"),
         "{}",
         text(&out)
     );

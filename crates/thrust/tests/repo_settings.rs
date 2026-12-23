@@ -106,12 +106,12 @@ fn flags_beat_the_settings_and_no_settings_keep_the_old_defaults() {
     assert_ne!(b["mergeApproval"], "manual", "{b}");
     // `approval` belongs to worktree boards, so a shared board leaves the setting alone.
     let b = board(&Env::new(Some(FULL)).create(&["--mode", "shared"]));
-    assert_eq!(b["mode"], "shared", "{b}");
+    assert!(b["mode"].is_null(), "shared is left out: {b}");
     assert_ne!(b["mergeApproval"], "manual", "{b}");
 
     let env = Env::new(None);
     let b = board(&env.create(&[]));
-    assert_eq!(b["mode"], "shared", "{b}");
+    assert!(b["mode"].is_null(), "shared is left out: {b}");
     assert_eq!(env.meta("ui.fix_limit:"), None);
     assert_eq!(env.meta("reeval.autonomy:"), None);
     assert_eq!(env.meta("tree.limits:"), None);
