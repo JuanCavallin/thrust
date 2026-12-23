@@ -26,6 +26,7 @@ fn git(cwd: &Path, args: &[&str]) {
 
 fn thrust(cwd: &Path, db: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_thrust"))
+        .env_remove("THRUST_HEADLESS")
         .args(args)
         .current_dir(cwd)
         .env("THRUST_BOARD_DB", db)
@@ -261,6 +262,7 @@ fn a_failed_task_exits_1_and_a_person_outranks_it() {
 /// One MCP server of `session` over `lines`; returns every response.
 fn serve(cwd: &Path, db: &Path, session: &str, lines: &[String]) -> Vec<Value> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_thrust"))
+        .env_remove("THRUST_HEADLESS")
         .arg("mcp")
         .current_dir(cwd)
         .env("THRUST_BOARD_DB", db)
