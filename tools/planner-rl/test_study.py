@@ -72,6 +72,62 @@ class StudyTest(unittest.TestCase):
             evaluate.record_pairs(args)
         self.assertFalse(args.out.exists())
 
+    def fixture_run(self, plans, valid=True):
+        root = Path(tempfile.mkdtemp())
+        fixture = root / "board-x"
+        (fixture / "repo").mkdir(parents=True)
+        (fixture / "solution/src").mkdir(parents=True)
+        (fixture / "solution/src/a.py").write_text("x = 1", encoding="utf-8")
+        (fixture / "request.md").write_text("Add a.", encoding="utf-8")
+        (root / "candidate.md").write_text("Group small work.", encoding="utf-8")
+        args = argparse.Namespace(
+            fixture=fixture, candidate_prompt=root / "candidate.md", baseline_prompt=None, mode="default",
+            workers=2, model="m", effort=None, thrust=Path("thrust"), out=root / "out")
+        briefs = []
+
+        def thrust(args, repo, env, *command):
+            if command[:2] == ("plan", "prompt"):
+                briefs.append(env["THRUST_PLANNER_PROMPT_FILE"])
+                path = env["THRUST_PLANNER_PROMPT_FILE"]
+                return Path(path).read_text(encoding="utf-8") if path else "brief"
+            if "--export-facts" in command:
+                return '{"files": []}'
+            if not valid and command[1] == "check":
+                raise RuntimeError("BAD")
+            return "ok"
+
+        def claude(prompt, model, timeout=None, *, effort=None, record_usage=None):
+            record_usage({"total_cost_usd": 0.25})
+            return plans["Group" in prompt], None
+
+        scores = lambda rows, thrust: [{"valid": True, "scalar": 0.5 + i / 10} for i, _ in enumerate(rows)]
+        with mock.patch.object(evaluate, "run_thrust", thrust), \
+                mock.patch.object(evaluate, "planner_claude", lambda: claude), \
+                mock.patch.object(evaluate, "score_batch", side_effect=scores) as scored:
+            evaluate.fixture_inputs(args)
+        return args, briefs, scored
+
+    def test_a_fixture_becomes_one_live_pair(self):
+        one, two = '{"tasks": [{"key": "a"}]}', '{"tasks": [{"key": "a"}, {"key": "b"}]}'
+        args, briefs, scored = self.fixture_run([two, "```json\n" + one + "\n```"])
+        read = lambda name: json.loads((args.out / name).read_text(encoding="utf-8"))
+        self.assertEqual(briefs, ["", str(args.candidate_prompt.resolve())])
+        self.assertEqual(len(read("baseline-plans.json")["fixtures/board-x"]["tasks"]), 2)
+        self.assertEqual(len(read("candidate-plans.json")["fixtures/board-x"]["tasks"]), 1)
+        self.assertAlmostEqual(read("tier2-deltas.json")["fixtures/board-x"], 0.1)
+        self.assertEqual({arm["workers"] for arm in read("arms.json")["arms"].values()}, {2})
+        self.assertEqual((args.out / "reward-version").read_text(encoding="utf-8"), study.reward_version())
+        self.assertEqual(read("planning.json")["cost_usd"], 0.5)
+        self.assertEqual(scored.call_args.args[0][0]["changed"], ["src/a.py"])
+
+    def test_a_fixture_plan_that_fails_its_check_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "fails plan check: BAD"):
+            self.fixture_run(['{"tasks": []}', '{"tasks": []}'], valid=False)
+
+    def test_the_same_plan_twice_is_no_comparison(self):
+        with self.assertRaisesRegex(ValueError, "same plan"):
+            self.fixture_run(['{"tasks": []}', '{"tasks": []}'])
+
     def test_no_evidence_leaves_the_cluster_alone(self):
         with mock.patch.object(study, "PAIRS", Path("absent.jsonl")), ran() as run:
             got = study.facts("")

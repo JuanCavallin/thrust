@@ -267,6 +267,12 @@ speedup, observed merge collisions and Spearman correlation between Tier 2
 reward gain and live speedup. Refit the simulation priors and repeat evaluation
 if correlation is zero or negative.
 
+To compare two planner prompts before any planner is trained, `eval.py fixture-inputs --fixture
+tools/bench/fixtures/board-w10 --thrust <exe> --candidate-prompt <file> --out <dir>` plans one
+bench fixture with each prompt and writes the same eval inputs. The planning sessions use your
+Claude login and cost money; `planning.json` has the total. On Windows set `CLAUDE_BIN` to the
+native `claude.exe`. Prompts to try live in `tools/planner-opt`.
+
 After separate approval to produce deployable weights, `export_adapter.py`
 merges LoRA locally given passing GRPO and live gate reports. Set `--llama-cpp`
 and `--llama-quantize` to convert and quantize it to GGUF with your llama.cpp
