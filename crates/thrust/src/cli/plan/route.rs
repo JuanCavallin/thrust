@@ -12,14 +12,16 @@ use thrust_core::sim::{Bottleneck, Forecast, Route};
 
 use crate::cli::*;
 use crate::service::calibrate::{
-    EstimateSource, MAX_RUNS, MAX_WORKERS, RouteOpts, RouteOut, route_out,
+    EstimateSource, MAX_RUNS, MAX_WORKERS, RouteOpts, RouteOut, merge_batch, route_out,
 };
 
 impl Cx {
     pub(in crate::cli) fn plan_route(&self, e: &Emit) -> Out {
         let file = resolve(&self.cwd, self.a.need(2, "plan file")?);
-        let opts = self.route_opts()?;
+        let mut opts = self.route_opts()?;
         let plan = load_plan(&file)?;
+        // A new board approves its merges automatically, so they batch.
+        opts.merge_batch = merge_batch(self.repo()?.map(|r| r.toplevel.as_path()));
         let (repo, priors) = self.plan_context(true)?;
         let tuning = self.plan_route_tuning(&plan)?;
         let mut r = route_out(&plan, &repo, &priors, opts, &tuning, self.fold_case())?;
@@ -87,6 +89,10 @@ fn route_text(r: &RouteOut) -> String {
         rep.critical_path.len(),
         r.max_coupling
     ));
+    lines.push(match r.merge_batch {
+        0 | 1 => "merges: one task per check".to_owned(),
+        n => format!("merges: up to {n} tasks per check"),
+    });
     let count = |s: EstimateSource| r.estimates.values().filter(|e| e.source == s).count();
     lines.push(format!(
         "estimates: {} from the plan, {} blended with history, {} from history ({} finished tasks), {} default; architecture map: {}",

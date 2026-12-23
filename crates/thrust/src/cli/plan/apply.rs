@@ -54,7 +54,7 @@ use super::prompt::quote;
 use super::scaffold::scaffold_text;
 use crate::cli::*;
 use crate::service::Role;
-use crate::service::calibrate::{RouteOpts, route_out};
+use crate::service::calibrate::{RouteOpts, merge_batch, route_out};
 use crate::service::merge::main_worktree;
 use crate::service::preflight::{
     PreflightInputs, PreflightOut, forecast_data, fuse_candidates, parse_overrides,
@@ -159,7 +159,27 @@ impl Cx {
         // The route needs a valid plan and refuses an invalid one with its problems.
         let (facts, priors) = self.plan_context(true)?;
         let tuning = self.plan_route_tuning(&plan)?;
-        let mut routed = route_out(&plan, &facts, &priors, RouteOpts::default(), &tuning, fold)?;
+        let svc = self.svc()?;
+        // Picked first for the target's merge approval; its error waits until after the route's.
+        let picked = self.pick_target(&svc, &repo, &plan, session.as_deref(), fold);
+        let auto = match &picked {
+            Ok((Pick::Board { view, .. }, _)) => view.board.merge_approval == "auto",
+            Ok((Pick::Child { parent, .. }, _)) => svc
+                .get_board(&parent.board_id)?
+                .is_none_or(|b| b.merge_approval == "auto"),
+            Ok((Pick::New { .. }, _)) => self.a.value("approval") != Some("manual"),
+            Err(_) => true,
+        };
+        let opts = RouteOpts {
+            // A manual-approval board merges one task per check.
+            merge_batch: if auto {
+                merge_batch(Some(&repo.toplevel))
+            } else {
+                1
+            },
+            ..RouteOpts::default()
+        };
+        let mut routed = route_out(&plan, &facts, &priors, opts, &tuning, fold)?;
         let preserve = self.a.has("keep-tasks")
             && matches!(routed.report.route, Route::Single)
             && plan.tasks.len() > 1;
@@ -173,7 +193,6 @@ impl Cx {
         };
         let single = route == "single" && plan.tasks.len() > 1;
 
-        let svc = self.svc()?;
         let fuse = fuse_candidates(&routed.suggestions);
         let preflight = svc.plan_preflight(
             &plan,
@@ -186,7 +205,7 @@ impl Cx {
                 overrides: parse_overrides(&self.a.values("override")),
             },
         )?;
-        let (pick, skipped) = self.pick_target(&svc, &repo, &plan, session.as_deref(), fold)?;
+        let (pick, skipped) = picked?;
         let board_flags: Vec<(&str, &str)> = ["mode", "target", "approval"]
             .into_iter()
             .filter_map(|f| self.a.value(f).map(|v| (f, v)))
