@@ -1023,6 +1023,9 @@ pub(super) enum Slot {
     Base,
     /// A batch's integration branch.
     Batch,
+    /// A checkup's look at the target ([`super::checkup`]): never a pool slot, which the
+    /// gate may want meanwhile.
+    Checkup,
 }
 
 /// `f` run in a detached worktree at `rev`: the pool's persistent slot when the pool is on and
@@ -1040,6 +1043,7 @@ pub(super) fn at_commit<T>(
         let held = match slot {
             Slot::Base => pool::base_slot(repo, &main, rev),
             Slot::Batch => pool::batch_slot(repo, &main, rev),
+            Slot::Checkup => None,
         };
         if let Some(slot) = held {
             let r = f(&slot.path);
@@ -1050,6 +1054,7 @@ pub(super) fn at_commit<T>(
     let prefix = match slot {
         Slot::Base => ".base-",
         Slot::Batch => ".batch-",
+        Slot::Checkup => ".checkup-",
     };
     let dir = main.join(WORKTREES_DIR).join(format!("{prefix}{short}"));
     let p = dir.to_string_lossy().into_owned();

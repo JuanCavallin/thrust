@@ -502,13 +502,13 @@ fn tree_key(board: &str) -> String {
     format!("tree.limits:{board}")
 }
 
-fn meta(c: &Conn, key: &str) -> rusqlite::Result<Option<String>> {
+pub(crate) fn meta(c: &Conn, key: &str) -> rusqlite::Result<Option<String>> {
     use rusqlite::OptionalExtension;
     c.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
         .optional()
 }
 
-fn set_meta(tx: &Tx, key: &str, value: &str) -> rusqlite::Result<()> {
+pub(crate) fn set_meta(tx: &Tx, key: &str, value: &str) -> rusqlite::Result<()> {
     tx.execute(
         "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
         [key, value],

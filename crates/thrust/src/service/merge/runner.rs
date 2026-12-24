@@ -59,6 +59,7 @@ use crate::service::{
 };
 
 mod batch;
+pub(crate) mod fixes;
 pub mod merged;
 mod priority;
 pub(crate) use batch::configured as configured_batch;
@@ -289,6 +290,7 @@ pub fn drain_with(
     for it in &running {
         rep.recovered.push(recover_running(svc, it)?);
     }
+    fixes::recover(svc, o.board.as_deref())?;
     // The repository the last landed item is in: git's housekeeping runs there at the end.
     let mut landed_in: Option<String> = None;
     let mut base_cache: HashMap<String, bool> = HashMap::new();
@@ -445,7 +447,7 @@ fn start_prefetch(
         return Ok(None);
     };
     let Some(next) = svc
-        .read(|c| queue::list_in(c, Some(&board.id), Some(ItemState::Queued)))?
+        .read(|c| fixes::gateable(c, Some(&board.id)))?
         .into_iter()
         .find(|i| i.id != it.id)
     else {
@@ -505,7 +507,15 @@ enum End {
         note: String,
         /// An owned red's failure tail, for the chain's guard and the fix's scope.
         tail: Option<String>,
+        /// The conflicted paths, when a later conflict is compared with them.
+        paths: Vec<String>,
+        /// More files the fix may edit.
+        files: Vec<String>,
     },
+    /// The conflicting branch was merged into the open fix with this key.
+    Joined(MergeItem, String),
+    /// The open fix with this key probably settles the failure: gated again once it is over.
+    Wait(String),
     Awaiting(Vec<String>),
     Requeued(String),
     Paused(String),
@@ -951,6 +961,25 @@ impl Run<'_, '_, '_> {
                 if paths.is_empty() {
                     return Ok(End::Held(format!("rebase failed: {e}")));
                 }
+                let cfg = fixes::settings(&self.repo);
+                let beside = if cfg.fix_scope {
+                    let base = base.as_deref();
+                    fixes::landed_beside(self.svc, self.board, &self.repo, base, &t0, &paths)?
+                } else {
+                    fixes::Beside::default()
+                };
+                if cfg.group_conflicts
+                    && let Some((i, key)) = fixes::join(
+                        self.svc, self.board, it, task, &paths, &old_head, &t0, &beside,
+                    )?
+                {
+                    return Ok(End::Joined(i, key));
+                }
+                if cfg.wait_for_fix
+                    && let Some(key) = fixes::wait_on_conflict(self.svc, it, task, &paths)?
+                {
+                    return Ok(End::Wait(key));
+                }
                 let msg = format!("{STAGE_SUBJECT} of {} for a fix", task.key);
                 let done_msg = format!("thrust: resolve merge conflict of {}", task.key);
                 let staged = match conflict::stage(
@@ -986,8 +1015,17 @@ impl Run<'_, '_, '_> {
                 }
                 return Ok(End::Fix {
                     kind: "merge_conflict",
-                    note: conflict_note(&target, &t0, &it.branch, &wt, &paths),
+                    note: fixes::with_more(
+                        conflict_note(&target, &t0, &it.branch, &wt, &paths),
+                        &beside.note,
+                    ),
                     tail: None,
+                    paths: if cfg.group_conflicts || cfg.wait_for_fix {
+                        paths
+                    } else {
+                        Vec::new()
+                    },
+                    files: beside.files,
                 });
             }
             let head = commit_of(&wg, "HEAD")?;
@@ -1068,6 +1106,8 @@ impl Run<'_, '_, '_> {
                         kind: "gate_red",
                         note: red_note(&target, &t0, &it.branch, &tail, hint.as_deref()),
                         tail: Some(tail),
+                        paths: Vec::new(),
+                        files: Vec::new(),
                     });
                 }
                 GateOutcome::BaseRed => return Ok(End::Paused(t0)),
@@ -1352,8 +1392,29 @@ impl Run<'_, '_, '_> {
                 })?;
                 (Step::Stop(why), it2)
             }
-            End::Fix { kind, note, tail } => {
-                match self.fix(it, task, kind, &note, tail.as_deref())? {
+            End::Joined(i, fk) => {
+                fix_task = Some(fk);
+                (Step::Next, i)
+            }
+            End::Wait(fk) => (Step::Next, fixes::wait(self.svc, it, &fk)?),
+            End::Fix {
+                kind,
+                note,
+                tail,
+                paths,
+                files,
+            } => {
+                let first = match tail.as_deref() {
+                    Some(t) if fixes::settings(&self.repo).wait_for_fix => {
+                        fixes::wait_on_red(self.svc, it, task, t)?
+                    }
+                    _ => None,
+                };
+                if let Some(fk) = first {
+                    let i = fixes::wait(self.svc, it, &fk)?;
+                    return Ok((report(&i, task, None), Step::Next));
+                }
+                match self.fix(it, task, kind, &note, tail.as_deref(), &paths, files)? {
                     Ok((i, fk)) => {
                         fix_task = Some(fk);
                         (Step::Next, i)
@@ -1402,6 +1463,7 @@ impl Run<'_, '_, '_> {
     /// owned red (`tail`), a fix that failed with its predecessor's signature gets no successor,
     /// and a new fix gets the failing test files in its scope. Every fix also gets the stub and
     /// placeholder test files the board's scaffold gave the task.
+    #[allow(clippy::too_many_arguments)]
     fn fix(
         &self,
         it: &MergeItem,
@@ -1409,6 +1471,8 @@ impl Run<'_, '_, '_> {
         kind: &'static str,
         note: &str,
         tail: Option<&str>,
+        paths: &[String],
+        files: Vec<String>,
     ) -> Result<std::result::Result<(MergeItem, String), String>> {
         let planner = self.board.created_by_session.clone();
         let wt_head = task
@@ -1431,7 +1495,8 @@ impl Run<'_, '_, '_> {
                 tests.push(op.path);
             }
         }
-        let write_scope = widen_scope(&task.write_scope, &tests, self.svc.fold_case);
+        let more = [tests.as_slice(), &files].concat();
+        let write_scope = widen_scope(&task.write_scope, &more, self.svc.fold_case);
         self.svc.tx(|tx| {
             if let (Some(sig), Some(_)) = (&sig, &it.fix_of)
                 && let Some((prev_key, prev)) = predecessor_signature(tx, &task.board_id, &task.key)?
@@ -1517,6 +1582,16 @@ impl Run<'_, '_, '_> {
                     "merge",
                     false,
                     &json!({ "item": it.id, "redSignature": sig, "fixTask": fix_key, "testFiles": tests }),
+                )?;
+            }
+            if !paths.is_empty() {
+                Service::write_evidence(
+                    tx,
+                    &task.id,
+                    RUNNER_SESSION,
+                    "merge",
+                    false,
+                    &json!({ "item": it.id, "fixTask": fix_key, "conflictPaths": paths }),
                 )?;
             }
             let why = fix_reason(kind, &fix_key);
@@ -1857,9 +1932,10 @@ fn close_chain(tx: &Tx, board: &str, root: &str, fix_key: &str) -> Result<()> {
         "SELECT DISTINCT task_id FROM merge_items WHERE board_id = ?1
            AND (task_id = ?2 OR fix_of = ?2) AND state IN ('conflict', 'red')",
     )?;
-    let ids: Vec<String> = st
+    let mut ids: Vec<String> = st
         .query_map(thrust_store::rusqlite::params![board, root], |r| r.get(0))?
         .collect::<std::result::Result<_, _>>()?;
+    ids.extend(fixes::joined_tasks(tx, board, &must_task(tx, root)?.key)?);
     let why = format!("landed via {fix_key}");
     for id in ids {
         let t = must_task(tx, &id)?;

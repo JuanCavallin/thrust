@@ -8,7 +8,9 @@ use super::{extract::is_ident_char, rust};
 
 const WIDTH: usize = 40;
 const FACTOR: u64 = 0x100000001b3;
-const LEADING: u64 = FACTOR.wrapping_pow((WIDTH - 1) as u32);
+/// Tokens in a repeat worth a task of its own: some 15 to 20 lines, well over the error handling
+/// and table rows that Go repeats by habit.
+const LONG: usize = 150;
 
 #[derive(Clone, Copy)]
 pub struct Location<'a> {
@@ -48,9 +50,10 @@ fn tokens(line: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-fn windows(text: &str, mut visit: impl FnMut(u64, usize, RangeLines)) {
+fn windows<const W: usize>(text: &str, mut visit: impl FnMut(u64, usize, RangeLines)) {
     let lines = rust::code_lines(text);
-    let mut buffer = [(0u64, 0); WIDTH];
+    let leading = FACTOR.wrapping_pow((W - 1) as u32);
+    let mut buffer = [(0u64, 0); W];
     let mut hash = 0u64;
     for (i, (line, token)) in lines
         .iter()
@@ -60,15 +63,15 @@ fn windows(text: &str, mut visit: impl FnMut(u64, usize, RangeLines)) {
     {
         let mut hasher = DefaultHasher::new();
         token.hash(&mut hasher);
-        let next = i % WIDTH;
+        let next = i % W;
         let token_hash = hasher.finish();
         hash = hash
-            .wrapping_sub(buffer[next].0.wrapping_mul(LEADING))
+            .wrapping_sub(buffer[next].0.wrapping_mul(leading))
             .wrapping_mul(FACTOR)
             .wrapping_add(token_hash);
         buffer[next] = (token_hash, line);
-        if i + 1 >= WIDTH {
-            let start = buffer[(next + 1) % WIDTH].1;
+        if i + 1 >= W {
+            let start = buffer[(next + 1) % W].1;
             if line >= start + 3 {
                 visit(hash, i, RangeLines { start, end: line });
             }
@@ -86,10 +89,10 @@ struct Occurrences<'a> {
 }
 
 impl<'a> Occurrences<'a> {
-    fn add(&mut self, path: &'a str, at: usize, lines: RangeLines, edited: bool) {
+    fn add<const W: usize>(&mut self, path: &'a str, at: usize, lines: RangeLines, edited: bool) {
         if self
             .last
-            .is_some_and(|(p, prev)| p == path && at - prev < WIDTH)
+            .is_some_and(|(p, prev)| p == path && at - prev < W)
         {
             return;
         }
@@ -118,11 +121,30 @@ pub fn clones<'a>(
     edits: &BTreeMap<String, Vec<Range<usize>>>,
     limit: usize,
 ) -> Vec<(Location<'a>, Location<'a>)> {
+    repeats::<WIDTH>(base, head, edits, limit)
+}
+
+/// [`clones`] of [`LONG`] tokens or more.
+pub fn long_clones<'a>(
+    base: &BTreeMap<String, String>,
+    head: &'a BTreeMap<String, String>,
+    edits: &BTreeMap<String, Vec<Range<usize>>>,
+    limit: usize,
+) -> Vec<(Location<'a>, Location<'a>)> {
+    repeats::<LONG>(base, head, edits, limit)
+}
+
+fn repeats<'a, const W: usize>(
+    base: &BTreeMap<String, String>,
+    head: &'a BTreeMap<String, String>,
+    edits: &BTreeMap<String, Vec<Range<usize>>>,
+    limit: usize,
+) -> Vec<(Location<'a>, Location<'a>)> {
     let mut relevant = HashMap::<_, (Occurrences<'_>, Occurrences<'_>)>::new();
     let mut order = Vec::new();
     for (path, edited) in edits {
         if let Some(text) = head.get(path) {
-            windows(text, |hash, _, lines| {
+            windows::<W>(text, |hash, _, lines| {
                 if lines.touches(edited) {
                     relevant.entry(hash).or_insert_with(|| {
                         order.push(hash);
@@ -136,17 +158,17 @@ pub fn clones<'a>(
         return Vec::new();
     }
     for (path, text) in base {
-        windows(text, |hash, at, lines| {
+        windows::<W>(text, |hash, at, lines| {
             if let Some((before, _)) = relevant.get_mut(&hash) {
-                before.add(path, at, lines, false);
+                before.add::<W>(path, at, lines, false);
             }
         });
     }
     for (path, text) in head {
-        windows(text, |hash, at, lines| {
+        windows::<W>(text, |hash, at, lines| {
             if let Some((_, after)) = relevant.get_mut(&hash) {
                 let edited = edits.get(path).is_some_and(|r| lines.touches(r));
-                after.add(path, at, lines, edited);
+                after.add::<W>(path, at, lines, edited);
             }
         });
     }
@@ -254,6 +276,25 @@ mod tests {
         assert_eq!(clones(&base, &head, &edits, 8).len(), 1);
         let edits = BTreeMap::from([("c.rs".into(), std::iter::once(1..2).collect())]);
         assert!(clones(&base, &head, &edits, 8).is_empty());
+    }
+
+    #[test]
+    fn a_long_clone_needs_a_long_passage() {
+        let long: String = (0..12)
+            .map(|n| format!("\tif in[{n}] > limit {{\n\t\ttotal += in[{n}] * weight\n\t}}\n"))
+            .collect();
+        let long = format!(
+            "func sum(in []int, limit, weight int) int {{\n\ttotal := 0\n{long}\treturn total\n}}\n"
+        );
+        let found = |code: &str| {
+            let base = BTreeMap::from([("a.go".to_owned(), code.to_owned())]);
+            let mut head = base.clone();
+            head.insert("b.go".into(), code.into());
+            let edits = BTreeMap::from([("b.go".into(), std::iter::once(1..80).collect())]);
+            long_clones(&base, &head, &edits, 8).len()
+        };
+        assert_eq!(found(&long), 1);
+        assert_eq!(found(CODE), 0);
     }
 
     #[test]

@@ -11,7 +11,7 @@ use crate::runner::adaptive::Mode;
 use crate::runner::admit::{ChainTask, chain_weights};
 use crate::service::{Board, Service, Task, list_tasks};
 
-use super::{ItemState, MergeItem, queue};
+use super::MergeItem;
 
 /// Give the oldest queued item priority again once it has waited this long.
 const MAX_FIFO_WAIT: Duration = Duration::from_secs(10 * 60);
@@ -47,7 +47,7 @@ pub(super) fn reorder(svc: &Service<'_>, board: &Board, group: &mut [MergeItem])
             if !crate::proc::pid_alive(pid) {
                 return Ok(None);
             }
-            let queued = queue::list_in(c, Some(&board.id), Some(ItemState::Queued))?;
+            let queued = super::fixes::gateable(c, Some(&board.id))?;
             let tasks = list_tasks(c, &board.id)?;
             Ok(Some((id, mode, queued, tasks)))
         })

@@ -278,6 +278,31 @@ prefix. On a manual board, the warnings appear while approval is pending.
 Warnings and incomplete scans cannot block approval, change the verify result, or create fix
 tasks. This pilot uses the Rust source scanner and Git already shipped with Thrust.
 
+## Fewer conflict and red-gate tasks
+
+Three `merge` settings, all off by default, for boards whose tasks edit the same files:
+
+- `"fixScope": true` lets a conflict's fix task also edit the files that the other side's landed
+  tasks changed (at most 20, never a protected one) and names those tasks in its note.
+- `"groupConflicts": true` puts a branch that conflicts on the same paths as an unclaimed fix
+  into that fix, so one session resolves both. The joined task shows `merge_conflict -> <fix>
+  (joined)` and lands with the fix.
+- `"waitForFix": true` holds a branch back, once, while a fix for the same conflict paths or the
+  same red signature is under way. An approved item never waits.
+
+## Checkups of the target branch
+
+The gate judges one change at a time. `"merge": { "checkupEvery": 6 }` looks at what several did
+together: after every 6 landings, and at the end of a run, a clean copy of the target gets
+`go vet` and `gofmt` (Go files changed since the last checkup), and long passages that now exist
+twice in Rust or Go source are listed. With `"checkupReview": true` a Haiku session, without
+tools, also reads the diff for defects; its cost is in the run's log. `0`, the default, is off.
+
+Each kind of finding becomes one follow-up task, `checkup-<n>-tools`, `-copies` or `-review`,
+scoped to the files it names. A checkup holds no merge lock and never blocks a landing. A
+finished board takes no tasks: what its last checkup finds stays in the database's `meta` row
+`checkup:<board>` under `left`.
+
 ## Fresh read-only verifier (shadow)
 
 A task's own checks passing says its tests are green, not that its diff does what its acceptance

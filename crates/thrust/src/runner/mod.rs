@@ -101,6 +101,7 @@ use thrust_store::{EventType, OpenMode, Store};
 
 use crate::clock::{self, Clock, iso};
 use crate::proc::{DiskGuard, MemInfo, build_volume};
+use crate::service::merge::checkup;
 use crate::service::{BoardMode, Service, Task};
 use admit::{Decision, Inputs, SessionMem, Workers, human_size};
 use limits::{GENERIC_RATE_LIMIT_BACKOFF, PlanLimit, PlanWindow, SessionCaps};
@@ -142,6 +143,8 @@ pub const MAX_PAUSE: SignedDuration = SignedDuration::from_hours(8 * 24);
 const RENEW_EVERY: Duration = Duration::from_secs(30);
 /// How often a merge drain is retried while items wait and none is running here.
 const MERGE_RETRY: Duration = Duration::from_secs(2);
+/// How often the run asks whether a checkup of the target is due.
+const CHECKUP_EVERY: Duration = Duration::from_secs(5);
 /// How long a stopping runner waits for a killed session to exit.
 const KILL_WAIT: Duration = Duration::from_secs(5);
 /// How long an ending runner waits for its merge drain.
@@ -586,13 +589,15 @@ fn write_session_mem(store: &Store, mem: SessionMem) -> Result<(), RunError> {
 
 /// Whether the board has merge items still to drain. The queued items of a board a person
 /// paused do not count: no new merge gate starts while it is paused ([`merge::held_by_pause`]),
-/// so the run must not wait for them. A gate already running does.
+/// so the run must not wait for them. Neither does an item that waits for a fix: the fix is what
+/// the run works on, or it ends without it. A gate already running does.
 ///
 /// [`merge::held_by_pause`]: crate::service::merge::held_by_pause
 fn merges_in_flight(store: &Store, board_id: &str) -> Result<bool, RunError> {
+    use crate::service::merge::{ItemState, queue, runner::fixes};
     store
         .read(|c| {
-            Ok(c.query_row(
+            let any = c.query_row(
                 "SELECT EXISTS (SELECT 1 FROM merge_items m JOIN boards b ON b.id = m.board_id
                    WHERE m.board_id = ?1
                      AND (m.state = 'running'
@@ -601,8 +606,14 @@ fn merges_in_flight(store: &Store, board_id: &str) -> Result<bool, RunError> {
                                    OR EXISTS (SELECT 1 FROM meta WHERE key = ?2)))))",
                 params![board_id, pause_key(board_id)],
                 |r| r.get::<_, bool>(0),
-            )?)
+            )?;
+            if !any {
+                return Ok(Ok(false));
+            }
+            Ok(queue::list_in(c, Some(board_id), Some(ItemState::Running))
+                .and_then(|r| Ok(!r.is_empty() || !fixes::gateable(c, Some(board_id))?.is_empty())))
         })
+        .map_err(failed)?
         .map_err(failed)
 }
 
@@ -661,6 +672,29 @@ fn spawn_merge(
     })
 }
 
+/// Makes a due checkup on a thread with its own store; joins to lines for the log. It takes no
+/// merge lock: it only reads the target.
+fn spawn_checkup(
+    db: PathBuf,
+    board: crate::service::Board,
+    main: PathBuf,
+    due: checkup::Due,
+    fold_case: bool,
+    stop: Arc<AtomicBool>,
+) -> JoinHandle<Vec<String>> {
+    std::thread::spawn(move || {
+        let mut store = match Store::open(&db, OpenMode::ReadWrite) {
+            Ok(s) => s,
+            Err(e) => return vec![format!("checkup: {e}")],
+        };
+        clock::install(&mut store);
+        let svc = Service::new(&store, fold_case);
+        let judge = crate::service::judge::Judge::cli(checkup::REVIEW_TIMEOUT);
+        checkup::run(&svc, &board, &main, &due, judge.as_ref(), &stop)
+            .unwrap_or_else(|e| vec![format!("checkup: {e}")])
+    })
+}
+
 /// A gate cancelled by `stop` never returns (see [`spawn_merge`]).
 fn park_if_stopped(stop: &AtomicBool) {
     if stop.load(Ordering::SeqCst) {
@@ -687,6 +721,8 @@ struct Runner<'s> {
     fold_case: bool,
     active: Vec<Session>,
     merge: Option<JoinHandle<()>>,
+    checkup: Option<JoinHandle<Vec<String>>>,
+    checkup_asked: Option<Instant>,
     report: RunReport,
     /// Tasks that failed to start in this run; not retried until the next run.
     skip: HashSet<String>,
@@ -913,6 +949,8 @@ pub fn run(
         fold_case,
         active: Vec::new(),
         merge: None,
+        checkup: None,
+        checkup_asked: None,
         report: RunReport {
             run_id: run_id.clone(),
             board_id: board.id.clone(),
@@ -1058,6 +1096,7 @@ impl Runner<'_> {
                 last_merge = Some(Instant::now());
             }
 
+            self.checkup(false, log);
             if self.active.is_empty() && merge_idle {
                 // What just landed may be what a blocked worker missed.
                 self.retry_blocked(log);
@@ -1068,7 +1107,12 @@ impl Runner<'_> {
                     && !self.ready_tasks(false)?.is_empty();
                 if !waiting_reset && !claimable {
                     if !in_flight {
-                        return Ok(());
+                        // The last checkup can find work for a board that is still open.
+                        if !self.checkup(true, log) {
+                            return Ok(());
+                        }
+                        std::thread::sleep(Duration::from_millis(200));
+                        continue;
                     }
                     if let Some(sha) = self.red_base()? {
                         log(&format!(
@@ -1323,6 +1367,55 @@ impl Runner<'_> {
             )),
             Ok(_) => {}
             Err(e) => log(&format!("could not re-check blocked tasks: {e}")),
+        }
+    }
+
+    /// Starts a due checkup of the target ([`checkup`]) and logs a finished one. `ending`: nothing
+    /// is left to run or merge. True while one runs. Trouble here is logged, never fatal.
+    fn checkup(&mut self, ending: bool, log: &mut dyn FnMut(&str)) -> bool {
+        if let Some(h) = self.checkup.take_if(|h| h.is_finished()) {
+            for line in h
+                .join()
+                .unwrap_or_else(|_| vec!["checkup: panicked".into()])
+            {
+                log(&line);
+            }
+            // Its follow-up tasks come first; the next look asks again.
+            self.checkup_asked = None;
+            return true;
+        }
+        if self.checkup.is_some() {
+            return true;
+        }
+        let asked = self.checkup_asked;
+        if self.stop_claiming || (!ending && asked.is_some_and(|t| t.elapsed() < CHECKUP_EVERY)) {
+            return false;
+        }
+        self.checkup_asked = Some(Instant::now());
+        let found = checkup::place(&self.svc, &self.board_id).and_then(|place| {
+            let Some((board, main)) = place else {
+                return Ok(None);
+            };
+            let due = checkup::due(&self.svc, &board, &main, ending)?;
+            Ok(due.map(|d| (board, main, d)))
+        });
+        match found {
+            Ok(Some((board, main, due))) if !self.disk_low("checkup", log) => {
+                self.checkup = Some(spawn_checkup(
+                    self.opts.session.db.clone(),
+                    board,
+                    main,
+                    due,
+                    self.fold_case,
+                    self.opts.stop.clone(),
+                ));
+                true
+            }
+            Ok(_) => false,
+            Err(e) => {
+                log(&format!("checkup: {e}"));
+                false
+            }
         }
     }
 
