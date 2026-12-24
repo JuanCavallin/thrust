@@ -165,6 +165,7 @@ class CapTest(unittest.TestCase):
                                    "FAKE_CLAUDE_ARGV_LOG": str(self.tmp / "argv.log")},
                               capture_output=True, text=True, encoding="utf-8", timeout=300)
         self.assertEqual(done.returncode, 0, done.stderr)
+        return done
 
     def session(self, cap, *argv, script="init\nresult\n", session_cap=COST):
         path = self.tmp / "script.txt"
@@ -202,6 +203,10 @@ class CapTest(unittest.TestCase):
     def test_without_spend_nothing_starts(self):
         self.wave("run", "--claude", str(FAKE), "--arm", "single", "--cap", "1", "--session-cap", "1")
         self.assertEqual((self.sessions(), (self.out / "run.json").exists()), (0, False))
+
+    def test_a_board_uses_as_many_workers_as_memory_allows(self):
+        done = self.wave("run", "--claude", str(FAKE), "--arm", "board", "--thrust", str(THRUST))
+        self.assertEqual(json.loads(done.stdout)["would_run"]["workers"], "auto:8")
 
     def test_a_board_stops_at_the_cap(self):
         plan = self.tmp / "plan.json"

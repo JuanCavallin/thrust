@@ -397,7 +397,8 @@ def main():
             p.add_argument("--cap", type=float, help="dollars for the whole wave (default: no cap)")
             p.add_argument("--session-cap", type=float, help="dollars for one session, with --cap")
             p.add_argument("--minutes", type=float, default=60)
-            p.add_argument("--workers", type=int, default=2)
+            p.add_argument("--workers", default="auto:8",
+                           help="the most workers a board may use: a number, or auto:N to let free memory decide")
             p.add_argument("--model", default="sonnet", help="the model of every session, on either arm")
             p.add_argument("--resume", action="store_true",
                            help="go on with a run whose controller died, inside its first time limit; "

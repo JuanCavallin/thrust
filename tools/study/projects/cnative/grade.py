@@ -18,11 +18,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 
 SECONDS = 10
 MODES = ("object", "program")
+STARTS = 5
 STACK = "-Wl,--stack,8388608"
 # exit() is part of many tests, so the number is printed by a function that runs at exit.
 END = '''extern int printf(const char *, ...);
@@ -35,10 +37,16 @@ __attribute__((constructor)) static void start_end(void) { _onexit(end); }
 
 
 def run(command, cwd, seconds=60):
-    try:
-        done = subprocess.run(command, cwd=cwd, capture_output=True, timeout=seconds, stdin=subprocess.DEVNULL)
-    except subprocess.TimeoutExpired:
-        return None, "", "timeout"
+    for left in reversed(range(STARTS)):
+        try:
+            done = subprocess.run(command, cwd=cwd, capture_output=True, timeout=seconds, stdin=subprocess.DEVNULL)
+            break
+        except subprocess.TimeoutExpired:
+            return None, "", "timeout"
+        except PermissionError:  # Windows still holds the program that was just written
+            if not left:
+                raise
+            time.sleep(1)
     return done.returncode, *(x.decode("utf-8", "replace") for x in (done.stdout, done.stderr))
 
 
@@ -62,7 +70,10 @@ def check(test, build, work, token):
     why, detail = build(mode, work / "c" / f"{name}.c", exe)
     if why:
         return why, detail
-    code, out, _ = run([str(exe)], work, SECONDS)
+    try:
+        code, out, _ = run([str(exe)], work, SECONDS)
+    except OSError as error:
+        return "does not start", str(error)
     exe.unlink(missing_ok=True)
     if code is None:
         return "timeout", ""
