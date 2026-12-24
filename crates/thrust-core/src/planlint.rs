@@ -1332,12 +1332,15 @@ pub fn scaffold_mode(plan: &PlanFile) -> bool {
 }
 
 /// Whether a scaffold can stand in for the plan's producers: it has `interfaces.spec` entries and
-/// each is in a Rust file. The scaffold writes Rust stubs only, and one bad entry fails it whole.
+/// each is in a Rust or Go file, the languages the scaffold writes: one bad entry fails it whole.
 pub(crate) fn stubs_can_land(plan: &PlanFile) -> bool {
     scaffold_mode(plan)
-        && stubs(plan)
-            .iter()
-            .all(|s| s.spec.at.as_deref().is_some_and(|at| at.ends_with(".rs")))
+        && stubs(plan).iter().all(|s| {
+            s.spec
+                .at
+                .as_deref()
+                .is_some_and(|at| at.ends_with(".rs") || at.ends_with(".go"))
+        })
 }
 
 /// One `interfaces.spec` entry: the task declaring it, and the key of the task that owns it (its
