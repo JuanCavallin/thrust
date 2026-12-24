@@ -67,8 +67,11 @@ its own generation and evaluation example. Session concurrency affects launcher
 wall time and rate-limit pressure. Worker startup, critical path and merge costs
 belong to the planned execution and can be estimated offline with `speedup.py`.
 Its `cost×` column prices tokens by the models in `.thrust/settings.json` `tiers`.
-Each score carries `costVersion`. Version 2 charges 0.68 minutes of spin-up per
-task (measured) and half of a conflicting task's minutes as rework (assumed).
+Each score carries `costVersion`. Version 3 charges 1.8 minutes of work per changed
+file and 0.68 minutes of spin-up per task (both measured), and half of a conflicting
+task's minutes as rework (assumed). Its `crit` term compares `boardMinutes` with
+`singleMinutes`, one plain agent doing the same work, so a plan that is no faster
+than one agent earns no speed reward. Merge gates are not in either number.
 Scalars from different versions do not compare: rescore both sides first.
 
 `--max-evals` is cumulative and GEPA checks it at iteration boundaries.
