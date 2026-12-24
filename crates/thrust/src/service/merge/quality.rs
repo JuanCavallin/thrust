@@ -25,16 +25,22 @@ const MAX_TREE_BYTES: usize = 12 * 1024 * 1024;
 const MAX_WARNINGS: usize = 8;
 
 pub(super) fn warnings(repo: &Git, base: &str, head: &str) -> Vec<String> {
+    // The structure guide's notes do not depend on `merge.qualityWarnings`.
+    let mut notes = crate::service::structure::merge_notes(repo, base, head);
     let enabled = main_worktree(repo)
         .ok()
         .and_then(|main| read_settings(&main))
         .and_then(|text| serde_json::from_str::<Settings>(&text).ok())
         .is_some_and(|s| s.merge.quality_warnings);
     if !enabled {
-        return Vec::new();
+        return notes;
     }
     let git = repo.clone().with_timeout(Duration::from_secs(8));
-    scan(&git, base, head).unwrap_or_else(|why| vec![format!("quality check incomplete: {why}")])
+    notes.extend(
+        scan(&git, base, head)
+            .unwrap_or_else(|why| vec![format!("quality check incomplete: {why}")]),
+    );
+    notes
 }
 
 fn scan(git: &Git, base: &str, head: &str) -> Result<Vec<String>, &'static str> {

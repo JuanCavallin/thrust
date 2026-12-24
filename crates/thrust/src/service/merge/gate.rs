@@ -42,6 +42,7 @@ use super::pool;
 use super::slots::{self, Priority};
 use super::{GateStep, MergeItem, WORKTREES_DIR, commit_of, git_err, main_worktree};
 use crate::proc::{EXIT_SIGNAL, EXIT_SPAWN, EXIT_TIMEOUT, RunResult};
+use crate::service::structure;
 use crate::service::{DEFAULT_VERIFY_TIMEOUT, Result, Service, VERIFY_OUTPUT_TAIL, must_board};
 
 /// The session name the merge runner writes evidence and messages as.
@@ -60,8 +61,8 @@ const SLOT_WAIT: Duration = DEFAULT_VERIFY_TIMEOUT;
 pub enum GateOutcome {
     /// Verify passed at `sha`; `flaky` when only the rerun did.
     Green { sha: String, flaky: bool },
-    /// Red twice here, green at the target: the task's own failure.
-    OwnedRed { tail: String },
+    /// The task's own failure: red twice here and green at the target, or a structure violation.
+    OwnedRed { tail: String, split: Vec<String> },
     /// Red at the target too: nobody can merge until the base is fixed.
     BaseRed,
     /// The check could not run (timeout, missing program, signal).
@@ -136,12 +137,48 @@ fn ms_since(t: Instant) -> u64 {
     u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
+/// The structure guide's verdict, recorded as a `structure` step when the target has a guide.
+fn structure_step(
+    cx: &GateCx<'_, '_>,
+    item: &MergeItem,
+    git: &Git,
+    sha: &str,
+) -> Result<Option<structure::Red>> {
+    let t = Instant::now();
+    if structure::load_at(git, cx.t0)?.is_none() {
+        return Ok(None);
+    }
+    let red = structure::gate(git, cx.t0, sha)?;
+    cx.svc.tx(|tx| {
+        super::record_gate_step(
+            tx,
+            &item.id,
+            &GateStep {
+                step: "structure",
+                ok: red.is_none(),
+                ms: ms_since(t),
+                cached: false,
+                detail: json!({ "sha": sha }),
+            },
+        )
+    })?;
+    Ok(red)
+}
+
 pub fn run(cx: &mut GateCx<'_, '_>, item: &MergeItem) -> Result<GateOutcome> {
     let wt_git = Git::new(cx.worktree);
     // The SHA that is tested is the SHA that may land.
     let sha = commit_of(&wt_git, "HEAD")?;
     let board = cx.svc.read(|c| must_board(c, &item.board_id))?;
     let repo_key = board.repo_root;
+    // Before the verify cache: a cached green must not hide a violation. No base rerun, since
+    // the check already compares with the target.
+    if let Some(red) = structure_step(cx, item, &wt_git, &sha)? {
+        return Ok(GateOutcome::OwnedRed {
+            tail: red.report,
+            split: red.split,
+        });
+    }
     let key = worktree_key(&wt_git, cx.worktree, cx.argv);
     if let Some(k) = &key {
         let t = Instant::now();
@@ -238,6 +275,7 @@ pub fn run(cx: &mut GateCx<'_, '_>, item: &MergeItem) -> Result<GateOutcome> {
     if base_green {
         Ok(GateOutcome::OwnedRed {
             tail: tail_chars(&red_tail, VERIFY_OUTPUT_TAIL).to_owned(),
+            split: Vec::new(),
         })
     } else {
         Ok(GateOutcome::BaseRed)
@@ -562,6 +600,7 @@ fn repo_commands(
     Ok(match targeted_base(cx, item, repo_key, &targets)? {
         Base::Verdict(true) => Some(GateOutcome::OwnedRed {
             tail: tail_chars(&r.output_tail, VERIFY_OUTPUT_TAIL).to_owned(),
+            split: Vec::new(),
         }),
         Base::Verdict(false) => Some(GateOutcome::BaseRed),
         Base::Env(exit) => Some(GateOutcome::Env { exit }),

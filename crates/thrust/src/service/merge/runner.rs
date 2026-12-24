@@ -511,6 +511,8 @@ enum End {
         note: String,
         /// An owned red's failure tail, for the chain's guard and the fix's scope.
         tail: Option<String>,
+        /// Extra globs for the fix's scope: where the parts of a too large file go.
+        split: Vec<String>,
     },
     Awaiting(Vec<String>),
     Requeued(String),
@@ -994,6 +996,7 @@ impl Run<'_, '_, '_> {
                     kind: "merge_conflict",
                     note: conflict_note(&target, &t0, &it.branch, &wt, &paths),
                     tail: None,
+                    split: Vec::new(),
                 });
             }
             let head = commit_of(&wg, "HEAD")?;
@@ -1047,7 +1050,7 @@ impl Run<'_, '_, '_> {
             };
             let (gate, flaky) = match outcome {
                 GateOutcome::Green { sha, flaky } => (sha, flaky),
-                GateOutcome::OwnedRed { tail } => {
+                GateOutcome::OwnedRed { tail, split } => {
                     // Formatting first: the formatter runs on the changed files and its commit
                     // is gated again, so a format-only red never costs a fix task.
                     if !formatted && !format_diff_files(&tail).is_empty() {
@@ -1074,6 +1077,7 @@ impl Run<'_, '_, '_> {
                         kind: "gate_red",
                         note: red_note(&target, &t0, &it.branch, &tail, hint.as_deref()),
                         tail: Some(tail),
+                        split,
                     });
                 }
                 GateOutcome::BaseRed => return Ok(End::Paused(t0)),
@@ -1358,8 +1362,13 @@ impl Run<'_, '_, '_> {
                 })?;
                 (Step::Stop(why), it2)
             }
-            End::Fix { kind, note, tail } => {
-                match self.fix(it, task, kind, &note, tail.as_deref())? {
+            End::Fix {
+                kind,
+                note,
+                tail,
+                split,
+            } => {
+                match self.fix(it, task, kind, &note, tail.as_deref(), &split)? {
                     Ok((i, fk)) => {
                         fix_task = Some(fk);
                         (Step::Next, i)
@@ -1415,6 +1424,7 @@ impl Run<'_, '_, '_> {
         kind: &'static str,
         note: &str,
         tail: Option<&str>,
+        split: &[String],
     ) -> Result<std::result::Result<(MergeItem, String), String>> {
         let planner = self.board.created_by_session.clone();
         let wt_head = task
@@ -1437,7 +1447,8 @@ impl Run<'_, '_, '_> {
                 tests.push(op.path);
             }
         }
-        let write_scope = widen_scope(&task.write_scope, &tests, self.svc.fold_case);
+        let widen = [tests.as_slice(), split].concat();
+        let write_scope = widen_scope(&task.write_scope, &widen, self.svc.fold_case);
         self.svc.tx(|tx| {
             if let (Some(sig), Some(_)) = (&sig, &it.fix_of)
                 && let Some((prev_key, prev)) = predecessor_signature(tx, &task.board_id, &task.key)?
@@ -1635,8 +1646,14 @@ fn widen_scope(scope: &[String], tests: &[String], fold_case: bool) -> Vec<Strin
         };
         let Ok(p) = to_repo_path(&raw) else { continue };
         let covered = parsed.as_ref().is_some_and(|s| s.matches(&p));
-        if !covered && !out.iter().any(|g| g == p.as_str()) {
-            out.push(p.as_str().to_owned());
+        // `./` anchors a glob such as `./*.rs` at the root; normalising would drop it.
+        let glob = if t.starts_with("./") {
+            raw.as_str()
+        } else {
+            p.as_str()
+        };
+        if !covered && !out.iter().any(|g| g == glob) {
+            out.push(glob.to_owned());
         }
     }
     out

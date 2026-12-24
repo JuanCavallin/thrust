@@ -6,7 +6,9 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 use thrust_core::archmap::{self, Lang, Manifest};
-use thrust_core::structure::{Change, Finding, Guide, STRUCTURE_FILE, Shape, judge, survey};
+use thrust_core::structure::{
+    Change, Finding, Guide, Level, Rule, STRUCTURE_FILE, Shape, judge, sibling_glob, survey,
+};
 use thrust_git::{Git, GitError, snapshot::snapshot, validate_rev};
 
 use super::archmap::{BINARY_SNIFF_BYTES, build_map, extract_in, git_err, run_git};
@@ -67,6 +69,8 @@ pub fn check_revs(git: &Git, guide: &Guide, base: &str, head: &str) -> Result<Ve
             "--raw",
             "-z",
             "-M",
+            // No rename limit: past it a moved file would be judged as new.
+            "-l0",
             "--no-abbrev",
             "--no-relative",
             base,
@@ -87,6 +91,66 @@ pub fn check_revs(git: &Git, guide: &Guide, base: &str, head: &str) -> Result<Ve
         })
         .collect();
     Ok(judge(guide, &changes))
+}
+
+/// The most findings the gate's report lists, and the most notes on a landing.
+const MAX_REPORTED: usize = 20;
+const MAX_NOTES: usize = 8;
+
+/// An owned red of the merge gate. `report` is repo text: it goes on as a verify output tail
+/// does, and is escaped where that is shown.
+pub struct Red {
+    pub report: String,
+    /// The sibling globs of the files too large, so their fix can create the parts.
+    pub split: Vec<String>,
+}
+
+/// What fails between `base` (the target's tip, whose guide judges) and `head`. No red without
+/// a guide, or with an invalid one: [`merge_notes`] says that.
+pub fn gate(git: &Git, base: &str, head: &str) -> Result<Option<Red>> {
+    let Some(Ok(guide)) = load_at(git, base)? else {
+        return Ok(None);
+    };
+    let mut failed = check_revs(git, &guide, base, head)?;
+    failed.retain(|f| f.level == Level::Fail);
+    if failed.is_empty() {
+        return Ok(None);
+    }
+    let split = failed
+        .iter()
+        .filter(|f| f.rule == Rule::FileTooLarge)
+        .filter_map(|f| sibling_glob(&f.path))
+        .collect();
+    let mut report = format!(
+        "Structure check against {STRUCTURE_FILE} of the target: {} violations. Run \
+         `thrust structure check` to verify a fix.\n",
+        failed.len()
+    );
+    for f in failed.iter().take(MAX_REPORTED) {
+        report.push_str(&format!("- {}: {}\n", f.rule.as_str(), f.message));
+    }
+    if failed.len() > MAX_REPORTED {
+        report.push_str(&format!("and {} more\n", failed.len() - MAX_REPORTED));
+    }
+    Ok(Some(Red { report, split }))
+}
+
+/// The warnings for a landing, as repo text: the merge item's reason is escaped where shown.
+pub fn merge_notes(git: &Git, base: &str, head: &str) -> Vec<String> {
+    let notes = || -> Result<Vec<String>> {
+        let guide = match load_at(git, base)? {
+            None => return Ok(Vec::new()),
+            Some(Err(why)) => return Ok(vec![format!("structure check skipped: {why}")]),
+            Some(Ok(guide)) => guide,
+        };
+        Ok(check_revs(git, &guide, base, head)?
+            .iter()
+            .filter(|f| f.level == Level::Warn)
+            .take(MAX_NOTES)
+            .map(|f| format!("structure [{}]: {}", f.rule.as_str(), f.message))
+            .collect())
+    };
+    notes().unwrap_or_else(|e| vec![format!("structure check incomplete: {}", e.message)])
 }
 
 /// The commit to compare the working tree with: `merge-base HEAD <base>`, or without `base`
