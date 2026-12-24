@@ -156,8 +156,21 @@ def thrust(args, env, *command):
     done = subprocess.run([str(args.thrust.resolve()), *command], cwd=args.out.resolve() / "repo", env=env,
                           capture_output=True, text=True, encoding="utf-8")
     if done.returncode:
-        raise RuntimeError(f"thrust {' '.join(command[:2])}: {(done.stderr or done.stdout)[-2000:]}")
+        text = done.stderr or done.stdout
+        # The reason comes first and the usage text after it, so a cut must keep the start.
+        text = text if len(text) <= 2000 else f"{text[:1000]}\n[...]\n{text[-1000:]}"
+        raise RuntimeError(f"thrust {' '.join(command[:2])}: {text}")
     return done.stdout
+
+
+def close_open_boards(args, env):
+    """Cancel a round's board that a blocked or failed task kept open, once the next plan has seen it.
+
+    `plan apply` would add the new plan to that board, and it refuses a new board's settings there.
+    """
+    for row in json.loads(thrust(args, env, "board", "list", "--json")):
+        if row["status"] not in ("done", "cancelled"):
+            thrust(args, env, "board", "cancel", "--board", row["id"])
 
 
 def plan_board(args, env, request, seconds):
@@ -166,6 +179,7 @@ def plan_board(args, env, request, seconds):
     # Without --keep-tasks the route may fold the plan into one task, and its choice varies between runs.
     apply = ("--yes", "--keep-tasks", "--mode", "worktree", "--target", "main", "--approval", "auto")
     if args.plan:
+        close_open_boards(args, env)
         thrust(args, env, "plan", "apply", str(args.plan.resolve()), *apply)
         return
     overlap = ("--allow-overlap",) if args.allow_overlap else ()
@@ -190,6 +204,7 @@ def plan_board(args, env, request, seconds):
             prompt = f"{brief}\n\n## Your last reply\n\n{reply}\n\n## Its errors\n\n{problem}{REPLY}"
     else:
         raise RuntimeError(f"the plan fails its check: {problem}")
+    close_open_boards(args, env)
     thrust(args, env, "plan", "apply", str(path), *apply)
 
 

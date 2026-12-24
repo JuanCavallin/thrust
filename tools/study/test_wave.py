@@ -3,6 +3,7 @@
 Needs `cargo test -p thrust-board --test run_cap` once, which builds thrust and the fake Claude.
 """
 
+import argparse
 import json
 import os
 import shutil
@@ -212,6 +213,28 @@ class CapTest(unittest.TestCase):
         for flags, allowed in (((), False), (("--allow-overlap",), True)):
             done = self.wave("run", "--claude", str(FAKE), "--arm", "board", "--thrust", str(THRUST), *flags)
             self.assertEqual(json.loads(done.stdout)["would_run"]["allow_overlap"], allowed)
+
+    def test_a_new_round_replaces_a_board_that_a_stuck_task_left_open(self):
+        plan = self.tmp / "plan.json"
+        task = {"key": "a", "title": "Part a", "acceptance": "Write src/a.", "writeScope": ["src/a/**"],
+                "workflowId": "default", "dependsOnKeys": [],
+                "criteria": [{"id": "a-1", "text": "src/a exists", "test": "git --version"}]}
+        plan.write_text(json.dumps({"request": "Build a demo.", "verify": ["git", "--version"], "tasks": [task]}),
+                        encoding="utf-8")
+        args = argparse.Namespace(out=self.out, thrust=THRUST, plan=plan)
+        env = wave.capped_env(self.out, FAKE, None, None, "sonnet")
+        ids = []
+        for _ in range(2):
+            wave.plan_board(args, env, "", 60)
+            ids.append(json.loads(wave.thrust(args, env, "board", "show", "--json"))["board"]["id"])
+            wave.thrust(args, env, "board", "start", "--board", ids[-1])
+        self.assertNotEqual(*ids)
+
+    def test_a_long_error_keeps_its_first_line(self):
+        args = argparse.Namespace(out=self.out, thrust=THRUST)
+        env = wave.capped_env(self.out, FAKE, None, None, "sonnet")
+        with self.assertRaisesRegex(RuntimeError, "thrust plan nonsense: .*nonsense"):
+            wave.thrust(args, env, "plan", "nonsense")
 
     def test_a_board_stops_at_the_cap(self):
         plan = self.tmp / "plan.json"
