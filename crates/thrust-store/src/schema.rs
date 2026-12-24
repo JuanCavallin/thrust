@@ -390,7 +390,33 @@ pub const MIGRATIONS: &[&str] = &[
      PRIMARY KEY(repo_root, signature, session_id));
    CREATE TABLE loop_push (
      repo_root TEXT PRIMARY KEY, target TEXT NOT NULL, sha TEXT NOT NULL, error TEXT,
-     at TEXT NOT NULL);"#,
+     at TEXT NOT NULL);
+   CREATE TABLE explorations (
+     id TEXT PRIMARY KEY, repo_root TEXT NOT NULL, goal TEXT NOT NULL, goal_hash TEXT NOT NULL,
+     goal_json TEXT NOT NULL, aim TEXT NOT NULL DEFAULT '', start_commit TEXT NOT NULL,
+     started_by TEXT NOT NULL CHECK(started_by IN ('user', 'loop')),
+     state TEXT NOT NULL CHECK(state IN ('running', 'won', 'filed', 'none', 'stopped')),
+     base_json TEXT, stop_asked INTEGER NOT NULL DEFAULT 0, log_id TEXT,
+     best_variant INTEGER, best_step INTEGER, best_score REAL, confirmed INTEGER,
+     result TEXT, board_id TEXT, planner_tokens INTEGER NOT NULL DEFAULT 0,
+     created_at TEXT NOT NULL, finished_at TEXT);
+   CREATE INDEX explorations_repo ON explorations(repo_root, created_at);
+   CREATE TABLE explore_variants (
+     exploration_id TEXT NOT NULL, variant INTEGER NOT NULL, route TEXT NOT NULL,
+     first_plan TEXT NOT NULL DEFAULT '', state TEXT NOT NULL CHECK(state IN ('open', 'ended')),
+     why TEXT, PRIMARY KEY(exploration_id, variant));
+   CREATE TABLE explore_steps (
+     exploration_id TEXT NOT NULL, variant INTEGER NOT NULL, step INTEGER NOT NULL,
+     session_id TEXT NOT NULL UNIQUE, route TEXT NOT NULL, plan TEXT NOT NULL, expect_json TEXT,
+     state TEXT NOT NULL CHECK(state IN ('running', 'worked', 'done', 'broken')),
+     commit_sha TEXT, score REAL, met INTEGER, note TEXT NOT NULL DEFAULT '', next_json TEXT,
+     tokens INTEGER NOT NULL DEFAULT 0, minutes REAL NOT NULL DEFAULT 0, why TEXT,
+     worktree TEXT NOT NULL, started_at TEXT NOT NULL, done_at TEXT,
+     PRIMARY KEY(exploration_id, variant, step));
+   CREATE TABLE goal_scores (
+     repo_root TEXT NOT NULL, goal TEXT NOT NULL, goal_hash TEXT NOT NULL,
+     commit_sha TEXT NOT NULL, scores_json TEXT NOT NULL, at TEXT NOT NULL,
+     PRIMARY KEY(repo_root, goal, goal_hash, commit_sha));"#,
 ];
 
 /// The schema version this binary writes.

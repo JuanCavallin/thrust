@@ -7,6 +7,7 @@ mod check;
 pub mod dbcheck;
 mod decision;
 pub mod doctor;
+mod explore;
 mod failures;
 mod gate;
 mod help;
@@ -672,6 +673,9 @@ impl Cx {
         }
         if group == "loop" {
             return self.loop_cmd(&e);
+        }
+        if group == "explore" {
+            return self.explore(&e);
         }
         if group == "study" {
             return self.study(&e);

@@ -754,10 +754,16 @@ impl Hook<'_> {
             let bound = subagent_tasks(&svc, session)?;
             held.retain(|t| !bound.contains(&t.id));
         }
-        if held.is_empty() {
-            if !headless {
-                return Ok(Outcome::default());
-            }
+        if held.is_empty() && !headless {
+            return Ok(Outcome::default());
+        }
+        // An exploration's step holds no task: its goal's paths are its scope.
+        let step = if held.is_empty() {
+            crate::service::explore::gate_step(&svc, session).map_err(be)?
+        } else {
+            None
+        };
+        if held.is_empty() && step.is_none() {
             // Headless with no running task: only the safe list passes (spec §10.3).
             let empty = Value::Null;
             let call = PreToolUse {
@@ -784,7 +790,11 @@ impl Hook<'_> {
         }
         // A worker's tool calls keep its lease alive.
         svc.renew(session).map_err(be)?;
-        let mut tasks = Vec::new();
+        let exploring = step.is_some();
+        let (mut tasks, sealed, checks) = match step {
+            Some(s) => (vec![s.held], s.sealed, s.checks),
+            None => (Vec::new(), Vec::new(), Vec::new()),
+        };
         for t in held {
             let board = svc.get_board(&t.board_id).map_err(be)?;
             tasks.push(HeldTask {
@@ -835,7 +845,7 @@ impl Hook<'_> {
         let keys: Vec<String> = tasks.iter().map(|t| t.task.key.clone()).collect();
         // Declared commands only matter to a shell call: an edit reads no DB or commands.json.
         let shell = matches!(call.tool_name, "Bash" | "PowerShell");
-        let (declared, gate) = match &worktree {
+        let (mut declared, gate) = match &worktree {
             Some(w) => (
                 if shell {
                     gate::tiers::declared(&svc, &tasks, &w.toplevel)
@@ -846,10 +856,15 @@ impl Hook<'_> {
             ),
             None => (Vec::new(), GateSettings::default()),
         };
+        if shell {
+            declared.extend(checks);
+        }
         let tiered = gate.interactive == GateInteractive::Tiered;
+        // A contained call is audited against the board's task, which a step does not have.
+        let contained = gate.contained && !exploring;
         // The learned rules: one indexed read, for a shell call with the tiers or T2 on.
         let rules = match &worktree {
-            Some(w) if shell && (tiered || gate.contained) => gate::tiers::rules(&svc, &w.key),
+            Some(w) if shell && (tiered || contained) => gate::tiers::rules(&svc, &w.key),
             _ => Vec::new(),
         };
         // Files a landed scaffold froze: one indexed read per board of the held tasks.
@@ -869,9 +884,10 @@ impl Hook<'_> {
             agent_scope,
             declared,
             tiered,
-            contained: gate.contained,
+            contained,
             rules,
             frozen,
+            sealed,
         };
         let decision = decide(&call, &ctx);
         self.record_refusal(session, &call, &decision, headless, keys);

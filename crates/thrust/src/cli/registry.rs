@@ -590,11 +590,18 @@ const COMMANDS: &[Cmd] = &[
     },
     Cmd {
         usage: &[
+            "explore start <goal> | ls | show [<id>] | stop [<id>]   (try several ideas for one approved goal",
+            "        side by side and keep the one that scores best; `help loop` explains goals)",
+        ],
+        ..Cmd::NONE
+    },
+    Cmd {
+        usage: &[
             "loop [--once] [--interval <minutes>]   (learn from what landed and failed, and act on it)",
             "  loop status | stop | resume          (use against limits; `help loop` explains the modes)",
             "  loop allow [--tokens-per-day <n>] [--gpu-hours <n>] [--study-jobs <n>] [--boards-per-day <n>]",
             "             [--max-failures <n>] [--verify <command>] [--study <names>] [--ssh-host <host>] [--off]",
-            "             [--push <remote>/<branch>]",
+            "             [--push <remote>/<branch>] [--goal <names>] [--todo <heading>] [--code-variants]",
         ],
         values: &[
             "interval",
@@ -607,8 +614,10 @@ const COMMANDS: &[Cmd] = &[
             "study",
             "ssh-host",
             "push",
+            "goal",
+            "todo",
         ],
-        bools: &["once", "off"],
+        bools: &["once", "off", "code-variants"],
         ..Cmd::NONE
     },
     Cmd {
@@ -665,7 +674,7 @@ mod tests {
     /// that kind goes here; a single such command in a gated group goes in [`UNGATED`].
     const UNGATED_GROUPS: &[&str] = &[
         "ui", "gate", "tune", "setup", "skill", "db", "doctor", "stats", "failures", "log", "loop",
-        "study", "run", "mcp", "help", "handoff",
+        "explore", "study", "run", "mcp", "help", "handoff",
     ];
     const UNGATED: &[&str] = &["board.map", "board.replay", "plan.recall", "plan.score"];
 

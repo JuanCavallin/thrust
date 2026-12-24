@@ -13,6 +13,7 @@ pub mod calibrate;
 pub mod causes;
 pub mod check;
 pub mod decision;
+pub mod explore;
 pub mod failures;
 pub mod grant;
 pub mod integration;

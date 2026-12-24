@@ -151,7 +151,8 @@ impl Fx {
             c.execute(
                 "INSERT INTO gate_runs (repo_key, shape, tier, outcome, task_id, session_id,
                                         detail_json, at)
-                 VALUES (?1, ?2, 'T2', ?3, ?4, ?5, '{}', '2026-12-17T00:00:00.000Z')",
+                 VALUES (?1, ?2, 'T2', ?3, ?4, ?5, '{}',
+                         strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
                 thrust_store::rusqlite::params![self.key, shape, outcome, task, format!("old-{i}")],
             )
             .unwrap();

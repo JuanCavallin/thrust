@@ -194,6 +194,15 @@ impl RepoSettings {
         })
     }
 
+    /// The file with the repository's TODO items (`thrust_core::todo`).
+    pub fn loop_todo(&self) -> Read<String> {
+        self.value("loop.todo", "a path in the repository", |v| {
+            thrust_core::scope::to_repo_path(v.as_str()?)
+                .ok()
+                .map(|p| p.as_str().to_owned())
+        })
+    }
+
     pub fn fix_limit(&self) -> Read<u32> {
         let key = "rails.fixLimit";
         match self.count(key)? {
@@ -348,6 +357,7 @@ impl RepoSettings {
             self.loop_protected().map(|v| v.map(|p| p.join(", "))),
             "built-in paths only",
         );
+        e.row("loop.todo", self.loop_todo(), thrust_core::todo::TODO_FILE);
         let run_mode = self.run_mode();
         let preset = run_mode
             .as_ref()

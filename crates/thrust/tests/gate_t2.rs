@@ -174,6 +174,7 @@ impl Fx {
             contained: true,
             rules: Vec::new(),
             frozen: Vec::new(),
+            sealed: Vec::new(),
         }
     }
 }

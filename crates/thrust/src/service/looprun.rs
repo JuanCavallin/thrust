@@ -742,6 +742,21 @@ impl<'a, 's> Loop<'a, 's> {
         if asks > 0 {
             return Ok(Some((id, LoopBoard::Held)));
         }
+        // Only the merge queue is left to finish it, as on an exploration's board.
+        let merging: bool = self.svc.read(|c| {
+            Ok(c.query_row(
+                &format!(
+                    "{LOOP_TREE} SELECT EXISTS (SELECT 1 FROM merge_items m
+                       WHERE m.board_id IN lb AND m.state IN ('queued', 'running'))"
+                ),
+                [&self.repo_root, &id],
+                |r| r.get(0),
+            )?)
+        })?;
+        if merging {
+            crate::service::merge::trigger::maybe_spawn(self.svc.store());
+            return Ok(Some((id, LoopBoard::Running)));
+        }
         self.finish(&id, false)?;
         self.svc.cancel(&id)?;
         failed(self.svc, &self.repo_root)?;
