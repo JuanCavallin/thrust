@@ -637,7 +637,7 @@ fn rules_teach_the_spec_needs_edges_session_cap_and_fast_check() {
         "`interfaces.spec`",
         "`at`",
         "the scaffold creates them",
-        "only for `interfaces.needs` `behavior`",
+        "keeps an `interfaces.needs` `behavior` one",
         "still lists its implementer in `dependsOnKeys`",
         "SCAFFOLD_TOO_BIG",
     ] {
