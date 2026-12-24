@@ -16,7 +16,8 @@ hand that log to the read-only `triage` agent instead of reading it whole.
   CI on windows/ubuntu/macos.
 - Hooks never create the DB. `thrust hook <Event>` always exits 0 interactively. The headless gate
   denies on anything but an explicit allow.
-- No network except `board push`/`board show` on a pushed board, and the installer.
+- No network except `board push`/`board show` on a pushed board, the installer, and a push of landed
+  commits to the one remote branch the user allowed at a terminal (never forced, never the default branch).
 - Never read, store or proxy a CLI login. No billing API keys reach a spawned agent.
 - Plugins contain no binaries and no minified or generated code.
 - Untrusted text (titles, notes, claimant ids, message bodies) appears in human output only inside

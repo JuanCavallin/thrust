@@ -13,15 +13,17 @@ pub mod calibrate;
 pub mod causes;
 pub mod check;
 pub mod decision;
+pub mod explore;
 pub mod failures;
 pub mod grant;
+pub mod integration;
 pub mod judge;
 pub mod landings;
 pub mod learned;
 pub mod log;
 pub mod loopbuild;
 pub mod looprun;
-mod memory;
+pub(crate) mod memory;
 pub mod merge;
 mod messages;
 pub mod nest;
@@ -37,6 +39,7 @@ pub mod report;
 mod roles;
 pub mod scaffold;
 pub mod scope;
+pub mod sessionlog;
 pub mod settings;
 pub mod setup;
 pub mod stats;
@@ -69,7 +72,8 @@ pub use board::{BoardMode, BoardView, Counts, Replan};
 pub use memory::{
     MAX_BODY_BYTES, MAX_INJECT, MAX_INJECT_CHARS, MAX_PER_BOARD, MAX_PER_SESSION, MAX_PER_TASK,
     MAX_TITLE_CHARS, MemoryItem, MemoryKind, MemoryStatus, NewMemory, PromoteReport,
-    ProposeOutcome, for_task as memory_for_task, memory_block, promote_at, restore_at_head,
+    ProposeOutcome, approve_at_head, for_task as memory_for_task, memory_block, promote_at,
+    restore_at_head,
 };
 pub use merge::{ItemState, MergeItem, StartedWorktree};
 pub use messages::{Message, Session};

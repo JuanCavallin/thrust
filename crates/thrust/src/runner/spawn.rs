@@ -481,10 +481,38 @@ pub fn claude_resume(
         task,
         worktree,
         session_id,
-        "",
-        true,
+        How::Resume,
         thrust_core::executor::Executor::Claude,
     )
+}
+
+/// Starts `claude` in `worktree` on `prompt` instead of a board task's: an exploration's step
+/// (`service::explore`). `task` names the run dir (`board_id`) and the model; no board holds it.
+pub fn prompt_session(
+    cfg: &SessionConfig,
+    task: &Task,
+    worktree: &Path,
+    session_id: &str,
+    prompt: &str,
+) -> std::io::Result<Session> {
+    start(
+        cfg,
+        task,
+        worktree,
+        session_id,
+        How::Prompt(prompt),
+        thrust_core::executor::Executor::Claude,
+    )
+}
+
+/// What a session starts on.
+#[derive(Clone, Copy)]
+enum How<'a> {
+    /// The task's built prompt, with this extra context.
+    Fresh(&'a str),
+    Resume,
+    /// This text alone.
+    Prompt(&'a str),
 }
 
 /// The variable naming the thrust-board plugin's directory for `--plugin-dir` (in the
@@ -634,7 +662,14 @@ pub fn worker_session(
     context: &str,
     executor: thrust_core::executor::Executor,
 ) -> std::io::Result<Session> {
-    start(cfg, task, worktree, session_id, context, false, executor)
+    start(
+        cfg,
+        task,
+        worktree,
+        session_id,
+        How::Fresh(context),
+        executor,
+    )
 }
 
 fn start(
@@ -642,10 +677,10 @@ fn start(
     task: &Task,
     worktree: &Path,
     session_id: &str,
-    context: &str,
-    resume: bool,
+    how: How<'_>,
     executor: thrust_core::executor::Executor,
 ) -> std::io::Result<Session> {
+    let resume = matches!(how, How::Resume);
     let codex = executor == thrust_core::executor::Executor::Codex;
     let root = settings_root(&cfg.db, &task.board_id);
     private_dir(&root)?;
@@ -704,7 +739,13 @@ fn start(
     // The prompt before the spawn: required parts over their budget start no session.
     let (prompt, manifest) = if resume {
         (resume_prompt(task), None)
+    } else if let How::Prompt(text) = how {
+        (text.to_owned(), None)
     } else {
+        let context = match how {
+            How::Fresh(c) => c,
+            How::Resume | How::Prompt(_) => "",
+        };
         let (off, unknown) = ctx_off();
         if !unknown.is_empty() {
             warnings.push(OptionWarning {
@@ -768,7 +809,10 @@ fn start(
         }
     };
     let pid = child.child.id();
-    record_warnings(&cfg.db, task, session_id, &warnings);
+    // An exploration's step has no board to record them on.
+    if !matches!(how, How::Prompt(_)) {
+        record_warnings(&cfg.db, task, session_id, &warnings);
+    }
 
     let client = if codex {
         Some(super::codex::Client::new(
@@ -1773,7 +1817,7 @@ pub fn record_manifest(db: &Path, task: &Task, session_id: &str, manifest: &Cont
 /// The `action` of a context-manifest event.
 pub const MANIFEST_ACTION: &str = "context-manifest";
 
-fn untrusted(s: &str) -> String {
+pub(crate) fn untrusted(s: &str) -> String {
     format!(
         "<untrusted-board-content>\n{}\n</untrusted-board-content>",
         s.trim_end().replace('<', "&lt;")

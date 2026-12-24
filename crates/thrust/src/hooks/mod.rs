@@ -11,6 +11,7 @@ pub mod channel;
 pub mod context;
 pub mod evidence;
 pub mod guard;
+mod learn;
 pub mod refusals;
 pub mod stopcheck;
 mod trim;
@@ -547,14 +548,15 @@ impl Hook<'_> {
             return self.pre_tool(&session, cwd, input);
         }
 
-        // An edit: a headless worker's Rust file gets rustfmt. Interactive sessions take no
-        // action here, and no git or DB work.
+        // An edit is recorded while a command of the session is failing, and a headless worker's
+        // Rust file gets rustfmt. No git process for the record: this runs after every edit.
         if event == "PostToolUse"
             && matches!(
                 str_field(input, "tool_name"),
                 Some("Edit" | "Write" | "MultiEdit")
             )
         {
+            self.learn_edit(&session, cwd.as_deref(), input);
             if !self.env.headless {
                 return Ok(Outcome::default());
             }
@@ -611,6 +613,7 @@ impl Hook<'_> {
             svc: &svc,
             session: &session,
             key: &key,
+            toplevel: root.as_ref().map_or(Path::new(""), |r| r.toplevel.as_ref()),
             cwd: cwd.as_deref().unwrap_or_default(),
             input,
             raw,
@@ -632,8 +635,10 @@ impl Hook<'_> {
                 Ok(o)
             }
             "PostToolUse" | "PostToolUseFailure" => {
+                // Before `post_tool`, which may end the task whose evidence this is.
+                let fix = self.learn_command(&cx);
                 let o = self.post_tool(&cx)?;
-                Ok(self.trim_and_audit(&cx, o))
+                Ok(self.trim_and_audit(&cx, o, fix))
             }
             "Stop" => {
                 svc.renew(&session).map_err(be)?;
@@ -668,6 +673,7 @@ impl Hook<'_> {
                 if svc.get_session(&session).map_err(be)?.is_some() {
                     svc.end_session(&session).map_err(be)?;
                 }
+                self.learn_end(&svc, &session);
                 Ok(Outcome::default())
             }
             _ => Ok(Outcome::default()),
@@ -748,10 +754,16 @@ impl Hook<'_> {
             let bound = subagent_tasks(&svc, session)?;
             held.retain(|t| !bound.contains(&t.id));
         }
-        if held.is_empty() {
-            if !headless {
-                return Ok(Outcome::default());
-            }
+        if held.is_empty() && !headless {
+            return Ok(Outcome::default());
+        }
+        // An exploration's step holds no task: its goal's paths are its scope.
+        let step = if held.is_empty() {
+            crate::service::explore::gate_step(&svc, session).map_err(be)?
+        } else {
+            None
+        };
+        if held.is_empty() && step.is_none() {
             // Headless with no running task: only the safe list passes (spec §10.3).
             let empty = Value::Null;
             let call = PreToolUse {
@@ -778,7 +790,11 @@ impl Hook<'_> {
         }
         // A worker's tool calls keep its lease alive.
         svc.renew(session).map_err(be)?;
-        let mut tasks = Vec::new();
+        let exploring = step.is_some();
+        let (mut tasks, sealed, checks) = match step {
+            Some(s) => (vec![s.held], s.sealed, s.checks),
+            None => (Vec::new(), Vec::new(), Vec::new()),
+        };
         for t in held {
             let board = svc.get_board(&t.board_id).map_err(be)?;
             tasks.push(HeldTask {
@@ -829,7 +845,7 @@ impl Hook<'_> {
         let keys: Vec<String> = tasks.iter().map(|t| t.task.key.clone()).collect();
         // Declared commands only matter to a shell call: an edit reads no DB or commands.json.
         let shell = matches!(call.tool_name, "Bash" | "PowerShell");
-        let (declared, gate) = match &worktree {
+        let (mut declared, gate) = match &worktree {
             Some(w) => (
                 if shell {
                     gate::tiers::declared(&svc, &tasks, &w.toplevel)
@@ -840,10 +856,15 @@ impl Hook<'_> {
             ),
             None => (Vec::new(), GateSettings::default()),
         };
+        if shell {
+            declared.extend(checks);
+        }
         let tiered = gate.interactive == GateInteractive::Tiered;
+        // A contained call is audited against the board's task, which a step does not have.
+        let contained = gate.contained && !exploring;
         // The learned rules: one indexed read, for a shell call with the tiers or T2 on.
         let rules = match &worktree {
-            Some(w) if shell && (tiered || gate.contained) => gate::tiers::rules(&svc, &w.key),
+            Some(w) if shell && (tiered || contained) => gate::tiers::rules(&svc, &w.key),
             _ => Vec::new(),
         };
         // Files a landed scaffold froze: one indexed read per board of the held tasks.
@@ -863,9 +884,10 @@ impl Hook<'_> {
             agent_scope,
             declared,
             tiered,
-            contained: gate.contained,
+            contained,
             rules,
             frozen,
+            sealed,
         };
         let decision = decide(&call, &ctx);
         self.record_refusal(session, &call, &decision, headless, keys);
@@ -1189,10 +1211,10 @@ impl Hook<'_> {
     }
 
     /// A PostToolUse or PostToolUseFailure answer with the trimmed output ([`trim::trimmed`]) and
-    /// the audit's note ([`audit::after`]) merged into its `hookSpecificOutput`. An answer that
+    /// the notes (`fix`, and the audit's, [`audit::after`]) merged into its `hookSpecificOutput`. An answer that
     /// already says something (the session stops after `task done`) is kept as it is; an audit
     /// error is logged and loses only the note.
-    fn trim_and_audit(&self, cx: &Cx<'_>, o: Outcome) -> Outcome {
+    fn trim_and_audit(&self, cx: &Cx<'_>, o: Outcome, fix: Option<String>) -> Outcome {
         if !o.stdout.is_empty() {
             return o;
         }
@@ -1212,8 +1234,13 @@ impl Hook<'_> {
         if let Some(Value::Object(fields)) = trimmed {
             specific.extend(fields);
         }
-        if let Some(n) = note.filter(|n| !n.is_empty()) {
-            specific.insert("additionalContext".to_owned(), json!(n));
+        let notes: Vec<String> = [fix, note]
+            .into_iter()
+            .flatten()
+            .filter(|n| !n.is_empty())
+            .collect();
+        if !notes.is_empty() {
+            specific.insert("additionalContext".to_owned(), json!(notes.join("\n")));
         }
         if specific.is_empty() {
             return o;
@@ -1406,7 +1433,11 @@ impl Hook<'_> {
                 Err(e) => self.log(&e),
             }
         }
-        match self.memory_blocks(cx, is_start && self.env.headless) {
+        let blocks = match self.memory_blocks(cx, is_start && self.env.headless) {
+            Ok(b) if b.is_empty() && is_start => Ok(self.start_lessons(cx)),
+            other => other,
+        };
+        match blocks {
             Ok(b) if !b.is_empty() => {
                 ctx = if ctx.is_empty() {
                     b
@@ -1581,6 +1612,8 @@ struct Cx<'a> {
     session: &'a str,
     /// The repo key; empty for lifecycle events.
     key: &'a str,
+    /// The checkout the session is in; empty for lifecycle events.
+    toplevel: &'a Path,
     cwd: &'a str,
     input: &'a Value,
     /// The stdin text `input` came from.

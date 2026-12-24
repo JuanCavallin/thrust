@@ -33,7 +33,7 @@ use super::{BoardError, Code, Result, Service, WorktreeInfo};
 /// Where `task start` puts task worktrees, relative to the main worktree.
 pub const WORKTREES_DIR: &str = ".thrust/worktrees";
 /// The `info/exclude` line that keeps task worktrees out of `git status`.
-const WORKTREES_EXCLUDE: &str = "/.thrust/worktrees/";
+pub(crate) const WORKTREES_EXCLUDE: &str = "/.thrust/worktrees/";
 
 pub(crate) fn git_err(e: GitError) -> BoardError {
     BoardError::new(Code::Unavailable, format!("git: {e}"))

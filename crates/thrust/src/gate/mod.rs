@@ -100,6 +100,8 @@ pub struct GateCtx {
     pub rules: Vec<rules::Rule>,
     /// Repo paths the held tasks' boards' landed scaffolds froze (ADR 0002): no task owns them.
     pub frozen: Vec<String>,
+    /// Repo paths no call may write even inside the scope: the files that score an exploration.
+    pub sealed: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -760,6 +762,11 @@ pub fn decide(input: &PreToolUse<'_>, ctx: &GateCtx) -> Decision {
                     "thrust gate: {raw} holds {f}, which is protected ({seg}): no worker may write it"
                 ));
             }
+            if sealed(&ctx.sealed, f.as_str(), ctx.fold_case) {
+                return Decision::Deny(format!(
+                    "thrust gate: {raw} decides this exploration's score, so no variant may change it"
+                ));
+            }
             // Command output under a scratch directory (`target/`, `tmp/`, ...) never lands
             // unless staged; a staged file is judged like any other.
             if shell && !*stage && tiers::is_scratch(f.as_str()) {
@@ -797,6 +804,22 @@ pub fn decide(input: &PreToolUse<'_>, ctx: &GateCtx) -> Decision {
         }
     }
     pass("inside the task's writeScope")
+}
+
+/// Whether `path` is one of the sealed files, or under a sealed directory.
+pub fn sealed(files: &[String], path: &str, fold_case: bool) -> bool {
+    let norm = |s: &str| {
+        let s = s.replace('\\', "/");
+        let s = s.trim_start_matches("./").trim_end_matches('/').to_owned();
+        if fold_case { s.to_lowercase() } else { s }
+    };
+    let path = norm(path);
+    files.iter().map(|f| norm(f)).any(|f| {
+        path == f
+            || path
+                .strip_prefix(f.as_str())
+                .is_some_and(|r| r.starts_with('/'))
+    })
 }
 
 /// Most files a directory target may hold before the gate stops listing them.

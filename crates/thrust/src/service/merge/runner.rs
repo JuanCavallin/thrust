@@ -1325,6 +1325,12 @@ impl Run<'_, '_, '_> {
                     // A notice that cannot be written is dropped: the landing stands.
                     let _ = super::notices::after_landing(self.svc, self.board, key, &t0, new);
                     super::satisfied::after_landing(self.svc, self.board, &t0, new);
+                    crate::service::integration::after_landing(
+                        self.svc,
+                        &crate::service::grant::default_dir(),
+                        &self.board.repo_root,
+                        new,
+                    );
                 }
                 (Step::Next, after)
             }

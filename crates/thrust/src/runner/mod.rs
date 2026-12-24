@@ -559,7 +559,7 @@ fn planned_workers(store: &Store, board_id: &str) -> Option<u64> {
 }
 
 /// The [`SessionMem`] estimate stored in `meta` (seeded when absent or unreadable).
-fn read_session_mem(store: &Store) -> SessionMem {
+pub(crate) fn read_session_mem(store: &Store) -> SessionMem {
     let stored = store
         .read(|c| {
             Ok(c.query_row(
@@ -574,7 +574,7 @@ fn read_session_mem(store: &Store) -> SessionMem {
     SessionMem::from_meta(stored.as_deref())
 }
 
-fn write_session_mem(store: &Store, mem: SessionMem) -> Result<(), RunError> {
+pub(crate) fn write_session_mem(store: &Store, mem: SessionMem) -> Result<(), RunError> {
     store
         .write(|tx| {
             tx.execute(
@@ -713,6 +713,43 @@ fn park_if_stopped(stop: &AtomicBool) {
 pub struct Load {
     pub others: usize,
     pub warming: usize,
+}
+
+/// The open sessions of the machine's live runs, `own_run` apart.
+pub(crate) fn machine_load(store: &Store, own_run: &str) -> Result<Load, RunError> {
+    let rows: Vec<(String, i64, String)> = store
+        .read(|c| {
+            let mut st = c.prepare(
+                "SELECT r.id, r.pid, s.started_at
+                   FROM run_sessions s JOIN runs r ON r.id = s.run_id
+                  WHERE s.ended_at IS NULL AND s.pid IS NOT NULL AND r.ended_at IS NULL",
+            )?;
+            let rows = st
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<Result<_, _>>()?;
+            Ok(rows)
+        })
+        .map_err(failed)?;
+    let warm_after = Clock::now() - SignedDuration::try_from(admit::WARMUP).unwrap_or_default();
+    let mut alive: HashMap<String, bool> = HashMap::new();
+    let mut load = Load::default();
+    for (run_id, pid, started_at) in rows {
+        let ours = run_id == own_run;
+        let live = *alive
+            .entry(run_id)
+            .or_insert_with(|| ours || crate::proc::other_pid_alive(pid));
+        if !live {
+            continue;
+        }
+        if !ours {
+            load.others += 1;
+        }
+        // An unreadable start time is charged: better to under-admit than to overcommit.
+        if clock::parse_iso(&started_at).is_none_or(|t| t > warm_after) {
+            load.warming += 1;
+        }
+    }
+    Ok(load)
 }
 
 struct Runner<'s> {
@@ -1667,40 +1704,7 @@ impl Runner<'_> {
     /// of the open sessions of open runs, then a liveness check per run (a crashed runner
     /// leaves its run open with a dead pid; its sessions count for nothing).
     fn machine_load(&self) -> Result<Load, RunError> {
-        let rows: Vec<(String, i64, String)> = self
-            .store
-            .read(|c| {
-                let mut st = c.prepare(
-                    "SELECT r.id, r.pid, s.started_at
-                       FROM run_sessions s JOIN runs r ON r.id = s.run_id
-                      WHERE s.ended_at IS NULL AND s.pid IS NOT NULL AND r.ended_at IS NULL",
-                )?;
-                let rows = st
-                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                    .collect::<Result<_, _>>()?;
-                Ok(rows)
-            })
-            .map_err(failed)?;
-        let warm_after = Clock::now() - SignedDuration::try_from(admit::WARMUP).unwrap_or_default();
-        let mut alive: HashMap<String, bool> = HashMap::new();
-        let mut load = Load::default();
-        for (run_id, pid, started_at) in rows {
-            let ours = run_id == self.run_id;
-            let live = *alive
-                .entry(run_id)
-                .or_insert_with(|| ours || crate::proc::other_pid_alive(pid));
-            if !live {
-                continue;
-            }
-            if !ours {
-                load.others += 1;
-            }
-            // An unreadable start time is charged: better to under-admit than to overcommit.
-            if clock::parse_iso(&started_at).is_none_or(|t| t > warm_after) {
-                load.warming += 1;
-            }
-        }
-        Ok(load)
+        machine_load(self.store, &self.run_id)
     }
 
     /// Stops the newest session because memory is critically low: its task goes back to ready
@@ -2419,7 +2423,7 @@ const USAGE: &str = concat!(
 );
 
 /// How long a session may run when neither `--timeout` nor `rails.timeout` says.
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// The `thrust run` flags that beat a value in `.thrust/settings.json`; `None` was not given.
 struct RunFlags {

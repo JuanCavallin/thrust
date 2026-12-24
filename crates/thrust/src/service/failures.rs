@@ -84,8 +84,10 @@ pub fn record_failure(svc: &Service<'_>, ev: &FailureEvent) -> Result<()> {
 }
 
 /// Reads new gate-red, infra and refusal records of the repo into the ledger, then adds the
-/// resolutions of landed tasks. Returns how many failure and resolution rows it wrote.
+/// resolutions of landed tasks, and settles what sessions left behind. Returns how many failure
+/// and resolution rows it wrote.
 pub fn ingest(svc: &Service<'_>, repo_root: &str) -> Result<usize> {
+    super::sessionlog::settle(svc, repo_root)?;
     let mut n = svc.tx(|tx| {
         rekey(tx, repo_root)?;
         let key = format!("{CURSOR_KEY}{repo_root}");

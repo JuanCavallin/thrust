@@ -407,15 +407,15 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "memory_propose",
-        description: "Record something about the repo that a later task would need, cited to the files it is about. It stays quarantined until the task lands. Never include secrets.",
+        description: "Record something about the repo that a later task would need, cited to the files it is about. It stays quarantined until the task lands, or without a task until the files it cites do. Never include secrets.",
         cmd: &["memory", "propose"],
         params: &[
             Param {
                 name: "task",
                 kind: Kind::Str,
-                required: true,
+                required: false,
                 arg: Arg::Pos,
-                description: "The task you hold.",
+                description: "The task you hold, if any.",
             },
             Param {
                 name: "kind",

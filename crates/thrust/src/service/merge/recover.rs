@@ -89,6 +89,10 @@ pub fn recover_running(svc: &Service<'_>, it: &MergeItem) -> Result<Recovered> {
         let after = super::runner::record_landed(svc, it, None)?;
         super::runner::promote_landed(svc, &repo, &after);
         crate::service::landings::after_item(svc, &board.repo_root);
+        if let Some(sha) = after.gate_sha.as_deref() {
+            let home = crate::service::grant::default_dir();
+            crate::service::integration::after_landing(svc, &home, &board.repo_root, sha);
+        }
         out.landed = true;
     } else if it.attempt >= MAX_ATTEMPTS {
         // Something kills the runner on this item every time: a person looks.

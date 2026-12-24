@@ -159,6 +159,11 @@ pub(crate) fn is_fix(subject: &str) -> bool {
 
 /// The tip of the local main branch: the one `origin/HEAD` names, else `main`, else `master`.
 pub(crate) fn main_tip(git: &Git) -> Result<Option<String>> {
+    Ok(main_ref(git)?.map(|(_, sha)| sha))
+}
+
+/// The local main branch (its full ref) and its tip.
+pub(crate) fn main_ref(git: &Git) -> Result<Option<(String, String)>> {
     let named = match git.run(&["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]) {
         Ok(o) => o
             .text()
@@ -171,7 +176,7 @@ pub(crate) fn main_tip(git: &Git) -> Result<Option<String>> {
     let names = ["refs/heads/main".to_owned(), "refs/heads/master".to_owned()];
     for name in named.into_iter().chain(names) {
         match git.run(&["rev-parse", "-q", "--verify", &format!("{name}^{{commit}}")]) {
-            Ok(o) => return Ok(Some(o.text().trim().to_owned())),
+            Ok(o) => return Ok(Some((name, o.text().trim().to_owned()))),
             Err(GitError::Failed { .. }) => {}
             Err(e) => return Err(git_err(e)),
         }

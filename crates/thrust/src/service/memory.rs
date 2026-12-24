@@ -251,6 +251,14 @@ fn validate(m: &NewMemory) -> Result<Vec<String>> {
     Ok(paths)
 }
 
+/// Where a proposal comes from.
+#[derive(Clone, Copy)]
+enum Origin<'a> {
+    Task(&'a str),
+    /// A session without a task, in the repository with this root.
+    Session(&'a str),
+}
+
 impl Service<'_> {
     /// Records a quarantined memory item from `task_id`, or reinforces a strongly matching
     /// non-rejected item of the same repo. Caps count every row, whatever its status. With
@@ -270,6 +278,17 @@ impl Service<'_> {
         self.memory_propose_with(task_id, session, m, judge.as_ref())
     }
 
+    /// Records a finding of a session that holds no task. It stays quarantined until the paths
+    /// it names land ([`promote_landed`]) or a person approves it ([`approve_at_head`]).
+    pub fn memory_propose_untasked(
+        &self,
+        repo_root: &str,
+        session: &str,
+        m: &NewMemory,
+    ) -> Result<ProposeOutcome> {
+        self.memory_propose_rule(Origin::Session(repo_root), session, m, &mut None)
+    }
+
     /// [`Service::memory_propose`] with an explicit judge (`None`: no judge). The rule decides;
     /// when it created a new item beside a weak-band match, the judge labels the pair in shadow
     /// after the proposal is committed, and its failures are recorded, never returned.
@@ -281,7 +300,7 @@ impl Service<'_> {
         judge: Option<&super::judge::Judge>,
     ) -> Result<ProposeOutcome> {
         let mut weak: Option<(String, f64)> = None;
-        let outcome = self.memory_propose_rule(task_id, session, m, &mut weak)?;
+        let outcome = self.memory_propose_rule(Origin::Task(task_id), session, m, &mut weak)?;
         if let (Some(judge), Some((other, score)), ProposeOutcome::Created { item }) =
             (judge, weak, &outcome)
         {
@@ -299,7 +318,7 @@ impl Service<'_> {
     /// match (id, score) when there is no strong one.
     fn memory_propose_rule(
         &self,
-        task_id: &str,
+        origin: Origin<'_>,
         session: &str,
         m: &NewMemory,
         weak: &mut Option<(String, f64)>,
@@ -309,18 +328,28 @@ impl Service<'_> {
             .map_err(|why| BoardError::new(Code::Invalid, why))?;
         self.tx(|tx| {
             *weak = None;
-            let task = must_task(tx, task_id)?;
-            if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
-                return err(
-                    Code::Conflict,
-                    format!("task {task_id} is {}", task.status.as_str()),
-                );
-            }
-            let board = super::must_board(tx, &task.board_id)?;
+            // An untasked finding has the empty board and its session as the task.
+            let (repo_root, board_id, origin_id, origin_name) = match origin {
+                Origin::Task(id) => {
+                    let task = must_task(tx, id)?;
+                    if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
+                        return err(
+                            Code::Conflict,
+                            format!("task {id} is {}", task.status.as_str()),
+                        );
+                    }
+                    let board = super::must_board(tx, &task.board_id)?;
+                    (board.repo_root, board.id, task.id, format!("task {}", task.key))
+                }
+                Origin::Session(root) => {
+                    let unit = super::sessionlog::session_unit(session);
+                    (root.to_owned(), String::new(), unit, "no task".to_owned())
+                }
+            };
             let at = tx.now();
 
             let existing: Vec<RelatedTask> =
-                query_items(tx, "repo_root = ?1 AND status <> 'rejected'", &[&board.repo_root])?
+                query_items(tx, "repo_root = ?1 AND status <> 'rejected'", &[&repo_root])?
                     .into_iter()
                     .map(|i| RelatedTask {
                         id: i.id,
@@ -352,15 +381,14 @@ impl Service<'_> {
             let (by_session, for_task): (i64, i64) = tx.query_row(
                 "SELECT COUNT(*), COALESCE(SUM(origin_task_id = ?2), 0) FROM memory_items \
                  WHERE proposed_by = ?1",
-                [session, &task.id],
+                [session, &origin_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             if for_task as usize >= MAX_PER_TASK {
                 return err(
                     Code::Conflict,
                     format!(
-                        "session already proposed {MAX_PER_TASK} memory items for task {}",
-                        task.key
+                        "session already proposed {MAX_PER_TASK} memory items for {origin_name}"
                     ),
                 );
             }
@@ -372,10 +400,10 @@ impl Service<'_> {
             }
             let on_board: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM memory_items WHERE origin_board_id = ?1 AND source = 'agent'",
-                [&board.id],
+                [&board_id],
                 |r| r.get(0),
             )?;
-            if on_board as usize >= MAX_PER_BOARD {
+            if !board_id.is_empty() && on_board as usize >= MAX_PER_BOARD {
                 return err(
                     Code::Conflict,
                     format!("board already has {MAX_PER_BOARD} memory items"),
@@ -389,9 +417,9 @@ impl Service<'_> {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'quarantined', ?8, 0, ?9, ?9)",
                 rusqlite::params![
                     id,
-                    board.repo_root,
-                    board.id,
-                    task.id,
+                    repo_root,
+                    board_id,
+                    origin_id,
                     m.kind.as_str(),
                     m.title,
                     m.body,
@@ -405,14 +433,16 @@ impl Service<'_> {
                     rusqlite::params![id, p],
                 )?;
             }
-            Self::event(
-                tx,
-                &board.id,
-                EventType::MemoryProposed,
-                json!({ "id": id, "kind": m.kind.as_str(), "paths": paths }),
-                Some(&task.id),
-                Some(session),
-            )?;
+            if !board_id.is_empty() {
+                Self::event(
+                    tx,
+                    &board_id,
+                    EventType::MemoryProposed,
+                    json!({ "id": id, "kind": m.kind.as_str(), "paths": paths }),
+                    Some(&origin_id),
+                    Some(session),
+                )?;
+            }
             Ok(ProposeOutcome::Created { item: get_item(tx, &id)? })
         })
     }
@@ -738,6 +768,7 @@ impl Service<'_> {
 
 /// (merged, against) over the tasks shown the item: merged counts exposures whose task landed,
 /// against each exposed task that went red at the gate or was blocked after the exposure. The
+/// same goes for a session that was shown an item naming a failure and still ended with it. The
 /// smoothed rate is `(merged+1)/(merged+against+2)`; an item never decided sits at 0.5.
 fn exposure_counts(c: &Conn, item_id: &str) -> Result<(i64, i64)> {
     Ok(c.query_row(
@@ -748,7 +779,11 @@ fn exposure_counts(c: &Conn, item_id: &str) -> Result<(i64, i64)> {
                   AND ev.task_id = e.task_id \
                   AND ev.type = 'task.status' AND ev.at >= e.at \
                   AND json_valid(ev.data_json) \
-                  AND json_extract(ev.data_json, '$.to') = 'blocked')), 0) \
+                  AND json_extract(ev.data_json, '$.to') = 'blocked') \
+           OR EXISTS(SELECT 1 FROM session_failures sf JOIN memory_items i ON i.id = e.item_id \
+                  WHERE sf.unit = e.task_id AND sf.repo_root = i.repo_root \
+                  AND sf.state = 'failing' AND sf.at >= e.at \
+                  AND instr(i.title || char(10) || i.body, substr(sf.signature, 1, 60)) > 0)), 0) \
          FROM memory_exposures e LEFT JOIN tasks t ON t.id = e.task_id WHERE e.item_id = ?1",
         [item_id],
         |r| Ok((r.get(0)?, r.get(1)?)),
@@ -817,6 +852,33 @@ pub fn for_task(svc: &Service<'_>, git: &Git, task: &Task) -> Result<Vec<MemoryI
     if cands.is_empty() {
         return Ok(Vec::new());
     }
+    let Some((fresh, stale)) = by_freshness(svc, git, cands)? else {
+        return Ok(Vec::new());
+    };
+    svc.memory_mark_stale(&stale)?;
+    let mut used = 0;
+    let mut out = Vec::new();
+    for item in fresh {
+        let len = item.title.chars().count() + item.body.chars().count();
+        if out.len() == MAX_INJECT || used + len > MAX_INJECT_CHARS {
+            break;
+        }
+        used += len;
+        out.push(item);
+    }
+    let ids: Vec<String> = out.iter().map(|i| i.id.clone()).collect();
+    svc.memory_record_exposures(&task.id, &ids)?;
+    Ok(out)
+}
+
+/// Items split into those whose cited files are at HEAD what they were when the item was
+/// checked, and (id, reason) of the others. `None` when git cannot say.
+#[allow(clippy::type_complexity)]
+fn by_freshness(
+    svc: &Service<'_>,
+    git: &Git,
+    cands: Vec<MemoryItem>,
+) -> Result<Option<(Vec<MemoryItem>, Vec<(String, String)>)>> {
     let paths: Vec<String> = cands
         .iter()
         .flat_map(|i| i.paths.iter().cloned())
@@ -824,7 +886,7 @@ pub fn for_task(svc: &Service<'_>, git: &Git, task: &Task) -> Result<Vec<MemoryI
         .into_iter()
         .collect();
     let Ok(blobs) = blobs_at(git, "HEAD", &paths) else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     let mut stale = Vec::new();
     let mut fresh = Vec::new();
@@ -845,20 +907,71 @@ pub fn for_task(svc: &Service<'_>, git: &Git, task: &Task) -> Result<Vec<MemoryI
             None => fresh.push(item),
         }
     }
-    svc.memory_mark_stale(&stale)?;
-    let mut used = 0;
-    let mut out = Vec::new();
+    Ok(Some((fresh, stale)))
+}
+
+/// Lessons a session is shown at its start, and their size (title and body characters).
+const MAX_START: usize = 3;
+const MAX_START_BYTES: usize = 1000;
+
+/// At most [`MAX_START`] active lessons of the repository for a session that starts, as one
+/// untrusted block under [`MAX_START_BYTES`]; empty when there is none or the unit was shown
+/// some already. Items that do not fit the checkout are left out but not marked stale: it may
+/// be on any branch.
+pub fn for_session(svc: &Service<'_>, git: &Git, repo_root: &str, unit: &str) -> Result<String> {
+    if svc.memory_has_exposures(unit)? {
+        return Ok(String::new());
+    }
+    let mut ranked: Vec<(u8, i64, MemoryItem)> = svc.read(|c| {
+        let mut out = Vec::new();
+        for item in query_items(
+            c,
+            "repo_root = ?1 AND status = 'active' AND superseded_by IS NULL",
+            &[&repo_root],
+        )? {
+            let (merged, against) = exposure_counts(c, &item.id)?;
+            if against - merged < MAX_NET_DOWNVOTES {
+                out.push((
+                    source_tier(&item_source(c, &item.id)?),
+                    against - merged,
+                    item,
+                ));
+            }
+        }
+        Ok(out)
+    })?;
+    if ranked.is_empty() {
+        return Ok(String::new());
+    }
+    ranked.sort_by(|a, b| {
+        (a.0, a.1)
+            .cmp(&(b.0, b.1))
+            .then(b.2.reinforced.cmp(&a.2.reinforced))
+            .then(b.2.updated_at.cmp(&a.2.updated_at))
+            .then(a.2.id.cmp(&b.2.id))
+    });
+    ranked.truncate(4 * MAX_START);
+    let cands = ranked.into_iter().map(|(_, _, i)| i).collect();
+    let Some((fresh, _)) = by_freshness(svc, git, cands)? else {
+        return Ok(String::new());
+    };
+    let mut shown: Vec<MemoryItem> = Vec::new();
+    let mut block = String::new();
     for item in fresh {
-        let len = item.title.chars().count() + item.body.chars().count();
-        if out.len() == MAX_INJECT || used + len > MAX_INJECT_CHARS {
+        shown.push(item);
+        let next = memory_block(&shown);
+        if next.len() > MAX_START_BYTES {
+            shown.pop();
+        } else {
+            block = next;
+        }
+        if shown.len() == MAX_START {
             break;
         }
-        used += len;
-        out.push(item);
     }
-    let ids: Vec<String> = out.iter().map(|i| i.id.clone()).collect();
-    svc.memory_record_exposures(&task.id, &ids)?;
-    Ok(out)
+    let ids: Vec<String> = shown.iter().map(|i| i.id.clone()).collect();
+    svc.memory_record_exposures(unit, &ids)?;
+    Ok(block)
 }
 
 /// "" when empty; else a header line, then the items as an untrusted block.
@@ -900,6 +1013,16 @@ fn recheck(tx: &Tx, item: MemoryItem, rev: &str, blobs: &BTreeMap<String, String
         )?;
         return Ok(false);
     }
+    activate(tx, item, rev, blobs)
+}
+
+/// Makes an item active with its files as `blobs` has them, or rejects it when one is missing.
+fn activate(
+    tx: &Tx,
+    item: MemoryItem,
+    rev: &str,
+    blobs: &BTreeMap<String, String>,
+) -> Result<bool> {
     if let Some(missing) = item.paths.iter().find(|p| !blobs.contains_key(*p)) {
         let why = format!(
             "cited path missing at {}: {missing}",
@@ -929,7 +1052,9 @@ fn gotcha_linked(c: &Conn, item: &MemoryItem) -> Result<bool> {
            WHERE b.repo_root = ?1 AND length(tr.test_id) >= 4 AND instr(?2, tr.test_id) > 0) \
          OR EXISTS (SELECT 1 FROM failure_signatures f WHERE f.repo_root = ?1 \
            AND length(f.signature) >= 12 AND f.signature <> 'unclassified' \
-           AND instr(?2, substr(f.signature, 1, 60)) > 0)",
+           AND instr(?2, substr(f.signature, 1, 60)) > 0) \
+         OR EXISTS (SELECT 1 FROM session_failures f WHERE f.repo_root = ?1 \
+           AND length(f.signature) >= 12 AND instr(?2, substr(f.signature, 1, 60)) > 0)",
         rusqlite::params![item.repo_root, text],
         |r| r.get(0),
     )?)
@@ -963,6 +1088,9 @@ fn supersede_older(tx: &Tx, item: &MemoryItem) -> Result<()> {
                 "UPDATE memory_items SET superseded_by = ?2, updated_at = ?3 WHERE id = ?1",
                 rusqlite::params![o.id, item.id, tx.now()],
             )?;
+            if o.origin_board_id.is_empty() {
+                continue;
+            }
             Service::event(
                 tx,
                 &o.origin_board_id,
@@ -1097,6 +1225,9 @@ fn transition(tx: &Tx, item: &MemoryItem, to: MemoryStatus, reason: Option<&str>
          promoted_at = CASE WHEN ?2 = 'active' THEN ?4 ELSE promoted_at END WHERE id = ?1",
         rusqlite::params![item.id, to.as_str(), reason, at],
     )?;
+    if item.origin_board_id.is_empty() {
+        return Ok(());
+    }
     Service::event(
         tx,
         &item.origin_board_id,
@@ -1126,6 +1257,58 @@ pub fn restore_at_head(svc: &Service<'_>, id: &str) -> Result<MemoryItem> {
         Ok(b) => svc.memory_restore_checked(id, "HEAD", &b),
         Err(_) => svc.memory_restore(id),
     }
+}
+
+/// A person's yes to a finding proposed without a task. Its files must exist at HEAD.
+pub fn approve_at_head(svc: &Service<'_>, id: &str) -> Result<MemoryItem> {
+    let item = svc.memory_get(id)?;
+    let blobs =
+        blobs_at(&Git::new(&item.repo_root), "HEAD", &item.paths).map_err(super::merge::git_err)?;
+    svc.tx(|tx| {
+        let item = get_item(tx, id)?;
+        if item.status != MemoryStatus::Quarantined || !item.origin_board_id.is_empty() {
+            return err(
+                Code::Conflict,
+                format!(
+                    "memory item {id} is {}; only a quarantined item proposed without a task is \
+                     approved by hand",
+                    item.status.as_str()
+                ),
+            );
+        }
+        // The person's word stands in for the evidence a gotcha otherwise needs.
+        activate(tx, item, "HEAD", &blobs)?;
+        get_item(tx, id)
+    })
+}
+
+/// Activates the quarantined findings of sessions without a task whose cited paths a commit on
+/// the main branch touched since they were proposed.
+pub(super) fn promote_landed(svc: &Service<'_>, repo_root: &str) -> Result<()> {
+    let items = svc.read(|c| {
+        query_items(
+            c,
+            "repo_root = ?1 AND origin_board_id = '' AND status = 'quarantined'",
+            &[&repo_root],
+        )
+    })?;
+    if items.is_empty() {
+        return Ok(());
+    }
+    let git = Git::new(repo_root);
+    let Some(tip) = super::landings::main_tip(&git)? else {
+        return Ok(());
+    };
+    for item in items {
+        let landed = super::sessionlog::touched_since(&git, &tip, &item.created_at, &item.paths)?;
+        // Every path it names must have landed, as one of them alone says nothing of the rest.
+        if !landed.is_some_and(|(_, touched)| item.paths.iter().all(|p| touched.contains(p))) {
+            continue;
+        }
+        let blobs = blobs_at(&git, &tip, &item.paths).map_err(super::merge::git_err)?;
+        svc.tx(|tx| recheck(tx, item, &tip, &blobs).map(|_| ()))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
