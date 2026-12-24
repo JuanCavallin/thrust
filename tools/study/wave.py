@@ -20,6 +20,9 @@ GIT = ("git", "-c", "user.name=study", "-c", "user.email=study@localhost", "-c",
 TOOLS = "Bash,Read,Edit,Write,Glob,Grep"
 SESSION = ("-p", "--strict-mcp-config", "--setting-sources", "project,local")
 NOTE = "\nCommit your work with git as you go. Build the widest correct coverage first."
+# A session once cleared a hung test with `taskkill /IM python.exe`: that also stopped this controller.
+RULE = ("\n\nOther work is running on this computer. Stop only processes you started, by process id: never "
+        "stop processes by name.")
 MORE = ("\n\nThe repository already holds part of this. Read what is there, then build the most valuable "
         "missing scope. Do not redo finished work.")
 REPLY = "\n\nReply with the plan JSON only."
@@ -90,7 +93,8 @@ def thrust(args, env, *command):
 def plan_board(args, env, request, seconds):
     """Apply the given plan, or ask Claude for one with one correction turn, as a new board."""
     out = args.out.resolve()
-    apply = ("--yes", "--mode", "worktree", "--target", "main", "--approval", "auto")
+    # Without --keep-tasks the route may fold the plan into one task, and its choice varies between runs.
+    apply = ("--yes", "--keep-tasks", "--mode", "worktree", "--target", "main", "--approval", "auto")
     if args.plan:
         thrust(args, env, "plan", "apply", str(args.plan.resolve()), *apply)
         return
@@ -123,18 +127,23 @@ def run(args):
     if (args.cap is None) != (args.session_cap is None):
         raise ValueError("--cap and --session-cap go together")
     env = capped_env(out, args.claude, args.cap, args.session_cap, args.model)
-    request = (out / "request.md").read_text(encoding="utf-8")
+    request = (out / "request.md").read_text(encoding="utf-8") + RULE
     what = {"arm": args.arm, "model": args.model, "cap_usd": args.cap, "session_cap_usd": args.session_cap,
             "minutes": args.minutes, "workers": args.workers if args.arm == "board" else 1}
     if not args.spend:
         print(json.dumps({"would_run": what, "note": "add --spend to start paid sessions"}, indent=2))
         return
     record = out / "run.json"
-    if record.exists():
+    past = json.loads(record.read_text(encoding="utf-8")) if record.exists() else None
+    if args.resume and (not past or "stopped" in past or past["arm"] != args.arm):
+        raise ValueError(f"{record} holds no interrupted {args.arm} run to resume")
+    if past and not args.resume:
         raise ValueError(f"{record} exists: this folder already ran. Use a new one for another run")
-    started = time.time()
+    started = past["started"] if past else time.time()
+    if past:
+        what["resumed_after_sec"] = round(time.time() - started)
     record.write_text(json.dumps({**what, "started": started}), encoding="utf-8")
-    end, log, rounds, stopped = started + args.minutes * 60, out / "run.log", 0, None
+    end, log, rounds, stopped = started + args.minutes * 60, out / "run.log", int(bool(past)), None
     # Either arm keeps going while it has time and money and its last round added a commit.
     while not stopped:
         before = git(out / "repo", "rev-parse", "main")
@@ -263,6 +272,9 @@ def main():
             p.add_argument("--minutes", type=float, default=60)
             p.add_argument("--workers", type=int, default=2)
             p.add_argument("--model", default="sonnet", help="the model of every session, on either arm")
+            p.add_argument("--resume", action="store_true",
+                           help="go on with a run whose controller died, inside its first time limit; "
+                                "its last session must have ended")
             p.add_argument("--spend", action="store_true", help="start paid sessions")
     args = parser.parse_args()
     if args.command == "run" and args.arm == "board" and not args.thrust:

@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -122,6 +123,19 @@ class CapTest(unittest.TestCase):
                               text=True, encoding="utf-8", timeout=60)
         self.assertIn("SESSION ENDED", seen.stdout, seen.stderr)
         self.assertIn("RUN ENDED", seen.stdout)
+
+    def test_an_interrupted_run_goes_on_inside_its_first_time_limit(self):
+        record = self.out / "run.json"
+        record.write_text(json.dumps({"arm": "single", "started": time.time() - 3700}), encoding="utf-8")
+        command = ("run", "--arm", "single", "--claude", str(FAKE), "--minutes", "60", "--spend")
+        with self.assertRaises(AssertionError):
+            self.wave(*command)
+        self.wave(*command, "--resume")
+        ran = json.loads(record.read_text(encoding="utf-8"))
+        self.assertEqual(ran["stopped"], "time")
+        self.assertGreaterEqual(ran["resumed_after_sec"], 3700)
+        with self.assertRaises(AssertionError):
+            self.wave(*command, "--resume")
 
     def test_the_time_limit_stops_the_session_and_keeps_it_charged(self):
         self.wave("run", "--claude", str(FAKE), "--arm", "single", "--cap", "1", "--session-cap", "1",
