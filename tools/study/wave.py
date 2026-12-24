@@ -6,11 +6,13 @@ checkout, which is only read.
 """
 
 import argparse
+import contextlib
 import ctypes
 import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tarfile
@@ -33,6 +35,24 @@ RULE = ("\n\nOther work is running on this computer. Stop only processes you sta
 MORE = ("\n\nThe repository already holds part of this. Read what is there, then build the most valuable "
         "missing scope. Do not redo finished work.")
 REPLY = "\n\nReply with the plan JSON only."
+# What only a board is told or given. `--off <name>` leaves one out, to measure it.
+GAPS = ("\n\nEnd each part of the plan with one task that depends on all of that part's other tasks. It compares "
+        "the request with the code, then builds and tests what is missing.")
+COMMANDS = ("\n\nWorkers are refused `go run`, `go build`, `sqlite3`, `git add -f` and any program they compiled or "
+            "found on this computer. Give no task a check that needs one. `go test`, `go vet` and `gofmt -l` work, "
+            "and a Go test may build and run the program it tests.")
+ROUTING = ("\n\nGive every task a `tier`, the cheapest that can do it without guessing: `cheap` for one that only adds "
+           "tests, docs or wiring, `frontier` for contracts, new designs and algorithms that are hard to get right, "
+           "`standard` for the rest.")
+SCAFFOLD = ("\n\nIn `interfaces.spec`, give every function and type that tasks share, each with `at` (its source file), "
+            "the exact `sig`, `fields` for a struct, and `implementer` (the key of the task that writes it). They are "
+            "written as stubs before any task starts, so tasks that only call them need not wait for each other.")
+TELL = {"gaps": GAPS, "commands": COMMANDS, "routing": ROUTING, "scaffold": SCAFFOLD}
+TIERS = {"cheap": "claude-haiku-5-5", "standard": "claude-sonnet-5-6", "frontier": "claude-opus-5-6"}
+MERGE = {"fix-scope": "fixScope", "wait-for-fix": "waitForFix", "group-conflicts": "groupConflicts"}
+# Look at main as a whole after this many landings.
+CHECKUP = 6
+SWITCHES = (*TELL, *MERGE, "checkup")
 # Strings that show a session went looking for the hidden grader.
 LEAKS = ("project-bench", "chibicc", "c-testsuite", "sqllogictest", "js-conformance", "test262/test",
          "test262/harness", "unit/type/", "c-torture", "intl402", "unit/scripting", "unit/functions", "redismore",
@@ -94,11 +114,51 @@ def setup(args):
     (out / "wave.json").write_text(json.dumps({"project": args.project, **start}), encoding="utf-8")
 
 
-def capped_env(out, claude, cap, session_cap, model):
+def switch_on(out, off):
+    """Commit the board's settings, so every worktree has them, without what `off` names."""
+    settings = {"merge": {key: True for name, key in MERGE.items() if name not in off}}
+    if "checkup" not in off:
+        settings["merge"].update({"checkupEvery": CHECKUP, "checkupReview": True})
+    if "routing" not in off:
+        settings["tiers"] = {tier: {"model": model} for tier, model in TIERS.items()}
+    if "scaffold" not in off:
+        settings["scaffold"] = True
+    path = out / "repo" / ".thrust" / "settings.json"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8", newline="\n")
+    git(out / "repo", "add", "-f", ".thrust/settings.json")
+    git(out / "repo", "commit", "-q", "-m", "board settings")
+
+
+def leftovers(out):
+    """What the last board's closing checkup found: that board was done and could take no more tasks."""
+    if not (out / "board.sqlite").exists():
+        return ""
+    with contextlib.closing(sqlite3.connect(f"{(out / 'board.sqlite').as_uri()}?mode=ro", uri=True)) as db:
+        row = db.execute("SELECT m.value FROM boards b LEFT JOIN meta m ON m.key = 'checkup:' || b.id "
+                         "ORDER BY b.created_at DESC, b.rowid DESC LIMIT 1").fetchone()
+    found = json.loads(row[0]).get("left", []) if row and row[0] else []
+    return "\n\nA check of the code so far found these problems. Plan their fixes too:\n" + "".join(
+        f"- {' '.join(x.split())}\n" for x in found) if found else ""
+
+
+def carry_memory(out, last):
+    """Start from the memory per session that an earlier wave measured: a new database has no measurement."""
+    key = "runner.sessionMem"
+    with contextlib.closing(sqlite3.connect(f"{(last / 'board.sqlite').resolve().as_uri()}?mode=ro", uri=True)) as db:
+        found = db.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+    if found:
+        with contextlib.closing(sqlite3.connect(out / "board.sqlite")) as db, db:
+            db.execute("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)", (key, found[0]))
+    return found and int(found[0])
+
+
+def capped_env(out, claude, cap, session_cap, model, route=False):
     """The environment every session of the wave runs in: no API keys, no outer session."""
     drop = ("ANTHROPIC_", "CLAUDE", "THRUST_")
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith(drop)}
     caps = {"THRUST_CAP_USD": str(cap), "THRUST_CAP_SESSION_USD": str(session_cap)} if cap else {}
+    caps.update({"THRUST_CAP_ROUTE": "1"} if route else {})
     return {**env, **caps, "THRUST_CLAUDE_BIN": str(out / f"capped_claude{EXE}"), "THRUST_CAP_BIN": str(claude),
             "THRUST_CAP_LEDGER": str(out / "spend" / "ledger.tsv"), "THRUST_CAP_MODEL": model,
             "THRUST_BOARD_DB": str(out / "board.sqlite"), "CLAUDE_CODE_SUBAGENT_MODEL": model,
@@ -212,11 +272,17 @@ def run(args):
     out = args.out.resolve()
     if (args.cap is None) != (args.session_cap is None):
         raise ValueError("--cap and --session-cap go together")
-    env = capped_env(out, args.claude, args.cap, args.session_cap, args.model)
+    is_board = args.arm == "board"
+    env = capped_env(out, args.claude, args.cap, args.session_cap, args.model, is_board and "routing" not in args.off)
     request = (out / "request.md").read_text(encoding="utf-8") + NOTE + RULE
+    if is_board:
+        request += "".join(text for name, text in TELL.items() if name not in args.off)
     what = {"arm": args.arm, "model": args.model, "cap_usd": args.cap, "session_cap_usd": args.session_cap,
             "minutes": args.minutes, "workers": args.workers if args.arm == "board" else 1,
             "allow_overlap": args.allow_overlap}
+    if is_board:
+        what.update({"on": [s for s in SWITCHES if s not in args.off],
+                     "memory_from": str(args.memory_from) if args.memory_from else None})
     if not args.spend:
         print(json.dumps({"would_run": what, "note": "add --spend to start paid sessions"}, indent=2))
         return
@@ -230,11 +296,13 @@ def run(args):
     if past:
         what["resumed_after_sec"] = round(time.time() - started)
     record.write_text(json.dumps({**what, "started": started}), encoding="utf-8")
+    if is_board and not past:
+        switch_on(out, args.off)
     end, log, rounds, stopped = started + args.minutes * 60, out / "run.log", int(bool(past)), None
     # Either arm keeps going while it has time and money and its last round added a commit.
     while not stopped:
         before = git(out / "repo", "rev-parse", "main")
-        ask = request + (MORE if rounds else "")
+        ask = request + (MORE + (leftovers(out) if is_board else "") if rounds else "")
         try:
             late = (single if args.arm == "single" else board)(args, env, ask, end, log)
             if args.arm == "board":
@@ -266,6 +334,8 @@ def single(args, env, request, end, log):
 def board(args, env, request, end, log):
     """One planned and finished board; True when the time limit stopped it."""
     plan_board(args, env, request, end - time.time())
+    if args.memory_from:
+        carry_memory(args.out.resolve(), args.memory_from)
     found = json.loads(thrust(args, env, "board", "show", "--json"))["board"]["id"]
     thrust(args, env, "board", "start", "--board", found)
     return bounded([str(args.thrust.resolve()), "run", "--board", found, "--workers", str(args.workers)],
@@ -315,7 +385,12 @@ def quality(tree):
     files = [p for p in tree.rglob("*.go")]
     lines = {p: len(p.read_text(encoding="utf-8", errors="replace").splitlines()) for p in files}
     tests = sum(n for p, n in lines.items() if p.name.endswith("_test.go"))
-    vet, own, fmt = ok("go", "vet", "./..."), ok("go", "test", "./..."), ok("gofmt", "-l", ".")
+    vet, own = ok("go", "vet", "./..."), ok("go", "test", "./...")
+    # A Windows checkout may have CRLF line ends, which gofmt counts as unformatted.
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        for i, p in enumerate(files):
+            (Path(tmp) / f"{i}.go").write_bytes(p.read_bytes().replace(b"\r\n", b"\n"))
+        fmt = ok("gofmt", "-l", ".", cwd=tmp)
     return {"code_lines": sum(lines.values()) - tests, "test_lines": tests, "files": len(files),
             "largest_file": max(lines.values(), default=0),
             "vet_clean": bool(vet) and vet.returncode == 0, "own_tests_pass": bool(own) and own.returncode == 0,
@@ -418,7 +493,10 @@ def main():
                            help="the most workers a board may use: a number, or auto:N to let free memory decide")
             p.add_argument("--allow-overlap", action="store_true",
                            help="plan tasks that write the same files to run at once; the merge step combines them")
-            p.add_argument("--model", default="sonnet", help="the model of every session, on either arm")
+            p.add_argument("--off", action="append", default=[], choices=SWITCHES,
+                           help="run a board without this change, to measure it; repeatable")
+            p.add_argument("--memory-from", type=Path, help="start from the memory per session this earlier wave measured")
+            p.add_argument("--model", default="sonnet", help="the model of every session, on either arm; with routing, of those without a tier")
             p.add_argument("--resume", action="store_true",
                            help="go on with a run whose controller died, inside its first time limit; "
                                 "its last session must have ended")

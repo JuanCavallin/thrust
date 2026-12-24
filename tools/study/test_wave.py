@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -253,6 +254,55 @@ class CapTest(unittest.TestCase):
         self.session(1, "-p", "--model", "opus", "--tools", "Bash")
         asked = json.loads((self.tmp / "argv.log").read_text(encoding="utf-8").splitlines()[-1])
         self.assertEqual(asked, ["--model", "sonnet", "-p", "--tools", "Bash", "--max-budget-usd", f"{COST:.6f}"])
+
+    def test_with_routing_a_session_keeps_the_model_its_task_asked_for(self):
+        env = wave.capped_env(self.out, FAKE, None, None, "sonnet", route=True)
+        env["FAKE_CLAUDE_ARGV_LOG"] = str(self.tmp / "argv.log")
+        for argv in (("-p", "--model", "opus"), ("-p",)):
+            subprocess.run([env["THRUST_CLAUDE_BIN"], *argv], env=env, input=b"hi", capture_output=True, timeout=60)
+        asked = [json.loads(x) for x in (self.tmp / "argv.log").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(asked, [["--model", "opus", "-p"], ["--model", "sonnet", "-p"]])
+
+    def test_a_switch_that_is_off_is_left_out_and_recorded(self):
+        run = ("run", "--claude", str(FAKE), "--arm", "board", "--thrust", str(THRUST))
+        on = json.loads(self.wave(*run, "--off", "routing", "--off", "gaps").stdout)["would_run"]["on"]
+        self.assertEqual(on, [s for s in wave.SWITCHES if s not in ("routing", "gaps")])
+        wave.switch_on(self.out, ["routing", "scaffold", "fix-scope"])
+        found = json.loads(wave.git(self.out / "repo", "show", "main:.thrust/settings.json"))
+        self.assertEqual(found, {"merge": {"waitForFix": True, "groupConflicts": True,
+                                           "checkupEvery": wave.CHECKUP, "checkupReview": True}})
+        wave.switch_on(self.out, ["checkup"])
+        found = json.loads(wave.git(self.out / "repo", "show", "main:.thrust/settings.json"))
+        self.assertNotIn("checkupEvery", found["merge"])
+        self.assertTrue(found["scaffold"])
+
+    def test_the_next_plan_hears_what_the_last_boards_checkup_found(self):
+        self.assertEqual(wave.leftovers(self.out), "")
+        db = sqlite3.connect(self.out / "board.sqlite")
+        self.addCleanup(db.close)
+        db.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+        db.execute("CREATE TABLE boards (id TEXT PRIMARY KEY, created_at TEXT)")
+        db.executemany("INSERT INTO boards VALUES (?, ?)", [("one", "2026-01-01"), ("two", "2026-01-02")])
+        db.execute("INSERT INTO meta VALUES ('checkup:one', ?)", (json.dumps({"left": ["old"]}),))
+        db.commit()
+        self.assertEqual(wave.leftovers(self.out), "")
+        db.execute("INSERT INTO meta VALUES ('checkup:two', ?)", (json.dumps({"left": ["a.go:3 is\n# bad"]}),))
+        db.commit()
+        self.assertIn("\n- a.go:3 is # bad\n", wave.leftovers(self.out))
+
+    def test_the_memory_an_earlier_wave_measured_is_the_first_estimate(self):
+        last = self.tmp / "last"
+        last.mkdir()
+        for folder, rows in ((last, [("runner.sessionMem", "645177987")]), (self.out, [])):
+            db = sqlite3.connect(folder / "board.sqlite")
+            db.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+            db.executemany("INSERT INTO meta VALUES (?, ?)", rows)
+            db.commit()
+            db.close()
+        self.assertEqual(wave.carry_memory(self.out, last), 645177987)
+        db = sqlite3.connect(self.out / "board.sqlite")
+        self.addCleanup(db.close)
+        self.assertEqual(db.execute("SELECT value FROM meta").fetchall(), [("645177987",)])
 
     def test_a_single_agent_goes_on_until_the_money_is_spent(self):
         ran = self.run_wave("--arm", "single", cap=3 * COST, script="init\ncommit src\nresult\n")

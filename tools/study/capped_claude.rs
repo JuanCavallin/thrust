@@ -13,6 +13,7 @@
 //! `THRUST_CAP_MODEL` the model every session uses, whatever it was asked to use.
 
 use std::env;
+use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::process::{exit, Command, Stdio};
@@ -118,13 +119,16 @@ fn main() {
     if !args.iter().any(|a| a == "-p" || a == "--print") {
         refuse("only print-mode sessions can be capped");
     }
+    // With routing the board's choice for a task stands; else every session gets the run's model.
+    let mut model = OsString::from(var("THRUST_CAP_MODEL"));
     if let Some(i) = args.iter().position(|a| a == "--model") {
-        args.drain(i..(i + 2).min(args.len()));
+        let asked = args.drain(i..(i + 2).min(args.len())).nth(1);
+        if env::var_os("THRUST_CAP_ROUTE").is_some() {
+            model = asked.unwrap_or(model);
+        }
     }
     // First, so that a list flag at the end cannot swallow it.
-    child
-        .args(["--model", &var("THRUST_CAP_MODEL")])
-        .args(&args);
+    child.arg("--model").arg(model).args(&args);
 
     let caps = env::var_os("THRUST_CAP_USD")
         .map(|_| (dollars("THRUST_CAP_USD"), dollars("THRUST_CAP_SESSION_USD")));
