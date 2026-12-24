@@ -141,24 +141,17 @@ impl Service<'_> {
         self.block_with(task_id, reason, until, true)
     }
 
-    /// Whether `until` waits only for programs and files that are there already. A worker that
-    /// blocks on those misses something else (the gate refuses the program, say): released at
-    /// once, it would block again for the same reason, over and over.
+    /// Whether `until` waits only for programs that are there already. A worker that blocks on
+    /// those misses something else (the gate refuses the program, say): released at once, it
+    /// would block again for the same reason, over and over. A file on the target is no such
+    /// case: the worker's branch may be older.
     fn already_there(&self, task_id: &str, until: &Unblock, now: i64) -> Result<bool> {
-        if !until
-            .conds()
-            .iter()
-            .all(|c| matches!(c, Cond::Needs(_) | Cond::File(_)))
-        {
+        if !until.conds().iter().all(|c| matches!(c, Cond::Needs(_))) {
             return Ok(false);
         }
         let board = self.read(|c| must_board(c, &must_task(c, task_id)?.board_id))?;
-        let root = main_worktree(&board.repo_root);
-        // Without a worktree to look in, a file never counts as there.
-        if root.is_none() && until.conds().iter().any(|c| matches!(c, Cond::File(_))) {
-            return Ok(false);
-        }
-        Ok(until.holds(&SystemProbe::new(root.unwrap_or_default(), now)))
+        let root = main_worktree(&board.repo_root).unwrap_or_default();
+        Ok(until.holds(&SystemProbe::new(root, now)))
     }
 
     fn block_with(

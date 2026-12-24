@@ -629,14 +629,15 @@ fn spawn_merge(
     fold_case: bool,
     stop: Arc<AtomicBool>,
     disk: DiskGuard,
-) -> JoinHandle<()> {
+) -> JoinHandle<Option<String>> {
     std::thread::spawn(move || {
         use crate::service::merge::lock::{Acquire, MergeLock};
         let Ok(Acquire::Got(lock)) = MergeLock::acquire(&db) else {
-            return;
+            return None;
         };
-        let Ok(mut store) = Store::open(&db, OpenMode::ReadWrite) else {
-            return;
+        let mut store = match Store::open(&db, OpenMode::ReadWrite) {
+            Ok(s) => s,
+            Err(e) => return Some(e.to_string()),
         };
         clock::install(&mut store);
         let svc = Service::new(&store, fold_case);
@@ -668,7 +669,9 @@ fn spawn_merge(
             park_if_stopped(&stop);
             r
         });
-        let _ = crate::service::merge::runner::drain_with(&svc, &lock, o);
+        crate::service::merge::runner::drain_with(&svc, &lock, o)
+            .err()
+            .map(|e| e.to_string())
     })
 }
 
@@ -720,7 +723,9 @@ struct Runner<'s> {
     opts: RunOptions,
     fold_case: bool,
     active: Vec<Session>,
-    merge: Option<JoinHandle<()>>,
+    merge: Option<JoinHandle<Option<String>>>,
+    /// Why the last merge thread failed: the same failure is logged once.
+    merge_error: Option<String>,
     checkup: Option<JoinHandle<Vec<String>>>,
     checkup_asked: Option<Instant>,
     report: RunReport,
@@ -964,6 +969,7 @@ pub fn run(
         session_mem,
         mem: None,
         mem_at: None,
+        merge_error: None,
         last_wait: None,
         disk_held: false,
         workers: start_workers,
@@ -1084,7 +1090,11 @@ impl Runner<'_> {
                 && !self.disk_low("merge gate", log)
             {
                 if let Some(h) = self.merge.take() {
-                    let _ = h.join();
+                    let e = h.join().unwrap_or_else(|_| Some("it panicked".to_owned()));
+                    if let Some(e) = e.as_ref().filter(|_| e != self.merge_error) {
+                        log(&format!("the merge queue failed and is tried again: {e}"));
+                    }
+                    self.merge_error = e;
                 }
                 self.merge = Some(spawn_merge(
                     self.opts.session.db.clone(),
@@ -1761,7 +1771,12 @@ impl Runner<'_> {
                 Ok(x) => x,
                 Err(e) => {
                     log(&format!("cannot start task {task_id}: {e}"));
-                    self.skip.insert(task_id.to_owned());
+                    // One that is not ready any more was taken since the list was read, by a
+                    // join of the merge queue or another session, and can become ready again.
+                    let now = self.svc.get_task(task_id).map_err(failed)?;
+                    if now.is_some_and(|t| t.status == TaskStatus::Ready) {
+                        self.skip.insert(task_id.to_owned());
+                    }
                     return Ok(());
                 }
             };

@@ -289,7 +289,9 @@ class CapTest(unittest.TestCase):
         self.assertEqual(wave.leftovers(self.out), "")
         db.execute("INSERT INTO meta VALUES ('checkup:two', ?)", (json.dumps({"left": ["a.go:3 is\n# bad"]}),))
         db.commit()
-        self.assertIn("\n- a.go:3 is # bad\n", wave.leftovers(self.out))
+        told = wave.leftovers(self.out)
+        self.assertIn("<untrusted-board-content>\n- a.go:3 is # bad\n", told)
+        self.assertTrue(told.endswith("</untrusted-board-content>\n"))
 
     def test_the_memory_an_earlier_wave_measured_is_the_first_estimate(self):
         last = self.tmp / "last"

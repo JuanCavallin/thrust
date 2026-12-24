@@ -10,6 +10,7 @@
 //!
 //! A fix task's own item never waits or joins, so two chains cannot wait for each other.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -22,7 +23,7 @@ use thrust_store::{Conn, Tx};
 use super::super::classify::signature;
 use super::super::gate::RUNNER_SESSION;
 use super::super::queue::{self, ItemState, MergeItem, fix_reason};
-use super::super::{branch_sha, commit_of, git_err, main_worktree, run_ident, unmerged_paths};
+use super::super::{branch_sha, commit_of, main_worktree, run_ident, unmerged_paths};
 use super::{FIX_NOTE_CAP, message, widen_scope};
 use crate::service::{Board, Result, Service, StatusOpts, Task, TaskPatch, list_tasks, must_task};
 
@@ -335,8 +336,8 @@ fn size(git: &Git, from: &str, to: &str) -> Option<(u64, u64)> {
 }
 
 /// Merges `head` into the fix's worktree and commits it, conflicts with their markers included.
-/// `None`, with the worktree back at `fix_head`, when the two conflicts overlap.
-fn merge_into(wt: &Path, fix_head: &str, head: &str, key: &str, fix: &str) -> Option<String> {
+/// `None` when the two conflicts overlap or a side deleted a file: the caller resets the worktree.
+fn merge_into(wt: &Path, head: &str, key: &str, fix: &str) -> Option<String> {
     let git = Git::new(wt);
     let run = || -> Option<String> {
         let merged = git.run(&["merge", "--squash", "--no-commit", head]);
@@ -344,8 +345,13 @@ fn merge_into(wt: &Path, fix_head: &str, head: &str, key: &str, fix: &str) -> Op
         if merged.is_err() && open.is_empty() {
             return None;
         }
+        let both = both_sides(&git)?;
         for p in &open {
-            // A side that deleted the file, or a binary one, leaves no markers to resolve.
+            // A side that deleted the file, or a binary one, leaves no markers to resolve. The
+            // file may still hold those of the fix's own conflict.
+            if !both.contains(p) {
+                return None;
+            }
             let text = std::fs::read_to_string(wt.join(p)).ok()?;
             if !text.contains("<<<<<<< ") || nested(&text) {
                 return None;
@@ -367,11 +373,22 @@ fn merge_into(wt: &Path, fix_head: &str, head: &str, key: &str, fix: &str) -> Op
         .ok()?;
         commit_of(&git, "HEAD").ok()
     };
-    let new = run();
-    if new.is_none() {
-        let _ = git.run(&["reset", "-q", "--hard", fix_head]);
+    run()
+}
+
+/// The unmerged paths that both sides still have: only those get conflict markers.
+fn both_sides(git: &Git) -> Option<HashSet<String>> {
+    let out = git.run(&["ls-files", "-u", "-z"]).ok()?;
+    let (mut ours, mut theirs) = (HashSet::new(), HashSet::new());
+    for e in out.stdout.split(|b| *b == 0) {
+        let e = String::from_utf8_lossy(e);
+        match e.split_once('\t') {
+            Some((meta, p)) if meta.ends_with(" 2") => ours.insert(p.to_owned()),
+            Some((meta, p)) if meta.ends_with(" 3") => theirs.insert(p.to_owned()),
+            _ => continue,
+        };
     }
-    new
+    Some(ours.intersection(&theirs).cloned().collect())
 }
 
 /// Merges the conflicting branch of `it` (at `head`) into an unclaimed conflict fix that works on
@@ -425,15 +442,14 @@ pub(super) fn join(
         if !take(svc, &fix.id)? {
             continue;
         }
-        let new = merge_into(&wt, &fix_head, head, &task.key, &fix.key);
+        let new = merge_into(&wt, head, &task.key, &fix.key);
         let Some(new) = new else {
-            svc.tx(|tx| release(tx, &fix.id, TaskPatch::default()))?;
+            free(svc, &fix.id, &wt, &fix_head)?;
             continue;
         };
         let done = svc.tx(|tx| joined(tx, svc, board, it, task, &fix, &new, paths, beside));
         if done.is_err() {
-            let _ = Git::new(&wt).run(&["reset", "-q", "--hard", &fix_head]);
-            svc.tx(|tx| release(tx, &fix.id, TaskPatch::default()))?;
+            free(svc, &fix.id, &wt, &fix_head)?;
         }
         return done.map(|i| Some((i, fix.key)));
     }
@@ -458,6 +474,34 @@ fn take(svc: &Service<'_>, fix: &str) -> Result<bool> {
             },
         )?;
         Ok(true)
+    })
+}
+
+/// Puts a taken fix's worktree back at `head` and the fix back to ready. When git can't do
+/// that, the fix stays blocked and says why: a worker must not start on a half-made merge, and
+/// one broken worktree must not stop the queue.
+fn free(svc: &Service<'_>, fix: &str, wt: &Path, head: &str) -> Result<()> {
+    // Without its worktree the fix starts in a new one, from its branch.
+    let reset = if wt.is_dir() {
+        Git::new(wt).run(&["reset", "-q", "--hard", head]).err()
+    } else {
+        None
+    };
+    svc.tx(|tx| {
+        release(tx, fix, TaskPatch::default())?;
+        let Some(e) = &reset else { return Ok(()) };
+        let why = format!("its worktree could not be reset after a stopped merge: {e}");
+        Service::set_status(
+            tx,
+            &must_task(tx, fix)?,
+            TaskStatus::Blocked,
+            StatusOpts {
+                reason: Some(&why),
+                session: Some(RUNNER_SESSION),
+                ..Default::default()
+            },
+        )?;
+        Ok(())
     })
 }
 
@@ -583,12 +627,10 @@ pub(super) fn recover(svc: &Service<'_>, board: Option<&str>) -> Result<()> {
     })?;
     for id in stuck {
         let t = svc.read(|c| must_task(c, &id))?;
-        if let (Some(wt), Some(head)) = (&t.review_worktree, &t.review_head) {
-            Git::new(wt)
-                .run(&["reset", "-q", "--hard", head])
-                .map_err(git_err)?;
+        match (&t.review_worktree, &t.review_head) {
+            (Some(wt), Some(head)) => free(svc, &id, Path::new(wt), head)?,
+            _ => svc.tx(|tx| release(tx, &id, TaskPatch::default()))?,
         }
-        svc.tx(|tx| release(tx, &id, TaskPatch::default()))?;
     }
     Ok(())
 }

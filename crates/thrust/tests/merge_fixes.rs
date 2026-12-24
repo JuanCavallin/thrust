@@ -394,6 +394,47 @@ fn a_fix_left_half_joined_by_a_dead_runner_is_freed() {
     assert_eq!(git(&wt, &["status", "--porcelain"]), "");
 }
 
+#[test]
+fn a_half_joined_fix_that_cannot_be_reset_does_not_stop_the_queue() {
+    let repo = repo_with(r#""groupConflicts": true"#);
+    let f = setup();
+    let svc = f.svc();
+    let b = wboard(&svc, &repo);
+    done(&svc, &repo, &b, "a", |wt| write(wt, BIG, &big(&[(5, "a")])));
+    done(&svc, &repo, &b, "b", |wt| write(wt, BIG, &big(&[(5, "b")])));
+    run(&svc, &f);
+    let fix = task_by_key(&svc, &b, "b-fix-1");
+    let wt = PathBuf::from(fix.review_worktree.clone().unwrap());
+    set_blocked(&f, &fix, "thrust is merging another conflict into this fix");
+    let lock = PathBuf::from(git(&wt, &["rev-parse", "--absolute-git-dir"])).join("index.lock");
+    std::fs::write(&lock, "").unwrap();
+    done(&svc, &repo, &b, "c", |wt| {
+        write(wt, "src/c/new.txt", "c\n");
+    });
+    run(&svc, &f);
+    let c = task_by_key(&svc, &b, "c");
+    assert_eq!(item(&svc, &c).state, ItemState::Landed);
+    let fix = task_by_key(&svc, &b, "b-fix-1");
+    assert_eq!(fix.status, TaskStatus::Blocked);
+    let why = fix.reason.unwrap();
+    assert!(why.contains("could not be reset"), "{why}");
+}
+
+#[test]
+fn a_file_the_joining_task_deleted_is_not_kept_by_old_markers() {
+    let repo = repo_with(r#""groupConflicts": true"#);
+    let f = setup();
+    let svc = f.svc();
+    let b = wboard(&svc, &repo);
+    done(&svc, &repo, &b, "a", |wt| write(wt, BIG, &big(&[(5, "a")])));
+    done(&svc, &repo, &b, "b", |wt| write(wt, BIG, &big(&[(5, "b")])));
+    done(&svc, &repo, &b, "c", |wt| {
+        std::fs::remove_file(wt.join(BIG)).unwrap();
+    });
+    run(&svc, &f);
+    assert_eq!(keys(&svc, &b), ["b-fix-1", "c-fix-1"]);
+}
+
 /// Blocks a task the way a killed process or another session leaves it.
 fn set_blocked(f: &Fixture, t: &Task, reason: &str) {
     let c = rusqlite::Connection::open(f.path()).unwrap();
