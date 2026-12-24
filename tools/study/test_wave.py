@@ -208,7 +208,8 @@ class CapTest(unittest.TestCase):
 
     def test_a_board_uses_as_many_workers_as_memory_allows(self):
         done = self.wave("run", "--claude", str(FAKE), "--arm", "board", "--thrust", str(THRUST))
-        self.assertEqual(json.loads(done.stdout)["would_run"]["workers"], "auto:8")
+        self.assertEqual(json.loads(done.stdout)["would_run"]["workers"], "unlimited")
+        self.assertEqual(json.loads(done.stdout)["would_run"]["reserve"], "1G")
 
     def test_overlapping_tasks_are_ordered_unless_the_run_allows_them(self):
         for flags, allowed in (((), False), (("--allow-overlap",), True)):

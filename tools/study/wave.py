@@ -282,7 +282,7 @@ def run(args):
             "allow_overlap": args.allow_overlap}
     if is_board:
         what.update({"on": [s for s in SWITCHES if s not in args.off],
-                     "memory_from": str(args.memory_from) if args.memory_from else None})
+                     "reserve": args.reserve, "memory_from": str(args.memory_from) if args.memory_from else None})
     if not args.spend:
         print(json.dumps({"would_run": what, "note": "add --spend to start paid sessions"}, indent=2))
         return
@@ -338,7 +338,8 @@ def board(args, env, request, end, log):
         carry_memory(args.out.resolve(), args.memory_from)
     found = json.loads(thrust(args, env, "board", "show", "--json"))["board"]["id"]
     thrust(args, env, "board", "start", "--board", found)
-    return bounded([str(args.thrust.resolve()), "run", "--board", found, "--workers", str(args.workers)],
+    return bounded([str(args.thrust.resolve()), "run", "--board", found, "--workers", str(args.workers),
+                    "--reserve", args.reserve],
                    args.out.resolve() / "repo", env, end - time.time(), log)
 
 
@@ -489,8 +490,9 @@ def main():
             p.add_argument("--cap", type=float, help="dollars for the whole wave (default: no cap)")
             p.add_argument("--session-cap", type=float, help="dollars for one session, with --cap")
             p.add_argument("--minutes", type=float, default=60)
-            p.add_argument("--workers", default="auto:8",
-                           help="the most workers a board may use: a number, or auto:N to let free memory decide")
+            p.add_argument("--workers", default="unlimited",
+                           help="the most workers a board may use: a number, or auto:N or unlimited to let free memory decide")
+            p.add_argument("--reserve", default="1G", help="memory a board leaves free: only what prevents a crash")
             p.add_argument("--allow-overlap", action="store_true",
                            help="plan tasks that write the same files to run at once; the merge step combines them")
             p.add_argument("--off", action="append", default=[], choices=SWITCHES,

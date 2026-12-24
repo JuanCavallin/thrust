@@ -133,6 +133,7 @@ characters (fixed in `612ed99`), one was held for skipped tests (rule now in the
 | Board, 2 workers, end | $23.60 | 92.6% | 86.5 | 92.5 | 99.1 | 92.3 | 95.9% |
 | Board, up to 8 workers, 30 min | | 71.3% | 87.7 | 90.2 | 69.4 | 37.8 | 95.8% |
 | Board, up to 8 workers, end | $31.21 | 94.9% | 90.0 | 93.1 | 99.4 | 97.1 | 95.9% |
+| Board, shared files, stopped at 24 min | $24.65 | 82.1% | 89.4 | 45.5 | 99.4 | 93.9 | 95.9% |
 
 - Level at 60 minutes, far behind at 30. Neither broke existing behaviour.
 - The board was held back by the study: its planner asked for 4 workers and the script forced 2, while
@@ -146,6 +147,17 @@ characters (fixed in `612ed99`), one was held for skipped tests (rule now in the
   so the dependency chains were the limit.
 - Its C score at the end was graded again on its own: the first try crashed deleting a finished test
   program (fixed in `f35bbb1`).
+
+- `more-b5` let tasks share files (`--allow-overlap`). One round's error ended it after 24 minutes
+  (fixed in `f3862b5`), so it is partial. It was already ahead of `more-b4` at 30 minutes, with up to 8
+  sessions at once, 18 landings and 9 conflicts, whose fixes took 12.4 minutes in all. One C conflict fix got
+  stuck on a bug outside its files, which holds C at 45.5.
+- `more-b6`, the same again, does not count: its first landing broke `main` with a test that read a
+  git-ignored file, and the gate had not tested a clean copy (fixed in `171c530`). It cost $17.82 plus about $4
+  in cut-off sessions. Four red gates had that one cause and opened four fix tasks. One task was
+  blocked and released 17 times over a program that workers may not run.
+- So conflicts were cheap. Finished work that got stuck, and one cause fixed several times, cost more.
+  `more-b7` carries the answers to both: see `2026-12-24-more-b7-bundle.md`.
 
 **Why more workers alone won't be enough.** The plan gave every SQL task `sqlengine/**` and every JS task
 `jsengine/**`, so they ran one after another although the features barely need each other. Replaying
