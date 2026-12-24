@@ -52,8 +52,8 @@ each test a runnable command inside the task's scope), `covers`, `interfaces` (`
 the breakdown waits on unlanded work).
 
 **Scaffold**: shared items go in `interfaces.spec` (`kind`, `name`, `at`, `sig`,
-`implementer`); the scaffold stubs them, so consumers depend on the implementer only for
-`needs: behavior`. Its lints (`SPEC_*`, `STUB_*`) must pass.
+`implementer`); the scaffold stubs them and, once landed, frees their `needs: compile` consumers from the
+dependency (list it anyway). Write every type in `sig` by its full path. Its lints (`SPEC_*`, `STUB_*`) must pass.
 
 **Tier rule**: `frontier` for contracts, new design and cross-crate work; `cheap` for tasks that
 only add tests, docs or wiring; `standard` otherwise (`local` only when settings map one).

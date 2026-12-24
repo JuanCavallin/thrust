@@ -34,8 +34,10 @@ changes):
 - Typed spec: only `interfaces.spec` entries generate code. Spec lints (`SPEC_INVALID`,
   `SPEC_INCOMPLETE`, `SPEC_UNOWNED`, `STUB_MULTI_OWNER`, `STUB_UNOWNED`,
   `CONTRACT_UNIMPLEMENTED`, `SCAFFOLD_TOO_BIG`, `FOUNDATION_CHAIN`) must pass first.
-- Needs edges: a consume with `needs: compile` has no dependency edge on its implementer (lint
-  repair drops it); `needs: behavior` keeps the edge, and its producer must have a test.
+- Needs edges: a plan keeps the edge of every consume. Once the scaffold is on the target, the
+  board drops the edge of a `needs: compile` consume that a stub of the dependency covers, on tasks
+  not yet claimed; `needs: behavior` keeps the edge, and its producer must have a test. A plan
+  repair cannot do this: it runs before anyone knows whether the scaffold is on or will land.
 - Generation is pure and append-only: create and append ops, never a whole-file write to an
   existing file, never Cargo.toml dependencies, idempotent (applying twice equals once). Stubs
   carry `todo!("thrust-scaffold:<key>")`; placeholder tests carry

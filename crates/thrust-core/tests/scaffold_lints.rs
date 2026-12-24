@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 use thrust_core::plan::{PlanFile, parse_plan_file};
 use thrust_core::planlint::{
-    LintCode, LintContext, Severity, lint_plan, lint_plan_frozen, scaffold_mode,
+    LintCode, LintContext, Severity, compile_only_edges, lint_plan, lint_plan_frozen, scaffold_mode,
 };
 use thrust_core::repair::repair;
 
@@ -289,27 +289,38 @@ fn consumer_plan(needs: Option<&str>, test: &str) -> PlanFile {
 }
 
 #[test]
-fn compile_consume_lets_repair_drop_the_edge() {
+fn a_compile_consume_is_unblocked_by_the_scaffold_and_repair_keeps_the_edge() {
     for needs in [None, Some("compile")] {
         let p = consumer_plan(needs, "cargo test -p x --test c_cases");
         let mut r = p.clone();
-        let fixes = repair(&mut r, false);
-        assert!(deps(&r, "c").is_empty(), "{needs:?}: {fixes:?}");
-        assert!(
-            fixes.iter().any(
-                |f| f.key.as_deref() == Some("c") && f.what.contains("dropped dependency on p")
-            ),
-            "{fixes:?}"
-        );
-        assert!(repair(&mut r, false).is_empty());
+        repair(&mut r, false);
+        assert_eq!(deps(&r, "c"), vec!["p"], "{needs:?}");
+        assert_eq!(compile_only_edges(&p, false), vec![(2, 0)], "{needs:?}");
         assert!(codes(&p, LintCode::BehaviorDepMissing).is_empty());
+        assert!(codes(&p, LintCode::FakeEdge).is_empty());
     }
-    // `needs: behavior` keeps it.
-    let r = repaired(&consumer_plan(
-        Some("behavior"),
-        "cargo test -p x --test c_cases",
-    ));
-    assert_eq!(deps(&r, "c"), vec!["p"]);
+    let p = consumer_plan(Some("behavior"), "cargo test -p x --test c_cases");
+    assert!(compile_only_edges(&p, false).is_empty());
+}
+
+#[test]
+fn a_consume_the_scaffold_writes_no_item_for_keeps_the_edge() {
+    let p = consumer_plan(None, "cargo test -p x --test c_cases");
+    for (field, value) in [
+        ("sig", Value::Null),
+        ("implementer", Value::Null),
+        ("at", json!("src/p.py")),
+        ("name", json!("other")),
+        ("kind", json!("cliCommand")),
+    ] {
+        let mut q = p.clone();
+        let spec = &mut q.tasks[0].extra.get_mut("interfaces").unwrap()["spec"][0];
+        spec[field] = value;
+        if field == "name" {
+            spec["sig"] = json!("fn other()");
+        }
+        assert!(compile_only_edges(&q, false).is_empty(), "{field}");
+    }
 }
 
 #[test]
@@ -443,10 +454,7 @@ fn repair_adds_the_dependency_on_a_consumed_signatures_only_producer() {
 }
 
 #[test]
-fn repair_adds_no_producer_edge_that_is_stubbed_ambiguous_or_cyclic() {
-    // A Rust stub stands in for the producer.
-    let stubbed = producer_plan(&[], "compile", Some("src/rules.rs"));
-    assert!(deps(&repaired(&stubbed), "check").is_empty());
+fn repair_adds_no_producer_edge_that_is_ambiguous_or_cyclic() {
     // Two producers: the plan does not say which one is meant.
     let mut two = producer_plan(&[], "behavior", None);
     let mut other = two.tasks[1].clone();
@@ -461,9 +469,10 @@ fn repair_adds_no_producer_edge_that_is_stubbed_ambiguous_or_cyclic() {
 }
 
 #[test]
-fn repair_keeps_a_compile_edge_no_rust_stub_can_replace() {
+fn only_a_rust_or_go_stub_replaces_a_compile_edge() {
     let py = producer_plan(&["rules"], "compile", Some("src/rules.py"));
-    assert_eq!(deps(&repaired(&py), "check"), vec!["rules"]);
+    assert!(compile_only_edges(&py, false).is_empty());
     let rs = producer_plan(&["rules"], "compile", Some("src/rules.rs"));
-    assert!(deps(&repaired(&rs), "check").is_empty());
+    assert_eq!(compile_only_edges(&rs, false).len(), 1);
+    assert_eq!(deps(&repaired(&rs), "check"), vec!["rules"]);
 }

@@ -116,6 +116,7 @@ pub(in crate::cli) fn scaffold_text(o: &ScaffoldOut) -> String {
         )
     }));
     items.extend(o.frozen.iter().map(|f| format!("frozen: {f}")));
+    items.extend(o.unblocked.iter().map(|d| format!("no longer waits: {d}")));
     if let Some(t) = &o.tail {
         items.push(format!("output: {t}"));
     }

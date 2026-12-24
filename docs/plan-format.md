@@ -29,8 +29,8 @@ each test a runnable command inside the task's scope), `covers`, `interfaces` (`
 the breakdown waits on unlanded work).
 
 **Scaffold**: shared items go in `interfaces.spec` (`kind`, `name`, `at`, `sig`,
-`implementer`); the scaffold stubs them, so consumers depend on the implementer only for
-`needs: behavior`. Its lints (`SPEC_*`, `STUB_*`) must pass.
+`implementer`); the scaffold stubs them and, once landed, frees their `needs: compile` consumers from the
+dependency (list it anyway). Write every type in `sig` by its full path. Its lints (`SPEC_*`, `STUB_*`) must pass.
 
 **Tier rule**: `frontier` for contracts, new design and cross-crate work; `cheap` for tasks that
 only add tests, docs or wiring; `standard` otherwise (`local` only when settings map one).
@@ -97,9 +97,11 @@ and every field in full: `docs/plan-format.md`.
     placeholder in `<pkg>/<task key>_scaffold_test.go`. The check is the board's, else
     `go build ./...`, then `go vet ./...`, in each touched module.
   - `needs`: consume signature -> `compile` (the default) or `behavior`. A `compile` consume
-    codes against the stub and needs no dependency (`plan repair` drops the edge) when every
-    `spec` entry is in a `.rs` file; without Rust stubs it needs the dependency like any other,
-    and `plan repair` adds it when one task produces the signature. A consume whose tests run
+    codes against the stub. Keep its dependency in the plan all the same: once the scaffold has
+    landed, the board drops it when the dependency owns a Rust or Go stub of what is consumed (a
+    `type`, a `trait`, or a `fn` with `sig` and `implementer`). With the scaffold off, failed, or
+    without such a stub, the edge stays. `plan repair` adds a missing one when one task produces
+    the signature. A consume whose tests run
     the producer's code is `behavior`, keeps the edge, and its producer must have a test.
 - `estimate`: `{ "low", "mode", "high" }` in minutes of agent work, `0 <= low <= mode <= high`.
   `plan route` uses these, else the repo's history.

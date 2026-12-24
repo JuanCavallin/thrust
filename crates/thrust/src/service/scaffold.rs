@@ -23,10 +23,13 @@ use std::time::Duration;
 use serde::Serialize;
 use serde_json::{Value, json};
 use thrust_core::archmap::{self, SourceFile};
+use thrust_core::edit::{EditOp, Update};
 use thrust_core::outcome::hash_hex;
 use thrust_core::plan::PlanFile;
+use thrust_core::planlint::compile_only_edges;
 use thrust_core::scaffold::locate::unreachable_files;
 use thrust_core::scaffold::{self, FileOp, OpKind, RepoView, Role, ScaffoldPlan, go, ops, rust};
+use thrust_core::state::TaskStatus;
 use thrust_git::{Git, worktree};
 use thrust_store::{EventType, rusqlite};
 
@@ -145,6 +148,9 @@ pub struct ScaffoldOut {
     /// The failure's message or the failing command's output tail.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tail: Option<String>,
+    /// The dependency edges taken off the board, as `task -> dependency`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unblocked: Vec<String>,
 }
 
 /// Where a scaffold lands and what checks it.
@@ -222,6 +228,7 @@ pub fn preview(git: &Git, target: &str, plan: &PlanFile) -> Result<ScaffoldOut> 
         commit: None,
         stage: None,
         tail: None,
+        unblocked: Vec::new(),
     })
 }
 
@@ -492,6 +499,46 @@ impl Service<'_> {
         })
     }
 
+    /// Takes the compile-only edges of `plan` off board `id`, whose scaffold's stubs are on the
+    /// target. Only tasks not yet claimed change. The keys of the unblocked `task -> dependency`.
+    fn drop_stubbed_edges(&self, id: &str, plan: &PlanFile) -> Result<Vec<String>> {
+        let edges = compile_only_edges(plan, cfg!(windows));
+        if edges.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tasks = self.show(id)?.tasks;
+        let mut ops = Vec::new();
+        let mut dropped = Vec::new();
+        for t in &tasks {
+            if !matches!(t.status, TaskStatus::Pending | TaskStatus::Ready) {
+                continue;
+            }
+            let gone: Vec<&str> = edges
+                .iter()
+                .filter(|(i, _)| plan.tasks[*i].key == t.key)
+                .map(|(_, d)| plan.tasks[*d].key.as_str())
+                .collect();
+            let mut kept = t.depends_on.clone();
+            for d in tasks.iter().filter(|d| gone.contains(&d.key.as_str())) {
+                if kept.contains(&d.id) {
+                    kept.retain(|k| *k != d.id);
+                    dropped.push(format!("{} -> {}", t.key, d.key));
+                }
+            }
+            if kept.len() < t.depends_on.len() {
+                ops.push(EditOp::Update(Update {
+                    task_id: t.id.clone(),
+                    depends_on: Some(kept),
+                    ..Update::default()
+                }));
+            }
+        }
+        if !ops.is_empty() {
+            self.edit(id, &ops)?;
+        }
+        Ok(dropped)
+    }
+
     /// Lands the scaffold of `plan` on `cx.target` (see the module docs). Never moves the
     /// target on a failure; the outcome says which stage failed. Errors only when the store
     /// cannot be read or written.
@@ -508,6 +555,7 @@ impl Service<'_> {
             commit: None,
             stage: None,
             tail: None,
+            unblocked: Vec::new(),
         };
         let repo_root = match cx.board_id {
             Some(b) => self.get_board(b)?.map(|b| b.repo_root),
@@ -520,12 +568,12 @@ impl Service<'_> {
         if let Some((_, commit)) = prior {
             out.status = Status::Unchanged;
             out.commit = commit;
-            return Ok(out);
+            return self.unblock(cx, plan, out);
         }
         if let Some(sha) = landed_commit(cx.git, cx.target, &hash) {
             out.status = Status::Unchanged;
             out.commit = Some(sha);
-            return Ok(out);
+            return self.unblock(cx, plan, out);
         }
         match self.land_inner(cx, plan, &mut out) {
             Ok(()) => {}
@@ -540,6 +588,21 @@ impl Service<'_> {
             && out.status != Status::Unchanged
         {
             self.record_scaffold(b, &out)?;
+        }
+        self.unblock(cx, plan, out)
+    }
+
+    /// Drops the board's stubbed edges when the scaffold of `out` is on the target.
+    fn unblock(
+        &self,
+        cx: &LandCx<'_>,
+        plan: &PlanFile,
+        mut out: ScaffoldOut,
+    ) -> Result<ScaffoldOut> {
+        if let Some(b) = cx.board_id
+            && matches!(out.status, Status::Landed | Status::Unchanged)
+        {
+            out.unblocked = self.drop_stubbed_edges(b, plan)?;
         }
         Ok(out)
     }

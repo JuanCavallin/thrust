@@ -1,10 +1,9 @@
 //! The plan scaffold end to end (ADR 0002) on the fake `claude` (no model): a 3-task Rust fixture
 //! with `interfaces.spec` entries (`fixtures/scaffold`) is planned onto a worktree board, its
-//! scaffold lands before start, the producer and then its two consumers run (the consumers in
-//! parallel), and every task lands with no wiring conflict: each worker wrote only its own file,
+//! scaffold lands before start and takes the compile-only edges off the board, the three tasks run
+//! unordered, and every task lands with no wiring conflict: each worker wrote only its own file,
 //! because the scaffold had already wired the modules. The outcome fingerprints say the scaffold
-//! was on, and a replay of the board reports the critical path with and without its compile-only
-//! edges.
+//! was on.
 
 #[path = "common/fake_claude.rs"]
 mod fake_claude;
@@ -17,7 +16,7 @@ use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use gitrepo::{Repo, commit_all, git, read, write};
-use serde_json::Value;
+use serde_json::{Value, json};
 use thrust_board::clock;
 use thrust_board::proc::MemInfo;
 use thrust_board::runner::admit::Workers;
@@ -98,6 +97,11 @@ fn a_scaffolded_board_lands_parallel_consumers_without_a_wiring_conflict() {
         &["plan", "scaffold", &plan, "--write", "--board", &board],
     );
     assert_eq!(s["status"], "landed", "{s}");
+    assert_eq!(
+        s["unblocked"],
+        json!(["alpha -> core", "beta -> core"]),
+        "{s}"
+    );
     let lib = read(&repo.root, "src/lib.rs");
     for m in ["core", "alpha", "beta"] {
         assert_eq!(lib.matches(&format!("pub mod {m};")).count(), 1, "{lib}");
@@ -210,28 +214,12 @@ fn a_scaffolded_board_lands_parallel_consumers_without_a_wiring_conflict() {
         assert!(e.ledger.config.plan_scaffold, "{e:?}");
     }
 
-    // The replay reports the critical path with and without the compile-only edges.
+    // Landing the scaffold took both compile-only edges off the board: the three ran unordered.
     let r = thrust(
         &repo,
         &["board", "replay", &board, "--policy", "drop=compile"],
     );
     let rec = &r["recorded"]["report"];
-    let var = &r["variant"]["report"];
-    assert_eq!(rec["edges"], 2, "{r}");
-    assert_eq!(var["droppedEdges"], 2, "{r}");
-    let path = |v: &Value| -> Vec<String> {
-        v["criticalPath"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|k| k.as_str().unwrap().to_owned())
-            .collect()
-    };
-    assert_eq!(path(rec).first().map(String::as_str), Some("core"), "{r}");
-    assert_eq!(path(rec).len(), 2, "{r}");
-    assert_eq!(path(var).len(), 1, "{r}");
-    assert!(
-        var["criticalPathMin"].as_f64().unwrap() <= rec["criticalPathMin"].as_f64().unwrap(),
-        "{r}"
-    );
+    assert_eq!(rec["edges"], 0, "{r}");
+    assert_eq!(rec["criticalPath"].as_array().map(Vec::len), Some(1), "{r}");
 }

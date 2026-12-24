@@ -638,7 +638,7 @@ fn rules_teach_the_spec_needs_edges_session_cap_and_fast_check() {
         "`at`",
         "the scaffold creates them",
         "only for `interfaces.needs` `behavior`",
-        "`compile` consume (the default) needs no edge",
+        "still lists its implementer in `dependsOnKeys`",
         "SCAFFOLD_TOO_BIG",
     ] {
         assert!(

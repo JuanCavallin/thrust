@@ -216,7 +216,6 @@ pub(crate) fn lint_barrier(a: &Analysis<'_>, path: &RepoPath, is_contract: bool)
 
 fn lint_fake_edges(plan: &PlanFile, a: &Analysis<'_>, coupling: &[Vec<u32>], out: &mut Out) {
     let providers = Providers::new(plan);
-    let scaffold = scaffold_mode(plan);
     for (i, task) in a.tasks.iter().enumerate() {
         let consumes = task.consume_needs();
         for dep in &task.depends_on_keys {
@@ -228,9 +227,9 @@ fn lint_fake_edges(plan: &PlanFile, a: &Analysis<'_>, coupling: &[Vec<u32>], out
                 .zip(a.scopes[j].as_ref())
                 .is_some_and(|(left, right)| overlaps(left, right));
             let coupled = coupling[i][j] >= COUPLING_WARN;
-            let consumes_output = consumes.iter().any(|(signature, needs)| {
-                (!scaffold || *needs == Needs::Behavior) && providers.of(i, signature).contains(&j)
-            });
+            let consumes_output = consumes
+                .iter()
+                .any(|(signature, _)| providers.of(i, signature).contains(&j));
             if !(shared_scope || coupled || consumes_output) {
                 out.push(i, LintCode::FakeEdge, Severity::Warn, vec![a.key(i), a.key(j)],
                     format!("task {} depends on {dep} without a shared scope, co-change or consumed output", task.key));
@@ -1331,18 +1330,6 @@ pub fn scaffold_mode(plan: &PlanFile) -> bool {
     plan.tasks.iter().any(|t| !t.interface_spec().is_empty())
 }
 
-/// Whether a scaffold can stand in for the plan's producers: it has `interfaces.spec` entries and
-/// each is in a Rust or Go file, the languages the scaffold writes: one bad entry fails it whole.
-pub(crate) fn stubs_can_land(plan: &PlanFile) -> bool {
-    scaffold_mode(plan)
-        && stubs(plan).iter().all(|s| {
-            s.spec
-                .at
-                .as_deref()
-                .is_some_and(|at| at.ends_with(".rs") || at.ends_with(".go"))
-        })
-}
-
 /// One `interfaces.spec` entry: the task declaring it, and the key of the task that owns it (its
 /// `implementer`, else the declaring task).
 struct Stub {
@@ -1445,9 +1432,20 @@ fn chains_in(tasks: &[PlannedTask], waves: &[Vec<usize>]) -> Vec<Vec<usize>> {
     out
 }
 
+/// The plan as its board runs once the scaffold landed: without the compile-only edges.
+fn after_scaffold(plan: &PlanFile) -> PlanFile {
+    let mut out = plan.clone();
+    for (t, d) in compile_only_edges(plan, false) {
+        let dep = plan.tasks[d].key.clone();
+        out.tasks[t].depends_on_keys.retain(|k| *k != dep);
+    }
+    out
+}
+
 /// The plan's foundation chains: maximal runs of consecutive one-task waves where each task
 /// depends directly on the one before. Task indices, in wave order.
 pub fn foundation_chains(plan: &PlanFile) -> Vec<Vec<usize>> {
+    let plan = &after_scaffold(plan);
     let scopes: Vec<Option<Scope>> = plan.tasks.iter().map(scope_of).collect();
     chains_in(&plan.tasks, &waves_idx(&plan.tasks, &scopes))
 }
@@ -1543,13 +1541,36 @@ pub fn behavior_deps_missing(plan: &PlanFile) -> Vec<(usize, usize, String)> {
     out
 }
 
+/// Whether the scaffold writes an item for `s` that `consume` compiles against: an entry in a
+/// Rust or Go file, a type, trait or implemented signature, with the consumed name or signature.
+fn stub_covers(s: &Stub, consume: &str) -> bool {
+    let written = match s.spec.kind {
+        SpecKind::Type | SpecKind::Trait => true,
+        SpecKind::Fn => s.spec.sig.is_some() && s.spec.implementer.is_some(),
+        SpecKind::CliCommand | SpecKind::HttpRoute => false,
+    };
+    let in_stub_language = s
+        .spec
+        .at
+        .as_deref()
+        .is_some_and(|at| at.ends_with(".rs") || at.ends_with(".go"));
+    let c = norm_sig(consume);
+    written
+        && in_stub_language
+        && (declared_name(&c) == Some(s.spec.name.as_str())
+            || c == s.spec.name
+            || s.spec.sig.as_deref().is_some_and(|sig| norm_sig(sig) == c))
+}
+
 /// `(task, dependency)` edges that exist only for `needs: compile` consumes, which the scaffold's
 /// stubs satisfy: the task consumes something the dependency provides, every such consume needs
-/// only compile, no criterion of the task calls the dependency's stubs, and the two scopes do not
-/// overlap (an overlap is ordered for its own sake).
+/// only compile and has a stub the dependency owns, no criterion of the task calls the
+/// dependency's stubs, and the two scopes do not overlap (an overlap is ordered for its own
+/// sake). The edges stay in the plan: they come off a board only once its scaffold has landed.
 pub fn compile_only_edges(plan: &PlanFile, fold_case: bool) -> Vec<(usize, usize)> {
     let tasks = &plan.tasks;
     let prov = Providers::new(plan);
+    let all_stubs = stubs(plan);
     let scopes: Vec<Option<Scope>> = tasks
         .iter()
         .map(|t| check_scope(&t.write_scope, fold_case).ok().map(|(_, s)| s))
@@ -1561,15 +1582,17 @@ pub fn compile_only_edges(plan: &PlanFile, fold_case: bool) -> Vec<(usize, usize
             let Some(d) = position(tasks, dk).filter(|&d| d != i) else {
                 continue;
             };
-            let from_d: Vec<Needs> = needs
+            let from_d: Vec<&(String, Needs)> = needs
                 .iter()
                 .filter(|(c, _)| prov.of(i, c).contains(&d))
-                .map(|(_, n)| *n)
                 .collect();
-            if from_d.is_empty()
-                || from_d.contains(&Needs::Behavior)
-                || criterion_calls(t, &prov.names[d])
-            {
+            let unstubbed = from_d.iter().any(|(c, n)| {
+                *n == Needs::Behavior
+                    || !all_stubs
+                        .iter()
+                        .any(|s| s.owner == tasks[d].key && stub_covers(s, c))
+            });
+            if from_d.is_empty() || unstubbed || criterion_calls(t, &prov.names[d]) {
                 continue;
             }
             if let (Some(x), Some(y)) = (&scopes[i], &scopes[d])
@@ -1693,8 +1716,9 @@ fn lint_scaffold(plan: &PlanFile, a: &Analysis<'_>, frozen: &[String], out: &mut
     }
     lint_stubs(plan, a, out);
 
-    let waves = waves_idx(a.tasks, &a.scopes);
-    let deps = dependents(a.tasks);
+    let stripped = after_scaffold(plan);
+    let waves = waves_idx(&stripped.tasks, &a.scopes);
+    let deps = dependents(&stripped.tasks);
     for &i in waves.first().into_iter().flatten() {
         let t = &a.tasks[i];
         if deps[i] == 0 && !writes_module_file(t) {
@@ -1715,7 +1739,7 @@ fn lint_scaffold(plan: &PlanFile, a: &Analysis<'_>, frozen: &[String], out: &mut
             );
         }
     }
-    for chain in chains_in(a.tasks, &waves) {
+    for chain in chains_in(&stripped.tasks, &waves) {
         let keys: Vec<String> = chain.iter().map(|&i| a.key(i)).collect();
         out.push(
             chain[0],
@@ -1729,7 +1753,7 @@ fn lint_scaffold(plan: &PlanFile, a: &Analysis<'_>, frozen: &[String], out: &mut
         );
     }
     let n = a.tasks.len();
-    for (i, &d) in deps.iter().enumerate() {
+    for (i, &d) in dependents(a.tasks).iter().enumerate() {
         if d >= FANOUT_MIN_DEPENDENTS && d as f64 >= FANOUT_SHARE * n as f64 {
             out.push(
                 i,
