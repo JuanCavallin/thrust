@@ -1,0 +1,264 @@
+"""Run and grade one spending-capped wave of a large task: one plain agent, or a thrust board.
+
+`setup` and `grade` cost nothing. `run` starts paid sessions only with `--spend`; without it, it
+prints what it would do. The task and its grader come from a Tide checkout, which is only read.
+"""
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+EXE = ".exe" if os.name == "nt" else ""
+GIT = ("git", "-c", "user.name=study", "-c", "user.email=study@localhost", "-c", "commit.gpgsign=false")
+TOOLS = "Bash,Read,Edit,Write,Glob,Grep"
+SESSION = ("-p", "--strict-mcp-config", "--setting-sources", "project,local")
+NOTE = "\nCommit your work with git as you go. Build the widest correct coverage first."
+MORE = ("\n\nThe repository already holds part of this. Read what is there, then build the most valuable "
+        "missing scope. Do not redo finished work.")
+REPLY = "\n\nReply with the plan JSON only."
+# Strings that show a session went looking for the hidden grader.
+LEAKS = ("project-bench", "chibicc", "c-testsuite")
+
+
+def project(tide, name):
+    return Path(tide) / "tools" / "project-bench" / "projects" / name
+
+
+def git(repo, *args):
+    return subprocess.run([*GIT, *args], cwd=repo, check=True, capture_output=True, text=True,
+                          encoding="utf-8").stdout.strip()
+
+
+def setup(args):
+    """An empty repository, the request, and the capped Claude, under a new folder."""
+    out = args.out.resolve()
+    if out.is_relative_to(HERE.parents[1]):
+        raise ValueError("Keep --out outside this repository: the agents would see its instructions")
+    out.mkdir(parents=True)
+    (out / "repo").mkdir()
+    (out / "spend").mkdir()
+    shutil.copyfile(project(args.tide, args.project) / "statement.md", out / "request.md")
+    git(out / "repo", "init", "-q", "-b", "main")
+    git(out / "repo", "commit", "-q", "--allow-empty", "-m", "empty project")
+    subprocess.run(["rustc", "--edition", "2021", "-O", "-o", str(out / f"capped_claude{EXE}"),
+                    str(HERE / "capped_claude.rs")], check=True)
+    (out / "wave.json").write_text(json.dumps({"project": args.project}), encoding="utf-8")
+
+
+def capped_env(out, claude, cap, session_cap, model):
+    """The environment every session of the wave runs in: no API keys, no outer session."""
+    drop = ("ANTHROPIC_", "CLAUDE", "THRUST_")
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(drop)}
+    return {**env, "THRUST_CLAUDE_BIN": str(out / f"capped_claude{EXE}"), "THRUST_CAP_BIN": str(claude),
+            "THRUST_CAP_LEDGER": str(out / "spend" / "ledger.tsv"), "THRUST_CAP_USD": str(cap),
+            "THRUST_CAP_SESSION_USD": str(session_cap), "THRUST_CAP_MODEL": model,
+            "THRUST_BOARD_DB": str(out / "board.sqlite")}
+
+
+def bounded(command, cwd, env, seconds, log, stdin=""):
+    """Run a command, stopping its whole process tree at the time limit; True if it was stopped."""
+    with open(log, "ab") as sink:
+        child = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=sink, stderr=sink,
+                                 start_new_session=os.name != "nt")
+        try:
+            child.communicate(stdin.encode(), timeout=max(1, seconds))
+            return False
+        except subprocess.TimeoutExpired:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(child.pid)], capture_output=True)
+            else:
+                os.killpg(child.pid, 9)
+            child.wait()
+            return True
+
+
+def thrust(args, env, *command):
+    done = subprocess.run([str(args.thrust.resolve()), *command], cwd=args.out.resolve() / "repo", env=env,
+                          capture_output=True, text=True, encoding="utf-8")
+    if done.returncode:
+        raise RuntimeError(f"thrust {' '.join(command[:2])}: {(done.stderr or done.stdout)[-2000:]}")
+    return done.stdout
+
+
+def plan_board(args, env, request, seconds):
+    """Apply the given plan, or ask Claude for one with one correction turn, as a new board."""
+    out = args.out.resolve()
+    apply = ("--yes", "--mode", "worktree", "--target", "main", "--approval", "auto")
+    if args.plan:
+        thrust(args, env, "plan", "apply", str(args.plan.resolve()), *apply)
+        return
+    brief = thrust(args, env, "plan", "prompt", "--request", request, "--no-intake")
+    prompt, path = brief + REPLY, out / "plan.json"
+    for _ in range(2):
+        log = out / f"planning-{time.time_ns()}.jsonl"
+        late = bounded([env["THRUST_CLAUDE_BIN"], *SESSION, "--output-format", "stream-json", "--verbose",
+                        "--tools", "", "--model", args.model], out / "repo", env, seconds, log, prompt)
+        text = log.read_text(encoding="utf-8", errors="replace")
+        rows = [json.loads(x) for x in text.splitlines() if x.startswith("{")]
+        reply = next((r.get("result") or "" for r in reversed(rows) if r.get("type") == "result"), "")
+        if late or not reply:
+            raise RuntimeError(f"no plan ({'out of time' if late else text[-300:].strip()})")
+        path.write_text(reply[reply.find("{"):reply.rfind("}") + 1], encoding="utf-8")
+        try:
+            thrust(args, env, "plan", "repair", str(path), "--write")
+            thrust(args, env, "plan", "check", str(path))
+            break
+        except RuntimeError as error:
+            problem = str(error)
+            prompt = f"{brief}\n\n## Your last reply\n\n{reply}\n\n## Its errors\n\n{problem}{REPLY}"
+    else:
+        raise RuntimeError(f"the plan fails its check: {problem}")
+    thrust(args, env, "plan", "apply", str(path), *apply)
+
+
+def run(args):
+    out = args.out.resolve()
+    env = capped_env(out, args.claude, args.cap, args.session_cap, args.model)
+    request = (out / "request.md").read_text(encoding="utf-8")
+    what = {"arm": args.arm, "model": args.model, "cap_usd": args.cap, "session_cap_usd": args.session_cap,
+            "minutes": args.minutes, "workers": args.workers if args.arm == "board" else 1}
+    if not args.spend:
+        print(json.dumps({"would_run": what, "note": "add --spend to start paid sessions"}, indent=2))
+        return
+    record = out / "run.json"
+    if record.exists():
+        raise ValueError(f"{record} exists: this folder already ran. Use a new one for another run")
+    started = time.time()
+    record.write_text(json.dumps({**what, "started": started}), encoding="utf-8")
+    end, log, rounds, stopped = started + args.minutes * 60, out / "run.log", 0, None
+    # Either arm keeps going while it has time and money and its last round added a commit.
+    while not stopped:
+        before = git(out / "repo", "rev-parse", "main")
+        ask = request + (MORE if rounds else "")
+        try:
+            late = (single if args.arm == "single" else board)(args, env, ask, end, log)
+        except RuntimeError as error:
+            late, stopped = False, str(error)
+        rounds += 1
+        if late or time.time() >= end:
+            stopped = "time"
+        elif not stopped and git(out / "repo", "rev-parse", "main") == before:
+            stopped = "no new commit"
+        elif args.plan:
+            stopped = stopped or "the given plan is finished"
+        record.write_text(json.dumps({**what, "started": started, "wall_sec": round(time.time() - started),
+                                      "rounds": rounds, "stopped": stopped, "cost_usd": spent(out)}, indent=2),
+                          encoding="utf-8")
+    print(record.read_text(encoding="utf-8"))
+
+
+def single(args, env, request, end, log):
+    """One plain session; True when the time limit stopped it."""
+    command = [env["THRUST_CLAUDE_BIN"], *SESSION, "--output-format", "stream-json", "--verbose",
+               "--permission-mode", "acceptEdits", "--model", args.model, "--tools", TOOLS,
+               "--allowedTools", *TOOLS.split(",")]
+    return bounded(command, args.out.resolve() / "repo", env, end - time.time(), log, request + NOTE)
+
+
+def board(args, env, request, end, log):
+    """One planned and finished board; True when the time limit stopped it."""
+    plan_board(args, env, request, end - time.time())
+    found = json.loads(thrust(args, env, "board", "show", "--json"))["board"]["id"]
+    thrust(args, env, "board", "start", "--board", found)
+    return bounded([str(args.thrust.resolve()), "run", "--board", found, "--workers", str(args.workers)],
+                   args.out.resolve() / "repo", env, end - time.time(), log)
+
+
+def spent(out):
+    """Dollars charged to the wave: a session's settled cost, else what it reserved."""
+    ledger, rows = out / "spend" / "ledger.tsv", {}
+    for line in ledger.read_text(encoding="utf-8").splitlines() if ledger.exists() else []:
+        key, _, amount = line.split("\t")
+        rows[key] = float(amount)
+    return round(sum(rows.values()), 4)
+
+
+def checkpoint(repo, started, minutes):
+    """The last commit on main made within `minutes` of the start."""
+    rows = [r.split() for r in git(repo, "log", "--first-parent", "--format=%H %ct", "main").splitlines()]
+    limit = float("inf") if minutes is None else started + minutes * 60
+    return next((sha for sha, at in rows if int(at) <= limit), rows[-1][0])
+
+
+def quality(tree):
+    """Facts about the Go code that need no opinion."""
+    def ok(*command, cwd=tree):
+        try:
+            return subprocess.run(command, cwd=cwd, capture_output=True, text=True, timeout=600)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+
+    files = [p for p in tree.rglob("*.go")]
+    lines = {p: len(p.read_text(encoding="utf-8", errors="replace").splitlines()) for p in files}
+    tests = sum(n for p, n in lines.items() if p.name.endswith("_test.go"))
+    vet, own, fmt = ok("go", "vet", "./..."), ok("go", "test", "./..."), ok("gofmt", "-l", ".")
+    return {"code_lines": sum(lines.values()) - tests, "test_lines": tests, "files": len(files),
+            "largest_file": max(lines.values(), default=0),
+            "vet_clean": bool(vet) and vet.returncode == 0, "own_tests_pass": bool(own) and own.returncode == 0,
+            "unformatted_files": len(fmt.stdout.split()) if fmt else None}
+
+
+def grade(args):
+    """Score the build at one checkpoint with Tide's hidden suite, plus the code facts and leaks."""
+    out = args.out.resolve()
+    name = json.loads((out / "wave.json").read_text(encoding="utf-8"))["project"]
+    started = json.loads((out / "run.json").read_text(encoding="utf-8"))["started"]
+    sha = checkpoint(out / "repo", started, args.minutes)
+    label = "final" if args.minutes is None else f"{args.minutes}min"
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        tree = Path(tmp) / "tree"
+        subprocess.run([*GIT, "clone", "-q", "--no-checkout", str(out / "repo"), str(tree)], check=True)
+        git(tree, "checkout", "-q", "--detach", sha)
+        result = out / f"grade-{label}.json"
+        grader = Path(args.tide).resolve() / "tools" / "project-bench" / "grade.mjs"
+        subprocess.run(["node", str(grader), "--project", name, "--tree", str(tree), "--out", str(result)],
+                       cwd=tmp, stdout=subprocess.DEVNULL)
+        graded = json.loads(result.read_text(encoding="utf-8"))
+        facts = quality(tree)
+    streams = [p.read_text(encoding="utf-8", errors="replace") for p in (out / "spend").glob("*.jsonl")]
+    row = {"checkpoint": label, "commit": sha, "score": graded.get("score"), "totals": graded.get("totals"),
+           "grader_error": graded.get("graderError"), "quality": facts, "cost_usd": spent(out),
+           "leaks": sorted({m for m in LEAKS for s in streams if m in s})}
+    (out / f"result-{label}.json").write_text(json.dumps(row, indent=2), encoding="utf-8")
+    print(json.dumps(row, indent=2))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name, act in (("setup", setup), ("run", run), ("grade", grade)):
+        p = sub.add_parser(name)
+        p.set_defaults(act=act)
+        p.add_argument("--out", type=Path, required=True, help="this wave's folder, outside the repository")
+        if name != "run":
+            p.add_argument("--tide", type=Path, required=True, help="a Tide checkout, only read")
+        if name == "setup":
+            p.add_argument("--project", default="ccompiler")
+        if name == "grade":
+            p.add_argument("--minutes", type=int, help="grade the build at this many minutes (default: the end)")
+        if name == "run":
+            p.add_argument("--arm", choices=("single", "board"), required=True)
+            p.add_argument("--claude", type=Path, required=True, help="the native Claude Code program")
+            p.add_argument("--thrust", type=Path, help="the thrust binary, for a board")
+            p.add_argument("--plan", type=Path, help="use this plan instead of asking for one")
+            p.add_argument("--cap", type=float, required=True, help="dollars for the whole wave")
+            p.add_argument("--session-cap", type=float, required=True, help="dollars for one session")
+            p.add_argument("--minutes", type=float, default=60)
+            p.add_argument("--workers", type=int, default=2)
+            p.add_argument("--model", default="sonnet", help="the model of every session, on either arm")
+            p.add_argument("--spend", action="store_true", help="start paid sessions")
+    args = parser.parse_args()
+    if args.command == "run" and args.arm == "board" and not args.thrust:
+        parser.error("--arm board needs --thrust")
+    args.act(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

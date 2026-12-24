@@ -1,0 +1,122 @@
+"""The spending cap holds for one session and for a whole board, with a fake Claude: no model, no cost.
+
+Needs `cargo test -p thrust-board --test run_cap` once, which builds thrust and the fake Claude.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import wave
+
+TARGET = Path(os.environ.get("CARGO_TARGET_DIR", wave.HERE.parents[1] / "target"))
+THRUST = TARGET / "debug" / f"thrust{wave.EXE}"
+FAKE = TARGET / "fake-claude" / "debug" / f"fake-claude{wave.EXE}"
+COST = 0.0125  # what every fake session reports
+
+
+class CheckpointTest(unittest.TestCase):
+    def test_takes_the_last_commit_inside_the_time(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wave.git(tmp, "init", "-q", "-b", "main")
+            for name, at in (("empty", 900), ("early", 1000 + 59 * 60), ("late", 1000 + 61 * 60)):
+                os.environ["GIT_COMMITTER_DATE"] = f"@{at} +0000"
+                try:
+                    wave.git(tmp, "commit", "-q", "--allow-empty", "-m", name)
+                finally:
+                    del os.environ["GIT_COMMITTER_DATE"]
+            names = [wave.git(tmp, "log", "-1", "--format=%s", wave.checkpoint(tmp, 1000, m)) for m in (1, 60, None)]
+        self.assertEqual(names, ["empty", "early", "late"])
+
+
+@unittest.skipUnless(THRUST.exists() and FAKE.exists() and shutil.which("rustc"), "build thrust and the fake first")
+class CapTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        statement = self.tmp / "tide" / "tools" / "project-bench" / "projects" / "demo"
+        statement.mkdir(parents=True)
+        (statement / "statement.md").write_text("Build a demo.", encoding="utf-8")
+        self.out = self.tmp / "wave"
+        self.wave("setup", "--tide", str(self.tmp / "tide"), "--project", "demo")
+
+    def wave(self, command, *args, script="init\nresult\n"):
+        path = self.tmp / "script.txt"
+        path.write_text(script, encoding="utf-8")
+        done = subprocess.run([sys.executable, str(wave.HERE / "wave.py"), command, "--out", str(self.out), *args],
+                              env={**os.environ, "FAKE_CLAUDE_SCRIPT": str(path), "PYTHONDONTWRITEBYTECODE": "1"},
+                              capture_output=True, text=True, encoding="utf-8", timeout=300)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def session(self, cap, *argv, script="init\nresult\n", session_cap=COST):
+        path = self.tmp / "script.txt"
+        path.write_text(script, encoding="utf-8")
+        env = {**wave.capped_env(self.out, FAKE, cap, session_cap, "sonnet"), "FAKE_CLAUDE_SCRIPT": str(path),
+               "FAKE_CLAUDE_ARGV_LOG": str(self.tmp / "argv.log")}
+        return subprocess.run([env["THRUST_CLAUDE_BIN"], *(argv or ("-p",))], env=env, input="hi",
+                              capture_output=True, text=True, timeout=60)
+
+    def run_wave(self, *args, cap, script):
+        self.wave("run", "--claude", str(FAKE), "--thrust", str(THRUST), "--cap", str(cap),
+                  "--session-cap", str(COST), "--minutes", "2", "--spend", *args, script=script)
+        return json.loads((self.out / "run.json").read_text(encoding="utf-8"))
+
+    def sessions(self):
+        return len(list((self.out / "spend").glob("*.jsonl")))
+
+    def test_sessions_stop_at_the_cap(self):
+        self.assertEqual([self.session(2 * COST).returncode for _ in range(3)], [0, 0, 75])
+        self.assertEqual((self.sessions(), wave.spent(self.out)), (2, 2 * COST))
+
+    def test_a_session_without_a_result_stays_charged_in_full(self):
+        self.session(1, script="init\n", session_cap=0.5)
+        self.assertEqual(wave.spent(self.out), 0.5)
+
+    def test_a_result_quoted_inside_a_message_is_not_a_cost(self):
+        self.session(1, script='init\ntool Bash {"type":"result","total_cost_usd":0}\n', session_cap=0.5)
+        self.assertEqual(wave.spent(self.out), 0.5)
+
+    def test_an_unreadable_ledger_starts_nothing(self):
+        (self.out / "spend" / "ledger.tsv").write_text("garbage\n", encoding="utf-8")
+        self.assertEqual((self.session(1).returncode, self.sessions()), (75, 0))
+
+    def test_without_spend_nothing_starts(self):
+        self.wave("run", "--claude", str(FAKE), "--arm", "single", "--cap", "1", "--session-cap", "1")
+        self.assertEqual((self.sessions(), (self.out / "run.json").exists()), (0, False))
+
+    def test_a_board_stops_at_the_cap(self):
+        plan = self.tmp / "plan.json"
+        plan.write_text(json.dumps({"request": "Build a demo.", "verify": ["git", "--version"], "tasks": [
+            {"key": k, "title": f"Part {k}", "acceptance": f"Write src/{k}.", "writeScope": [f"src/{k}/**"],
+             "workflowId": "default", "dependsOnKeys": [],
+             "criteria": [{"id": f"{k}-1", "text": f"src/{k} exists", "test": "git --version"}]}
+            for k in ("a", "b", "c", "d")]}), encoding="utf-8")
+        ran = self.run_wave("--arm", "board", "--plan", str(plan), cap=2 * COST,
+                            script="init\ncommit src\ndone\nresult\n")
+        log = (self.out / "run.log").read_text(encoding="utf-8", errors="replace")
+        self.assertEqual((self.sessions(), ran["cost_usd"]), (2, 2 * COST), log)
+        self.assertNotEqual(ran["stopped"], "time", log)
+
+    def test_every_session_uses_the_run_model_and_its_own_arguments_once(self):
+        self.session(1, "-p", "--model", "opus", "--tools", "Bash")
+        asked = json.loads((self.tmp / "argv.log").read_text(encoding="utf-8").splitlines()[-1])
+        self.assertEqual(asked, ["--model", "sonnet", "-p", "--tools", "Bash", "--max-budget-usd", f"{COST:.6f}"])
+
+    def test_a_single_agent_goes_on_until_the_money_is_spent(self):
+        ran = self.run_wave("--arm", "single", cap=3 * COST, script="init\ncommit src\nresult\n")
+        self.assertEqual((ran["rounds"], ran["cost_usd"], ran["stopped"]), (4, 0.0375, "no new commit"))
+
+    def test_the_time_limit_stops_the_session_and_keeps_it_charged(self):
+        self.wave("run", "--claude", str(FAKE), "--arm", "single", "--cap", "1", "--session-cap", "1",
+                  "--minutes", "0.05", "--spend", script="init\nhang\n")
+        ran = json.loads((self.out / "run.json").read_text(encoding="utf-8"))
+        self.assertEqual((ran["stopped"], ran["cost_usd"]), ("time", 1))
+
+
+if __name__ == "__main__":
+    unittest.main()
