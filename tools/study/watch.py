@@ -17,7 +17,8 @@ def describe(row):
     """What one stream line shows, as text lines."""
     if row.get("type") == "result":
         yield f"SESSION ENDED {row.get('subtype', '')} ${row.get('total_cost_usd') or 0:.2f}"
-    content = (row.get("message") or {}).get("content")
+    message = row.get("message")  # some system rows hold a plain string here
+    content = message.get("content") if isinstance(message, dict) else None
     for part in content if row.get("type") == "assistant" and isinstance(content, list) else []:
         if part.get("type") == "text" and part["text"].strip():
             yield "says: " + part["text"]
