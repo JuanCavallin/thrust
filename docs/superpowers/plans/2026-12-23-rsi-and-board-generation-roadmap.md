@@ -70,6 +70,26 @@ setup and gives a first price for B6.
 
 - A one-task board does the same work as the plain agent and takes 1.7 times as long. The saved
   session records show where the extra time goes: start-up reading, notes, verification or the merge gate.
+- **Found (17 saved one-task runs, 2026-12-23).** Both arms take about the same number of turns. The
+  board's worker writes 1.3 to 2.6 times as many tokens, and writing them is most of the extra time.
+  Median share of the extra text:
+
+  | Extra text | Share |
+  | ---------- | ----- |
+  | The full folder path, repeated for every file written | 53% |
+  | More test code, which the plans ask for | 29% |
+  | Quoting around each file | 14% |
+  | Commands, board calls included | 13% |
+  | More source text | 10% |
+  | Less commentary than the plain agent | -15% |
+
+  The medians are per row, so they don't add up to 100%.
+- Part of the path cost comes from the study: its run folders sit very deep. New runs use a short
+  folder. The plain agent avoids the cost by writing many files in one shell command, which the
+  worker's gate denies.
+- Fixes to try, in order: short run folders, shorter worktree paths, then plans that don't ask for
+  tests beyond the request. These are one-task runs only: on Tide's large boards verification was
+  about 60% of the cost, and B1 measures that at this size.
 - **Done when** one-task boards take at most 1.25 times the plain agent's time on the ten small
   tasks, with no fall in landed work. That recheck costs a few dollars and gets its own request.
 - Anything that changes the planner prompt or the reward lands before the B4 freeze.
