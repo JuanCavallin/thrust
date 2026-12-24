@@ -250,6 +250,27 @@ fn a_workers_flag_beats_the_preset() {
 }
 
 #[test]
+fn a_run_with_fewer_workers_than_planned_says_so() {
+    for (planned, flag, warns) in [(4, "2", true), (2, "2", false), (4, "auto:8", false)] {
+        let env = Env::new(&[("a", "src/a/**"), ("b", "src/b/**")], None);
+        Service::new(&env.store, env.repo.id().fold_case)
+            .record_forecast(
+                &env.board,
+                serde_json::json!({"route": "board", "workers": planned, "p50": 10.0, "p80": 12.0}),
+            )
+            .unwrap();
+        let out = env.run(QUICK, &["--workers", flag], None);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+        let log = stderr(&out);
+        assert_eq!(
+            log.contains("the plan recommends 4 workers and this run allows 2"),
+            warns,
+            "{planned} planned, --workers {flag}: {log}"
+        );
+    }
+}
+
+#[test]
 fn adaptive_admission_can_observe_or_apply_a_lower_cap() {
     // Each case has its own repository and board: side by side.
     std::thread::scope(|s| {

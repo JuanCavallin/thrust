@@ -97,7 +97,7 @@ use thrust_core::execmode::ExecMode;
 use thrust_core::sim::estimate::{self, Priors};
 use thrust_core::state::{BoardStatus, TaskStatus};
 use thrust_store::rusqlite::{OptionalExtension, params};
-use thrust_store::{OpenMode, Store};
+use thrust_store::{EventType, OpenMode, Store};
 
 use crate::clock::{self, Clock, iso};
 use crate::proc::{DiskGuard, MemInfo, build_volume};
@@ -538,6 +538,23 @@ pub fn task_budget(timeout: Duration, task: &Task, priors: &Priors) -> Duration 
     })
 }
 
+/// The workers the board's last `plan.forecast` event recommends; `None` without one.
+fn planned_workers(store: &Store, board_id: &str) -> Option<u64> {
+    let data: String = store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT data_json FROM events WHERE board_id = ?1 AND type = ?2
+                 ORDER BY seq DESC LIMIT 1",
+                [board_id, EventType::PlanForecast.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?)
+        })
+        .ok()
+        .flatten()?;
+    serde_json::from_str::<serde_json::Value>(&data).ok()?["workers"].as_u64()
+}
+
 /// The [`SessionMem`] estimate stored in `meta` (seeded when absent or unreadable).
 fn read_session_mem(store: &Store) -> SessionMem {
     let stored = store
@@ -869,6 +886,14 @@ pub fn run(
         opts.machine.cpus,
         human_size(session_mem.bytes())
     ));
+    if let (Some(planned), Some(max)) = (planned_workers(store, &board.id), opts.workers.max())
+        && planned > max as u64
+    {
+        log(&format!(
+            "the plan recommends {planned} workers and this run allows {max}: ready tasks may \
+             wait (raise it with --workers auto:{planned})"
+        ));
+    }
     let start_workers = opts.workers;
     let start_charge = session_mem.bytes();
     let (route_tuning, route_merge_batch) = if opts.adaptive_route == adaptive::Mode::Off {
