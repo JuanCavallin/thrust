@@ -78,8 +78,21 @@ minutes in, already did. The run cost $6.90 recorded, plus one session cut off b
 computer to clear a hung test, which also stopped the run controller. A timer took over, and the run
 was resumed after its first session with about 30 seconds lost.
 
-So the board was not run on either project. Tide's Redis project is the same: 98 to 99% for a plain
+**JavaScript engine, 2026-12-24:** the plain agent passed 98.7% of 2,000 test262 tests, and 98.8% of
+2,000 others outside that sample. Its first commit came at 24 minutes, and its build at 30 minutes
+already scored 98.7%. The run cost $7.29 recorded, plus one session cut off by the time limit, for
+27,651 lines of Go and 99 lines of tests. Its code imports only the standard library, and its commands
+show no sign of looking for the tests. Node 25 scores 89.6% on the same tests, or 98.1% without
+Temporal, which it lacks.
+
+So the board was not run on any of the three. Tide's Redis project is the same: 95 to 99% for a plain
 agent. One-hour projects with a clear statement leave nothing for a board to improve in correctness.
+
+**Proposed next, not approved:** put the C compiler, SQL engine, JavaScript engine and Redis server in
+one repository as one request, and grade each part with the grader it already has at 30 and 60 minutes.
+The first three took about 73 minutes in a row to reach their scores, so one agent should not finish
+in the hour, while a board can build parts side by side. This tests speed, which is where a board
+could still win.
 
 ### B2. Cut the overhead of a board task (free)
 
