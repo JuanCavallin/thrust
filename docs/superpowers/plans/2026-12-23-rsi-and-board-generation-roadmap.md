@@ -1,0 +1,175 @@
+# Roadmap: self-improvement loop and board generation
+
+Status: draft, waiting for approval. No paid run starts before that.
+
+Two tracks share one body of evidence:
+
+- **Board generation (B):** decide whether a request needs a board, and write a good one when it does.
+- **Self-improvement (R, "RSI"):** thrust finds its own problems, plans and builds fixes, measures
+  them, and runs the studies that improve the planner.
+
+## Where things stand
+
+| Fact | Source |
+| ---- | ------ |
+| On ten small tasks the plain agent landed 10 of 10, the current planner 10 of 10, the new prompt 7 of 10 | `eval/planner-live-pairs.jsonl` |
+| The current planner's boards, one task each, took a median 1.7 times the plain agent's time (1.4 to 2.7) | same |
+| Of the new prompt's 7 landed boards, one was faster than the plain agent, by 3% | same |
+| The corrected plan reward predicts boards at 0.84 of the plain agent's time on average; the real figure is 1.78 | rescore of 17 landed boards |
+| The reward's ranking of plans has almost no relation to live speed (rank correlation 0.01; 0.11 on landed pairs) | same rescore |
+| Prompt optimization found no gain | earlier GEPA run |
+| Loop projects 0 to 5 are built; the loop has not run unattended yet | `2026-12-22-evidence-loop.md` |
+
+So **training now would teach the wrong thing**. The reward has to predict live results first. The
+rescored pairs were seen while the reward was being fixed, so they cannot serve as its proof.
+
+No large-task comparison exists yet. A board should pay off there, but that is still a guess.
+
+## Money
+
+$50 approved, $12.16 spent, $37.84 left. GPU time on HiPerGator has no dollar cost here.
+
+| Stage | Cap | Covered by the $50 |
+| ----- | --- | ------------------ |
+| B1: first large wave | $18 ($9 per arm) | yes |
+| B2: overhead; B3: fitting the reward; B4: training | $0 for models, up to 72 GPU hours | yes |
+| B3: first fresh pair | $19 | yes, this uses the rest |
+| B3: other five fresh pairs | about $135 | **no, needs new money** |
+| B5: live test of a trained planner | about $162 | **no, asked for only if B4 passes** |
+| B6: a 100,000-line project | not priced; B1 gives a first cost per line | **no, needs new money** |
+
+`tools/study/capped_claude.rs` enforces each cap across every session of a run: planner, workers and
+verifier. A session can pass its limit by at most one turn.
+
+## Track B: board generation
+
+### B1. First large wave: a C compiler in Go
+
+- Two arms: the plain agent, and a thrust board with the current planner. Both get the same request,
+  model (Sonnet), $9 cap and 60 minutes, and keep going in rounds until money, time or progress runs
+  out. The board has two workers, the most this machine's memory allows.
+- Graded by Tide's hidden suite of 891 tests at 30 minutes, 60 minutes and the end, with fixed code
+  checks (build, vet, formatting, own tests, largest file). Session output is searched for signs that
+  an agent looked for the grader.
+- The arms run one after the other, so they don't compete for memory. The plain agent goes first.
+- An earlier proposal gave the agent $6 and the board $12. Equal caps are fairer; the total is the same.
+
+| Result | What happens next |
+| ------ | ----------------- |
+| Plain agent passes over 90% | Too easy. Stop before paying for the board and switch to the SQL engine |
+| Arms within 10 points | Call it a tie. One run each cannot separate them |
+| Board ahead by more than 10 points | Repeat on the next project before claiming boards win at this size |
+| Agent ahead by more than 10 points | Find where the board lost time or money first (B2), then repeat |
+
+This wave will not produce 100,000 lines: writing that many once costs at least $24. It tests the
+setup and gives a first price for B6.
+
+### B2. Cut the overhead of a board task (free)
+
+- A one-task board does the same work as the plain agent and takes 1.7 times as long. The saved
+  session records show where the extra time goes: start-up reading, notes, verification or the merge gate.
+- **Done when** one-task boards take at most 1.25 times the plain agent's time on the ten small
+  tasks, with no fall in landed work. That recheck costs a few dollars and gets its own request.
+- Anything that changes the planner prompt or the reward lands before the B4 freeze.
+
+### B3. A reward that predicts live results
+
+- Add the missing costs: overhead per task, merge gate and planning. Fit them on the ten old pairs
+  and Tide's five saved boards.
+- Add "one plain session" as an answer the planner can give, scored against the measured single
+  agent. Accuracy counts first: a plan that doesn't land earns nothing for speed.
+- Prove it on **at least six fresh pairs**. Each has a plain agent, the current planner and a new
+  plan, at up to $27. They come from three projects that already have graders (C compiler, SQL
+  engine, Raft store), two different slices each. The first pair is smaller, to fit the $19 left.
+- **Done when** the reward ranks the fresh pairs in the right direction, its time forecast is within
+  30% on average, and it picks the right side (agent or board) on at least five of six.
+- **Stop when** two reworked rewards miss. Then ship simple routing rules and drop the training.
+
+### B4. Freeze and train
+
+- Freeze the prompt, reward and data, then run the three training steps on one GPU for up to 72 hours.
+- First find out why cluster job 56265686 failed.
+- Thrust, auto-apply and world-compiler stay out of the training data.
+- **Done when** the held-out reward beats the untrained planner by at least 0.02, more than 95% of
+  plans are valid and none are cut off.
+
+### B5. Live test and promotion
+
+- At least six fresh pairs, trained planner against current. Promote only if the 95% interval of the
+  gain is above zero and no less work lands. The user approves the promotion.
+
+### B6. Large projects in waves
+
+- Split one 100,000-line project into waves of about an hour, across lanes that own separate parts.
+  Grade each wave, and plan the next from what failed.
+- Starts after B2, once B1 has given a price. Candidates are in
+  `docs/dogfood/2026-12-23-port-study-plan.md`.
+- Compare code quality with two blind Haiku reviews per build, after checking Haiku against Tide's 16
+  saved reviews.
+
+## Track R: self-improvement
+
+### R1. Bounded loop on this repository
+
+- Install a binary that has the loop fixes and is under 6 MB. It upgrades the board database from
+  version 19 to 23, so back that up first.
+- The user turns the loop on with `thrust loop allow` and daily limits. Suggested: 5 million tokens,
+  2 boards, 3 failures, no GPU.
+- **Done when** ten of its proposals have been judged and at least seven accepted, with nothing
+  landed that had to be reverted.
+
+### R2. Goals from a direction
+
+- Today the loop reacts to failures. Nothing turns "work towards X" into goals. Add a short goals
+  file that the user owns, from which the loop proposes one board at a time, each with a measurable
+  result.
+- World-compiler is the first other repository, once the other agent has finished there. Likely first
+  goals: varied training scenes with a real held-out set, then the 3D-to-text encoder.
+- **Done when** three goal boards in a row land and move their own measure.
+
+### R3. The loop runs studies
+
+- The loop collects evidence, starts training when the gate opens, reads the result and picks the
+  next setting. B4 is its first real job.
+- Two failed attempts retire an idea. The user still does the cluster login.
+- **Done when** one study goes from start to a recorded decision with no manual step but the login.
+
+### R4. Full mode
+
+- After R1 to R3, the loop accepts its own proposals within its limits. It undoes a change by itself
+  when results get worse.
+
+## Order
+
+1. B1, with B2's free analysis beside it.
+2. R1, as soon as the user allows it. It doesn't depend on B1.
+3. B3, then B4 as the loop's first study (R3). R2 runs beside them.
+4. B5, B6 and R4.
+
+## What is reused instead of retested
+
+- Tide's Redis results: a plain agent cost $39 on average, the best board $46 in 64 minutes. Redis is
+  too easy to separate good setups.
+- An hour is enough to tell a working build from a broken one, not to rank good ones.
+- Step times repeat within about 13%, so plan shapes can be simulated for free. Lines added predict
+  time better than file count.
+- Verification was about 60% of board cost, so B2 looks there first.
+
+## Decisions that stay with the user
+
+- Any money beyond the $50.
+- Turning the loop on, higher limits, replacing the installed binary, pushing and the cluster login.
+- One edit to `.thrust/studies.json`, which is protected: also require `live_single_pairs >= 6` and
+  `live_single_delta >= 0` before training. `study.py` checks both already; the manifest does not
+  list them.
+- Promoting a trained planner.
+
+## Risks
+
+- **One run per arm is weak evidence.** B1 can expose a problem or price later stages. It can't prove
+  a winner.
+- **The model may already know these projects.** All arms share that advantage, so compare arms, not
+  absolute scores.
+- **16 GB of memory** limits boards to two workers, so results understate what a larger machine gains.
+- **$9 may be too little** to get far into the compiler. If both arms score under 10%, raise the cap
+  or shrink the scope before another pair.
