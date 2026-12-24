@@ -66,6 +66,12 @@ verifier. Without a cap it only records the cost. A session can pass its limit b
 This wave will not produce 100,000 lines: writing that many once costs at least $24. It tests the
 setup and gives a first price for B6.
 
+**Result, 2026-12-24:** the plain agent passed 98.5% of the C compiler's hidden tests, and already
+98.4% at 30 minutes, for $3.53 recorded (its second session was cut off by the time limit, so its cost
+is missing). It wrote 8,686 lines of Go but only 117 lines of tests. It searched this computer for C
+test collections once and found none. Over 90%, so no board was paid for and the wave moves to the
+SQL engine, with the same rules.
+
 ### B2. Cut the overhead of a board task (free)
 
 - A one-task board does the same work as the plain agent and takes 1.7 times as long. The saved

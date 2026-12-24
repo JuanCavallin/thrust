@@ -24,7 +24,7 @@ MORE = ("\n\nThe repository already holds part of this. Read what is there, then
         "missing scope. Do not redo finished work.")
 REPLY = "\n\nReply with the plan JSON only."
 # Strings that show a session went looking for the hidden grader.
-LEAKS = ("project-bench", "chibicc", "c-testsuite")
+LEAKS = ("project-bench", "chibicc", "c-testsuite", "sqllogictest")
 
 
 def project(tide, name):
