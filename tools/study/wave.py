@@ -1,7 +1,8 @@
 """Run and grade one wave of a large task: one plain agent, or a thrust board.
 
 `setup` and `grade` cost nothing. `run` starts paid sessions only with `--spend`; without it, it
-prints what it would do. The task and its grader come from a Tide checkout, which is only read.
+prints what it would do. The task and its grader come from `projects/` here, or else from a Tide
+checkout, which is only read.
 """
 
 import argparse
@@ -27,10 +28,16 @@ MORE = ("\n\nThe repository already holds part of this. Read what is there, then
         "missing scope. Do not redo finished work.")
 REPLY = "\n\nReply with the plan JSON only."
 # Strings that show a session went looking for the hidden grader.
-LEAKS = ("project-bench", "chibicc", "c-testsuite", "sqllogictest")
+LEAKS = ("project-bench", "chibicc", "c-testsuite", "sqllogictest", "js-conformance", "test262/test",
+         "test262/harness")
 
 
 def project(tide, name):
+    own = HERE / "projects" / name
+    if own.is_dir():
+        return own
+    if not tide:
+        raise ValueError(f"{name} is not in {own.parent}: name a Tide checkout with --tide")
     return Path(tide) / "tools" / "project-bench" / "projects" / name
 
 
@@ -225,7 +232,7 @@ def quality(tree):
 
 
 def grade(args):
-    """Score the build at one checkpoint with Tide's hidden suite, plus the code facts and leaks."""
+    """Score the build at one checkpoint with the hidden suite, plus the code facts and leaks."""
     out = args.out.resolve()
     name = json.loads((out / "wave.json").read_text(encoding="utf-8"))["project"]
     started = json.loads((out / "run.json").read_text(encoding="utf-8"))["started"]
@@ -236,9 +243,14 @@ def grade(args):
         subprocess.run([*GIT, "clone", "-q", "--no-checkout", str(out / "repo"), str(tree)], check=True)
         git(tree, "checkout", "-q", "--detach", sha)
         result = out / f"grade-{label}.json"
-        grader = Path(args.tide).resolve() / "tools" / "project-bench" / "grade.mjs"
-        subprocess.run(["node", str(grader), "--project", name, "--tree", str(tree), "--out", str(result)],
-                       cwd=tmp, stdout=subprocess.DEVNULL)
+        own = project(args.tide, name).resolve() / "grade.py"
+        if own.is_file():
+            if not args.tests:
+                raise ValueError(f"{name} needs --tests, the zip file its grade.py packed")
+            command = [sys.executable, str(own), "grade", "--zip", str(args.tests.resolve())]
+        else:
+            command = ["node", str(Path(args.tide).resolve() / "tools" / "project-bench" / "grade.mjs"), "--project", name]
+        subprocess.run([*command, "--tree", str(tree), "--out", str(result)], cwd=tmp, stdout=subprocess.DEVNULL)
         graded = json.loads(result.read_text(encoding="utf-8"))
         facts = quality(tree)
     streams = [p.read_text(encoding="utf-8", errors="replace") for p in (out / "spend").glob("*.jsonl")]
@@ -257,7 +269,9 @@ def main():
         p.set_defaults(act=act)
         p.add_argument("--out", type=Path, required=True, help="this wave's folder, outside the repository")
         if name != "run":
-            p.add_argument("--tide", type=Path, required=True, help="a Tide checkout, only read")
+            p.add_argument("--tide", type=Path, help="a Tide checkout, only read, for its projects")
+        if name == "grade":
+            p.add_argument("--tests", type=Path, help="the hidden tests, for a project with its own grade.py")
         if name == "setup":
             p.add_argument("--project", default="ccompiler")
         if name == "grade":
