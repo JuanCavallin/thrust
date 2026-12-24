@@ -1,6 +1,6 @@
 # Roadmap: self-improvement loop and board generation
 
-Status: draft, waiting for approval. No paid run starts before that.
+Status: approved on 2026-12-23. B1 started the same day.
 
 Two tracks share one body of evidence:
 
@@ -27,7 +27,9 @@ No large-task comparison exists yet. A board should pay off there, but that is s
 
 ## Money
 
-$50 approved, $12.16 spent, $37.84 left. GPU time on HiPerGator has no dollar cost here.
+The user lifted every spending cap for agents and boards for the week of 2026-12-23. Costs are still
+recorded. The caps below are the plan from before that and apply again afterwards. Before B1, $12.16
+of the first $50 was spent. GPU time on HiPerGator has no dollar cost here.
 
 | Stage | Cap | Covered by the $50 |
 | ----- | --- | ------------------ |
@@ -39,20 +41,20 @@ $50 approved, $12.16 spent, $37.84 left. GPU time on HiPerGator has no dollar co
 | B6: a 100,000-line project | not priced; B1 gives a first cost per line | **no, needs new money** |
 
 `tools/study/capped_claude.rs` enforces each cap across every session of a run: planner, workers and
-verifier. A session can pass its limit by at most one turn.
+verifier. Without a cap it only records the cost. A session can pass its limit by at most one turn.
 
 ## Track B: board generation
 
 ### B1. First large wave: a C compiler in Go
 
 - Two arms: the plain agent, and a thrust board with the current planner. Both get the same request,
-  model (Sonnet), $9 cap and 60 minutes, and keep going in rounds until money, time or progress runs
-  out. The board has two workers, the most this machine's memory allows.
+  model (Sonnet) and 60 minutes, without a spending cap, and keep going in rounds until time or
+  progress runs out. The board has two workers, the most this machine's memory allows.
 - Graded by Tide's hidden suite of 891 tests at 30 minutes, 60 minutes and the end, with fixed code
   checks (build, vet, formatting, own tests, largest file). Session output is searched for signs that
   an agent looked for the grader.
 - The arms run one after the other, so they don't compete for memory. The plain agent goes first.
-- An earlier proposal gave the agent $6 and the board $12. Equal caps are fairer; the total is the same.
+- Anyone can follow a run live: `python tools/study/watch.py <run folder>`.
 
 | Result | What happens next |
 | ------ | ----------------- |

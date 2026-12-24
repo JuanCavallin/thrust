@@ -27,7 +27,7 @@ def describe(row):
             yield f"{part.get('name')}: {what}"
 
 
-def status(out, started):
+def status(out, started, thinking=()):
     log = subprocess.run(["git", "log", "--oneline", "main"], cwd=out / "repo", capture_output=True, text=True,
                          encoding="utf-8", errors="replace").stdout.splitlines()
     ledger = out / "spend" / "ledger.tsv"
@@ -36,12 +36,13 @@ def status(out, started):
     running = len({r[0] for r in rows} - set(done))
     return (f"--- {(time.time() - started) / 60:.0f} min | {running} sessions running, {len(done)} ended | "
             f"${sum(done.values()):.2f} from ended sessions | {len(log)} commits on main, last: "
-            f"{clean(log[0], 70) if log else 'none'}")
+            f"{clean(log[0], 70) if log else 'none'}"
+            + "".join(f" | {name} is thinking (about {n} tokens so far)" for name, n in thinking))
 
 
 def main(out):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    seen, names, next_status = {}, {}, 0
+    seen, names, thinking, next_status = {}, {}, {}, 0
     print(f"Watching {out}. Closing this tab does not stop the run.", flush=True)
     while True:
         record = out / "run.json"
@@ -59,11 +60,15 @@ def main(out):
                         continue
                     if row.get("cwd"):
                         names[path] = clean(Path(row["cwd"]).name, 24)
+                    if row.get("subtype") == "thinking_tokens":
+                        thinking[path] = row.get("estimated_tokens") or 0
+                    elif row.get("type") in ("assistant", "result"):
+                        thinking.pop(path, None)
                     for text in describe(row):
                         print(f"{time.strftime('%H:%M:%S')} [{names.get(path, '?')} {path.stem[-5:]}] {clean(text)}",
                               flush=True)
         if run and time.time() >= next_status:
-            print(status(out, run["started"]), flush=True)
+            print(status(out, run["started"], [(names.get(p, "?"), n) for p, n in thinking.items()]), flush=True)
             next_status = time.time() + 60
         if run.get("stopped"):
             print(f"RUN ENDED: {clean(json.dumps(run), 400)}", flush=True)
