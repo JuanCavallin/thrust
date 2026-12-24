@@ -168,7 +168,8 @@ def plan_board(args, env, request, seconds):
     if args.plan:
         thrust(args, env, "plan", "apply", str(args.plan.resolve()), *apply)
         return
-    brief = thrust(args, env, "plan", "prompt", "--request", request, "--no-intake")
+    overlap = ("--allow-overlap",) if args.allow_overlap else ()
+    brief = thrust(args, env, "plan", "prompt", "--request", request, "--no-intake", *overlap)
     prompt, path = brief + REPLY, out / "plan.json"
     for _ in range(2):
         log = out / f"planning-{time.time_ns()}.jsonl"
@@ -181,7 +182,7 @@ def plan_board(args, env, request, seconds):
             raise RuntimeError(f"no plan ({'out of time' if late else text[-300:].strip()})")
         path.write_text(reply[reply.find("{"):reply.rfind("}") + 1], encoding="utf-8")
         try:
-            thrust(args, env, "plan", "repair", str(path), "--write")
+            thrust(args, env, "plan", "repair", str(path), "--write", *overlap)
             thrust(args, env, "plan", "check", str(path))
             break
         except RuntimeError as error:
@@ -199,7 +200,8 @@ def run(args):
     env = capped_env(out, args.claude, args.cap, args.session_cap, args.model)
     request = (out / "request.md").read_text(encoding="utf-8") + NOTE + RULE
     what = {"arm": args.arm, "model": args.model, "cap_usd": args.cap, "session_cap_usd": args.session_cap,
-            "minutes": args.minutes, "workers": args.workers if args.arm == "board" else 1}
+            "minutes": args.minutes, "workers": args.workers if args.arm == "board" else 1,
+            "allow_overlap": args.allow_overlap}
     if not args.spend:
         print(json.dumps({"would_run": what, "note": "add --spend to start paid sessions"}, indent=2))
         return
@@ -399,6 +401,8 @@ def main():
             p.add_argument("--minutes", type=float, default=60)
             p.add_argument("--workers", default="auto:8",
                            help="the most workers a board may use: a number, or auto:N to let free memory decide")
+            p.add_argument("--allow-overlap", action="store_true",
+                           help="plan tasks that write the same files to run at once; the merge step combines them")
             p.add_argument("--model", default="sonnet", help="the model of every session, on either arm")
             p.add_argument("--resume", action="store_true",
                            help="go on with a run whose controller died, inside its first time limit; "

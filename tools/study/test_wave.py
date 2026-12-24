@@ -208,6 +208,11 @@ class CapTest(unittest.TestCase):
         done = self.wave("run", "--claude", str(FAKE), "--arm", "board", "--thrust", str(THRUST))
         self.assertEqual(json.loads(done.stdout)["would_run"]["workers"], "auto:8")
 
+    def test_overlapping_tasks_are_ordered_unless_the_run_allows_them(self):
+        for flags, allowed in (((), False), (("--allow-overlap",), True)):
+            done = self.wave("run", "--claude", str(FAKE), "--arm", "board", "--thrust", str(THRUST), *flags)
+            self.assertEqual(json.loads(done.stdout)["would_run"]["allow_overlap"], allowed)
+
     def test_a_board_stops_at_the_cap(self):
         plan = self.tmp / "plan.json"
         plan.write_text(json.dumps({"request": "Build a demo.", "verify": ["git", "--version"], "tasks": [

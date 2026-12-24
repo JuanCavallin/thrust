@@ -97,6 +97,27 @@ pub(in crate::cli) const RULES: [&str; 12] = [
      it, as `constraints` entries starting `review:`.",
 ];
 
+/// What `--allow-overlap` puts in place of the end of the write-scope rule.
+const ORDER_OVERLAPS: &str = "Tasks \
+     that can run at the same time never overlap; tasks whose scopes overlap or whose files change together \
+     (coupling 40 or more) get a dependency.";
+const ALLOW_OVERLAPS: &str = "Scopes \
+     may overlap: each task works in its own worktree and the merge step combines their edits, so \
+     two tasks writing the same files is no reason for a dependency. Add one only when a task \
+     cannot be written or tested until another task's code works. Split by behavior, never give \
+     two tasks the same behavior, and keep edits to shared files small.";
+
+/// [`RULES`], or with `allow_overlap` the same rules without ordering tasks by shared files.
+fn rules(allow_overlap: bool) -> Vec<String> {
+    let swap = |r: &str| match allow_overlap {
+        true => r
+            .replace("Narrow, disjoint write scopes.", "Narrow write scopes.")
+            .replace(ORDER_OVERLAPS, ALLOW_OVERLAPS),
+        false => r.to_owned(),
+    };
+    RULES.iter().map(|r| swap(r)).collect()
+}
+
 /// The plan file's sections, as the brief lists them.
 pub(in crate::cli) const SECTIONS: [&str; 6] = [
     "`request`: the request in one paragraph: the goal and what is true when it is done.",
@@ -216,7 +237,7 @@ struct PromptOut {
     request: Option<String>,
     asker: Asker,
     triage: TriageOut,
-    rules: &'static [&'static str],
+    rules: Vec<String>,
     sections: &'static [&'static str],
     angles: Vec<AngleOut>,
     arch_map: MapOut,
@@ -443,7 +464,7 @@ impl Cx {
             request: request.map(|r| output::slice_utf16(&r, REQUEST_CAP).to_owned()),
             asker,
             triage,
-            rules: &RULES,
+            rules: rules(self.a.has("allow-overlap")),
             sections: &SECTIONS,
             angles: ANGLES
                 .iter()
@@ -932,6 +953,21 @@ fn render(o: &PromptOut) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn allow_overlap_changes_only_the_write_scope_rule() {
+        assert_eq!(rules(false), RULES);
+        let changed: Vec<String> = rules(true)
+            .into_iter()
+            .zip(RULES)
+            .filter(|(new, old)| new != old)
+            .map(|(new, _)| new)
+            .collect();
+        assert_eq!(changed.len(), 1, "{changed:?}");
+        assert!(changed[0].starts_with("Narrow write scopes."));
+        assert!(changed[0].contains("no reason for a dependency"));
+        assert!(!changed[0].contains("never overlap"), "{}", changed[0]);
+    }
 
     #[test]
     fn mentions_needs_whole_names() {

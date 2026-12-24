@@ -796,8 +796,8 @@ pub struct RepairOut {
     pub plan: PlanFile,
 }
 
-pub fn repair_out(mut plan: PlanFile, fold_case: bool) -> RepairOut {
-    let fixes = repair::repair(&mut plan, fold_case);
+pub fn repair_out(mut plan: PlanFile, fold_case: bool, allow_overlap: bool) -> RepairOut {
+    let fixes = repair::repair_with(&mut plan, fold_case, allow_overlap);
     let check = check_plan(&plan.tasks, fold_case);
     RepairOut {
         fixes,

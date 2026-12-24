@@ -66,7 +66,8 @@ and every field in full: `docs/plan-format.md`.
   an agent says.
 - `writeScope`: narrow forward-slash globs. Tasks that can run at the same time need disjoint
   scopes; overlapping scopes need a dependency path between them, or the plan check reports
-  `SCOPE_CONFLICT`.
+  `SCOPE_CONFLICT`. `plan prompt --allow-overlap` and `plan repair --allow-overlap` drop that
+  order for worktree boards, where the merge step combines edits to the same file.
 - `dependsOnKeys`: keys this task waits for. No cycles.
 - `workflowId` (required; `plan repair` fills in `default`): the workstream the task belongs to;
   `default` unless the board has several.
