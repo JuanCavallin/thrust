@@ -283,13 +283,20 @@ fn resolve(argv0: &str, lookup: &Lookup<'_>) -> Option<Resolved> {
             .into_iter()
             .find(|c| sys::is_runnable(c))
     } else {
-        std::env::split_paths(lookup.path_env)
+        let mut hits = std::env::split_paths(lookup.path_env)
             .filter(|d| !d.as_os_str().is_empty())
-            .find_map(|dir| {
+            .filter_map(|dir| {
                 candidates(&dir.join(argv0), lookup.pathext)
                     .into_iter()
                     .find(|c| sys::is_runnable(c))
-            })
+            });
+        match hits.next() {
+            Some(first) if is_wsl_launcher(&first) => hits
+                .find(|h| !is_wsl_launcher(h))
+                .or_else(|| git_bash(lookup))
+                .or(Some(first)),
+            first => first,
+        }
     }?;
     let found = if found.is_absolute() {
         found
@@ -297,6 +304,29 @@ fn resolve(argv0: &str, lookup: &Lookup<'_>) -> Option<Resolved> {
         std::path::absolute(&found).ok()?
     };
     from_path(found, 0)
+}
+
+/// Windows' own `bash.exe`, which starts a Linux distribution. That has none of the repo's tools
+/// and often no `/bin/bash`, so a check run by it is red whatever the code does.
+fn is_wsl_launcher(path: &Path) -> bool {
+    let name = |p: Option<&OsStr>| p.map(|n| n.to_string_lossy().to_ascii_lowercase());
+    cfg!(windows)
+        && name(path.file_name()).as_deref() == Some("bash.exe")
+        && matches!(
+            name(path.parent().and_then(Path::file_name)).as_deref(),
+            Some("system32" | "sysnative" | "windowsapps")
+        )
+}
+
+/// The bash that Git for Windows installs. Its installer puts only `Git\cmd` on PATH, so it is
+/// found beside `git`.
+fn git_bash(lookup: &Lookup<'_>) -> Option<PathBuf> {
+    let git = resolve("git", lookup)?.program;
+    git.ancestors()
+        .skip(2)
+        .take(2)
+        .map(|root| root.join("bin").join("bash.exe"))
+        .find(|p| p.is_file())
 }
 
 /// Extensions a bare name may take. Only what CreateProcess or a shim can run without a
@@ -1191,5 +1221,40 @@ mod tests {
         let app = resolve("app", &lookup).unwrap();
         assert_eq!(app.program, d.join("app.js"));
         assert_eq!(app.shim_node, Some(d.join("node.exe")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_bare_bash_is_git_bash_never_the_wsl_launcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let file = |p: &str| {
+            let p = d.join(p);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "").unwrap();
+            p
+        };
+        let wsl = file("Windows/System32/bash.exe");
+        file("Microsoft/WindowsApps/bash.exe");
+        file("Git/cmd/git.exe");
+        let git_bash = file("Git/bin/bash.exe");
+        let own = file("msys/bash.exe");
+        let find = |name: &str, dirs: &[&str]| {
+            let path = std::env::join_paths(dirs.iter().map(|x| d.join(x))).unwrap();
+            let lookup = Lookup {
+                path_env: &path,
+                pathext: Some(OsStr::new(".exe")),
+                base: d,
+            };
+            resolve(name, &lookup).unwrap().program
+        };
+        let (sys, apps) = ("Windows/System32", "Microsoft/WindowsApps");
+        assert_eq!(find("bash", &[sys, apps, "Git/cmd"]), git_bash);
+        assert_eq!(find("bash.exe", &[sys, "Git/cmd"]), git_bash);
+        // A real bash on PATH wins, wherever the launcher stands.
+        assert_eq!(find("bash", &[sys, "Git/cmd", "msys"]), own);
+        // With nothing better, or by its full path, the launcher still runs.
+        assert_eq!(find("bash", &[sys, "msys-none"]), wsl);
+        assert_eq!(find(wsl.to_str().unwrap(), &["Git/cmd"]), wsl);
     }
 }

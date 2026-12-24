@@ -34,8 +34,9 @@ const MAX_QUESTIONS: usize = 5;
 const MAX_MEMORY: usize = 8;
 /// Open boards listed at most.
 const MAX_BOARDS: usize = 10;
-/// The longest request kept in the brief, in characters.
-const REQUEST_CAP: usize = 4000;
+/// The longest request kept in the brief, in characters: some pages of requirements, since the
+/// planner cannot plan a part that was cut off.
+const REQUEST_CAP: usize = 40_000;
 
 /// The rules every plan meets. The first is the one the others serve.
 pub(in crate::cli) const RULES: [&str; 12] = [
