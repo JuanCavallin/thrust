@@ -131,13 +131,21 @@ characters (fixed in `612ed99`), one was held for skipped tests (rule now in the
 | Plain agent, end | about $70 | 96.0% | 93.4 | 93.1 | 99.4 | 98.0 | 95.9% |
 | Board, 2 workers, 30 min | | 45.2% | 30.6 | 46.2 | 61.3 | 42.6 | 95.5% |
 | Board, 2 workers, end | $23.60 | 92.6% | 86.5 | 92.5 | 99.1 | 92.3 | 95.9% |
+| Board, up to 8 workers, 30 min | | 71.3% | 87.7 | 90.2 | 69.4 | 37.8 | 95.8% |
+| Board, up to 8 workers, end | $31.21 | 94.9% | 90.0 | 93.1 | 99.4 | 97.1 | 95.9% |
 
 - Level at 60 minutes, far behind at 30. Neither broke existing behaviour.
 - The board was held back by the study: its planner asked for 4 workers and the script forced 2, while
   the plain agent ran up to 9 helpers at once. The plain agent's cost is an estimate, and the board's
   leaves out one session that was cut off.
-- The rerun `more-b4` uses the same request and code with `--workers auto:8`. Apps were closed first,
-  so it has more free memory than the plain agent had.
+- The rerun `more-b4` used the same request and code with `--workers auto:8`. Apps were closed first,
+  so it had more free memory than the plain agent had. Its cost leaves out two cut-off sessions.
+- It landed 27 changes with no merge conflict and finished its first 22 tasks in 38 minutes. It is
+  level with the plain agent at the end and 18 points behind at 30 minutes, most of it in JS (37.8 against
+  97.9). It ran 3 tasks or fewer for more than half the hour while 6.8 to 7.5 GB of memory stayed free,
+  so the dependency chains were the limit.
+- Its C score at the end was graded again on its own: the first try crashed deleting a finished test
+  program (fixed in `f35bbb1`).
 
 **Why more workers alone won't be enough.** The plan gave every SQL task `sqlengine/**` and every JS task
 `jsengine/**`, so they ran one after another although the features barely need each other. Replaying
@@ -152,9 +160,12 @@ Claiming doesn't block overlapping tasks within one board. The order comes only 
 instruction (`cli/plan/prompt.rs`) and from `order_conflicts` in `repair.rs`, which adds the dependency.
 Planned changes, each tested on its own after the rerun:
 
-1. Warn when a run is given fewer workers than its plan asks for.
+1. Warn when a run is given fewer workers than its plan asks for. **Built.**
 2. Let feature tasks in one folder run at once and leave overlap to the merge queue and its checks. Keep
-   a dependency where one task needs another's working code.
+   a dependency where one task needs another's working code. **Built, off by default:**
+   `--allow-overlap` on `plan prompt`, `plan repair` and `wave.py run`. The next paid hour uses it as
+   its only planned change. Count conflicts, fix time and broken merges before adding exclusive file
+   leases, fuller fix tasks or ordering after repeated conflicts.
 3. Plan a last round that looks for gaps in what landed.
 4. Compare the same plan with and without scaffolding first (ADR 0002). It is Rust only so far.
 
