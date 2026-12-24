@@ -161,7 +161,7 @@ impl Service<'_> {
     }
 }
 
-fn git_err(e: GitError) -> BoardError {
+pub(super) fn git_err(e: GitError) -> BoardError {
     BoardError::new(Code::Unavailable, e.to_string())
 }
 
@@ -179,7 +179,7 @@ fn open_repo(repo_root: &Path) -> Result<(String, Git)> {
     Ok((repo.key, git))
 }
 
-fn run_git(git: &Git, args: &[&str]) -> Result<Output> {
+pub(super) fn run_git(git: &Git, args: &[&str]) -> Result<Output> {
     git.run(args).map_err(git_err)
 }
 
@@ -199,7 +199,7 @@ fn is_dirty(git: &Git) -> Result<bool> {
     Ok(!out.text().trim().is_empty())
 }
 
-fn build_map(git: &Git, has_head: bool) -> Result<ArchMap> {
+pub(crate) fn build_map(git: &Git, has_head: bool) -> Result<ArchMap> {
     let listed = run_git(git, &["ls-files", "-z"])?;
     let texts: Vec<(String, String)> = listed
         .stdout
@@ -279,7 +279,16 @@ fn read_text(root: &Path, rel: &str) -> Option<String> {
 /// name (`crates/thrust` is `thrust-board`) resolve through a virtual `crates/<package>/src`
 /// copy of the crate's paths, mapped back to the real files afterwards.
 fn extract_all(texts: &[(String, String)], manifests: &[Manifest]) -> Vec<FileFacts> {
-    let mut all: BTreeSet<String> = texts.iter().map(|(p, _)| p.clone()).collect();
+    let all = texts.iter().map(|(p, _)| p.clone()).collect();
+    extract_in(texts, all, manifests)
+}
+
+/// [`extract_all`] for `texts` that are only some of the paths in `all`.
+pub(crate) fn extract_in(
+    texts: &[(String, String)],
+    mut all: BTreeSet<String>,
+    manifests: &[Manifest],
+) -> Vec<FileFacts> {
     let aliases = crate_aliases(manifests, &all);
     for (alias, real) in &aliases {
         let virt: Vec<String> = all

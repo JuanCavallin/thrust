@@ -42,6 +42,7 @@ pub mod sessionlog;
 pub mod setup;
 pub mod sim;
 pub mod state;
+pub mod structure;
 pub mod study;
 pub mod subplan;
 pub mod todo;
