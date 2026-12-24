@@ -4,7 +4,8 @@
 //!
 //! [`apply`] is idempotent: a `Create` never overwrites, an `Append` of a module line lands after
 //! the file's last `mod` line unless the module is already declared, and any other `Append`
-//! is skipped when its text is already in the file.
+//! is skipped when its text is already in the file. In a `.go` file an append's `import` lines go
+//! below the package clause ([`super::go`]).
 
 use std::collections::BTreeMap;
 
@@ -99,7 +100,9 @@ pub fn apply(tree: &BTreeMap<String, String>, ops: &[FileOp]) -> BTreeMap<String
             }
             OpKind::Append => {
                 let cur = out.get(&op.path).cloned().unwrap_or_default();
-                let next = if op.role == Role::Module {
+                let next = if op.path.ends_with(".go") {
+                    super::go::append(&cur, &op.content)
+                } else if op.role == Role::Module {
                     insert_mod(&cur, &op.content)
                 } else {
                     append_text(&cur, &op.content)

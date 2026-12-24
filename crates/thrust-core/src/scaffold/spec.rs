@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use super::gosig::{is_name, parse_go_sig};
 use super::sig::{is_ident, is_keyword};
 use crate::plan::{PlanFile, SpecKind};
 
@@ -15,7 +16,8 @@ pub struct SpecProblem {
     pub tasks: Vec<String>,
 }
 
-type Groups = BTreeMap<(&'static str, String), Vec<(String, Option<String>)>>;
+/// (kind tag, name, Go package directory or "") -> [(task, implementer)]
+type Groups = BTreeMap<(&'static str, String, String), Vec<(String, Option<String>)>>;
 
 fn rust_kind(k: SpecKind) -> bool {
     matches!(k, SpecKind::Fn | SpecKind::Type | SpecKind::Trait)
@@ -55,10 +57,11 @@ fn at_problem(at: &str) -> Option<&'static str> {
 }
 
 /// Every problem of the plan's `interfaces.spec` entries: bad names, snake_case collisions,
-/// fns and routes without exactly one implementer, and `at` paths outside the repo or not `.rs`.
+/// fns and routes without exactly one implementer, and `at` paths outside the repo or neither
+/// `.rs` nor `.go`. In a `.go` entry names follow Go: a name belongs to its package directory
+/// (and receiver type), may be `Type.Method`, and case alone tells two apart.
 pub fn check_spec(plan: &PlanFile) -> Vec<SpecProblem> {
     let mut out = Vec::new();
-    // (kind tag, name) -> [(task, implementer)]
     let mut groups: Groups = BTreeMap::new();
     // snake form -> [(original name, task)]
     let mut snakes: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
@@ -73,8 +76,13 @@ pub fn check_spec(plan: &PlanFile) -> Vec<SpecProblem> {
                     tasks: vec![task.key.clone()],
                 });
             };
+            let go = s.at.as_deref().is_some_and(|a| a.ends_with(".go"));
             if rust_kind(s.kind) {
-                if !is_ident(&s.name) {
+                if go {
+                    if !s.name.split('.').all(is_name) || s.name.split('.').count() > 2 {
+                        problem("name", format!("`{}` is not a Go name", s.name));
+                    }
+                } else if !is_ident(&s.name) {
                     problem("name", format!("`{}` is not an identifier", s.name));
                 } else if is_keyword(&s.name) {
                     problem("name", format!("`{}` is a keyword", s.name));
@@ -87,8 +95,10 @@ pub fn check_spec(plan: &PlanFile) -> Vec<SpecProblem> {
                 if let Some(at) = &s.at {
                     if let Some(why) = at_problem(at) {
                         problem("at", format!("{why}: `{at}`"));
-                    } else if !at.ends_with(".rs") {
-                        problem("at", format!("`at` must end in .rs: `{at}`"));
+                    } else if at.ends_with("_test.go") {
+                        problem("at", format!("`at` must not be a test file: `{at}`"));
+                    } else if !at.ends_with(".rs") && !go {
+                        problem("at", format!("`at` must end in .rs or .go: `{at}`"));
                     }
                 }
             }
@@ -103,14 +113,24 @@ pub fn check_spec(plan: &PlanFile) -> Vec<SpecProblem> {
                     format!("{tag} `{}` has no implementer", s.name),
                 );
             }
+            let (mut name, mut package) = (s.name.clone(), String::new());
+            if go {
+                let at = s.at.as_deref().unwrap_or_default().replace('\\', "/");
+                package = at.rsplit_once('/').map_or("", |(d, _)| d).to_owned();
+                if let Some(sig) = s.sig.as_deref().and_then(|g| parse_go_sig(g).ok()) {
+                    name = sig
+                        .recv
+                        .map_or(sig.name.clone(), |r| format!("{r}.{}", sig.name));
+                }
+            }
             groups
-                .entry((tag, s.name.clone()))
+                .entry((tag, name, package))
                 .or_default()
                 .push((task.key.clone(), s.implementer.clone()));
         }
     }
 
-    for ((tag, name), entries) in groups {
+    for ((tag, name, _), entries) in groups {
         let mut who: Vec<String> = entries.iter().filter_map(|e| e.1.clone()).collect();
         who.sort();
         who.dedup();

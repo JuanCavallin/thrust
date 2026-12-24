@@ -1,5 +1,7 @@
 //! The plan scaffold (ADR 0002): the contract items, `todo!` stubs, `mod` lines and ignored
 //! placeholder tests a plan's `interfaces.spec` implies, previewed or landed on a target branch.
+//! For `.go` entries: `panic` stubs and skipped tests, checked with `go build ./...` (unless the
+//! board has a check) and `go vet ./...` in each touched module.
 //!
 //! Landing builds the ops in a temporary detached worktree at the target's tip, refuses files no
 //! `mod` chain reaches (`SCAFFOLD_ORPHAN`), runs the board's check (else `cargo check
@@ -24,7 +26,7 @@ use thrust_core::archmap::{self, SourceFile};
 use thrust_core::outcome::hash_hex;
 use thrust_core::plan::PlanFile;
 use thrust_core::scaffold::locate::unreachable_files;
-use thrust_core::scaffold::{FileOp, OpKind, RepoView, Role, ScaffoldPlan, ops, rust};
+use thrust_core::scaffold::{self, FileOp, OpKind, RepoView, Role, ScaffoldPlan, go, ops, rust};
 use thrust_git::{Git, worktree};
 use thrust_store::{EventType, rusqlite};
 
@@ -136,7 +138,7 @@ pub struct ScaffoldOut {
     /// The scaffold commit (landed, or found for an unchanged rerun).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
-    /// The stage that failed: generate, worktree, write, orphan, check, clippy, commit or
+    /// The stage that failed: generate, worktree, write, orphan, check, clippy, vet, commit or
     /// advance.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stage: Option<String>,
@@ -153,7 +155,8 @@ pub struct LandCx<'a> {
     pub board_id: Option<&'a str>,
     /// The branch to land on.
     pub target: &'a str,
-    /// The board's check argv; `cargo check --all-targets` when `None`.
+    /// The board's check argv; when `None`, `cargo check --all-targets` for Rust files and
+    /// `go build ./...` for Go modules.
     pub check: Option<Vec<String>>,
     /// The longest the check and clippy may each run.
     pub timeout: Duration,
@@ -196,7 +199,7 @@ fn commit_of(git: &Git, rev: &str) -> Result<String> {
 pub fn generate_at(git: &Git, rev: &str, plan: &PlanFile) -> Result<ScaffoldPlan> {
     let files = files_at(git, rev)?;
     let repo = RepoView { files };
-    rust::generate(plan, &repo, &|p: &str| read_at(git, rev, p))
+    scaffold::generate(plan, &repo, &|p: &str| read_at(git, rev, p))
         .map_err(|e| BoardError::new(Code::Invalid, format!("scaffold: {e}")))
 }
 
@@ -558,7 +561,8 @@ impl Service<'_> {
         let repo = RepoView {
             files: files.iter().cloned().collect(),
         };
-        let sp = rust::generate(plan, &repo, &read).map_err(|e| fail("generate", e.to_string()))?;
+        let sp =
+            scaffold::generate(plan, &repo, &read).map_err(|e| fail("generate", e.to_string()))?;
         out.ops = sp.ops.iter().map(OpOut::of).collect();
         out.frozen = sp.frozen.clone();
         if sp.ops.is_empty() {
@@ -597,8 +601,18 @@ impl Service<'_> {
                 ),
             ));
         }
-        let paths: Vec<String> = touched.iter().map(|p| (*p).to_owned()).collect();
-        let packages = affected_packages(&all, &paths, git, &base);
+        let (go_paths, rust_paths): (Vec<String>, Vec<String>) = touched
+            .iter()
+            .map(|p| (*p).to_owned())
+            .partition(|p| p.ends_with(".go"));
+        let checks = Checks {
+            rust: !rust_paths.is_empty(),
+            packages: affected_packages(&all, &rust_paths, git, &base),
+            go_modules: go_paths
+                .iter()
+                .filter_map(|p| go::module_of(&all, p).map(str::to_owned))
+                .collect(),
+        };
 
         let main = main_worktree(git).map_err(|e| fail("worktree", e.message))?;
         ensure_excluded(git, &[format!("/{WORKTREES_DIR}/")])
@@ -611,7 +625,7 @@ impl Service<'_> {
         }
         let _ = git.run_admin(&["worktree", "prune"]);
         worktree::add_detached(git, &dir, &base).map_err(|e| fail("worktree", e.to_string()))?;
-        let r = build_and_commit(cx, &dir, &main, &after, packages.as_deref(), out);
+        let r = build_and_commit(cx, &dir, &main, &after, &checks, out);
         let _ = worktree::remove(git, &dir, true);
         let sha = r?;
         match advance(git, cx.target, &base, &sha) {
@@ -646,13 +660,22 @@ fn static_role(s: &str) -> &'static str {
     }
 }
 
+/// What the written files call for.
+struct Checks {
+    rust: bool,
+    /// The Cargo packages clippy lints; all when `None`.
+    packages: Option<Vec<String>>,
+    /// The touched Go module directories, `""` for the root.
+    go_modules: BTreeSet<String>,
+}
+
 /// Writes `after` into the worktree at `dir`, checks, lints and commits it. The commit's sha.
 fn build_and_commit(
     cx: &LandCx<'_>,
     dir: &Path,
     main: &Path,
     after: &BTreeMap<String, String>,
-    packages: Option<&[String]>,
+    checks: &Checks,
     out: &ScaffoldOut,
 ) -> std::result::Result<String, Fail> {
     for (rel, text) in after {
@@ -663,20 +686,30 @@ fn build_and_commit(
         std::fs::write(&p, text.replace("\r\n", "\n"))
             .map_err(|e| fail("write", format!("{rel}: {e}")))?;
     }
-    let check = cx.check.clone().unwrap_or_else(|| {
-        ["cargo", "check", "--all-targets"]
-            .map(str::to_owned)
-            .to_vec()
-    });
-    run_stage("check", &check, dir, main, cx.timeout)?;
-    let mut clippy: Vec<String> = ["cargo", "clippy", "--all-targets"]
-        .map(str::to_owned)
-        .to_vec();
-    for p in packages.unwrap_or_default() {
-        clippy.extend(["-p".to_owned(), p.clone()]);
+    let words = |w: &[&str]| w.iter().map(|w| (*w).to_owned()).collect::<Vec<String>>();
+    let stage = |name, argv: &[String], at: &Path| run_stage(name, argv, at, main, cx.timeout);
+    match &cx.check {
+        Some(check) => stage("check", check, dir)?,
+        None => {
+            if checks.rust {
+                stage("check", &words(&["cargo", "check", "--all-targets"]), dir)?;
+            }
+            for m in &checks.go_modules {
+                stage("check", &words(&["go", "build", "./..."]), &dir.join(m))?;
+            }
+        }
     }
-    clippy.extend(["--", "-D", "warnings"].map(str::to_owned));
-    run_stage("clippy", &clippy, dir, main, cx.timeout)?;
+    if checks.rust {
+        let mut clippy = words(&["cargo", "clippy", "--all-targets"]);
+        for p in checks.packages.as_deref().unwrap_or_default() {
+            clippy.extend(["-p".to_owned(), p.clone()]);
+        }
+        clippy.extend(words(&["--", "-D", "warnings"]));
+        stage("clippy", &clippy, dir)?;
+    }
+    for m in &checks.go_modules {
+        stage("vet", &words(&["go", "vet", "./..."]), &dir.join(m))?;
+    }
 
     let wg = Git::new(dir);
     let board = out.board_id.as_deref().unwrap_or(NO_BOARD);
@@ -705,9 +738,11 @@ pub const DEFAULT_TIMEOUT: Duration = DEFAULT_VERIFY_TIMEOUT;
 /// What a scaffold marker left in a worktree is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MarkerKind {
-    /// `todo!("thrust-scaffold:<key>")`: a stub to fill in.
+    /// `todo!("thrust-scaffold:<key>")`, in Go `panic("not implemented: <key>") //
+    /// thrust-scaffold`: a stub to fill in.
     Stub,
-    /// `#[ignore = "thrust-scaffold:<key>:<criterion>"]`: a placeholder test to write and
+    /// `#[ignore = "thrust-scaffold:<key>:<criterion>"]`, in Go
+    /// `t.Skip("thrust-scaffold:<key>:<criterion>")`: a placeholder test to write and
     /// un-ignore.
     Placeholder { criterion: String },
     /// `#[allow(dead_code)] // thrust-scaffold` in a file the task implements.
@@ -771,6 +806,8 @@ pub fn parse_markers(grep: &str, key: &str, own_files: &[String]) -> Vec<Marker>
     let stub = format!("\"{}:{key}\")", rust::MARKER);
     let placeholder = format!("#[ignore = \"{}:{key}:", rust::MARKER);
     let allow = format!("// {}", rust::MARKER);
+    let go_stub = format!("panic(\"{}\")", go::stub_message(key));
+    let go_placeholder = format!("t.Skip(\"{}:{key}:", rust::MARKER);
     let mut out = Vec::new();
     let mut allows = Vec::new();
     for rec in grep.lines() {
@@ -783,13 +820,17 @@ pub fn parse_markers(grep: &str, key: &str, own_files: &[String]) -> Vec<Marker>
         };
         let t = text.trim();
         let path = path.replace('\\', "/");
-        if t.contains("todo!(") && t.contains(&stub) {
+        let is_go = path.ends_with(".go");
+        if (t.contains("todo!(") && t.contains(&stub)) || (is_go && t.contains(&go_stub)) {
             out.push(Marker {
                 path,
                 line,
                 kind: MarkerKind::Stub,
             });
-        } else if let Some(rest) = t.strip_prefix(&placeholder) {
+        } else if let Some(rest) = t
+            .strip_prefix(&placeholder)
+            .or_else(|| t.strip_prefix(&go_placeholder).filter(|_| is_go))
+        {
             let criterion = rest.split('"').next().unwrap_or_default().to_owned();
             out.push(Marker {
                 path,
@@ -819,7 +860,7 @@ pub fn parse_markers(grep: &str, key: &str, own_files: &[String]) -> Vec<Marker>
 }
 
 /// The scaffold markers of task `key` left in the worktree at `dir` (tracked and untracked
-/// Rust files). `Err` when git cannot search it.
+/// Rust and Go files). `Err` when git cannot search it.
 pub fn markers(
     dir: &Path,
     key: &str,
@@ -834,8 +875,12 @@ pub fn markers(
         "-F",
         "-e",
         rust::MARKER,
+        // A Go stub stays one when its marker comment is gone.
+        "-e",
+        "panic(\"not implemented: ",
         "--",
         "*.rs",
+        "*.go",
     ]);
     match grep {
         Ok(o) => {
@@ -857,6 +902,45 @@ mod tests {
         recs.iter()
             .map(|(p, l, t)| format!("{p}\0{l}\0{t}\n"))
             .collect()
+    }
+
+    #[test]
+    fn go_markers_are_the_tasks_own() {
+        let grep = records(&[
+            (
+                "redis/a.go",
+                4,
+                "\tpanic(\"not implemented: core\") // thrust-scaffold",
+            ),
+            ("redis/b.go", 2, "\tpanic(\"not implemented: core\")"),
+            (
+                "redis/a.go",
+                8,
+                "\tpanic(\"not implemented: core-2\") // thrust-scaffold",
+            ),
+            (
+                "redis/core_scaffold_test.go",
+                6,
+                "\tt.Skip(\"thrust-scaffold:core:c1\")",
+            ),
+            (
+                "redis/core_scaffold_test.go",
+                10,
+                "\tt.Skip(\"thrust-scaffold:corex:c1\")",
+            ),
+        ]);
+        let got: Vec<String> = parse_markers(&grep, "core", &[])
+            .iter()
+            .map(Marker::describe)
+            .collect();
+        assert_eq!(
+            got,
+            [
+                "redis/a.go:4 (stub)",
+                "redis/b.go:2 (stub)",
+                "redis/core_scaffold_test.go:6 (placeholder test c1)",
+            ]
+        );
     }
 
     #[test]
