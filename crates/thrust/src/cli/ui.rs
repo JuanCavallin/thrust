@@ -735,6 +735,8 @@ fn snapshot(
         "boards": boards,
         "rows": rows,
         "questions": questions(c, &b.id)?,
+        // Running tasks told about a landing (design 2026-12-24, doc truth).
+        "notices": svc.recent_notices(&b.id)?,
         "proposals": props,
         "paused": merge::paused_at(c, &b.id)?,
         "state": b.status.as_str(),

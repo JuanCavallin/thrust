@@ -2142,3 +2142,50 @@ fn a_red_prefetch_leaves_the_gate_to_the_item() {
     assert_eq!(calls.borrow().len(), 2, "both items ran their own verify");
     assert_eq!(cached, 0);
 }
+
+/// Design 2026-12-24 (doc truth): a landing tells the running task whose own text names a changed
+/// doc, and no other.
+#[test]
+fn a_landing_tells_only_the_running_task_it_affects() {
+    let (repo, f) = (Repo::new(), setup());
+    let svc = f.svc();
+    let b = wboard(
+        &svc,
+        &repo,
+        &[("a", "docs/**"), ("b", "src/b/**"), ("c", "src/c/**")],
+    );
+    let (b_task, c_task) = (task_by_key(&svc, &b, "b"), task_by_key(&svc, &b, "c"));
+    f.store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE tasks SET acceptance = 'Follow docs/api.md.' WHERE id = ?1",
+                [&b_task.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    for (t, session) in [(&b_task, "sb"), (&c_task, "sc")] {
+        svc.start_task(&t.id, session, None, &repo.root).unwrap();
+    }
+    done(&svc, &repo, &b, "a", "sa", |wt| {
+        add_commit(wt, "docs/api.md", "v2\n");
+    });
+    let calls = Calls::default();
+    run(&svc, &f, opts(red_file_verify(&calls)));
+
+    let told = |session: &str| -> Vec<String> {
+        svc.inbox(session, &b)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.body)
+            .collect()
+    };
+    let got = told("sb");
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].starts_with("main changed: a landed"), "{got:?}");
+    assert!(got[0].ends_with(": docs/api.md"), "{got:?}");
+    assert!(told("sc").is_empty(), "{:?}", told("sc"));
+    let feed = svc.recent_notices(&b).unwrap();
+    assert_eq!(feed.len(), 1, "{feed:?}");
+    assert!(feed[0].starts_with("told b: a landed"), "{feed:?}");
+}

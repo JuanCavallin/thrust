@@ -1287,6 +1287,8 @@ impl Run<'_, '_, '_> {
                 );
                 // Queued tasks this landing already satisfied (`merge.closeSatisfied`).
                 if let Some(new) = after.gate_sha.as_deref() {
+                    // A notice that cannot be written is dropped: the landing stands.
+                    let _ = super::notices::after_landing(self.svc, self.board, key, &t0, new);
                     super::satisfied::after_landing(self.svc, self.board, &t0, new);
                 }
                 (Step::Next, after)
@@ -1772,7 +1774,7 @@ fn env_hold(exit: i32, task_id: &str) -> String {
     )
 }
 
-fn short(sha: &str) -> &str {
+pub(super) fn short(sha: &str) -> &str {
     &sha[..sha.len().min(12)]
 }
 
@@ -1787,7 +1789,7 @@ fn report(it: &MergeItem, task: &Task, fix_task: Option<String>) -> ItemReport {
     }
 }
 
-fn message(tx: &Tx, board: &str, to: Option<&str>, body: &str) -> Result<()> {
+pub(super) fn message(tx: &Tx, board: &str, to: Option<&str>, body: &str) -> Result<()> {
     let at = tx.now();
     let id = Service::insert_message(tx, board, RUNNER_SESSION, to, body, &at)?;
     Service::event(
