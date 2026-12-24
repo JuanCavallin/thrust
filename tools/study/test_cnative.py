@@ -28,6 +28,11 @@ class Start(unittest.TestCase):
         self.assertEqual(why, "does not start")
         self.assertIn("denied", detail)
 
+    def test_a_program_that_cannot_be_deleted_keeps_its_result(self):
+        done = subprocess.CompletedProcess([], 0, b"TOKEN", b"")
+        with mock.patch.object(grade.Path, "unlink", side_effect=PermissionError(13, "denied")):
+            self.assertEqual(self.check(done), (None, ""))
+
 
 if __name__ == "__main__":
     unittest.main()

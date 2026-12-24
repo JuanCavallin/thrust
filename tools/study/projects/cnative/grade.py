@@ -10,6 +10,7 @@ program that exits early without running the test scores nothing.
 import argparse
 import collections
 import concurrent.futures
+import contextlib
 import json
 import os
 import re
@@ -74,7 +75,8 @@ def check(test, build, work, token):
         code, out, _ = run([str(exe)], work, SECONDS)
     except OSError as error:
         return "does not start", str(error)
-    exe.unlink(missing_ok=True)
+    with contextlib.suppress(OSError):  # Windows can still hold it; the folder is deleted later
+        exe.unlink()
     if code is None:
         return "timeout", ""
     if code:
