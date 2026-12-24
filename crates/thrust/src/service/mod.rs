@@ -40,6 +40,7 @@ pub mod scope;
 pub mod settings;
 pub mod setup;
 pub mod stats;
+pub mod structure;
 pub mod studies;
 mod task;
 pub mod timings;
