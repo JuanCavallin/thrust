@@ -265,7 +265,7 @@ pub(crate) fn next_skipping(
     skip: &[String],
 ) -> Result<Option<MergeItem>> {
     Ok(svc
-        .read(|c| list_in(c, board, Some(ItemState::Queued)))?
+        .read(|c| super::runner::fixes::gateable(c, board))?
         .into_iter()
         .find(|i| !skip.contains(&i.board_id)))
 }

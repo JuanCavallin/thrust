@@ -67,8 +67,11 @@ its own generation and evaluation example. Session concurrency affects launcher
 wall time and rate-limit pressure. Worker startup, critical path and merge costs
 belong to the planned execution and can be estimated offline with `speedup.py`.
 Its `cost×` column prices tokens by the models in `.thrust/settings.json` `tiers`.
-Each score carries `costVersion`. Version 2 charges 0.68 minutes of spin-up per
-task (measured) and half of a conflicting task's minutes as rework (assumed).
+Each score carries `costVersion`. Version 3 charges 1.8 minutes of work per changed
+file and 0.68 minutes of spin-up per task (both measured), and half of a conflicting
+task's minutes as rework (assumed). Its `crit` term compares `boardMinutes` with
+`singleMinutes`, one plain agent doing the same work, so a plan that is no faster
+than one agent earns no speed reward. Merge gates are not in either number.
 Scalars from different versions do not compare: rescore both sides first.
 
 `--max-evals` is cumulative and GEPA checks it at iteration boundaries.
@@ -266,6 +269,12 @@ baseline,candidate --budget ...`. Then use `eval.py live-gate --cells ... --delt
 speedup, observed merge collisions and Spearman correlation between Tier 2
 reward gain and live speedup. Refit the simulation priors and repeat evaluation
 if correlation is zero or negative.
+
+To compare two planner prompts before any planner is trained, `eval.py fixture-inputs --fixture
+tools/bench/fixtures/board-w10 --thrust <exe> --candidate-prompt <file> --out <dir>` plans one
+bench fixture with each prompt and writes the same eval inputs. The planning sessions use your
+Claude login and cost money; `planning.json` has the total. On Windows set `CLAUDE_BIN` to the
+native `claude.exe`. Prompts to try live in `tools/planner-opt`.
 
 After separate approval to produce deployable weights, `export_adapter.py`
 merges LoRA locally given passing GRPO and live gate reports. Set `--llama-cpp`

@@ -214,6 +214,105 @@ fn changed_ignored_cargo_lock_misses_the_cache() {
     assert_eq!(cache_rows(&f).len(), 2);
 }
 
+/// Commits `NEEDS`, which the check below reads as "data.s must be here", and leaves `data.s`
+/// itself ignored; `force` commits it anyway.
+fn needs_ignored_file(wt: &Path, force: bool) {
+    std::fs::write(wt.join(".gitignore"), "*.s\nbuild/\n").unwrap();
+    std::fs::write(wt.join("NEEDS"), "x\n").unwrap();
+    std::fs::write(wt.join("data.s"), "x\n").unwrap();
+    git(wt, &["add", "."]);
+    if force {
+        git(wt, &["add", "-f", "data.s"]);
+    }
+    git(wt, &["commit", "-qm", "needs data.s"]);
+}
+
+/// Red where `NEEDS` is without `data.s`, and red without `modules` when `modules` is set.
+fn needs_verify(calls: &Calls, modules: bool) -> VerifyFn<'static> {
+    let calls = calls.clone();
+    Box::new(move |_, cwd| {
+        calls.borrow_mut().push(cwd.to_path_buf());
+        if modules && !cwd.join("modules.s").exists() {
+            ran(1, "boom: no modules")
+        } else if cwd.join("NEEDS").exists() && !cwd.join("data.s").exists() {
+            ran(1, "boom: no data.s")
+        } else {
+            ran(0, "ok")
+        }
+    })
+}
+
+#[test]
+fn a_green_that_needs_an_ignored_file_is_the_tasks_own_red() {
+    let f = setup();
+    let repo = Repo::new();
+    let svc = f.svc();
+    let b = wboard(&svc, &repo, &[("a", "**")]);
+    let (a, wt) = done(&svc, &repo, &b, "a", |wt| needs_ignored_file(wt, false));
+    let calls = Calls::default();
+    run(&svc, &f, opts(needs_verify(&calls, false)));
+    let it = item(&svc, &a);
+    assert_eq!(it.state, ItemState::Red, "{it:?}");
+    assert_eq!(calls.borrow()[0], wt, "the task's worktree goes first");
+    let st = steps(&f, &it.id);
+    let clean = st.iter().find(|s| s.step == "verify_clean").unwrap();
+    assert!(!clean.ok, "{st:?}");
+    let note = task_by_key(&svc, &b, "a-fix-1").note.unwrap_or_default();
+    assert!(
+        note.contains("data.s") && note.contains("clean checkout"),
+        "{note}"
+    );
+    assert!(
+        cache_rows(&f).iter().filter(|(ok, _)| *ok).count() <= 1,
+        "only the base may be known green: {:?}",
+        cache_rows(&f)
+    );
+}
+
+#[test]
+fn a_clean_checkout_is_only_tried_for_loose_ignored_files() {
+    // (loose file committed, only an ignored directory, clean checkouts expected)
+    for (force, dir_only) in [(true, false), (false, true)] {
+        let f = setup();
+        let repo = Repo::new();
+        let svc = f.svc();
+        let b = wboard(&svc, &repo, &[("a", "**")]);
+        let (a, _) = done(&svc, &repo, &b, "a", |wt| {
+            if dir_only {
+                std::fs::write(wt.join(".gitignore"), "build/\n").unwrap();
+                std::fs::create_dir_all(wt.join("build")).unwrap();
+                std::fs::write(wt.join("build/out"), "x\n").unwrap();
+                git(wt, &["add", "."]);
+                git(wt, &["commit", "-qm", "build output"]);
+            } else {
+                needs_ignored_file(wt, force);
+            }
+        });
+        let calls = Calls::default();
+        run(&svc, &f, opts(needs_verify(&calls, false)));
+        assert_eq!(item(&svc, &a).state, ItemState::Landed);
+        assert_eq!(calls.borrow().len(), 1, "{:?}", calls.borrow());
+    }
+}
+
+#[test]
+fn a_repo_whose_clean_checkout_never_passes_keeps_the_worktrees_green() {
+    let f = setup();
+    let repo = Repo::new();
+    let svc = f.svc();
+    let b = wboard(&svc, &repo, &[("a", "**")]);
+    let (a, _) = done(&svc, &repo, &b, "a", |wt| {
+        std::fs::write(wt.join(".gitignore"), "*.s\n").unwrap();
+        std::fs::write(wt.join("modules.s"), "x\n").unwrap();
+        git(wt, &["add", "."]);
+        git(wt, &["commit", "-qm", "installed modules"]);
+    });
+    let calls = Calls::default();
+    run(&svc, &f, opts(needs_verify(&calls, true)));
+    assert_eq!(item(&svc, &a).state, ItemState::Landed);
+    assert_eq!(calls.borrow().len(), 3, "worktree, clean, base");
+}
+
 #[test]
 fn owned_red_records_each_step_with_time_and_exit() {
     let repo = Repo::new();

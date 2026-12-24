@@ -165,3 +165,23 @@ fn a_bad_condition_is_refused_and_the_task_is_left_alone() {
     assert_eq!(code, 2, "{err}");
     assert_eq!(field(c, db, "a", "status"), "ready");
 }
+
+#[test]
+fn a_workers_wait_for_a_file_already_on_the_target_is_released() {
+    let (d, db) = board();
+    let (c, db) = (d.path(), db.as_path());
+    let a = field(c, db, "a", "id");
+    ok(c, db, &["task", "claim", &a, "--session", "w"]);
+    // The worker's branch may be older than the target that has the file.
+    let done = Command::new(env!("CARGO_BIN_EXE_thrust"))
+        .args(["task", "block", &a, "needs the plan"])
+        .args(["--until", "file:plan.json", "--session", "w"])
+        .current_dir(c)
+        .env("THRUST_BOARD_DB", db)
+        .env("THRUST_HEADLESS", "1")
+        .status()
+        .unwrap();
+    assert!(done.success());
+    ok(c, db, &["board", "show"]);
+    assert_eq!(field(c, db, "a", "status"), "ready");
+}

@@ -9,7 +9,8 @@ use std::collections::BTreeSet;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::plan::{InterfaceSpec, PlanFile, PlannedTask, ProblemCode, SpecKind, check_plan};
+use crate::plan::{InterfaceSpec, Needs, PlanFile, PlannedTask, ProblemCode, SpecKind, check_plan};
+use crate::planlint::norm_sig;
 use crate::scope::split_repo;
 
 /// One fix applied, on a task (`key`) or the whole plan.
@@ -27,11 +28,22 @@ const MAX_DEPS: usize = 32;
 /// Mechanical fixes only: trim fields; kebab-case keys and rewrite references; drop self and
 /// unknown dependencies; dedupe keys with a numeric suffix; normalize scope globs (`\` to `/`,
 /// strip `./`, collapse `//`); default `workflowId`; fill a missing spec `at`; then, until
-/// nothing changes: drop `needs: compile`-only dependencies (scaffold mode), fold tests-only
+/// nothing changes: add the dependency on a consumed signature's only producer, drop
+/// `needs: compile`-only dependencies (where Rust stubs can land), fold tests-only
 /// steps, order each SCOPE_CONFLICT pair by adding a dependency from the later task (plan order)
 /// to the earlier one when that adds no cycle, and fold foundation chains within the caps
 /// (scaffold mode).
 pub fn repair(plan: &mut crate::plan::PlanFile, fold_case: bool) -> Vec<Fix> {
+    repair_with(plan, fold_case, false)
+}
+
+/// [`repair`]; with `allow_overlap` a SCOPE_CONFLICT pair stays unordered, for boards whose
+/// merge step combines tasks that write the same files.
+pub fn repair_with(
+    plan: &mut crate::plan::PlanFile,
+    fold_case: bool,
+    allow_overlap: bool,
+) -> Vec<Fix> {
     let mut fixes = Vec::new();
     trim(plan, &mut fixes);
     kebab_keys(plan, &mut fixes);
@@ -45,9 +57,12 @@ pub fn repair(plan: &mut crate::plan::PlanFile, fold_case: bool) -> Vec<Fix> {
     // dependency, a fold merges consumes); run them until none finds anything.
     for _ in 0..plan.tasks.len() + 2 {
         let before = fixes.len();
+        add_producer_edges(plan, &mut fixes);
         drop_compile_edges(plan, fold_case, &mut fixes);
         fold_tests_steps(plan, &mut fixes);
-        order_conflicts(plan, fold_case, &mut fixes);
+        if !allow_overlap {
+            order_conflicts(plan, fold_case, &mut fixes);
+        }
         fold_foundation_chains(plan, &mut fixes);
         if fixes.len() == before {
             break;
@@ -129,10 +144,49 @@ fn fill_spec_at(plan: &mut PlanFile, fixes: &mut Vec<Fix>) {
     }
 }
 
-/// In scaffold mode, drop each dependency that exists only for `needs: compile` consumes
+/// Make a task depend on the producer of what it consumes when the plan forgot to: exactly one
+/// other task produces the signature and nothing the task waits on does. Skipped where a Rust
+/// stub stands in for the producer (`needs: compile`), and where the edge would close a cycle.
+fn add_producer_edges(plan: &mut PlanFile, fixes: &mut Vec<Fix>) {
+    let stubbed = crate::planlint::stubs_can_land(plan);
+    let produces: Vec<BTreeSet<String>> = plan
+        .tasks
+        .iter()
+        .map(|t| t.interfaces().1.iter().map(|s| norm_sig(s)).collect())
+        .collect();
+    for i in 0..plan.tasks.len() {
+        for (sig, needs) in plan.tasks[i].consume_needs() {
+            let sig = norm_sig(&sig);
+            if sig.is_empty() || (stubbed && needs == Needs::Compile) || produces[i].contains(&sig)
+            {
+                continue;
+            }
+            let mut from = (0..plan.tasks.len()).filter(|&p| produces[p].contains(&sig));
+            let (Some(p), None) = (from.next(), from.next()) else {
+                continue;
+            };
+            if reaches(&plan.tasks, i, p)
+                || reaches(&plan.tasks, p, i)
+                || plan.tasks[i].depends_on_keys.len() >= MAX_DEPS
+            {
+                continue;
+            }
+            let dep = plan.tasks[p].key.clone();
+            let t = &mut plan.tasks[i];
+            t.depends_on_keys.push(dep.clone());
+            fix(
+                fixes,
+                &t.key,
+                format!("added dependency on {dep}: it produces `{sig}`, which this task consumes"),
+            );
+        }
+    }
+}
+
+/// Where Rust stubs can land, drop each dependency that exists only for `needs: compile` consumes
 /// (`planlint::compile_only_edges`): the scaffold's stubs compile without the producer.
 fn drop_compile_edges(plan: &mut PlanFile, fold_case: bool, fixes: &mut Vec<Fix>) {
-    if !crate::planlint::scaffold_mode(plan) {
+    if !crate::planlint::stubs_can_land(plan) {
         return;
     }
     let edges: Vec<(usize, String)> = crate::planlint::compile_only_edges(plan, fold_case)
@@ -865,6 +919,23 @@ mod tests {
             report.waves,
             Some(vec![vec!["a".into()], vec!["b".into()], vec!["c".into()]])
         );
+    }
+
+    #[test]
+    fn allowed_overlaps_stay_unordered() {
+        let overlapping = || {
+            plan(vec![
+                task("a", &["src/x.rs"], &[]),
+                task("b", &["src/**"], &[]),
+            ])
+        };
+        let mut ordered = overlapping();
+        repair(&mut ordered, false);
+        assert_eq!(ordered.tasks[1].depends_on_keys, ["a"]);
+        let mut free = overlapping();
+        assert_eq!(repair_with(&mut free, false, true), Vec::new());
+        assert!(free.tasks.iter().all(|t| t.depends_on_keys.is_empty()));
+        assert!(check_plan(&free.tasks, false).ok);
     }
 
     #[test]

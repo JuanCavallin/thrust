@@ -809,6 +809,16 @@ pub fn safe_model(s: &str) -> bool {
     thrust_core::tuning::model_id_ok(s)
 }
 
+/// The tier above `tier`, or `tier` itself when it is the highest or unknown.
+pub fn tier_up(tier: &str) -> &str {
+    TIER_ORDER
+        .iter()
+        .position(|t| *t == tier)
+        .and_then(|i| TIER_ORDER.get(i + 1))
+        .copied()
+        .unwrap_or(tier)
+}
+
 /// The tier's model and its fallback, one tier up (the first higher tier whose model differs),
 /// from the settings' `tiers`. No fallback without a model; a value that is not a
 /// [`safe_model`] is treated as unset.

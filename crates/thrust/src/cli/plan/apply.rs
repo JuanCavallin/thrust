@@ -341,7 +341,7 @@ impl Cx {
                         .iter()
                         .any(|t| t.key == p.key && editable(t.status))
                 });
-                let p = if single && !revises {
+                let mut p = if single && !revises {
                     out.one_task = true;
                     let taken: Vec<String> = view.tasks.iter().map(|t| t.key.clone()).collect();
                     collapse(&plan, &taken, title.as_deref())?
@@ -355,6 +355,8 @@ impl Cx {
                     }
                     plan.clone()
                 };
+                // The added tasks go to the board without the plan file around them.
+                p.tasks = p.tasks_with_rules();
                 let hits = related_hits(&svc, &view, &p.tasks)?;
                 let change = board_change(&view, &p, &hits, fold)?;
                 for t in &change.added {
@@ -407,8 +409,10 @@ impl Cx {
                         verify: None,
                         workspace: None,
                         tasks: change.revised.clone(),
-                        requirements: p.requirements.clone(),
-                        constraints: p.constraints.clone(),
+                        // On the plan's own tasks already: here they would reach the
+                        // board's other tasks too.
+                        requirements: None,
+                        constraints: None,
                         decisions: p.decisions.clone(),
                     };
                     out.file = write_json(&derived(&file, "apply"), &revised)?;

@@ -260,3 +260,38 @@ fn a_plan_title_names_the_new_board_before_the_request() {
     assert_eq!(single["title"], "Two in one", "{single}");
     assert_eq!(single["tasks"][0]["title"], "Two in one", "{single}");
 }
+
+/// The requirement and constraint texts stored with task `key`.
+fn rules_of(repo: &Repo, key: &str) -> (Value, Value) {
+    let c = Connection::open(db_of(repo)).unwrap();
+    let plan: String = c
+        .query_row("SELECT plan_json FROM tasks WHERE key = ?1", [key], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let v: Value = serde_json::from_str(&plan).unwrap();
+    (v["requirements"].clone(), v["constraints"].clone())
+}
+
+#[test]
+fn a_plan_added_to_a_board_keeps_its_rules() {
+    let repo = Repo::new();
+    let id = board(&repo, "Live core", BoardMode::Shared, None);
+    let mut plan: Value =
+        serde_json::from_str(&std::fs::read_to_string(plan_file(&repo)).unwrap()).unwrap();
+    plan["tasks"][0]["covers"] = json!(["R1"]);
+    plan["requirements"] = json!([{"id": "R1", "text": "Rule one."}]);
+    plan["constraints"] = json!(["No new crates."]);
+    let path = repo.dir.path().join("rules.json");
+    std::fs::write(&path, plan.to_string()).unwrap();
+    let path = path.to_string_lossy().into_owned();
+    let v = json_of(&repo, &["plan", "apply", &path, "--board", &id, "--yes"]);
+    assert_eq!(v["target"], "add", "{v}");
+    assert_eq!(
+        rules_of(&repo, "a-more"),
+        (
+            json!([{"id": "R1", "text": "Rule one."}]),
+            json!(["No new crates."])
+        )
+    );
+}

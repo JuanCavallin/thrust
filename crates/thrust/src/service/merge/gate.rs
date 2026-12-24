@@ -158,10 +158,11 @@ pub fn run(cx: &mut GateCx<'_, '_>, item: &MergeItem) -> Result<GateOutcome> {
     }
     let first = run_one(cx, item, cx.worktree, &sha, 1)?;
     if first.r.exit == 0 {
-        if let Some(k) = &key {
+        let out = green(cx, item, &repo_key, sha, false)?;
+        if let (Some(k), GateOutcome::Green { .. }) = (&key, &out) {
             remember(cx.svc, &repo_key, k, true, first.ms)?;
         }
-        return Ok(GateOutcome::Green { sha, flaky: false });
+        return Ok(out);
     }
     let exit = first.r.exit;
     if is_env_failure(exit) {
@@ -188,7 +189,7 @@ pub fn run(cx: &mut GateCx<'_, '_>, item: &MergeItem) -> Result<GateOutcome> {
                 // whole run says the rest is green too.
                 if fails_slow(cx.argv) {
                     flaky(cx, Some(&ids(t)))?;
-                    return Ok(GateOutcome::Green { sha, flaky: true });
+                    return green(cx, item, &repo_key, sha, true);
                 }
             }
             Targeted::Red => red = Some((first.r.output_tail.clone(), Some(t.clone()))),
@@ -202,7 +203,7 @@ pub fn run(cx: &mut GateCx<'_, '_>, item: &MergeItem) -> Result<GateOutcome> {
             let second = run_one(cx, item, cx.worktree, &sha, 2)?;
             if second.r.exit == 0 {
                 flaky(cx, None)?;
-                return Ok(GateOutcome::Green { sha, flaky: true });
+                return green(cx, item, &repo_key, sha, true);
             }
             let exit = second.r.exit;
             if is_env_failure(exit) {
@@ -242,6 +243,89 @@ pub fn run(cx: &mut GateCx<'_, '_>, item: &MergeItem) -> Result<GateOutcome> {
     } else {
         Ok(GateOutcome::BaseRed)
     }
+}
+
+/// The outcome of a verify that passed in the task's worktree at `sha`. Ignored files lying there
+/// (a fixture `.gitignore` hides, never committed) can be why it passed, and would leave the
+/// target red for every later task; with any, the verify must also pass in a clean checkout of
+/// `sha`. A clean checkout of the target that is red too says this repo cannot be checked that way
+/// (it needs installed modules, say), and the worktree's green stands.
+fn green(
+    cx: &mut GateCx<'_, '_>,
+    item: &MergeItem,
+    repo_key: &str,
+    sha: String,
+    flaky: bool,
+) -> Result<GateOutcome> {
+    let loose = loose_ignored(cx.worktree);
+    if loose.is_empty() {
+        return Ok(GateOutcome::Green { sha, flaky });
+    }
+    let repo = cx.repo;
+    let (clean, _) = at_commit(repo, &sha, Slot::Base, |dir| {
+        run_one(cx, item, dir, &sha, 4)
+    })?;
+    if clean.r.exit == 0 {
+        return Ok(GateOutcome::Green { sha, flaky });
+    }
+    if is_env_failure(clean.r.exit) {
+        return Ok(GateOutcome::Env { exit: clean.r.exit });
+    }
+    let base_green = match cx.base_cache.get(cx.t0).copied() {
+        Some(g) => g,
+        None => match check_base(cx, item, repo_key)? {
+            Base::Verdict(g) => g,
+            Base::Env(exit) => return Ok(GateOutcome::Env { exit }),
+            Base::Unusable => unreachable!("a whole base check always gives a verdict"),
+        },
+    };
+    if !base_green {
+        return Ok(GateOutcome::Green { sha, flaky });
+    }
+    let shown: Vec<&str> = loose.iter().take(LOOSE_SHOWN).map(String::as_str).collect();
+    let more = match loose.len().saturating_sub(LOOSE_SHOWN) {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    let why = format!(
+        "\nThe check passes in the task's worktree and fails in a clean checkout of the same \
+         commit. Ignored files that were never committed: {}{more}. For each one the check \
+         needs: rename it to a name git does not ignore and commit it, or get its `.gitignore` \
+         changed.",
+        shown.join(", ")
+    );
+    let out = tail_chars(
+        &clean.r.output_tail,
+        VERIFY_OUTPUT_TAIL.saturating_sub(why.chars().count()),
+    );
+    Ok(GateOutcome::OwnedRed {
+        tail: format!("{out}{why}"),
+    })
+}
+
+/// How many ignored files a red names.
+const LOOSE_SHOWN: usize = 10;
+
+/// Ignored files in `dir` outside ignored directories (`target/`, `node_modules/`) and the files
+/// the cache key already covers. None when git cannot say: the worktree's verdict stands.
+fn loose_ignored(dir: &Path) -> Vec<String> {
+    let git = Git::new(dir);
+    let args = [
+        "status",
+        "--porcelain",
+        "-z",
+        "--ignored=matching",
+        "--untracked-files=all",
+    ];
+    let Ok(out) = git.run(&args) else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .split('\0')
+        .filter_map(|l| l.strip_prefix("!! "))
+        .filter(|p| !p.ends_with('/') && !KEY_FILES.contains(p))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// How many times a failing test is rerun in the task's worktree.
@@ -867,6 +951,7 @@ fn run_one(
     let step = match run {
         1 => "verify",
         2 => "verify_rerun",
+        4 => "verify_clean",
         _ => "base",
     };
     cx.svc.tx(|tx| {
@@ -938,6 +1023,9 @@ pub(super) enum Slot {
     Base,
     /// A batch's integration branch.
     Batch,
+    /// A checkup's look at the target ([`super::checkup`]): never a pool slot, which the
+    /// gate may want meanwhile.
+    Checkup,
 }
 
 /// `f` run in a detached worktree at `rev`: the pool's persistent slot when the pool is on and
@@ -955,6 +1043,7 @@ pub(super) fn at_commit<T>(
         let held = match slot {
             Slot::Base => pool::base_slot(repo, &main, rev),
             Slot::Batch => pool::batch_slot(repo, &main, rev),
+            Slot::Checkup => None,
         };
         if let Some(slot) = held {
             let r = f(&slot.path);
@@ -965,6 +1054,7 @@ pub(super) fn at_commit<T>(
     let prefix = match slot {
         Slot::Base => ".base-",
         Slot::Batch => ".batch-",
+        Slot::Checkup => ".checkup-",
     };
     let dir = main.join(WORKTREES_DIR).join(format!("{prefix}{short}"));
     let p = dir.to_string_lossy().into_owned();

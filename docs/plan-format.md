@@ -66,7 +66,8 @@ and every field in full: `docs/plan-format.md`.
   an agent says.
 - `writeScope`: narrow forward-slash globs. Tasks that can run at the same time need disjoint
   scopes; overlapping scopes need a dependency path between them, or the plan check reports
-  `SCOPE_CONFLICT`.
+  `SCOPE_CONFLICT`. `plan prompt --allow-overlap` and `plan repair --allow-overlap` drop that
+  order for worktree boards, where the merge step combines edits to the same file.
 - `dependsOnKeys`: keys this task waits for. No cycles.
 - `workflowId` (required; `plan repair` fills in `default`): the workstream the task belongs to;
   `default` unless the board has several.
@@ -80,16 +81,26 @@ and every field in full: `docs/plan-format.md`.
   `consumes`.
   - `spec` (at most 50): the shared items as data, `{ "kind", "name", "at", "sig", "fields",
     "implementer" }`. `kind` is `fn`, `type`, `trait`, `cliCommand` or `httpRoute`; `at` is the
-    repo file the item lives in (a `.rs` path inside the implementer's scope); `sig` the exact
-    `pub` signature; `fields` (`{ "name", "ty" }`) a struct's fields; `implementer` the key of
+    repo file the item lives in (a `.rs` or `.go` path inside the implementer's scope); `sig` the
+    exact `pub` signature (Go: see below); `fields` (`{ "name", "ty" }`) a struct's fields; `implementer` the key of
     the task that fills it in. With the scaffold on, `plan apply` writes each item (a `todo!`
     stub for a fn), its `mod` lines and ignored placeholder tests for the criteria, checks them
-    and commits them on the target before the board starts. Rust only; other kinds are checked,
-    not generated.
+    and commits them on the target before the board starts. Rust and Go; other kinds are checked,
+    not generated. The language is that of the `at` file, so one plan may mix them.
+  - A Go entry's `sig` is one `func` head (with its receiver for a method) or one `type`
+    declaration, without body or comments; `name` is the Go name (`Get` or `Store.Get`).
+    `type X struct` takes its members from `fields`; write an interface in full
+    (`type X interface { ... }`). The module is that of the nearest `go.mod`. A fn becomes
+    `panic("not implemented: <implementer>")`; `import` lines are added for the packages the
+    signature names. A name the package already declares is not repeated. A criterion test of
+    the form `[cd <dir> &&] go test [-C <dir>] [./pkg] -run <TestName>` gets a `t.Skip`
+    placeholder in `<pkg>/<task key>_scaffold_test.go`. The check is the board's, else
+    `go build ./...`, then `go vet ./...`, in each touched module.
   - `needs`: consume signature -> `compile` (the default) or `behavior`. A `compile` consume
-    codes against the stub and needs no dependency (`plan repair` drops the edge); a consume
-    whose tests run the producer's code is `behavior`, keeps the edge, and its producer must
-    have a test.
+    codes against the stub and needs no dependency (`plan repair` drops the edge) when every
+    `spec` entry is in a `.rs` file; without Rust stubs it needs the dependency like any other,
+    and `plan repair` adds it when one task produces the signature. A consume whose tests run
+    the producer's code is `behavior`, keeps the edge, and its producer must have a test.
 - `estimate`: `{ "low", "mode", "high" }` in minutes of agent work, `0 <= low <= mode <= high`.
   `plan route` uses these, else the repo's history.
 - `tier`: `local`, `cheap`, `standard` or `frontier`; `.thrust/settings.json` `tiers` maps each
@@ -116,6 +127,9 @@ Pick the cheapest tier that can do the task without guessing:
 - `standard`: everything else.
 - `local`: only when `.thrust/settings.json` `tiers` maps it to a model.
 
+The board's own fix tasks keep the tier of the task they fix. When its tests failed at the merge
+gate, the fix gets the next tier up, once: a second fix gets no higher one.
+
 A task without a tier is lint `TIER_MISSING` (a warning: the runner then picks the default model).
 
 ## Lint codes
@@ -134,7 +148,7 @@ on an error. `plan check` reports `SCOPE_CONFLICT` and schema problems first.
 | `CONSUME_UNPRODUCED` | A consumed interface no task produces or specifies. |
 | `SPEC_INCOMPLETE`, `SPEC_UNOWNED` | An `interfaces.spec` entry lacks a signature, location or implementer, or its file is in no task's scope. |
 | `BEHAVIOR_UNTESTED` | A `behavior` consume whose producer has no test. |
-| `SPEC_INVALID` | An `interfaces.spec` entry with a bad name, a signature that does not parse, a fn or route without exactly one implementer, or an `at` outside the repo or not `.rs`. |
+| `SPEC_INVALID` | An `interfaces.spec` entry with a bad name, a signature that does not parse, a fn or route without exactly one implementer, or an `at` outside the repo or not a `.rs` or `.go` source file. |
 | `CONTRACT_UNIMPLEMENTED` | A spec entry whose implementer is not a task of the plan. |
 | `STUB_MULTI_OWNER`, `STUB_UNOWNED` | A stub's `at` file is in several tasks' scopes, or outside its implementer's scope. |
 | `FROZEN_FILE_IN_SCOPE` | A scope writes a file the landed scaffold froze (contract items no task owns). |

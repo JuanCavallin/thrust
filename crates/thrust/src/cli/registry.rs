@@ -109,16 +109,18 @@ const COMMANDS: &[Cmd] = &[
     },
     Cmd {
         usage: &[
-            "plan lint <file> [--write] | repair <file> [--write] | route <file> [--workers-max N] [--runs N] [--seed N]",
+            "plan lint <file> [--write] | repair <file> [--write] [--allow-overlap] | route <file> [--workers-max N] [--runs N] [--seed N]",
         ],
         values: &["workers-max", "runs", "seed"],
-        bools: &["write"],
+        bools: &["write", "allow-overlap"],
         ..Cmd::NONE
     },
     Cmd {
-        usage: &["plan prompt [<draft>] [--request <t>] [--board <id>] [--budget N] [--no-intake]"],
+        usage: &[
+            "plan prompt [<draft>] [--request <t>] [--board <id>] [--budget N] [--no-intake] [--allow-overlap]",
+        ],
         values: &["request", "budget"],
-        bools: &["no-intake"],
+        bools: &["no-intake", "allow-overlap"],
         ..Cmd::NONE
     },
     Cmd {

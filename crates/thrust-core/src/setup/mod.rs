@@ -348,6 +348,27 @@ pub struct MergeSettings {
     /// Report new Rust clones and canonical API violations in merge notes.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub quality_warnings: bool,
+    /// A conflict fix may also edit the files of the landed changes it conflicts with.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fix_scope: bool,
+    /// A branch that fails where an open fix of another task already works waits for it once.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub wait_for_fix: bool,
+    /// A branch that conflicts where an unclaimed fix already works is merged into that fix.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub group_conflicts: bool,
+    /// Check the target branch as a whole every this many landings and at the end of a run, and
+    /// add follow-up tasks for what turns up. `0` is off.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub checkup_every: u32,
+    /// A checkup also has a small model read the changes for defects.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub checkup_review: bool,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde calls it with a reference
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 impl Default for MergeSettings {
@@ -356,6 +377,11 @@ impl Default for MergeSettings {
             close_satisfied: false,
             batch: DEFAULT_MERGE_BATCH,
             quality_warnings: false,
+            fix_scope: false,
+            wait_for_fix: false,
+            group_conflicts: false,
+            checkup_every: 0,
+            checkup_review: false,
         }
     }
 }

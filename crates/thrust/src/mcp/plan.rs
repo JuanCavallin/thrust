@@ -298,7 +298,7 @@ impl<'a> Cx<'a> {
             Ok(plan) => plan,
             Err(error) => return Ok(invalid_plan("plan_repair", args, error)),
         };
-        let r = repair_out(plan, self.fold_case());
+        let r = repair_out(plan, self.fold_case(), false);
         let mut v: Value = serde_json::from_str(&json_line(&r)).expect("a repair serializes");
         let mut repaired = v
             .as_object_mut()

@@ -806,7 +806,12 @@ impl Cx {
                     return Err(usage("missing reason"));
                 }
                 let svc = self.svc()?;
-                let t = match self.a.value("until") {
+                let until = self.a.value("until");
+                let t = match until {
+                    // A worker of `thrust run`: the runner tells its block from a person's.
+                    _ if std::env::var_os("THRUST_HEADLESS").is_some_and(|v| !v.is_empty()) => {
+                        svc.block_by_worker(&id, &reason, until)?
+                    }
                     Some(until) => svc.block_until(&id, &reason, until)?,
                     None => svc.block(&id, &reason)?,
                 };
@@ -1135,7 +1140,7 @@ impl Cx {
         let bid = self.board_id(&svc)?;
         let before = svc.show(&bid)?;
         let dry = self.a.has("dry-run");
-        let r = svc.replan(&bid, &plan.tasks, dry)?;
+        let r = svc.replan(&bid, &plan.tasks_with_rules(), dry)?;
         let key_of = |id: &str| {
             before
                 .tasks

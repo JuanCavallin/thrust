@@ -318,6 +318,45 @@ fn merge_run_force_drains_a_paused_board_by_hand() {
     assert!(has_file(&repo, "main", "src/a/new.txt"));
 }
 
+/// A board's repository is its `.git` directory. Git before 2.45 refuses to work from inside one
+/// when `safe.bareRepository` is `explicit`, which some terminals set for every command.
+#[test]
+fn merge_run_lands_where_git_refuses_bare_repositories() {
+    let repo = Repo::new();
+    git(&repo.root, &["checkout", "-q", "--detach"]);
+    let f = setup();
+    let svc = f.svc();
+    let b = board(
+        &svc,
+        &repo,
+        BoardMode::Worktree,
+        Some("main"),
+        &[("a", "src/a/**")],
+        Some(&["git", "--version"]),
+    );
+    let (a, _) = done(&svc, &repo, &b, "a", "s1", |wt| {
+        add_commit(wt, "src/a/new.txt", "new\n");
+    });
+    let out = assert_cmd::Command::cargo_bin("thrust")
+        .unwrap()
+        .args(["merge", "run", "--once", "--board", &b])
+        .current_dir(&repo.root)
+        .env("THRUST_BOARD_DB", f.path())
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "safe.bareRepository")
+        .env("GIT_CONFIG_VALUE_0", "explicit")
+        .output()
+        .unwrap();
+    assert_eq!(
+        item(&svc, &a).state,
+        ItemState::Landed,
+        "{} {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(has_file(&repo, "main", "src/a/new.txt"));
+}
+
 /// Work a person merged by hand is recorded without a check, and says so; other queued work and
 /// agents' own sessions get nothing from it.
 #[test]

@@ -12,7 +12,7 @@ use crate::scope::{Scope, overlaps, split_repo, to_repo_path};
 
 /// Task fields the plan carries verbatim for `board push` (checked, never interpreted here,
 /// except by the [`PlannedTask`] helpers that read the planner's fields).
-pub const EXTRA_FIELDS: [&str; 12] = [
+pub const EXTRA_FIELDS: [&str; 14] = [
     "tier",
     "effort",
     "skills",
@@ -25,6 +25,8 @@ pub const EXTRA_FIELDS: [&str; 12] = [
     "estimate",
     "expand",
     "executor",
+    "requirements",
+    "constraints",
 ];
 
 /// One acceptance criterion of a planned task.
@@ -100,6 +102,20 @@ impl PlannedTask {
     /// The requirement ids the task covers (`covers`); empty when absent.
     pub fn covers(&self) -> Vec<String> {
         str_list(self.extra.get("covers"))
+    }
+
+    /// The text of the requirements the task covers, as [`PlanFile::tasks_with_rules`] put it
+    /// on the task.
+    pub fn requirements(&self) -> Vec<Requirement> {
+        self.extra
+            .get("requirements")
+            .and_then(|r| check_requirements("", r).ok())
+            .unwrap_or_default()
+    }
+
+    /// The plan's rules for every task, as [`PlanFile::tasks_with_rules`] put them on the task.
+    pub fn constraints(&self) -> Vec<String> {
+        str_list(self.extra.get("constraints"))
     }
 
     /// The task's three-point estimate in minutes (`estimate`), when it has one.
@@ -217,6 +233,43 @@ pub struct PlanFile {
     pub constraints: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decisions: Option<Vec<PlanDecision>>,
+}
+
+impl PlanFile {
+    /// The tasks as a board stores them. A board keeps tasks, not the plan file, so each task
+    /// takes the text of the requirements it covers and the plan's constraints (without the
+    /// `review:` entries, which are for the reviewer): its worker sees nothing else of the plan.
+    /// Rules a task already carries are kept.
+    pub fn tasks_with_rules(&self) -> Vec<PlannedTask> {
+        let constraints: Vec<&String> = self
+            .constraints
+            .iter()
+            .flatten()
+            .filter(|c| !c.starts_with("review:"))
+            .collect();
+        self.tasks
+            .iter()
+            .map(|t| {
+                let mut t = t.clone();
+                let covers = t.covers();
+                let covered: Vec<&Requirement> = self
+                    .requirements
+                    .iter()
+                    .flatten()
+                    .filter(|r| covers.contains(&r.id))
+                    .collect();
+                if !covered.is_empty() && !t.extra.contains_key("requirements") {
+                    t.extra
+                        .insert("requirements".into(), serde_json::json!(covered));
+                }
+                if !constraints.is_empty() && !t.extra.contains_key("constraints") {
+                    t.extra
+                        .insert("constraints".into(), serde_json::json!(constraints));
+                }
+                t
+            })
+            .collect()
+    }
 }
 
 /// A schema issue: the dotted path to the field and zod's message.
@@ -416,7 +469,7 @@ fn parse_plan_file_with(json: &str, min_workflow: usize) -> Result<PlanFile, Pla
         }
     }
     if let Some(r) = o.get("requirements") {
-        out.requirements = Some(check_requirements(r).map_err(PlanError::Requirements)?);
+        out.requirements = Some(check_requirements("", r).map_err(PlanError::Requirements)?);
     }
     if let Some(c) = o.get("constraints") {
         let c = check_str_array("", Some(c), (0, 50), (1, 500)).map_err(PlanError::Constraints)?;
@@ -429,12 +482,12 @@ fn parse_plan_file_with(json: &str, min_workflow: usize) -> Result<PlanFile, Pla
 }
 
 /// `requirements`: `[{"id", "text"}]`; unknown keys are dropped.
-fn check_requirements(v: &Value) -> Result<Vec<Requirement>, Issue> {
-    check_array("", Some(v), 0, 100)?
+fn check_requirements(path: &str, v: &Value) -> Result<Vec<Requirement>, Issue> {
+    check_array(path, Some(v), 0, 100)?
         .iter()
         .enumerate()
         .map(|(i, r)| {
-            let path = i.to_string();
+            let path = join(path, &i.to_string());
             let o = check_object(&path, Some(r))?;
             Ok(Requirement {
                 id: check_str(&join(&path, "id"), o.get("id"), 1, 40)?,
@@ -668,6 +721,8 @@ fn check_extra(name: &str, v: &Value, lenient: bool) -> Result<(), Issue> {
             }
         }
         "covers" => check_str_array(name, some, (0, 50), (1, 40)).map(drop),
+        "requirements" => check_requirements(name, v).map(drop),
+        "constraints" => check_str_array(name, some, (0, 50), (1, 500)).map(drop),
         "interfaces" => {
             let o = check_object(name, some)?;
             only_keys(name, o, &["consumes", "produces", "spec", "needs"])?;
@@ -830,6 +885,8 @@ fn parse_planned_task_with(v: &Value, min_workflow: usize) -> Result<PlannedTask
         "estimate",
         "expand",
         "executor",
+        "requirements",
+        "constraints",
     ] {
         let Some(x) = o.get(name) else { continue };
         if name == "criteria" {
@@ -1547,6 +1604,39 @@ mod tests {
             json!({"mode": "deferred", "reason": "too big to plan now"}),
         );
         t
+    }
+
+    #[test]
+    fn tasks_carry_the_rules_their_plan_gives_them() {
+        let mut bare = base();
+        bare["key"] = json!("bare");
+        bare["writeScope"] = json!(["bare.rs"]);
+        let text = json!({
+            "tasks": [planner_task(), bare],
+            "requirements": [
+                {"id": "R1", "text": "Split only after a lower-case letter."},
+                {"id": "R9", "text": "Nobody covers this."},
+            ],
+            "constraints": ["No new crates.", "review: check the error paths"],
+        })
+        .to_string();
+        let mut file = parse_plan_file(&text).unwrap();
+        file.tasks = file.tasks_with_rules();
+        let rule = Requirement {
+            id: "R1".into(),
+            text: "Split only after a lower-case letter.".into(),
+        };
+        // R2 has no text in the plan; `review:` entries are for the reviewer.
+        assert_eq!(file.tasks[0].requirements(), std::slice::from_ref(&rule));
+        assert_eq!(file.tasks[0].constraints(), ["No new crates."]);
+        assert!(file.tasks[1].requirements().is_empty());
+        assert_eq!(file.tasks[1].constraints(), ["No new crates."]);
+        // It still parses, and rules a task already carries are kept.
+        let again = serde_json::to_string(&file).unwrap();
+        let mut again = parse_plan_file(&again).unwrap();
+        assert_eq!(again.tasks, file.tasks);
+        again.requirements.as_mut().unwrap()[0].text = "Another plan's R1.".into();
+        assert_eq!(again.tasks_with_rules()[0].requirements(), [rule]);
     }
 
     #[test]

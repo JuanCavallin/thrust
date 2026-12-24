@@ -283,6 +283,11 @@ fn brief_has_every_section_and_intake_only_for_an_interactive_planner() {
     assert_eq!(v["asker"], "headless");
     assert!(v["intake"].is_null());
 
+    // A request of several pages reaches the planner whole: a cut one loses its last parts.
+    let long = format!("{} the last part", "word ".repeat(3000));
+    let v = r.json(&["plan", "prompt", "--request", &long]);
+    assert!(v["brief"].as_str().unwrap().contains("the last part"));
+
     // The map keeps to --budget.
     let v = r.json(&["plan", "prompt", "--request", "x", "--budget", "120"]);
     assert_eq!(v["archMap"]["budget"], 120);

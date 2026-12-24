@@ -927,14 +927,21 @@ mod tests {
         std::fs::create_dir_all(d.path().join(".thrust")).unwrap();
         std::fs::write(
             d.path().join(SETTINGS_FILE),
-            r#"{"mode":"shared","merge":{"batch":1,"qualityWarnings":true},"verifier":{"mode":"shadow","model":"opus"},"run":{"mode":"overnight"}}"#,
+            r#"{"mode":"shared","merge":{"batch":1,"qualityWarnings":true,"fixScope":true,"waitForFix":true,"groupConflicts":true},"verifier":{"mode":"shadow","model":"opus"},"run":{"mode":"overnight"}}"#,
         )
         .unwrap();
         let s = settings(d.path(), &SetupReport::default(), &IntakeAnswers::default());
         let text = settings_json(d.path(), &s);
         let v: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(v["merge"]["batch"], 1);
-        assert_eq!(v["merge"]["qualityWarnings"], true);
+        for key in [
+            "qualityWarnings",
+            "fixScope",
+            "waitForFix",
+            "groupConflicts",
+        ] {
+            assert_eq!(v["merge"][key], true, "{key}");
+        }
         assert_eq!(v["verifier"]["mode"], "shadow");
         assert_eq!(v["verifier"]["model"], "opus");
         assert_eq!(v["run"]["mode"], "overnight");

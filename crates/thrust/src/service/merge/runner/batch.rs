@@ -32,7 +32,7 @@ use super::{
 use crate::service::merge::advance::{AdvanceError, advance};
 use crate::service::merge::classify::Infra;
 use crate::service::merge::gate::{GateOutcome, Slot, at_commit};
-use crate::service::merge::queue::{self, ItemState, MergeItem};
+use crate::service::merge::queue::{self, MergeItem};
 use crate::service::merge::{
     GateStep, branch_sha, commit_of, git_err, main_worktree, record_gate_step, run_ident,
 };
@@ -62,7 +62,7 @@ pub(super) fn group(
     if max < 2 || board.merge_approval != "auto" {
         return Ok(vec![first.clone()]);
     }
-    let queued = svc.read(|c| queue::list_in(c, Some(&board.id), Some(ItemState::Queued)))?;
+    let queued = svc.read(|c| super::fixes::gateable(c, Some(&board.id)))?;
     let group: Vec<MergeItem> = queued.into_iter().take(max).collect();
     Ok(if group.first().is_some_and(|i| i.id == first.id) {
         group

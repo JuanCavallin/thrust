@@ -4,14 +4,17 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::json;
 use thrust_core::state::{BoardStatus, TaskStatus};
 use thrust_core::unblock::{Cond, Probe, Unblock};
+use thrust_git::Git;
+use thrust_store::rusqlite::OptionalExtension;
 use thrust_store::{EventType, rusqlite};
 
 use super::decision::decision_answered_in;
+use super::merge;
 use super::{
     BoardError, Code, Result, Service, StatusOpts, Task, TaskPatch, get_board, list_tasks,
     must_board, must_task,
@@ -19,6 +22,22 @@ use super::{
 use crate::clock;
 
 const UNBLOCK_WHEN_SQL: &str = "SELECT unblock_when FROM tasks WHERE id = ?1";
+
+/// The `meta` key holding the reason of the one block of a task the runner took back.
+fn retried_key(task_id: &str) -> String {
+    format!("task.retriedBlock:{task_id}")
+}
+
+/// What [`Service::retry_on_target`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Retry {
+    /// Back to ready, on top of the target.
+    Released,
+    /// The branch already holds the target's tip: worth asking again once it moves.
+    NotYet,
+    /// The task stays blocked, for this reason.
+    Never(&'static str),
+}
 
 /// The live machine: PATH lookups on a fresh PATH, available memory, files under the repo root;
 /// plus the board facts (answered decisions, settled boards) read from the store beforehand.
@@ -108,23 +127,178 @@ impl Service<'_> {
     /// Blocks a task like [`Service::block`], with a condition that releases it on its own.
     /// `until` is parsed and stored normalized (`after:30m` becomes an absolute time now).
     pub fn block_until(&self, task_id: &str, reason: &str, until: &str) -> Result<Task> {
-        let cond = Unblock::parse(until, self.unix_now()?)
-            .map_err(|e| BoardError::new(Code::Invalid, e.to_string()))?;
+        self.block_with(task_id, reason, Some(until), false)
+    }
+
+    /// The block of the session that holds the task: recorded under that session, so
+    /// [`Service::blocked_by`] can tell it from a person's.
+    pub fn block_by_worker(
+        &self,
+        task_id: &str,
+        reason: &str,
+        until: Option<&str>,
+    ) -> Result<Task> {
+        self.block_with(task_id, reason, until, true)
+    }
+
+    /// Whether `until` waits only for programs that are there already. A worker that blocks on
+    /// those misses something else (the gate refuses the program, say): released at once, it
+    /// would block again for the same reason, over and over. A file on the target is no such
+    /// case: the worker's branch may be older.
+    fn already_there(&self, task_id: &str, until: &Unblock, now: i64) -> Result<bool> {
+        if !until.conds().iter().all(|c| matches!(c, Cond::Needs(_))) {
+            return Ok(false);
+        }
+        let board = self.read(|c| must_board(c, &must_task(c, task_id)?.board_id))?;
+        let root = main_worktree(&board.repo_root).unwrap_or_default();
+        Ok(until.holds(&SystemProbe::new(root, now)))
+    }
+
+    fn block_with(
+        &self,
+        task_id: &str,
+        reason: &str,
+        until: Option<&str>,
+        by_holder: bool,
+    ) -> Result<Task> {
+        let cond = match until {
+            Some(u) => {
+                let now = self.unix_now()?;
+                let until = Unblock::parse(u, now)
+                    .map_err(|e| BoardError::new(Code::Invalid, e.to_string()))?;
+                (!by_holder || !self.already_there(task_id, &until, now)?)
+                    .then(|| until.to_string())
+            }
+            None => None,
+        };
         self.tx(|tx| {
+            let task = must_task(tx, task_id)?;
             Self::set_status(
                 tx,
-                &must_task(tx, task_id)?,
+                &task,
                 TaskStatus::Blocked,
                 StatusOpts {
                     reason: Some(reason),
+                    session: task.claimed_by.as_deref().filter(|_| by_holder),
                     clear_claim: true,
                     patch: TaskPatch {
-                        unblock_when: Some(Some(cond.to_string())),
+                        unblock_when: Some(cond.clone()),
                         ..Default::default()
                     },
-                    ..Default::default()
                 },
             )
+        })
+    }
+
+    /// Whether `task_id` is blocked and `session`, its worker, is who blocked it.
+    pub(crate) fn blocked_by(&self, task_id: &str, session: &str) -> Result<bool> {
+        self.read(|c| {
+            if must_task(c, task_id)?.status != TaskStatus::Blocked {
+                return Ok(false);
+            }
+            let by: Option<String> = c.query_row(
+                "SELECT session_id FROM events WHERE task_id = ?1 AND type = 'task.status'
+                 ORDER BY seq DESC LIMIT 1",
+                [task_id],
+                |r| r.get(0),
+            )?;
+            Ok(by.as_deref() == Some(session))
+        })
+    }
+
+    /// Why the worker of `task_id` blocked it, when [`Service::retry_on_target`] took that block
+    /// back.
+    pub(crate) fn retried_block(&self, task_id: &str) -> Result<Option<String>> {
+        self.read(|c| {
+            Ok(c.query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                [retried_key(task_id)],
+                |r| r.get(0),
+            )
+            .optional()?)
+        })
+    }
+
+    /// Gives a task its worker blocked one more session when the target moved past the commit
+    /// its branch started from: what the worker missed may have landed since. The branch is
+    /// rebased onto the target first; a conflict, or uncommitted changes, leave the task blocked.
+    /// Once per task, and never for a block that waits on a decision, a board, a time or memory.
+    pub(crate) fn retry_on_target(&self, task_id: &str) -> Result<Retry> {
+        let (task, board, cond) = self.read(|c| {
+            let t = must_task(c, task_id)?;
+            let b = must_board(c, &t.board_id)?;
+            let cond: Option<String> = c.query_row(UNBLOCK_WHEN_SQL, [task_id], |r| r.get(0))?;
+            Ok((t, b, cond))
+        })?;
+        let waits = cond.as_deref().is_some_and(|c| {
+            Unblock::parse(c, 0).is_ok_and(|u| {
+                !u.conds()
+                    .iter()
+                    .all(|c| matches!(c, Cond::Needs(_) | Cond::File(_)))
+            })
+        });
+        if task.status != TaskStatus::Blocked
+            || !board.status.is_open()
+            || waits
+            || self.retried_block(task_id)?.is_some()
+        {
+            return Ok(Retry::Never(
+                "it is not a block one more session could clear",
+            ));
+        }
+        let (Some(wt), Some(target)) = (task.review_worktree.as_deref(), &board.target_ref) else {
+            return Ok(Retry::Never("it has no worktree"));
+        };
+        let wt = Path::new(wt);
+        let Some(tip) = merge::branch_sha(&Git::new(&board.repo_root), target)? else {
+            return Ok(Retry::Never("the target branch is gone"));
+        };
+        match merge::catch_up(wt, task.review_branch.as_deref(), &tip) {
+            merge::CatchUp::Current => return Ok(Retry::NotYet),
+            merge::CatchUp::Failed => {
+                return Ok(Retry::Never("its branch does not rebase onto the target"));
+            }
+            merge::CatchUp::Moved => {}
+        }
+        self.tx(|tx| {
+            let now = must_task(tx, task_id)?;
+            let current: Option<String> =
+                tx.query_row(UNBLOCK_WHEN_SQL, [task_id], |r| r.get(0))?;
+            // Re-checked under the lock: a person may have acted on the task since.
+            if now.status != TaskStatus::Blocked || now.reason != task.reason || current != cond {
+                return Ok(Retry::Never("its status changed"));
+            }
+            let board = must_board(tx, &now.board_id)?;
+            if !board.status.is_open() {
+                return Ok(Retry::Never("the board is closed"));
+            }
+            let tasks = list_tasks(tx, &board.id)?;
+            let ready = Self::set_status(tx, &now, TaskStatus::Ready, StatusOpts::default())?;
+            let deps_done = now.depends_on.iter().all(|d| {
+                tasks
+                    .iter()
+                    .any(|t| t.id == *d && t.status == TaskStatus::Done)
+            });
+            if board.status != BoardStatus::Running || !deps_done {
+                Self::set_status(tx, &ready, TaskStatus::Pending, StatusOpts::default())?;
+            }
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![
+                    retried_key(task_id),
+                    task.reason.as_deref().unwrap_or_default()
+                ],
+            )?;
+            Self::event(
+                tx,
+                &board.id,
+                EventType::TaskUnblocked,
+                json!({ "target": tip }),
+                Some(task_id),
+                None,
+            )?;
+            Ok(Retry::Released)
         })
     }
 

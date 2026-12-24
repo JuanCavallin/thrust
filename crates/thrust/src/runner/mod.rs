@@ -26,7 +26,8 @@
 //!
 //! A board a person pauses (`board pause`): the sessions running finish, but no new session and no
 //! merge gate starts ([`crate::service::merge::held_by_pause`]), and the run ends once idle. The
-//! runner's own plan-limit pause (above) only waits for the reset and still merges.
+//! runner's own plan-limit pause (above) only waits for the reset and still merges. A run also
+//! ends once idle when a red base holds its queued merges and the target has not moved.
 //!
 //! Checkpoints ([`recover::checkpoint`]): whenever the runner ends a session itself (kill, plan
 //! limit, interruption, startup recovery) the worktree's leftovers become a WIP commit on
@@ -96,10 +97,11 @@ use thrust_core::execmode::ExecMode;
 use thrust_core::sim::estimate::{self, Priors};
 use thrust_core::state::{BoardStatus, TaskStatus};
 use thrust_store::rusqlite::{OptionalExtension, params};
-use thrust_store::{OpenMode, Store};
+use thrust_store::{EventType, OpenMode, Store};
 
 use crate::clock::{self, Clock, iso};
 use crate::proc::{DiskGuard, MemInfo, build_volume};
+use crate::service::merge::checkup;
 use crate::service::{BoardMode, Service, Task};
 use admit::{Decision, Inputs, SessionMem, Workers, human_size};
 use limits::{GENERIC_RATE_LIMIT_BACKOFF, PlanLimit, PlanWindow, SessionCaps};
@@ -141,6 +143,8 @@ pub const MAX_PAUSE: SignedDuration = SignedDuration::from_hours(8 * 24);
 const RENEW_EVERY: Duration = Duration::from_secs(30);
 /// How often a merge drain is retried while items wait and none is running here.
 const MERGE_RETRY: Duration = Duration::from_secs(2);
+/// How often the run asks whether a checkup of the target is due.
+const CHECKUP_EVERY: Duration = Duration::from_secs(5);
 /// How long a stopping runner waits for a killed session to exit.
 const KILL_WAIT: Duration = Duration::from_secs(5);
 /// How long an ending runner waits for its merge drain.
@@ -537,6 +541,23 @@ pub fn task_budget(timeout: Duration, task: &Task, priors: &Priors) -> Duration 
     })
 }
 
+/// The workers the board's last `plan.forecast` event recommends; `None` without one.
+fn planned_workers(store: &Store, board_id: &str) -> Option<u64> {
+    let data: String = store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT data_json FROM events WHERE board_id = ?1 AND type = ?2
+                 ORDER BY seq DESC LIMIT 1",
+                [board_id, EventType::PlanForecast.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?)
+        })
+        .ok()
+        .flatten()?;
+    serde_json::from_str::<serde_json::Value>(&data).ok()?["workers"].as_u64()
+}
+
 /// The [`SessionMem`] estimate stored in `meta` (seeded when absent or unreadable).
 fn read_session_mem(store: &Store) -> SessionMem {
     let stored = store
@@ -568,13 +589,15 @@ fn write_session_mem(store: &Store, mem: SessionMem) -> Result<(), RunError> {
 
 /// Whether the board has merge items still to drain. The queued items of a board a person
 /// paused do not count: no new merge gate starts while it is paused ([`merge::held_by_pause`]),
-/// so the run must not wait for them. A gate already running does.
+/// so the run must not wait for them. Neither does an item that waits for a fix: the fix is what
+/// the run works on, or it ends without it. A gate already running does.
 ///
 /// [`merge::held_by_pause`]: crate::service::merge::held_by_pause
 fn merges_in_flight(store: &Store, board_id: &str) -> Result<bool, RunError> {
+    use crate::service::merge::{ItemState, queue, runner::fixes};
     store
         .read(|c| {
-            Ok(c.query_row(
+            let any = c.query_row(
                 "SELECT EXISTS (SELECT 1 FROM merge_items m JOIN boards b ON b.id = m.board_id
                    WHERE m.board_id = ?1
                      AND (m.state = 'running'
@@ -583,8 +606,14 @@ fn merges_in_flight(store: &Store, board_id: &str) -> Result<bool, RunError> {
                                    OR EXISTS (SELECT 1 FROM meta WHERE key = ?2)))))",
                 params![board_id, pause_key(board_id)],
                 |r| r.get::<_, bool>(0),
-            )?)
+            )?;
+            if !any {
+                return Ok(Ok(false));
+            }
+            Ok(queue::list_in(c, Some(board_id), Some(ItemState::Running))
+                .and_then(|r| Ok(!r.is_empty() || !fixes::gateable(c, Some(board_id))?.is_empty())))
         })
+        .map_err(failed)?
         .map_err(failed)
 }
 
@@ -600,14 +629,15 @@ fn spawn_merge(
     fold_case: bool,
     stop: Arc<AtomicBool>,
     disk: DiskGuard,
-) -> JoinHandle<()> {
+) -> JoinHandle<Option<String>> {
     std::thread::spawn(move || {
         use crate::service::merge::lock::{Acquire, MergeLock};
         let Ok(Acquire::Got(lock)) = MergeLock::acquire(&db) else {
-            return;
+            return None;
         };
-        let Ok(mut store) = Store::open(&db, OpenMode::ReadWrite) else {
-            return;
+        let mut store = match Store::open(&db, OpenMode::ReadWrite) {
+            Ok(s) => s,
+            Err(e) => return Some(e.to_string()),
         };
         clock::install(&mut store);
         let svc = Service::new(&store, fold_case);
@@ -639,7 +669,32 @@ fn spawn_merge(
             park_if_stopped(&stop);
             r
         });
-        let _ = crate::service::merge::runner::drain_with(&svc, &lock, o);
+        crate::service::merge::runner::drain_with(&svc, &lock, o)
+            .err()
+            .map(|e| e.to_string())
+    })
+}
+
+/// Makes a due checkup on a thread with its own store; joins to lines for the log. It takes no
+/// merge lock: it only reads the target.
+fn spawn_checkup(
+    db: PathBuf,
+    board: crate::service::Board,
+    main: PathBuf,
+    due: checkup::Due,
+    fold_case: bool,
+    stop: Arc<AtomicBool>,
+) -> JoinHandle<Vec<String>> {
+    std::thread::spawn(move || {
+        let mut store = match Store::open(&db, OpenMode::ReadWrite) {
+            Ok(s) => s,
+            Err(e) => return vec![format!("checkup: {e}")],
+        };
+        clock::install(&mut store);
+        let svc = Service::new(&store, fold_case);
+        let judge = crate::service::judge::Judge::cli(checkup::REVIEW_TIMEOUT);
+        checkup::run(&svc, &board, &main, &due, judge.as_ref(), &stop)
+            .unwrap_or_else(|e| vec![format!("checkup: {e}")])
     })
 }
 
@@ -668,11 +723,18 @@ struct Runner<'s> {
     opts: RunOptions,
     fold_case: bool,
     active: Vec<Session>,
-    merge: Option<JoinHandle<()>>,
+    merge: Option<JoinHandle<Option<String>>>,
+    /// Why the last merge thread failed: the same failure is logged once.
+    merge_error: Option<String>,
+    checkup: Option<JoinHandle<Vec<String>>>,
+    checkup_asked: Option<Instant>,
     report: RunReport,
     /// Tasks that failed to start in this run; not retried until the next run.
     skip: HashSet<String>,
     stop_claiming: bool,
+    /// Tasks (id, key) their own worker blocked in this run and that may get one more session
+    /// once the target has moved ([`Runner::retry_blocked`]).
+    blocked: Vec<(String, String)>,
     /// Expected memory of one session, persisted in `meta`.
     session_mem: SessionMem,
     /// The last memory reading and when it was taken.
@@ -865,6 +927,14 @@ pub fn run(
         opts.machine.cpus,
         human_size(session_mem.bytes())
     ));
+    if let (Some(planned), Some(max)) = (planned_workers(store, &board.id), opts.workers.max())
+        && planned > max as u64
+    {
+        log(&format!(
+            "the plan recommends {planned} workers and this run allows {max}: ready tasks may \
+             wait (raise it with --workers auto:{planned})"
+        ));
+    }
     let start_workers = opts.workers;
     let start_charge = session_mem.bytes();
     let (route_tuning, route_merge_batch) = if opts.adaptive_route == adaptive::Mode::Off {
@@ -884,6 +954,8 @@ pub fn run(
         fold_case,
         active: Vec::new(),
         merge: None,
+        checkup: None,
+        checkup_asked: None,
         report: RunReport {
             run_id: run_id.clone(),
             board_id: board.id.clone(),
@@ -893,9 +965,11 @@ pub fn run(
         opts,
         skip: HashSet::new(),
         stop_claiming: false,
+        blocked: Vec::new(),
         session_mem,
         mem: None,
         mem_at: None,
+        merge_error: None,
         last_wait: None,
         disk_held: false,
         workers: start_workers,
@@ -987,6 +1061,7 @@ impl Runner<'_> {
             }
             if last_unblock.is_none_or(|t| t.elapsed() >= self.opts.unblock_every) {
                 self.release_satisfied(log);
+                self.retry_blocked(log);
                 self.regulate(log);
                 last_unblock = Some(Instant::now());
             }
@@ -1015,7 +1090,11 @@ impl Runner<'_> {
                 && !self.disk_low("merge gate", log)
             {
                 if let Some(h) = self.merge.take() {
-                    let _ = h.join();
+                    let e = h.join().unwrap_or_else(|_| Some("it panicked".to_owned()));
+                    if let Some(e) = e.as_ref().filter(|_| e != self.merge_error) {
+                        log(&format!("the merge queue failed and is tried again: {e}"));
+                    }
+                    self.merge_error = e;
                 }
                 self.merge = Some(spawn_merge(
                     self.opts.session.db.clone(),
@@ -1027,14 +1106,32 @@ impl Runner<'_> {
                 last_merge = Some(Instant::now());
             }
 
-            if self.active.is_empty() && merge_idle && !in_flight {
+            self.checkup(false, log);
+            if self.active.is_empty() && merge_idle {
+                // What just landed may be what a blocked worker missed.
+                self.retry_blocked(log);
                 let status = self.board()?.status;
                 let waiting_reset = status == BoardStatus::Paused && paused_until.is_some();
                 let claimable = status == BoardStatus::Running
                     && !self.stop_claiming
                     && !self.ready_tasks(false)?.is_empty();
                 if !waiting_reset && !claimable {
-                    return Ok(());
+                    if !in_flight {
+                        // The last checkup can find work for a board that is still open.
+                        if !self.checkup(true, log) {
+                            return Ok(());
+                        }
+                        std::thread::sleep(Duration::from_millis(200));
+                        continue;
+                    }
+                    if let Some(sha) = self.red_base()? {
+                        log(&format!(
+                            "merges paused: the target is red at {}; the queued merges wait \
+                             until it moves (or `thrust merge approve`)",
+                            sha.get(..12).unwrap_or(&sha)
+                        ));
+                        return Ok(());
+                    }
                 }
             }
             std::thread::sleep(if self.active.is_empty() {
@@ -1055,6 +1152,30 @@ impl Runner<'_> {
         if let Err(e) = crate::service::record_activity(&self.svc, &s.id, &delta) {
             crate::hooks::log_error(self.svc.store().path(), "activity", &e.to_string());
         }
+    }
+
+    /// The target tip whose red base holds every queued merge of the board, when no gate is
+    /// running and the target has not moved since: nothing an idle run does can change that, so
+    /// it must not wait for those merges.
+    fn red_base(&self) -> Result<Option<String>, RunError> {
+        use crate::service::merge::{paused_at, target_still_at};
+        let (paused, running) = self
+            .svc
+            .read(|c| {
+                let running: bool = c.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM merge_items
+                       WHERE board_id = ?1 AND state = 'running')",
+                    params![self.board_id],
+                    |r| r.get(0),
+                )?;
+                Ok((paused_at(c, &self.board_id)?, running))
+            })
+            .map_err(failed)?;
+        let Some(sha) = paused else {
+            return Ok(None);
+        };
+        let still = !running && target_still_at(&self.board()?, &sha).map_err(failed)?;
+        Ok(still.then_some(sha))
     }
 
     fn board(&self) -> Result<crate::service::Board, RunError> {
@@ -1257,6 +1378,85 @@ impl Runner<'_> {
             Ok(_) => {}
             Err(e) => log(&format!("could not re-check blocked tasks: {e}")),
         }
+    }
+
+    /// Starts a due checkup of the target ([`checkup`]) and logs a finished one. `ending`: nothing
+    /// is left to run or merge. True while one runs. Trouble here is logged, never fatal.
+    fn checkup(&mut self, ending: bool, log: &mut dyn FnMut(&str)) -> bool {
+        if let Some(h) = self.checkup.take_if(|h| h.is_finished()) {
+            for line in h
+                .join()
+                .unwrap_or_else(|_| vec!["checkup: panicked".into()])
+            {
+                log(&line);
+            }
+            // Its follow-up tasks come first; the next look asks again.
+            self.checkup_asked = None;
+            return true;
+        }
+        if self.checkup.is_some() {
+            return true;
+        }
+        let asked = self.checkup_asked;
+        if self.stop_claiming || (!ending && asked.is_some_and(|t| t.elapsed() < CHECKUP_EVERY)) {
+            return false;
+        }
+        self.checkup_asked = Some(Instant::now());
+        let found = checkup::place(&self.svc, &self.board_id).and_then(|place| {
+            let Some((board, main)) = place else {
+                return Ok(None);
+            };
+            let due = checkup::due(&self.svc, &board, &main, ending)?;
+            Ok(due.map(|d| (board, main, d)))
+        });
+        match found {
+            Ok(Some((board, main, due))) if !self.disk_low("checkup", log) => {
+                self.checkup = Some(spawn_checkup(
+                    self.opts.session.db.clone(),
+                    board,
+                    main,
+                    due,
+                    self.fold_case,
+                    self.opts.stop.clone(),
+                ));
+                true
+            }
+            Ok(_) => false,
+            Err(e) => {
+                log(&format!("checkup: {e}"));
+                false
+            }
+        }
+    }
+
+    /// Gives the tasks this run's workers blocked themselves one more session on top of the
+    /// target, once it has moved past their branch ([`Service::retry_on_target`]). A failure is
+    /// logged, never fatal: the task stays blocked.
+    fn retry_blocked(&mut self, log: &mut dyn FnMut(&str)) {
+        use crate::service::unblock::Retry;
+        if self.stop_claiming {
+            return;
+        }
+        let svc = &self.svc;
+        self.blocked
+            .retain(|(id, key)| match svc.retry_on_target(id) {
+                Ok(Retry::NotYet) => true,
+                Ok(Retry::Released) => {
+                    log(&format!(
+                        "{key}: its worker blocked it on an older target; one more session \
+                         continues it on the current one"
+                    ));
+                    false
+                }
+                Ok(Retry::Never(why)) => {
+                    log(&format!("{key}: stays blocked: {why}"));
+                    false
+                }
+                Err(e) => {
+                    log(&format!("{key}: could not retry the blocked task: {e}"));
+                    false
+                }
+            });
     }
 
     /// The regulation tick (docs/autonomy.md): stall triggers and, on a Bounded board, its
@@ -1571,7 +1771,12 @@ impl Runner<'_> {
                 Ok(x) => x,
                 Err(e) => {
                     log(&format!("cannot start task {task_id}: {e}"));
-                    self.skip.insert(task_id.to_owned());
+                    // One that is not ready any more was taken since the list was read, by a
+                    // join of the merge queue or another session, and can become ready again.
+                    let now = self.svc.get_task(task_id).map_err(failed)?;
+                    if now.is_some_and(|t| t.status == TaskStatus::Ready) {
+                        self.skip.insert(task_id.to_owned());
+                    }
                     return Ok(());
                 }
             };
@@ -1622,9 +1827,22 @@ impl Runner<'_> {
             .and_then(|h| thrust_core::handoff::render(&h, HANDOFF_CHARS).ok())
             .map(|h| format!("## Previous attempt\n{h}"))
             .unwrap_or_default();
+        let retried = self
+            .svc
+            .retried_block(&task.id)
+            .map_err(failed)?
+            .map(|why| {
+                format!(
+                    "An earlier session blocked this task: {}\nOther work has landed since and \
+                     this branch now sits on top of it: check whether that still holds.",
+                    quote_untrusted(&why)
+                )
+            })
+            .unwrap_or_default();
         let context = [
             spawn::verify_line(verify.as_deref()),
             files,
+            retried,
             previous,
             clean_handoff,
         ]
@@ -1982,7 +2200,12 @@ impl Runner<'_> {
                     )
                 }
             }
-            End::Done if claim == Claim::Gone => ("done".to_owned(), String::new(), 0),
+            End::Done if claim == Claim::Gone => {
+                if self.svc.blocked_by(&s.task_id, &s.id).map_err(failed)? {
+                    self.blocked.push((s.task_id.clone(), s.task_key.clone()));
+                }
+                ("done".to_owned(), String::new(), 0)
+            }
             End::Done
                 if self.opts.continuation
                     && recover::knee_restarted(self.store, &s.id).map_err(RunError::Failed)? =>

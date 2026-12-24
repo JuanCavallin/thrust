@@ -2,7 +2,7 @@
 //! `--write` rewrites the file.
 //!
 //! Exit 0 when the repaired plan passes `plan check`, else 1. `--write` rewrites the file only
-//! when there was a fix, as pretty JSON in the object form (`{"request", ..., "tasks"}`) with LF
+//! when there was a fix (`--allow-overlap` leaves tasks that write the same files unordered), as pretty JSON in the object form (`{"request", ..., "tasks"}`) with LF
 //! endings. Fixes and problems name task keys from the file, so the text form prints them only
 //! inside the untrusted block.
 
@@ -21,7 +21,7 @@ impl Cx {
         })?;
         let fold_case = self.fold_case();
         let mechanical = thrust_core::plan::parse_plan_file_lenient(&text)
-            .map(|plan| repair_out(plan, fold_case));
+            .map(|plan| repair_out(plan, fold_case, self.a.has("allow-overlap")));
         let candidate = if !mechanical.as_ref().is_ok_and(|r| r.check.ok)
             && std::env::var_os("THRUST_PLANNER_SIDECAR").is_some()
         {

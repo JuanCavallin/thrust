@@ -1157,8 +1157,32 @@ pub fn sub_scope_hint(task: &Task) -> String {
     )
 }
 
+/// The most characters each list of the plan's rules takes in a prompt, so long ones cannot push
+/// the required part over [`REQUIRED_BUDGET`] and keep the session from starting.
+const RULES_CAP: usize = 8_000;
+
+/// `title` and as many whole `rules` as fit [`RULES_CAP`]; it says how many it left out. Empty
+/// without rules.
+fn rule_lines(title: &str, rules: &[String]) -> String {
+    if rules.is_empty() {
+        return String::new();
+    }
+    let mut out = format!("{title}:\n");
+    let mut used = 0;
+    for (i, r) in rules.iter().enumerate() {
+        used += r.chars().count() + 1;
+        if used > RULES_CAP {
+            out.push_str(&format!("[{} more left out]\n", rules.len() - i));
+            break;
+        }
+        out.push_str(r);
+        out.push('\n');
+    }
+    out
+}
+
 /// The task as the session's prompt: what done means (acceptance, the criteria's tests, the
-/// exact interfaces), the scope, why a fix task exists (its note: the gate's failure or the
+/// plan's requirements and constraints, the exact interfaces), the scope, why a fix task exists (its note: the gate's failure or the
 /// conflict, as untrusted data), and `context` (the gate's verify line and the memory block).
 pub fn prompt(
     task: &Task,
@@ -1182,6 +1206,18 @@ pub fn prompt(
         if !tests.is_empty() {
             spec.push_str(&format!("Criteria:\n{}\n", tests.join("\n")));
         }
+        let rules: Vec<String> = plan
+            .requirements()
+            .iter()
+            .map(|r| format!("- {}: {}", r.id, r.text))
+            .collect();
+        spec.push_str(&rule_lines("Requirements this task covers", &rules));
+        let rules: Vec<String> = plan
+            .constraints()
+            .iter()
+            .map(|c| format!("- {c}"))
+            .collect();
+        spec.push_str(&rule_lines("Constraints every task obeys", &rules));
         let (consumes, produces) = plan.interfaces();
         if !consumes.is_empty() {
             spec.push_str(&format!(
@@ -1240,8 +1276,10 @@ pub fn prompt(
          {spec}\
          Write scope (edits outside it are denied): {scope}\n{note}\n\
          Work only in {wt}. Read only what the task needs. {edits}\n\
-         If you find needed work outside your write scope, propose it with the `task_propose` \
-         tool. Record durable repo facts with the `memory_propose` tool, citing the files.\n\
+         If your task needs a file outside your write scope, such as an old test whose expectation \
+         your change replaces, ask for it with the `scope_request` tool: it is often granted at \
+         once. Propose other work you find with the `task_propose` tool. Record durable repo \
+         facts with the `memory_propose` tool, citing the files.\n\
          {finish}\n\
          Once it succeeds, end with a one-line reply: the board already records what landed.\n\
          {context}",
@@ -2129,9 +2167,9 @@ pub fn scaffold_section(
     let mut lines = Vec::new();
     for m in mine {
         lines.push(match &m.kind {
-            MarkerKind::Stub => format!("your stub: {}:{} (replace the todo!)", m.path, m.line),
+            MarkerKind::Stub => format!("your stub: {}:{} (replace the panic)", m.path, m.line),
             MarkerKind::Placeholder { criterion } => format!(
-                "your placeholder test: {}:{} for {criterion} (write it, remove the ignore)",
+                "your placeholder test: {}:{} for {criterion} (write it, remove the ignore or skip)",
                 m.path, m.line
             ),
             MarkerKind::Allow => format!("your allow marker: {}:{} (drop it)", m.path, m.line),

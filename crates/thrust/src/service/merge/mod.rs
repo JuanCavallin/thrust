@@ -3,6 +3,7 @@
 //! target branch.
 
 pub mod advance;
+pub mod checkup;
 pub mod classify;
 pub mod conflict;
 pub mod gate;
@@ -338,6 +339,44 @@ pub(crate) fn start_from(wt: &Path, base: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// What [`catch_up`] did to a task's branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CatchUp {
+    /// The branch already contains the target's tip.
+    Current,
+    /// The branch now sits on top of it.
+    Moved,
+    /// It could not be moved (uncommitted changes, a conflict, another branch); it is unchanged.
+    Failed,
+}
+
+/// Rebases the task branch checked out at `wt` onto `base`, the target's tip. Untracked files
+/// stay; tracked changes that are not committed, or a conflict, leave the branch as it was.
+pub(crate) fn catch_up(wt: &Path, branch: Option<&str>, base: &str) -> CatchUp {
+    let git = Git::new(wt);
+    let on = git.run(&["symbolic-ref", "--short", "-q", "HEAD"]);
+    if branch.is_none() || on.ok().map(|o| o.text().trim().to_owned()).as_deref() != branch {
+        return CatchUp::Failed;
+    }
+    match worktree::is_ancestor(&git, base, "HEAD") {
+        Ok(true) => return CatchUp::Current,
+        Ok(false) if !mid_rebase(wt) => {}
+        _ => return CatchUp::Failed,
+    }
+    if run_ident(
+        &git,
+        &["-c", "rebase.autoStash=false", "rebase", "-q", base],
+    )
+    .is_ok()
+    {
+        return CatchUp::Moved;
+    }
+    if mid_rebase(wt) {
+        let _ = git.run(&["rebase", "--abort"]);
+    }
+    CatchUp::Failed
+}
+
 // ---- git helpers for the merge path (hooks are off in every `Git` call) -------------------------
 
 /// `git rev-parse --verify <rev>^{commit}`.
@@ -493,6 +532,18 @@ pub(crate) fn paused_at(c: &thrust_store::Conn, board_id: &str) -> Result<Option
         |r| r.get(0),
     )
     .optional()?)
+}
+
+/// Whether the board's target is still at `sha`, the tip a base-red gate paused its merges at
+/// ([`paused_at`]). Once it moved, someone may have fixed the base and merges are gated again.
+pub(crate) fn target_still_at(board: &super::Board, sha: &str) -> Result<bool> {
+    let now = board
+        .target_ref
+        .as_deref()
+        .map(|t| branch_sha(&Git::new(&board.repo_root), t))
+        .transpose()?
+        .flatten();
+    Ok(now.as_deref() == Some(sha))
 }
 
 pub(crate) fn set_paused(tx: &thrust_store::Tx, board_id: &str, t0: Option<&str>) -> Result<()> {

@@ -216,7 +216,7 @@ fn contained_run_reverts_outside_scope_and_keeps_the_rest() {
         assert!(note.contains(p), "{p}: {note}");
     }
     assert!(
-        note.contains(&format!("task propose --update {}", fx.task)),
+        note.contains(&format!("task scope-request {} --path", fx.task)),
         "{note}"
     );
     assert_eq!(read(&fx.wt, "README.md"), "hello\n");
@@ -464,7 +464,7 @@ fn stop_and_task_done_wait_for_out_of_scope_changes() {
         reason.contains("README.md") && reason.contains("docs/new.md"),
         "{reason}"
     );
-    assert!(reason.contains("task propose --update"), "{reason}");
+    assert!(reason.contains("task scope-request "), "{reason}");
 
     let store = fx.store();
     let svc = Service::new(&store, fx.repo.id().fold_case);

@@ -272,7 +272,7 @@ impl<'s> Service<'s> {
             .iter()
             .map(|t| (t.key.clone(), new_task_id()))
             .collect();
-        for p in &plan.tasks {
+        for p in &plan.tasks_with_rules() {
             self.insert_planned(tx, &board_id, p, &ids, &at)?;
         }
         let mut data = json!({ "title": row.title, "tasks": plan.tasks.len() });

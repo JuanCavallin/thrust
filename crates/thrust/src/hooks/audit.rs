@@ -204,7 +204,7 @@ pub(super) fn at_stop(
         })
         .map_err(s)?;
         notes.push(format!(
-            "thrust gate: changes outside the writeScope of task {id} ({shown}) remain in its worktree: {paths}. Revert them (restore a changed file from HEAD, delete a new one), or ask for the scope: `thrust task propose --update {id} --scope \"<paths>\" --reason \"<why>\"`; if neither is possible, `thrust task block {id} \"<why>\"`. `task done` is refused until they are gone.",
+            "thrust gate: changes outside the writeScope of task {id} ({shown}) remain in its worktree: {paths}. Revert them (restore a changed file from HEAD, delete a new one), or ask for each path: `thrust task scope-request {id} --path <path> --kind mechanical|additive|modifying|breaking --why \"<why>\"`; if neither is possible, `thrust task block {id} \"<why>\"`. `task done` is refused until they are gone.",
             id = t.id,
             shown = t.write_scope.join(", "),
             paths = shown_paths(&left),
@@ -426,7 +426,7 @@ fn finish(
         ));
     }
     note.push(format!(
-        "Write inside the scope; to change those paths, ask for the scope: `thrust task propose --update {id} --scope \"<paths>\" --reason \"<why>\"`."
+        "Write inside the scope; to change another path, ask for it: `thrust task scope-request {id} --path <path> --kind mechanical|additive|modifying|breaking --why \"<why>\"`."
     ));
     Ok(Some(note.join(" ")))
 }

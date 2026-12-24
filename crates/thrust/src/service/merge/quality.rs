@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use thrust_core::archmap::quality::{Location, clones, raw_process_commands};
+use thrust_core::archmap::quality::{Location, clones, long_clones, raw_process_commands};
 use thrust_core::setup::Settings;
 use thrust_git::Git;
 
@@ -19,10 +19,25 @@ const SOURCE_PATHS: &[&str] = &[
     ":(exclude,glob)**/generated/**",
     ":(exclude,glob)**/*_test.rs",
 ];
+/// The source a checkup looks at: Go too.
+pub(super) const SOURCES: &[&str] = &[
+    ":(glob)**/*.rs",
+    ":(glob)**/*.go",
+    ":(exclude,glob)**/tests/**",
+    ":(exclude,glob)**/testdata/**",
+    ":(exclude,glob)**/fixtures/**",
+    ":(exclude,glob)**/vendor/**",
+    ":(exclude,glob)**/target/**",
+    ":(exclude,glob)**/generated/**",
+    ":(exclude,glob)**/*_test.rs",
+    ":(exclude,glob)**/*_test.go",
+];
 /// The most source one revision may hold. Source bytes only: the path and line number `git grep`
 /// puts before every line can triple its output.
 const MAX_TREE_BYTES: usize = 12 * 1024 * 1024;
 const MAX_WARNINGS: usize = 8;
+
+type Edits = BTreeMap<String, Vec<std::ops::Range<usize>>>;
 
 pub(super) fn warnings(repo: &Git, base: &str, head: &str) -> Vec<String> {
     let enabled = main_worktree(repo)
@@ -37,7 +52,34 @@ pub(super) fn warnings(repo: &Git, base: &str, head: &str) -> Vec<String> {
     scan(&git, base, head).unwrap_or_else(|why| vec![format!("quality check incomplete: {why}")])
 }
 
-fn scan(git: &Git, base: &str, head: &str) -> Result<Vec<String>, &'static str> {
+/// Long passages that `head` has once more than `base`: the files of both copies, and a line on
+/// where they are.
+pub(super) fn copies(
+    repo: &Git,
+    base: &str,
+    head: &str,
+) -> Result<Vec<(Vec<String>, String)>, &'static str> {
+    let git = repo.clone().with_timeout(Duration::from_secs(30));
+    let edits = edits(&git, base, head, SOURCES)?;
+    if edits.is_empty() {
+        return Ok(Vec::new());
+    }
+    let after = sources(&git, head, SOURCES)?;
+    let before = sources(&git, base, SOURCES)?;
+    let place = |l: &Location<'_>| format!("{}:{}-{}", l.path, l.lines.start, l.lines.end);
+    Ok(long_clones(&before, &after, &edits, MAX_WARNINGS)
+        .iter()
+        .map(|(a, b)| {
+            (
+                vec![a.path.to_owned(), b.path.to_owned()],
+                format!("{} repeats {}", place(a), place(b)),
+            )
+        })
+        .collect())
+}
+
+/// The lines `head` adds to the files of `paths`.
+fn edits(git: &Git, base: &str, head: &str, paths: &[&str]) -> Result<Edits, &'static str> {
     let mut args = vec![
         "diff",
         "--no-ext-diff",
@@ -52,17 +94,20 @@ fn scan(git: &Git, base: &str, head: &str) -> Result<Vec<String>, &'static str> 
         head,
         "--",
     ];
-    args.extend(SOURCE_PATHS);
-    let diff = git.run(&args).map_err(|_| "could not read the Rust diff")?;
-    let diff = std::str::from_utf8(&diff.stdout).map_err(|_| "the Rust diff is not UTF-8")?;
-    let edits =
-        thrust_core::weaken::added_ranges(diff).map_err(|_| "could not parse the Rust diff")?;
+    args.extend(paths);
+    let diff = git.run(&args).map_err(|_| "could not read the diff")?;
+    let diff = std::str::from_utf8(&diff.stdout).map_err(|_| "the diff is not UTF-8")?;
+    thrust_core::weaken::added_ranges(diff).map_err(|_| "could not parse the diff")
+}
+
+fn scan(git: &Git, base: &str, head: &str) -> Result<Vec<String>, &'static str> {
+    let edits = edits(git, base, head, SOURCE_PATHS)?;
     if edits.is_empty() {
         return Ok(Vec::new());
     }
 
-    let after = sources(git, head)?;
-    let before = sources(git, base)?;
+    let after = sources(git, head, SOURCE_PATHS)?;
+    let before = sources(git, base, SOURCE_PATHS)?;
     let mut notes = Vec::new();
     for (path, ranges) in &edits {
         if let Some(text) = after.get(path) {
@@ -89,7 +134,7 @@ fn scan(git: &Git, base: &str, head: &str) -> Result<Vec<String>, &'static str> 
     Ok(notes)
 }
 
-fn sources(git: &Git, rev: &str) -> Result<BTreeMap<String, String>, &'static str> {
+fn sources(git: &Git, rev: &str, paths: &[&str]) -> Result<BTreeMap<String, String>, &'static str> {
     let mut args = vec![
         "grep",
         "-I",
@@ -103,13 +148,13 @@ fn sources(git: &Git, rev: &str) -> Result<BTreeMap<String, String>, &'static st
         rev,
         "--",
     ];
-    args.extend(SOURCE_PATHS);
+    args.extend(paths);
     let out = match git.run(&args) {
         Ok(out) => out,
         Err(thrust_git::GitError::Failed { code: Some(1), .. }) => return Ok(BTreeMap::new()),
-        Err(_) => return Err("could not read committed Rust source"),
+        Err(_) => return Err("could not read the committed source"),
     };
-    let text = std::str::from_utf8(&out.stdout).map_err(|_| "Rust source is not UTF-8")?;
+    let text = std::str::from_utf8(&out.stdout).map_err(|_| "the source is not UTF-8")?;
     parse_sources(text, MAX_TREE_BYTES)
 }
 
@@ -130,7 +175,7 @@ fn parse_sources(text: &str, max_bytes: usize) -> Result<BTreeMap<String, String
             .ok_or("invalid git grep source line")?;
         source_bytes += code.len() + 1;
         if source_bytes > max_bytes {
-            return Err("the Rust source exceeds the scan limit");
+            return Err("the source exceeds the scan limit");
         }
         let (_, path) = name.split_once(':').ok_or("invalid git grep revision")?;
         let file = files.entry(path.to_owned()).or_default();
@@ -169,7 +214,7 @@ mod tests {
         assert_eq!(files[path], "foo\nbar\n");
         assert_eq!(
             parse_sources(&text, 7),
-            Err("the Rust source exceeds the scan limit")
+            Err("the source exceeds the scan limit")
         );
     }
 }

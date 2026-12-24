@@ -2,12 +2,18 @@
 
 import argparse
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
 import random
+import shutil
 import statistics
+import subprocess
+import sys
+import tempfile
 
+import study
 from reward import MODES, TERMS, completion_text, corpus, prompt_for, read_jsonl, reward_input, score_batch
 from train import add_model_options, load_model, render_prompt
 
@@ -229,11 +235,112 @@ def live_inputs(args):
                 raise ValueError(f"{name} has no valid plan for {live_task}")
             plans[name][live_task] = json.loads(row["completion"])
         deltas[live_task] = candidate[key]["reward"]["scalar"] - baseline[key]["reward"]["scalar"]
+    write_live_inputs(args.out, args.mode, plans, deltas)
+
+def write_live_inputs(out, mode, plans, deltas, **arm):
     for name, data in plans.items():
-        (args.out / f"{name}-plans.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
-    (args.out / "tier2-deltas.json").write_text(json.dumps(deltas, indent=2), encoding="utf-8")
-    arms = {name: {"kind": "thrust", "mode": args.mode, "plansFile": f"{name}-plans.json"} for name in plans}
-    (args.out / "arms.json").write_text(json.dumps({"arms": arms}, indent=2), encoding="utf-8")
+        (out / f"{name}-plans.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
+    (out / "tier2-deltas.json").write_text(json.dumps(deltas, indent=2), encoding="utf-8")
+    (out / "reward-version").write_text(study.reward_version(), encoding="utf-8")
+    arms = {name: {"kind": "thrust", "mode": mode, "plansFile": f"{name}-plans.json", **arm} for name in plans}
+    (out / "arms.json").write_text(json.dumps({"arms": arms}, indent=2), encoding="utf-8")
+
+
+def run_thrust(thrust, repo, env, *command):
+    result = subprocess.run(
+        [str(thrust), *command], cwd=repo, env=env, capture_output=True, encoding="utf-8", timeout=300)
+    if result.returncode or not result.stdout.strip():
+        raise RuntimeError(f"thrust {' '.join(command[:2])} failed: {(result.stderr or result.stdout).strip()[-600:]}")
+    return result.stdout
+
+
+def plan_problem(thrust, repo, env, path):
+    """Repair the plan in place; what still fails its check, or None."""
+    try:
+        run_thrust(thrust, repo, env, "plan", "repair", str(path.resolve()), "--write", "--json")
+        run_thrust(thrust, repo, env, "plan", "check", str(path.resolve()))
+    except RuntimeError as error:
+        return str(error)
+    return None
+
+
+def planner_claude():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "planner-opt"))
+    from optimize import claude
+
+    return claude
+
+
+REPLY = """
+
+## Reply
+
+You have no tools, so do not run the commands above. Reply with the complete plan file as one
+JSON object and nothing else: no prose and no code fence."""
+
+
+def fixture_inputs(args):
+    """Plan one bench fixture with two planner prompts and write its live eval inputs."""
+    task = f"fixtures/{args.fixture.name}"
+    request = (args.fixture / "request.md").read_text(encoding="utf-8")
+    solution = args.fixture / "solution"
+    changed = sorted(p.relative_to(solution).as_posix() for p in solution.rglob("*") if p.is_file())
+    claude = planner_claude()
+    args.out.mkdir(parents=True, exist_ok=True)
+    thrust = args.thrust.resolve() if args.thrust.exists() else args.thrust
+    prompts = {"baseline": args.baseline_prompt, "candidate": args.candidate_prompt}
+    plans, rows, usage = {}, [], []
+    with tempfile.TemporaryDirectory(prefix="thrust-fixture-", ignore_cleanup_errors=True) as tmp:
+        repo = Path(tmp) / "repo"
+        shutil.copytree(args.fixture / "repo", repo)
+        git = ("git", "-c", "user.name=eval", "-c", "user.email=eval@localhost", "-c", "commit.gpgsign=false")
+        for command in (("init", "-q"), ("add", "-A"), ("commit", "-q", "--allow-empty", "-m", "base")):
+            subprocess.run([*git, *command], cwd=repo, check=True, capture_output=True)
+        env = {**os.environ, "THRUST_BOARD_DB": str(Path(tmp) / "planner.sqlite"), "THRUST_PLANNER_SIDECAR": ""}
+        facts = json.loads(run_thrust(thrust, repo, {**env, "THRUST_PLANNER_PROMPT_FILE": ""},
+                                      "plan", "score", "--export-facts", "--json"))
+        briefs = {}
+        for name, prompt in prompts.items():
+            env["THRUST_PLANNER_PROMPT_FILE"] = str(prompt.resolve()) if prompt else ""
+            briefs[name] = run_thrust(thrust, repo, env, "plan", "prompt", "--request", request, "--no-intake")
+            (args.out / f"{name}-brief.md").write_text(briefs[name], encoding="utf-8")
+
+        def plan(name):
+            """Ask for the plan, with one correction turn, as a planner reading `plan repair` gets."""
+            path = args.out / f"{name}-plan.json"
+            own = {**env, "THRUST_BOARD_DB": str(Path(tmp) / f"{name}.sqlite")}
+            prompt = briefs[name] + REPLY
+            for _ in range(2):
+                reply, _ = claude(prompt, args.model, 900, effort=args.effort, record_usage=usage.append)
+                path.write_text(completion_text(reply), encoding="utf-8")
+                problem = plan_problem(thrust, repo, own, path)
+                if not problem:
+                    return
+                prompt = f"{briefs[name]}\n\n## Your last reply\n\n{reply}\n\n## Its errors\n\n{problem}{REPLY}"
+            raise ValueError(f"The {name} plan fails plan check: {problem}")
+
+        try:
+            with ThreadPoolExecutor(2) as pool:
+                list(pool.map(plan, prompts))
+        finally:
+            # What planning cost is worth knowing even when a plan is refused.
+            cost = sum(row.get("total_cost_usd", 0) for row in usage)
+            (args.out / "planning.json").write_text(
+                json.dumps({"cost_usd": cost, "sessions": usage}, indent=2), encoding="utf-8")
+        for name in prompts:
+            path = args.out / f"{name}-plan.json"
+            text = path.read_text(encoding="utf-8")
+            plans[name] = {task: json.loads(text)}
+            rows.append(reward_input({"changed": changed, "facts": facts}, args.mode, text))
+    if plans["baseline"] == plans["candidate"]:
+        raise ValueError("Both prompts gave the same plan: there is nothing to compare")
+    baseline, candidate = score_batch(rows, thrust)
+    for name, reward in (("baseline", baseline), ("candidate", candidate)):
+        if not reward["valid"]:
+            raise ValueError(f"The {name} plan scores as invalid")
+    write_live_inputs(args.out, args.mode, plans, {task: candidate["scalar"] - baseline["scalar"]},
+                      workers=args.workers)
+    print(json.dumps({"baseline": baseline, "candidate": candidate, "cost_usd": cost}, indent=2))
 
 
 def live_cells(args):
@@ -259,6 +366,46 @@ def live_cells(args):
     if set(deltas) != {task for task, _ in by_pair}:
         raise ValueError("Live run did not measure every selected task")
     return result
+
+
+def record_pairs(args):
+    """Append a finished live run to the study's evidence, one row per pair."""
+    version = args.deltas.with_name("reward-version").read_text(encoding="utf-8").strip()
+    if version != study.reward_version():
+        raise ValueError("These deltas were scored by another reward: run live-inputs again")
+    rows = [{**row, "id": f"{args.series}/{row['id']}", "reward": version} for row in live_cells(args)]
+    if not all(row[arm]["wall_sec"] > 0 for row in rows for arm in ("baseline", "candidate")):
+        raise ValueError("Live wall times must be positive")
+    old = args.out.read_text(encoding="utf-8") if args.out.is_file() else ""
+    seen = {(row["id"], row["reward"]) for row in map(json.loads, filter(str.strip, old.splitlines()))}
+    if any((row["id"], version) in seen for row in rows):
+        raise ValueError(f"Series {args.series} is already recorded")
+    if old and not old.endswith("\n"):
+        old += "\n"
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(old + "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8", newline="\n")
+    return {"recorded": len(rows), **study.live_evidence(args.out, version)}
+
+
+def record_single(args):
+    """Add runs of one plain session (the `native` arm) to the recorded pairs of the same tasks."""
+    version = study.reward_version()
+    rows = read_jsonl(args.out)
+    recorded = 0
+    for cell in read_jsonl(args.cells):
+        if not cell.get("final") or cell["arm"] != "native":
+            continue
+        name = f"{cell['task']}/{cell['run']}"
+        if cell["status"] == "infra" or not cell["wallSec"] > 0:
+            raise ValueError(f"The single-agent run of {name} has no result (infra)")
+        pairs = [r for r in rows if r["reward"] == version and r["id"].endswith("/" + name) and "single" not in r]
+        if not pairs:
+            raise ValueError(f"No pair waits for a single-agent run of {name}")
+        for row in pairs:
+            row["single"] = {"wall_sec": cell["wallSec"], "landed": cell["status"] == "landed"}
+        recorded += 1
+    args.out.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8", newline="\n")
+    return {"recorded": recorded, **study.live_evidence(args.out, version)}
 
 
 def main():
@@ -291,6 +438,24 @@ def main():
     inputs.add_argument("--mapping", type=Path, required=True)
     inputs.add_argument("--mode", choices=MODES, required=True)
     inputs.add_argument("--out", type=Path, required=True)
+    fixture = sub.add_parser("fixture-inputs", help="Plan one bench fixture with two prompts for a live run")
+    fixture.add_argument("--fixture", type=Path, required=True)
+    fixture.add_argument("--thrust", type=Path, required=True)
+    fixture.add_argument("--candidate-prompt", type=Path, required=True)
+    fixture.add_argument("--baseline-prompt", type=Path, help="Default: the plain planner brief")
+    fixture.add_argument("--mode", choices=MODES, default="default")
+    fixture.add_argument("--workers", type=int, default=2)
+    fixture.add_argument("--model", default="opus")
+    fixture.add_argument("--effort")
+    fixture.add_argument("--out", type=Path, required=True)
+    record = sub.add_parser("live-pairs", help="Append a finished live run to the study's evidence")
+    record.add_argument("--cells", type=Path, required=True)
+    record.add_argument("--deltas", type=Path, required=True)
+    record.add_argument("--series", required=True, help="A name for this live run, used once")
+    record.add_argument("--out", type=Path, default=study.PAIRS)
+    single = sub.add_parser("live-single", help="Add single-agent runs to the recorded pairs of the same tasks")
+    single.add_argument("--cells", type=Path, required=True)
+    single.add_argument("--out", type=Path, default=study.PAIRS)
     live = sub.add_parser("live-gate")
     source = live.add_mutually_exclusive_group(required=True)
     source.add_argument("--pairs", type=Path)
@@ -305,8 +470,17 @@ def main():
         return
     if args.command == "compare" and args.compare_prompts and not (args.report_only and args.baseline):
         parser.error("--compare-prompts requires --baseline and --report-only")
+    if args.command == "live-pairs":
+        print(json.dumps(record_pairs(args), indent=2))
+        return
+    if args.command == "live-single":
+        print(json.dumps(record_single(args), indent=2))
+        return
     if args.command == "live-inputs":
         live_inputs(args)
+        return
+    if args.command == "fixture-inputs":
+        fixture_inputs(args)
         return
     if args.command == "live-gate" and args.cells and not args.deltas:
         parser.error("--cells requires --deltas")

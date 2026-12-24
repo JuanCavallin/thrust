@@ -66,3 +66,16 @@ changes):
   method in `docs/measurement.md`, the scaffold must cut the critical path by 20% or more with
   no rise in the merge-gate red rate. If it misses either after the measurement, it is removed
   and the non-goal is restored.
+
+## 2026-12-24: Go
+
+The scaffold also generates Go, chosen per entry by the `at` file (`.rs` or `.go`), so "Rust only
+at first" above no longer holds. The decision is otherwise unchanged; where Go differs:
+
+- The module is that of the nearest `go.mod`. A package is a directory, so a name any of its files
+  declares is not declared again. An append to an existing file puts its `import` lines below the
+  package clause; `go.mod` is never edited.
+- Stubs are `panic("not implemented: <key>") // thrust-scaffold`; placeholders are tests with
+  `t.Skip("thrust-scaffold:<key>:<criterion>")` in `<key>_scaffold_test.go`.
+- The check is the board's, else `go build ./...`, then `go vet ./...`, per touched module.
+- There is no `mod` wiring, so no orphan check.

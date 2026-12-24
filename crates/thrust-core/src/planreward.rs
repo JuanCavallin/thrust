@@ -23,10 +23,14 @@ pub struct Facts {
     pub tests_for: BTreeMap<String, Vec<String>>,
 }
 
-/// Raise this with any change to [`SPINUP_MIN`] or [`REWORK_FRAC`]: scores under different
+/// Raise this with any change to the costs below or to how `crit` uses them: scores under different
 /// costs do not compare, so both sides of a comparison are rescored under one version.
 /// Version 1 took both from [`CostModel::default`](crate::sim::CostModel), at 0.5 each.
-pub const COST_VERSION: u32 = 2;
+/// Version 2 assumed 5 minutes per file and measured `crit` against the plan's own summed work.
+pub const COST_VERSION: u32 = 3;
+/// Minutes of work per changed file. The midpoint of two measurements, 2026-12-23: 2.25 over
+/// 34 one-session tasks of this repo and 1.33 over five Tide boards of 21 tasks.
+const FILE_MIN: f64 = 1.8;
 /// Minutes a session spends before its work starts: the median of 11 sessions, 2026-12-22.
 /// Fixed here, so that a new simulator default does not move the training signal.
 const SPINUP_MIN: f64 = 0.68;
@@ -75,6 +79,10 @@ pub struct Reward {
     pub rework_minutes: Option<f64>,
     pub critical_minutes: Option<f64>,
     pub solo_minutes: Option<f64>,
+    /// One plain agent doing the covered work in one session.
+    pub single_minutes: Option<f64>,
+    /// The critical path with each task's spin-up and expected rework. Merge gates are left out.
+    pub board_minutes: Option<f64>,
     pub vector: Terms,
     pub weights: Terms,
     pub scalar: f64,
@@ -94,6 +102,8 @@ impl Reward {
             rework_minutes: None,
             critical_minutes: None,
             solo_minutes: None,
+            single_minutes: None,
+            board_minutes: None,
             vector: Terms::default(),
             weights: mode_weights(mode),
             scalar: 0.0,
@@ -182,8 +192,7 @@ pub fn score(completion: &str, changed: &[String], facts: &Facts, mode: ExecMode
         })
         .count();
 
-    // Ground task durations in the hidden landing, with equal work per file until
-    // calibrated priors are available. Duplicate ownership divides the same work.
+    // Ground task durations in the hidden landing, with equal work per file. Duplicate ownership divides the same work.
     let paths: BTreeSet<_> = changed
         .iter()
         .filter_map(|p| to_repo_path(&p.trim().replace('\\', "/")).ok())
@@ -193,7 +202,7 @@ pub fn score(completion: &str, changed: &[String], facts: &Facts, mode: ExecMode
     for path in &paths {
         let owners: Vec<_> = (0..n).filter(|&i| a.writes(i, path)).collect();
         for &i in &owners {
-            minutes[i] += 5.0 / owners.len() as f64;
+            minutes[i] += FILE_MIN / owners.len() as f64;
         }
     }
     let mut conflicts: Vec<f64> = vec![0.0; n];
@@ -238,6 +247,25 @@ pub fn score(completion: &str, changed: &[String], facts: &Facts, mode: ExecMode
         })
         .collect();
     let (_, critical) = match sim::critical_path(&tasks, &BTreeMap::new()) {
+        Ok(result) => result,
+        Err(err) => return Reward::invalid(mode, vec![err.to_string()]),
+    };
+    let single = minutes.iter().sum::<f64>() + SPINUP_MIN;
+    let sessions: Vec<_> = tasks
+        .iter()
+        .map(|t| {
+            let m = t.est.mode * (1.0 + t.conflict_p * REWORK_FRAC) + SPINUP_MIN;
+            SimTask {
+                est: Estimate {
+                    low: m,
+                    mode: m,
+                    high: m,
+                },
+                ..t.clone()
+            }
+        })
+        .collect();
+    let (_, board) = match sim::critical_path(&sessions, &BTreeMap::new()) {
         Ok(result) => result,
         Err(err) => return Reward::invalid(mode, vec![err.to_string()]),
     };
@@ -307,7 +335,7 @@ pub fn score(completion: &str, changed: &[String], facts: &Facts, mode: ExecMode
         coverage,
         seams,
         verifiability,
-        crit: (1.0 - critical / solo).max(0.0) * coverage * seams,
+        crit: (1.0 - board / single).max(0.0) * coverage * seams,
         tax: 1.0 / (1.0 + tax / 5.0),
     };
     let weights = mode_weights(mode);
@@ -328,6 +356,8 @@ pub fn score(completion: &str, changed: &[String], facts: &Facts, mode: ExecMode
         rework_minutes: Some(rework),
         critical_minutes: Some(critical),
         solo_minutes: Some(solo),
+        single_minutes: Some(single),
+        board_minutes: Some(board),
         vector,
         weights,
         scalar,
@@ -383,7 +413,7 @@ mod tests {
     fn costs_are_the_rewards_own_and_carry_their_version() {
         let a = task("a", &["src/a.ts"], &[]);
         let clean = fixture(&[a.clone(), task("b", &["src/b.ts"], &[])]);
-        assert_eq!(clean.cost_version, 2);
+        assert_eq!(clean.cost_version, 3);
         assert_eq!(clean.rework_minutes, Some(0.0));
         assert!((clean.tax_minutes.unwrap() - 2.0 * 0.68).abs() < 1e-9);
         let collision = fixture(&[a, task("b", &["src/b.ts", "src/a.ts"], &[])]);
@@ -391,8 +421,33 @@ mod tests {
         assert!(rework > 0.0);
         assert!((collision.tax_minutes.unwrap() - 2.0 * 0.68 - rework).abs() < 1e-9);
         let invalid = serde_json::to_value(Reward::invalid(ExecMode::Default, vec![])).unwrap();
-        assert_eq!(invalid["costVersion"], 2);
+        assert_eq!(invalid["costVersion"], 3);
+        // Two parallel one-file tasks against one agent writing both files.
+        assert!((clean.solo_minutes.unwrap() - 3.6).abs() < 1e-9);
+        assert!((clean.single_minutes.unwrap() - (3.6 + 0.68)).abs() < 1e-9);
+        assert!((clean.board_minutes.unwrap() - (1.8 + 0.68)).abs() < 1e-9);
         assert_eq!(invalid["reworkMinutes"], Value::Null);
+    }
+
+    /// `crit` pays only for time saved against one agent doing the whole change.
+    #[test]
+    fn a_plan_no_faster_than_one_agent_earns_no_speed_reward() {
+        let one = fixture(&[task("a", &["src/a.ts", "src/b.ts"], &[])]);
+        assert_eq!(one.board_minutes, one.single_minutes);
+        assert_eq!(one.vector.crit, 0.0);
+        let mut provider = task("a", &["src/a.ts"], &[]);
+        provider["interfaces"] = json!({"produces": ["fn output()"]});
+        let mut consumer = task("b", &["src/b.ts"], &["a"]);
+        consumer["interfaces"] = json!({"consumes": ["fn output()"]});
+        let chain = fixture(&[provider, consumer]);
+        assert!(chain.board_minutes > chain.single_minutes);
+        assert_eq!(chain.vector.crit, 0.0);
+        // Work that no agent needs to do does not make the single agent look slower.
+        let (a, b) = (task("a", &["src/a.ts"], &[]), task("b", &["src/b.ts"], &[]));
+        let clean = fixture(&[a.clone(), b.clone()]);
+        let idle = fixture(&[a, b, task("idle", &["src/other.ts"], &[])]);
+        assert_eq!(idle.single_minutes, clean.single_minutes);
+        assert!(clean.vector.crit > 0.0);
     }
 
     #[test]

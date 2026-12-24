@@ -531,6 +531,37 @@ fn block_until_stores_the_normalized_condition() {
     assert_eq!(conds[&a.id], "needs:uv,after:2026-01-01T00:30:00Z");
 }
 
+/// `git` is on PATH, so a worker that waits for it misses something else (the gate refuses it):
+/// with the condition stored, the task would be released and blocked again without end.
+#[test]
+fn a_workers_wait_for_what_is_already_there_is_a_plain_block() {
+    let (f, id) = started(vec![
+        planned("a", &[]),
+        planned("b", &[]),
+        planned("c", &[]),
+    ]);
+    let svc = f.svc();
+    let wait = |until: &str, by_worker: bool| {
+        let t = svc.claim(&id, "s1", None, None).unwrap().unwrap();
+        let t = if by_worker {
+            svc.block_by_worker(&t.id, "git is refused", Some(until))
+        } else {
+            svc.block_until(&t.id, "git is refused", until)
+        }
+        .unwrap();
+        assert_eq!(t.status, TaskStatus::Blocked);
+        svc.unblock_when(&t.id).unwrap()
+    };
+    assert_eq!(wait("needs:git", true), None);
+    // Still something to wait for, or a person who said to wait.
+    let mixed = wait("needs:git,after:30m", true);
+    assert_eq!(
+        mixed.as_deref(),
+        Some("needs:git,after:2026-01-01T00:30:00Z")
+    );
+    assert_eq!(wait("needs:git", false).as_deref(), Some("needs:git"));
+}
+
 #[test]
 fn block_until_refuses_a_bad_condition_and_leaves_the_task() {
     let (f, id) = started(vec![planned("a", &[])]);

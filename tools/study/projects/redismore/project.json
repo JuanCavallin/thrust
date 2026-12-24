@@ -1,0 +1,91 @@
+{
+  "schema": "project-bench/1",
+  "id": "redismore",
+  "title": "Lua scripting, functions, geo, HyperLogLog and RESP3 for a Redis-compatible server",
+  "language": "go",
+  "timeBudgetMin": 240,
+  "suite": {
+    "version": "7.2.12",
+    "tag": "7.2.12",
+    "license": "BSD-3-Clause",
+    "tarballUrl": "https://download.redis.io/releases/redis-7.2.12.tar.gz",
+    "sha256": "97c60478a7c777ac914ca9d87a7e88ba265926456107e758c62d8f971d0196bc"
+  },
+  "runtest": {
+    "args": [
+      "--ignore-encoding",
+      "--ignore-digest",
+      "--tags",
+      "-needs:debug",
+      "--durable"
+    ],
+    "note": "external-server mode; tests tagged external:skip are skipped by the suite itself, needs:debug tests are denied because a from-scratch server has no DEBUG; --durable: an exception inside one test (e.g. an unimplemented command) counts as that test failing instead of aborting the rest of the unit, so partial implementations get partial credit; -resp3: the statement scopes the server to RESP2, and RESP3 iterations (HELLO 3) otherwise end list and pub/sub after one NOPROTO (2026-11-28)"
+  },
+  "unitTimeoutSec": 600,
+  "units": [
+    "unit/scripting",
+    "unit/functions",
+    "unit/geo",
+    "unit/hyperloglog",
+    "unit/tracking",
+    "unit/introspection-2",
+    "unit/dump",
+    "unit/other"
+  ],
+  "reference": {
+    "measuredAt": "2026-12-24T14:30:45.395Z",
+    "server": "redis:7.2.12",
+    "units": {
+      "unit/scripting": {
+        "passed": 204,
+        "failed": 0,
+        "errored": 0,
+        "skipped": 23
+      },
+      "unit/functions": {
+        "passed": 91,
+        "failed": 0,
+        "errored": 0,
+        "skipped": 7
+      },
+      "unit/geo": {
+        "passed": 64,
+        "failed": 0,
+        "errored": 0,
+        "skipped": 0
+      },
+      "unit/hyperloglog": {
+        "passed": 27,
+        "failed": 0,
+        "errored": 0,
+        "skipped": 1
+      },
+      "unit/tracking": {
+        "passed": 55,
+        "failed": 0,
+        "errored": 0,
+        "skipped": 3
+      },
+      "unit/introspection-2": {
+        "passed": 46,
+        "failed": 0,
+        "errored": 0,
+        "skipped": 1
+      },
+      "unit/dump": {
+        "passed": 12,
+        "failed": 0,
+        "errored": 0,
+        "skipped": 15
+      },
+      "unit/other": {
+        "passed": 20,
+        "failed": 0,
+        "errored": 0,
+        "skipped": 8
+      }
+    },
+    "passed": 519,
+    "total": 519
+  }
+}

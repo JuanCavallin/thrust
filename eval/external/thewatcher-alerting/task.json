@@ -1,0 +1,61 @@
+{
+  "source": {
+    "repo": "thewatcher",
+    "commit": "Port the alerting and notification engine to Rust"
+  },
+  "base": "066e5879618d3a370ed8c80df8c61f600589589c",
+  "merge": "496105eda1da75bbed71d712c0e23e769ff05a25",
+  "hidden": [
+    "rust/server/tests/alert_pipeline.rs",
+    "rust/server/tests/command_ack.rs",
+    "rust/server/tests/notification_worker.rs",
+    "rust/server/tests/offline_alerts.rs",
+    "rust/server/tests/report_generator.rs",
+    "rust/server/tests/retention.rs",
+    "rust/server/tests/runbook.rs",
+    "rust/server/tests/status_engine.rs",
+    "rust/server/tests/status_engine_maintenance.rs",
+    "rust/server/tests/support/engine.rs",
+    "rust/server/tests/support/http_listener.rs",
+    "rust/server/tests/support/mod.rs",
+    "rust/server/tests/support/timing.rs",
+    "rust/server/tests/webhook.rs",
+    "rust/server/tests/webhook_client.rs"
+  ],
+  "tests": [
+    [
+      "cargo",
+      "test",
+      "--manifest-path",
+      "rust/Cargo.toml",
+      "-p",
+      "thewatcher-server",
+      "--test",
+      "alert_pipeline",
+      "--test",
+      "command_ack",
+      "--test",
+      "notification_worker",
+      "--test",
+      "offline_alerts",
+      "--test",
+      "report_generator",
+      "--test",
+      "retention",
+      "--test",
+      "runbook",
+      "--test",
+      "status_engine",
+      "--test",
+      "status_engine_maintenance",
+      "--test",
+      "webhook",
+      "--test",
+      "webhook_client"
+    ]
+  ],
+  "caps": {
+    "maxWallSec": 14400,
+    "maxCostUsd": 40.0
+  }
+}
