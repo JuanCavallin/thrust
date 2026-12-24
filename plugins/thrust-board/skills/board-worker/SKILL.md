@@ -7,13 +7,13 @@ description: Use when working a task from the Thrust lite board (session start s
 
 The CLI is `thrust`, or the binary path and session id the SessionStart hook names.
 
-**Dispatched by a planner** (prompt carries `[thrust-task:<id>]`, CLI, `--session`, `--board`): the task is bound to you. Do not claim it; use exactly that CLI, `--session` and `--board`.
+**Dispatched by a planner** (prompt carries `[thrust-task:<id>]`, CLI, `--session`, `--board`): the task is bound to you. Do not claim it; use exactly those.
 
 <!-- worker:begin -->
 <!-- Generated from docs/card.md by `cargo xtask sync-skills`: edit that file, not this block. -->
 Worker:
 - Claim first: `task claim <id>`, or `task start <id>` on a worktree board, then work in the worktree it prints. A dispatched task is already bound. Pass `--session <id>`.
-- Edit only inside the task writeScope. Needed work elsewhere: `task propose`, then carry on.
+- Edit only inside the task writeScope. Another file your change needs: `scope_request`. Other work: `task propose`, then carry on.
 - Open choice: `decision raise`, go with the default. Stuck: `task block <id> <reason> [--until ...]`.
 - Tests: run only the targeted tests for what you changed, with `run_check` (or `thrust check test`) and a filter naming them; the full suite is verify's job.
 - Commit, then `task done <id>`. Never call a task done on your word: verify decides.
@@ -27,6 +27,6 @@ Worker:
 
 Record progress with `task note <id> "<text>"`. Never kill `thrust run` or other sessions.
 
-You act on your own task only; ask the planner with `msg send`.
+Act on your own task only; ask the planner with `msg send`.
 
 **More**: `thrust help <topic>` for worktree-merge, decisions, sub-plans (deferred tasks, subagents), memory, wait and planning.

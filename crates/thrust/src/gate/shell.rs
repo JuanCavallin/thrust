@@ -3964,7 +3964,7 @@ pub struct Own<'a> {
 
 /// Whether `words` call this very binary (the same file: a script a worker wrote and named
 /// `thrust` is not) on the session's own task: `task done|show <id>`, `task note|block <id>
-/// <text>`, `task propose ...` (`--update` only its own id) or `task related ...`, with only the
+/// <text>`, `task scope-request <id>`, `task propose ...` (`--update` only its own id) or `task related ...`, with only the
 /// flags each takes and no expansion or glob. They write only the board DB: the runner tells a
 /// worker to run `task done`; the others read its task, record a note, block it, or propose
 /// follow-up work. Also the board's read-only views (`board show`, `task proposals`, `gate
@@ -4009,6 +4009,7 @@ fn board_call(t: &[&str], own: &Own<'_>, tiered: bool) -> bool {
             0,
             false,
         ),
+        ("task", "scope-request") => (&["path", "kind", "why"], 1, false),
         ("task", "related") => (&["text", "paths", "symbols"], 0, false),
         ("task", "proposals") => (&["status"], 0, false),
         ("board", "show") => (&[], 0, false),
@@ -4905,6 +4906,9 @@ mod tests {
             format!(
                 "\"{p}\" task propose --title \"Gate: x\" --acceptance \"a; b\" --scope a.rs,b.rs --reason \"why\" --session s"
             ),
+            format!(
+                "\"{p}\" task scope-request t_1 --path src/a_test.go --kind modifying --why \"old test\" --session s"
+            ),
             format!("\"{p}\" task related --text \"cargo fmt\" --paths src/a.rs --session s"),
             format!("cargo test && \"{p}\" task done t_1 --session s"),
         ] {
@@ -4939,6 +4943,8 @@ mod tests {
             format!("\"{p}\" task note t_1"),
             format!("\"{p}\" task note t_1 --cwd ../x"),
             format!("\"{p}\" task propose t_1 --title x"),
+            format!("\"{p}\" task scope-request t_2 --path a.rs --kind additive --why x"),
+            format!("\"{p}\" task scope-request t_1 --path $F --kind additive --why x"),
             format!("\"{p}\" task claim t_1"),
             format!("\"{p}\" task cancel t_1"),
             format!("\"{p}\" board cancel"),

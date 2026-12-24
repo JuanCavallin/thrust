@@ -1276,8 +1276,10 @@ pub fn prompt(
          {spec}\
          Write scope (edits outside it are denied): {scope}\n{note}\n\
          Work only in {wt}. Read only what the task needs. {edits}\n\
-         If you find needed work outside your write scope, propose it with the `task_propose` \
-         tool. Record durable repo facts with the `memory_propose` tool, citing the files.\n\
+         If your task needs a file outside your write scope, such as an old test whose expectation \
+         your change replaces, ask for it with the `scope_request` tool: it is often granted at \
+         once. Propose other work you find with the `task_propose` tool. Record durable repo \
+         facts with the `memory_propose` tool, citing the files.\n\
          {finish}\n\
          Once it succeeds, end with a one-line reply: the board already records what landed.\n\
          {context}",

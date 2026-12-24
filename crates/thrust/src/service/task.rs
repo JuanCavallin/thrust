@@ -590,7 +590,7 @@ impl<'s> Service<'s> {
                         return err(
                             Code::Conflict,
                             format!(
-                                "task done refused: changes outside the writeScope remain in the worktree: {shown}. Revert them (restore a changed file from HEAD, delete a new one), or ask for the scope with `thrust task propose --update {id} --scope <globs> --reason <why>`",
+                                "task done refused: changes outside the writeScope remain in the worktree: {shown}. Revert them (restore a changed file from HEAD, delete a new one), or ask for each path with `thrust task scope-request {id} --path <path> --kind mechanical|additive|modifying|breaking --why <why>`",
                                 id = t.id
                             ),
                         );

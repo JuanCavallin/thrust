@@ -177,7 +177,7 @@ pub fn reroute(
         })
         .unwrap_or_else(|| "<program>".to_owned());
     format!(
-        " Ways forward: {check}; change files with the Edit/Write tools; for paths outside your scope `thrust task propose --update {task} --scope \"<paths>\" --reason \"<why>\"`; when the work needs a program the gate cannot allow, `thrust task block {task} \"<why>\" --until needs:{prog}`."
+        " Ways forward: {check}; change files with the Edit/Write tools; for a path outside your scope `thrust task scope-request {task} --path <path> --kind mechanical|additive|modifying|breaking --why \"<why>\"`; when the work needs a program the gate cannot allow, `thrust task block {task} \"<why>\" --until needs:{prog}`."
     )
 }
 
@@ -1098,7 +1098,7 @@ mod tests {
         assert!(r.contains("`cargo xtask ci`"), "{r}");
         assert!(r.contains("run_check"), "{r}");
         assert!(r.contains("Edit/Write"), "{r}");
-        assert!(r.contains("task propose --update t1 --scope"), "{r}");
+        assert!(r.contains("task scope-request t1 --path"), "{r}");
         assert!(r.contains("--until needs:cargo"), "{r}");
         let r = reroute("make lint", Dialect::Bash, &d, "t1", false);
         assert!(r.contains("`npm test`") && r.contains("needs:make"), "{r}");

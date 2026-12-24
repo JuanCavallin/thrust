@@ -488,7 +488,9 @@ fn billing_env_never_reaches_child() {
     let t = env.task("a");
     assert!(prompt.contains("Task a") && prompt.contains(&format!("task done {}", t.id)));
     assert!(
-        prompt.contains("task_propose") && prompt.contains("memory_propose"),
+        ["scope_request", "task_propose", "memory_propose"]
+            .iter()
+            .all(|t| prompt.contains(t)),
         "{prompt}"
     );
     // The session ended well: review, then the merge queue (verify `git --version`) lands it.

@@ -314,7 +314,7 @@ fn tiered_still_denies_and_names_a_way_forward() {
         for part in [
             "`cargo xtask verify`",
             "Edit/Write",
-            &format!("task propose --update {a} --scope"),
+            &format!("task scope-request {a} --path"),
             &format!("task block {a} \"<why>\" --until needs:cargo"),
         ] {
             assert!(why.contains(part), "{cmd}: {part}: {why}");
