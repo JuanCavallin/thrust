@@ -2167,9 +2167,9 @@ pub fn scaffold_section(
     let mut lines = Vec::new();
     for m in mine {
         lines.push(match &m.kind {
-            MarkerKind::Stub => format!("your stub: {}:{} (replace the todo!)", m.path, m.line),
+            MarkerKind::Stub => format!("your stub: {}:{} (replace the panic)", m.path, m.line),
             MarkerKind::Placeholder { criterion } => format!(
-                "your placeholder test: {}:{} for {criterion} (write it, remove the ignore)",
+                "your placeholder test: {}:{} for {criterion} (write it, remove the ignore or skip)",
                 m.path, m.line
             ),
             MarkerKind::Allow => format!("your allow marker: {}:{} (drop it)", m.path, m.line),

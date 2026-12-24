@@ -618,7 +618,7 @@ impl<'s> Service<'s> {
                         return err(
                             Code::Conflict,
                             format!(
-                                "task done refused: the scaffold's markers for task {key} remain: {shown}. Replace each `todo!(\"thrust-scaffold:{key}\")` with the code, write each placeholder test and remove its `#[ignore = \"thrust-scaffold:...\"]`, and drop the `// thrust-scaffold` allow markers",
+                                "task done refused: the scaffold's markers for task {key} remain: {shown}. Replace each stub's `todo!` or `panic` with the code, write each placeholder test and remove its `#[ignore]` or `t.Skip` line, and drop the `// thrust-scaffold` allow markers",
                                 key = t.key
                             ),
                         );
