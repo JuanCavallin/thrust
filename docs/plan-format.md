@@ -81,12 +81,21 @@ and every field in full: `docs/plan-format.md`.
   `consumes`.
   - `spec` (at most 50): the shared items as data, `{ "kind", "name", "at", "sig", "fields",
     "implementer" }`. `kind` is `fn`, `type`, `trait`, `cliCommand` or `httpRoute`; `at` is the
-    repo file the item lives in (a `.rs` path inside the implementer's scope); `sig` the exact
-    `pub` signature; `fields` (`{ "name", "ty" }`) a struct's fields; `implementer` the key of
+    repo file the item lives in (a `.rs` or `.go` path inside the implementer's scope); `sig` the
+    exact `pub` signature (Go: see below); `fields` (`{ "name", "ty" }`) a struct's fields; `implementer` the key of
     the task that fills it in. With the scaffold on, `plan apply` writes each item (a `todo!`
     stub for a fn), its `mod` lines and ignored placeholder tests for the criteria, checks them
-    and commits them on the target before the board starts. Rust only; other kinds are checked,
-    not generated.
+    and commits them on the target before the board starts. Rust and Go; other kinds are checked,
+    not generated. The language is that of the `at` file, so one plan may mix them.
+  - A Go entry's `sig` is one `func` head (with its receiver for a method) or one `type`
+    declaration, without body or comments; `name` is the Go name (`Get` or `Store.Get`).
+    `type X struct` takes its members from `fields`; write an interface in full
+    (`type X interface { ... }`). The module is that of the nearest `go.mod`. A fn becomes
+    `panic("not implemented: <implementer>")`; `import` lines are added for the packages the
+    signature names. A name the package already declares is not repeated. A criterion test of
+    the form `[cd <dir> &&] go test [-C <dir>] [./pkg] -run <TestName>` gets a `t.Skip`
+    placeholder in `<pkg>/<task key>_scaffold_test.go`. The check is the board's, else
+    `go build ./...`, then `go vet ./...`, in each touched module.
   - `needs`: consume signature -> `compile` (the default) or `behavior`. A `compile` consume
     codes against the stub and needs no dependency (`plan repair` drops the edge) when every
     `spec` entry is in a `.rs` file; without Rust stubs it needs the dependency like any other,
@@ -136,7 +145,7 @@ on an error. `plan check` reports `SCOPE_CONFLICT` and schema problems first.
 | `CONSUME_UNPRODUCED` | A consumed interface no task produces or specifies. |
 | `SPEC_INCOMPLETE`, `SPEC_UNOWNED` | An `interfaces.spec` entry lacks a signature, location or implementer, or its file is in no task's scope. |
 | `BEHAVIOR_UNTESTED` | A `behavior` consume whose producer has no test. |
-| `SPEC_INVALID` | An `interfaces.spec` entry with a bad name, a signature that does not parse, a fn or route without exactly one implementer, or an `at` outside the repo or not `.rs`. |
+| `SPEC_INVALID` | An `interfaces.spec` entry with a bad name, a signature that does not parse, a fn or route without exactly one implementer, or an `at` outside the repo or not a `.rs` or `.go` source file. |
 | `CONTRACT_UNIMPLEMENTED` | A spec entry whose implementer is not a task of the plan. |
 | `STUB_MULTI_OWNER`, `STUB_UNOWNED` | A stub's `at` file is in several tasks' scopes, or outside its implementer's scope. |
 | `FROZEN_FILE_IN_SCOPE` | A scope writes a file the landed scaffold froze (contract items no task owns). |
