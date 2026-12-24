@@ -14,11 +14,23 @@ use thrust_core::study::Study;
 use crate::cli::*;
 use crate::runner::{RunError, RunnerLock};
 use crate::service::grant::{self, Grant};
+use crate::service::integration;
 use crate::service::loopbuild::{self, CHILD_ENV, EXIT_ADOPT, EXIT_HELD};
 use crate::service::looprun::{self, Loop, Ticked};
 use crate::service::{log as evlog, settings, studies, unblock};
 
 const DEFAULT_MINUTES: u64 = 5;
+/// What only `full` uses.
+const FULL_OPTIONS: &[&str] = &[
+    "tokens-per-day",
+    "gpu-hours",
+    "study-jobs",
+    "boards-per-day",
+    "max-failures",
+    "verify",
+    "study",
+    "ssh-host",
+];
 /// An adopted build that fails sooner than this never worked.
 const BROKEN_AFTER: Duration = Duration::from_secs(60);
 
@@ -166,17 +178,20 @@ impl Cx {
         let home = grant::default_dir();
         let g = grant::load(&home, &repo).map_err(usage)?;
         let (mode, missing) = looprun::mode(&root, g.as_ref());
+        let push_to = g.as_ref().and_then(|g| g.push.as_ref()).map(|p| p.name());
         let limits = g.map(|g| g.limits).unwrap_or_default();
         let mut out = json!({
             "mode": settings::autonomy_name(mode),
             "fullNeeds": missing,
             "limits": limits,
             "builds": loopbuild::read(&home),
+            "pushTo": push_to,
         });
         if db_path().exists() {
             let svc = self.svc()?;
             out["spend"] = json!(looprun::spend(&svc, &repo)?);
             out["loop"] = looprun::last(&svc, &repo)?;
+            out["push"] = integration::last(&svc, &repo)?;
         }
         e.ok(&out, || status_text(&out))
     }
@@ -191,9 +206,10 @@ impl Cx {
         if self.a.has("off") {
             // Taking power away needs no confirmation.
             g.full = false;
+            g.push = None;
             grant::save(&home, &repo, &g).map_err(usage)?;
             return e.ok(&json!({ "full": false }), || {
-                "The loop only files proposals now.".into()
+                "The loop only files proposals now, and nothing is pushed.".into()
             });
         }
         let l = &mut g.limits;
@@ -230,23 +246,37 @@ impl Cx {
                 .insert(name, grant::study_hash(&root, s).map_err(usage)?);
             shown.push(study_text(s));
         }
-        g.full = true;
+        if let Some(t) = self.a.nonempty("push") {
+            g.push = Some(integration::target(&root, t).map_err(usage)?);
+        }
+        // A permission of its own leaves the loop's mode as it is.
+        let own = self.a.nonempty("push").is_some();
+        let full = !own || FULL_OPTIONS.iter().any(|o| self.a.nonempty(o).is_some());
+        g.full |= full;
         g.at = crate::clock::iso(crate::clock::Clock::now());
-        if g.verify.is_empty() {
+        if full && g.verify.is_empty() {
             return Err(usage(
                 "name the verify command of the loop's boards with --verify \"<command>\"",
             ));
         }
         let missing = g.missing();
-        if !missing.is_empty() {
+        if full && !missing.is_empty() {
             return Err(usage(format!("still to set: {}", missing.join(", "))));
         }
         if std::io::stdout().is_terminal() {
             println!("{}", allow_text(&g, &shown));
         }
-        self.person("let the loop plan, run and land work here", "allow")?;
+        let what = if full {
+            "let the loop plan, run and land work here"
+        } else {
+            "give this permission"
+        };
+        self.person(what, "allow")?;
         grant::save(&home, &repo, &g).map_err(usage)?;
-        e.ok(&json!({ "full": true, "grant": g }), || {
+        e.ok(&json!({ "full": g.full, "grant": g }), || {
+            if !full {
+                return "Allowed.".into();
+            }
             "Allowed. `thrust loop` starts it, `thrust loop stop` ends it.".into()
         })
     }
@@ -414,9 +444,20 @@ fn study_text(s: &Study) -> String {
 
 fn allow_text(g: &Grant, shown: &[String]) -> String {
     let l = &g.limits;
+    let pushes = match &g.push {
+        Some(p) => format!(
+            "After every merge queue landing, the local main branch, your own commits included, is\n\
+             published to {}. It is never forced.",
+            p.name()
+        ),
+        None => "Nothing is pushed.".to_owned(),
+    };
+    if !g.full {
+        return pushes;
+    }
     let mut t = format!(
         "The loop may plan its own boards, run them and land them on the local main branch.\n\
-         It never pushes. Within any 24 hours: {} tokens (cache reads at a tenth), {} boards.\n\
+         {pushes}\nWithin any 24 hours: {} tokens (cache reads at a tenth), {} boards.\n\
          Within any 7 days: {} GPU-hours, {} study jobs at once. It stops after {} failures.\n\
          Verify command: {}",
         l.tokens_per_day.unwrap_or(0),
@@ -532,6 +573,9 @@ fn status_text(v: &Value) -> String {
         };
         t.push_str(&format!("\n{name}: {}{held} {of}", n(used)));
     }
+    if let Some(to) = v["pushTo"].as_str() {
+        t.push_str(&format!("\nlandings are pushed to {to}"));
+    }
     let last = &v["loop"];
     if let Some(why) = last["stopped"].as_str() {
         t.push_str(&format!(
@@ -545,6 +589,12 @@ fn status_text(v: &Value) -> String {
         .into_iter()
         .map(|w| format!("waiting: {w}"))
         .collect();
+    if let Some(why) = v["push"]["error"].as_str() {
+        lines.push(format!(
+            "not pushed to {}: {why}; the next landing tries again",
+            v["push"]["target"].as_str().unwrap_or("")
+        ));
+    }
     for a in last["actions"].as_array().into_iter().flatten() {
         lines.push(format!(
             "{} {}: {}",

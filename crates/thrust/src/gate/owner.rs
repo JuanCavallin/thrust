@@ -11,7 +11,12 @@ use serde_json::Value;
 use crate::service::grant::GRANT_FILE;
 
 /// The person's commands: `(group, verb)`.
-const COMMANDS: &[(&str, &str)] = &[("loop", "allow"), ("loop", "resume"), ("study", "close")];
+const COMMANDS: &[(&str, &str)] = &[
+    ("loop", "allow"),
+    ("loop", "resume"),
+    ("study", "close"),
+    ("memory", "approve"),
+];
 /// SQL that changes the ledgers.
 const SQL: &[&str] = &[
     "insert ", "update ", "delete ", "replace ", "drop ", "alter ",
@@ -117,6 +122,7 @@ mod tests {
             "thrust loop allow --off",
             "cd x && \"C:\\bin\\thrust.exe\" loop resume",
             "thrust --json loop allow",
+            "thrust memory approve m_1",
             "echo '{}' > ~/.thrust/autonomy.json",
             "cp a $HOME/.thrust/loop/bin/1/thrust",
             "sqlite3 ~/.thrust/board.sqlite 'UPDATE loop_state SET stopped = NULL'",

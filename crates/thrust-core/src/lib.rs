@@ -36,6 +36,7 @@ pub mod router;
 pub mod scaffold;
 pub mod scope;
 pub mod scoperoute;
+pub mod sessionlog;
 pub mod setup;
 pub mod sim;
 pub mod state;

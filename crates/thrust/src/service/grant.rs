@@ -47,6 +47,9 @@ pub struct Grant {
     /// The person's own SSH host alias that study commands connect with.
     #[serde(default)]
     pub ssh_host: Option<String>,
+    /// The remote branch landed work is pushed to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push: Option<super::integration::PushTarget>,
     #[serde(default)]
     pub at: String,
 }

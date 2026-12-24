@@ -718,6 +718,13 @@ impl Cx {
                         _ => None,
                     })
                 }
+                // Without an id a finding is the held task's, so it is checked as that task's.
+                BoardAction::MemoryPropose
+                    if self.a.pos.get(2).is_none_or(String::is_empty)
+                        && role.own_tasks.len() == 1 =>
+                {
+                    Some(role.own_tasks[0].as_str())
+                }
                 _ => self
                     .a
                     .pos
@@ -850,6 +857,15 @@ impl Cx {
                 let id = self.a.need(2, "memory id")?.to_owned();
                 let item = crate::service::restore_at_head(&self.svc()?, &id)?;
                 e.ok(&item, || format!("restored {}", memory_line(&item)))
+            }
+            A::MemoryApprove => {
+                let id = self.a.need(2, "memory id")?.to_owned();
+                self.person("approve a finding for every later session", "approve")?;
+                let item = crate::service::approve_at_head(&self.svc()?, &id)?;
+                e.ok(&item, || match &item.status_reason {
+                    Some(why) => format!("not approved, {why}: {}", memory_line(&item)),
+                    None => format!("approved {}", memory_line(&item)),
+                })
             }
             A::MsgSend => self.msg_send(&e),
             A::MsgInbox => self.msg_inbox(&e),
@@ -1403,7 +1419,17 @@ impl Cx {
 
     fn memory_propose(&self, e: &Emit) -> Out {
         let sid = self.session()?;
-        let task_id = self.a.need(2, "task id")?.to_owned();
+        let svc = self.svc()?;
+        let repo = self.repo_key()?;
+        // Without an id: the task the session holds, else a finding of the session itself.
+        let task_id = match self.a.pos.get(2).filter(|s| !s.is_empty()) {
+            Some(id) => Some(id.to_owned()),
+            None => match svc.role_of(&sid, repo.as_deref())?.own_tasks.as_slice() {
+                [] => None,
+                [one] => Some(one.to_owned()),
+                _ => return Err(usage("task id is required: you hold more than one task")),
+            },
+        };
         let kind = self
             .a
             .nonempty("kind")
@@ -1424,16 +1450,16 @@ impl Cx {
         if paths.is_empty() {
             return Err(usage("--paths a,b is required"));
         }
-        let outcome = self.svc()?.memory_propose(
-            &task_id,
-            &sid,
-            &NewMemory {
-                kind,
-                title,
-                body,
-                paths,
-            },
-        )?;
+        let item = NewMemory {
+            kind,
+            title,
+            body,
+            paths,
+        };
+        let outcome = match task_id {
+            Some(id) => svc.memory_propose(&id, &sid, &item)?,
+            None => svc.memory_propose_untasked(&self.need_repo()?.key, &sid, &item)?,
+        };
         e.ok(&outcome, || {
             let (verb, item) = match &outcome {
                 ProposeOutcome::Created { item } => ("proposed", item),

@@ -18,7 +18,15 @@ Modes (`autonomy` in `.thrust/settings.json`, except `full`):
 Cache reads count a tenth. At a limit it waits; after that many failures in a row it stops until
 `thrust loop resume`. The loop's boards always use the verify command you gave.
 
-Always yours: pushing, raising a limit, changes to protected files, one-way decisions, approving
+It also learns from your own sessions, with or without a board: which commands failed, what fixed them
+and how long that took (`thrust help memory`). `"learn": "off"` in `.thrust/settings.json` stops it.
+
+Landed work can go to one remote branch, never `main`: `thrust loop allow --push origin/integration`.
+After each landing local `main` is pushed there, your own commits included, never by force. A failed
+push stops nothing; `loop status` names it and the next landing tries again. Bring that branch into the
+remote's `main` with a merge commit, not a squash, or the next push finds two histories.
+
+Always yours: any other push, raising a limit, changes to protected files, one-way decisions, approving
 a held landing of the loop, and the login of a study's cluster.
 
 - `thrust loop --once`: one look, then waits for the board it started.

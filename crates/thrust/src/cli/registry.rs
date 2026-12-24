@@ -373,7 +373,7 @@ const COMMANDS: &[Cmd] = &[
     },
     Cmd {
         usage: &[
-            "memory propose <taskId> --kind fact|convention|interface|gotcha --title <t> --body <b>",
+            "memory propose [<taskId>] --kind fact|convention|interface|gotcha --title <t> --body <b>",
             "               --paths <a,b>",
         ],
         values: &["body"],
@@ -384,6 +384,12 @@ const COMMANDS: &[Cmd] = &[
             "memory ls [--status <s>] [--board <id>] [--judge] | show <id> | reject <id> [<reason>] | restore <id>",
         ],
         bools: &["judge"],
+        ..Cmd::NONE
+    },
+    Cmd {
+        usage: &[
+            "memory approve <id>   (only you, at a terminal: a finding proposed without a task)",
+        ],
         ..Cmd::NONE
     },
     Cmd {
@@ -588,6 +594,7 @@ const COMMANDS: &[Cmd] = &[
             "  loop status | stop | resume          (use against limits; `help loop` explains the modes)",
             "  loop allow [--tokens-per-day <n>] [--gpu-hours <n>] [--study-jobs <n>] [--boards-per-day <n>]",
             "             [--max-failures <n>] [--verify <command>] [--study <names>] [--ssh-host <host>] [--off]",
+            "             [--push <remote>/<branch>]",
         ],
         values: &[
             "interval",
@@ -599,6 +606,7 @@ const COMMANDS: &[Cmd] = &[
             "verify",
             "study",
             "ssh-host",
+            "push",
         ],
         bools: &["once", "off"],
         ..Cmd::NONE

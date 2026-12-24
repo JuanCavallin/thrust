@@ -110,8 +110,7 @@ impl World {
             },
             verify: vec!["git".into(), "--version".into()],
             studies: BTreeMap::from([(s.name.clone(), hash)]),
-            ssh_host: None,
-            at: String::new(),
+            ..Grant::default()
         };
         grant::save(self.home.path(), &self.key, &g).unwrap();
     }

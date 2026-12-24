@@ -362,6 +362,35 @@ pub const MIGRATIONS: &[&str] = &[
      score REAL NOT NULL, landed INTEGER NOT NULL, tokens INTEGER NOT NULL DEFAULT 0,
      at TEXT NOT NULL, UNIQUE(repo_root, run_key, fixture, arm));
    CREATE INDEX eval_runs_param ON eval_runs(repo_root, param);"#,
+    // v24: what every session shows the loop. `session_events` holds the facts the hooks record
+    // (never an argument, a message or file content), `session_failures` how each failure of a
+    // finished session ended. `unit` is the held task, else `session:<id>`. `ok` is NULL when a
+    // chained command ended well: that hides nothing and proves nothing.
+    r#"CREATE TABLE session_events (
+     id INTEGER PRIMARY KEY, repo_root TEXT NOT NULL, session_id TEXT NOT NULL,
+     unit TEXT NOT NULL, at TEXT NOT NULL,
+     kind TEXT NOT NULL CHECK(kind IN ('command','edit','commit')),
+     command TEXT, hash TEXT, ok INTEGER, exit_code INTEGER, ms INTEGER, tests_json TEXT,
+     signature TEXT, path TEXT, sha TEXT);
+   CREATE INDEX session_events_session ON session_events(repo_root, session_id, id);
+   CREATE TABLE session_closed (
+     repo_root TEXT NOT NULL, session_id TEXT NOT NULL, upto INTEGER NOT NULL, at TEXT NOT NULL,
+     PRIMARY KEY(repo_root, session_id));
+   CREATE TABLE session_failures (
+     id INTEGER PRIMARY KEY, repo_root TEXT NOT NULL, session_id TEXT NOT NULL,
+     unit TEXT NOT NULL, signature TEXT NOT NULL, hash TEXT NOT NULL, tests_json TEXT NOT NULL,
+     first_at TEXT NOT NULL, at TEXT NOT NULL, minutes REAL NOT NULL,
+     state TEXT NOT NULL CHECK(state IN ('failing','fixed')), paths_json TEXT NOT NULL,
+     landed_sha TEXT, blobs_json TEXT, UNIQUE(repo_root, session_id, hash, first_at));
+   CREATE INDEX session_failures_signature ON session_failures(repo_root, signature);
+   CREATE INDEX session_failures_unit ON session_failures(unit);
+   CREATE TABLE session_exposures (
+     repo_root TEXT NOT NULL, signature TEXT NOT NULL, unit TEXT NOT NULL,
+     session_id TEXT NOT NULL, at TEXT NOT NULL,
+     PRIMARY KEY(repo_root, signature, session_id));
+   CREATE TABLE loop_push (
+     repo_root TEXT PRIMARY KEY, target TEXT NOT NULL, sha TEXT NOT NULL, error TEXT,
+     at TEXT NOT NULL);"#,
 ];
 
 /// The schema version this binary writes.

@@ -175,6 +175,15 @@ impl RepoSettings {
         })
     }
 
+    /// Whether sessions of this repository are recorded for the loop (`service::sessionlog`).
+    pub fn learn(&self) -> Read<bool> {
+        self.value("learn", "on or off", |v| match v.as_str()? {
+            "on" => Some(true),
+            "off" => Some(false),
+            _ => None,
+        })
+    }
+
     /// Paths of this repository the loop may not change unseen, besides the built-in ones.
     pub fn loop_protected(&self) -> Read<Vec<String>> {
         self.value("loop.protected", "a list of paths", |v| {
@@ -327,6 +336,12 @@ impl RepoSettings {
             "rails.maxDescendants",
             text(self.count("rails.maxDescendants")),
             &d.max_descendants.to_string(),
+        );
+        e.row(
+            "learn",
+            self.learn()
+                .map(|v| v.map(|on| if on { "on" } else { "off" }.to_owned())),
+            "on",
         );
         e.row(
             "loop.protected",

@@ -1288,6 +1288,12 @@ impl Run<'_, '_, '_> {
                 // Queued tasks this landing already satisfied (`merge.closeSatisfied`).
                 if let Some(new) = after.gate_sha.as_deref() {
                     super::satisfied::after_landing(self.svc, self.board, &t0, new);
+                    crate::service::integration::after_landing(
+                        self.svc,
+                        &crate::service::grant::default_dir(),
+                        &self.board.repo_root,
+                        new,
+                    );
                 }
                 (Step::Next, after)
             }

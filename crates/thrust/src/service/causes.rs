@@ -15,7 +15,7 @@ use thrust_core::failures::{UNCLASSIFIED, clip};
 use thrust_store::Conn;
 use thrust_store::rusqlite::params;
 
-use super::{Result, Service, log, tune};
+use super::{Result, Service, log, sessionlog, tune};
 use crate::clock;
 
 /// Evidence rows named on one cause; the count is always the full one.
@@ -160,8 +160,9 @@ fn kind_of(svc: &Service<'_>, repo_root: &str, key: &str) -> Result<Option<(Caus
     Ok(None)
 }
 
-/// Failure signatures by distinct task. With `open`, only the tasks that hit one after it was
-/// last resolved, so a fix that held clears it and one that did not brings it back.
+/// Failure signatures by distinct task, or session that ended with it. With `open`, only those
+/// that hit one after it was last resolved, so a fix that held clears it and one that did not
+/// brings it back.
 fn failures(svc: &Service<'_>, repo_root: &str, since: &str, open: bool) -> Result<Vec<Cause>> {
     let rows: Vec<(i64, String, String, bool)> = svc.read(|c| {
         let mut st = c.prepare_cached(
@@ -186,6 +187,14 @@ fn failures(svc: &Service<'_>, repo_root: &str, since: &str, open: bool) -> Resu
         e.2 |= flaky;
     }
     let cost_from = days_ago(svc, COST_DAYS);
+    let mut lost: HashMap<String, f64> = HashMap::new();
+    let left = svc.read(|c| sessionlog::left_failing(c, repo_root, since, open, &cost_from))?;
+    for (signature, l) in left {
+        lost.insert(signature.clone(), l.minutes);
+        let e = by.entry(signature).or_default();
+        e.0.extend(l.evidence);
+        e.1.extend(l.units);
+    }
     let mut out = Vec::new();
     for (signature, (mut evidence, tasks, flaky)) in by {
         if flaky {
@@ -193,7 +202,15 @@ fn failures(svc: &Service<'_>, repo_root: &str, since: &str, open: bool) -> Resu
         }
         evidence.truncate(MAX_EVIDENCE);
         let (minutes, paths) = if open {
-            svc.read(|c| Ok((red_minutes(c, &tasks, &cost_from)?, scopes(c, &tasks)?)))?
+            {
+                let lost = lost.get(&signature).copied().unwrap_or(0.0);
+                svc.read(|c| {
+                    Ok((
+                        lost + red_minutes(c, &tasks, &cost_from)?,
+                        scopes(c, &tasks)?,
+                    ))
+                })?
+            }
         } else {
             (0.0, vec![])
         };

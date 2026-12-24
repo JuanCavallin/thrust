@@ -107,6 +107,7 @@ actions! {
     MemoryShow => "memory.show" [any],
     MemoryReject => "memory.reject",
     MemoryRestore => "memory.restore",
+    MemoryApprove => "memory.approve",
     MsgSend => "msg.send" [any],
     MsgInbox => "msg.inbox" [any],
     MergeRun => "merge.run",

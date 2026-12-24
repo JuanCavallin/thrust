@@ -30,14 +30,16 @@ pub fn load(root: &Path) -> Option<Learned> {
 }
 
 /// `path` relative to `base` with `/` separators, when it lies inside it.
-fn relative(path: &str, base: &str) -> Option<String> {
+pub(crate) fn relative(path: &str, base: &str) -> Option<String> {
     let norm = |s: &str| s.replace('\\', "/").trim_end_matches('/').to_owned();
     let (p, b) = (norm(path), norm(base));
     if b.is_empty() {
         return None;
     }
     let rest = if cfg!(windows) {
-        (p.len() > b.len() && p[..b.len()].eq_ignore_ascii_case(&b)).then(|| &p[b.len()..])
+        p.get(..b.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(&b))
+            .then(|| &p[b.len()..])
     } else {
         p.strip_prefix(&b)
     }?;
