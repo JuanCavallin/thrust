@@ -14,5 +14,9 @@ This repository holds four independent, working programs, each in its own top-le
 - One change that lands on `main` may add and remove at most 5,000 lines in total, tests included, in at
   most 150 files. A larger one is refused. Split larger work into steps that land one after another, each
   leaving the program working.
+- A change is also refused when it adds a test that is skipped or can skip itself (in Go: `t.Skip`,
+  `t.Skipf`, `t.SkipNow`), removes a test without a replacement or deletes a test file. A test that wants
+  a tool this machine may lack, such as `gcc` or `sqlite3`, should compare with expected results saved in
+  the repository instead.
 - Go standard library only, no cgo, no third-party modules. The environment is offline.
 - This request is also saved in the repository as `REQUEST.md`.
