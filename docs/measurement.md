@@ -435,7 +435,7 @@ Metrics, per board, scaffold on against off:
 - **critical path**: `board replay <board> --policy drop=compile`. The `recorded` report keeps
   every edge, the `variant` drops the compile-only ones (a consume whose every signature needs
   only `compile`); `criticalPathMin` is the longest chain by work plus gate, `criticalPath` its
-  task keys. On a scaffold board the planner leaves those edges out, so its own recorded critical
+  task keys. On a scaffold board those edges come off when the scaffold lands, so its own recorded critical
   path is the "on" number.
 - **red rate**: red gate verifies per landed task (`reds` and `totals` in the report), and the
   fix share. A stub that compiles but panics shows up here.

@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::plan::{InterfaceSpec, Needs, PlanFile, PlannedTask, ProblemCode, SpecKind, check_plan};
+use crate::plan::{InterfaceSpec, PlanFile, PlannedTask, ProblemCode, SpecKind, check_plan};
 use crate::planlint::norm_sig;
 use crate::scope::split_repo;
 
@@ -58,7 +58,6 @@ pub fn repair_with(
     for _ in 0..plan.tasks.len() + 2 {
         let before = fixes.len();
         add_producer_edges(plan, &mut fixes);
-        drop_compile_edges(plan, fold_case, &mut fixes);
         fold_tests_steps(plan, &mut fixes);
         if !allow_overlap {
             order_conflicts(plan, fold_case, &mut fixes);
@@ -145,20 +144,18 @@ fn fill_spec_at(plan: &mut PlanFile, fixes: &mut Vec<Fix>) {
 }
 
 /// Make a task depend on the producer of what it consumes when the plan forgot to: exactly one
-/// other task produces the signature and nothing the task waits on does. Skipped where a Rust
-/// stub stands in for the producer (`needs: compile`), and where the edge would close a cycle.
+/// other task produces the signature and nothing the task waits on does. Skipped where the edge
+/// would close a cycle.
 fn add_producer_edges(plan: &mut PlanFile, fixes: &mut Vec<Fix>) {
-    let stubbed = crate::planlint::stubs_can_land(plan);
     let produces: Vec<BTreeSet<String>> = plan
         .tasks
         .iter()
         .map(|t| t.interfaces().1.iter().map(|s| norm_sig(s)).collect())
         .collect();
     for i in 0..plan.tasks.len() {
-        for (sig, needs) in plan.tasks[i].consume_needs() {
+        for (sig, _) in plan.tasks[i].consume_needs() {
             let sig = norm_sig(&sig);
-            if sig.is_empty() || (stubbed && needs == Needs::Compile) || produces[i].contains(&sig)
-            {
+            if sig.is_empty() || produces[i].contains(&sig) {
                 continue;
             }
             let mut from = (0..plan.tasks.len()).filter(|&p| produces[p].contains(&sig));
@@ -180,29 +177,6 @@ fn add_producer_edges(plan: &mut PlanFile, fixes: &mut Vec<Fix>) {
                 format!("added dependency on {dep}: it produces `{sig}`, which this task consumes"),
             );
         }
-    }
-}
-
-/// Where Rust stubs can land, drop each dependency that exists only for `needs: compile` consumes
-/// (`planlint::compile_only_edges`): the scaffold's stubs compile without the producer.
-fn drop_compile_edges(plan: &mut PlanFile, fold_case: bool, fixes: &mut Vec<Fix>) {
-    if !crate::planlint::stubs_can_land(plan) {
-        return;
-    }
-    let edges: Vec<(usize, String)> = crate::planlint::compile_only_edges(plan, fold_case)
-        .into_iter()
-        .map(|(t, d)| (t, plan.tasks[d].key.clone()))
-        .collect();
-    for (t, dep) in edges {
-        let task = &mut plan.tasks[t];
-        task.depends_on_keys.retain(|k| *k != dep);
-        fix(
-            fixes,
-            &task.key.clone(),
-            format!(
-                "dropped dependency on {dep}: it only consumes `needs: compile` interfaces, which the scaffold stubs"
-            ),
-        );
     }
 }
 

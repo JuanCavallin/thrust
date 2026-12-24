@@ -52,9 +52,10 @@ pub(in crate::cli) const RULES: [&str; 12] = [
      &RouteInput<'_>) -> Result<RouteReport, SimError>`. Each consumer copies those strings \
      verbatim into `interfaces.consumes`. No task invents an interface another task relies on. \
      Shared items go in `interfaces.spec` (`kind`, `name`, `at` the file it lives in, `sig`, \
-     `implementer` the task key): the scaffold creates them as stubs before any task starts, so \
-     a consumer depends on the implementer only for `interfaces.needs` `behavior` (its tests \
-     run the producer's code); a `compile` consume (the default) needs no edge. The scaffold \
+     `implementer` the task key): the scaffold creates them as stubs before any task starts. Write every type in `sig` \
+     by its full path. A consumer still lists its implementer in `dependsOnKeys`: once the \
+     stubs land, the board frees a `compile` consume (the default) from it and keeps an \
+     `interfaces.needs` `behavior` one (its tests run the producer's code). The scaffold \
      lints (SPEC_INVALID, SPEC_INCOMPLETE, SPEC_UNOWNED, STUB_MULTI_OWNER, STUB_UNOWNED, \
      CONTRACT_UNIMPLEMENTED, SCAFFOLD_TOO_BIG, FOUNDATION_CHAIN) must pass.",
     "Every criterion names a runnable test. `criteria[].test` is a command or test file that \

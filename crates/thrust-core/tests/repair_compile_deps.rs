@@ -1,4 +1,5 @@
-//! Repair keeps a dependency whose items the scaffold does not stub.
+//! Repair keeps a dependency whether or not the scaffold stubs its items: a stubbed one comes
+//! off the board only once the scaffold has landed.
 
 use thrust_core::plan::{PlanFile, parse_plan_file};
 use thrust_core::repair::repair;
@@ -37,8 +38,8 @@ fn keeps_a_dependency_on_an_item_without_a_stub() {
 }
 
 #[test]
-fn drops_a_dependency_on_a_stubbed_item() {
+fn keeps_a_dependency_on_a_stubbed_item() {
     let mut p = plan("fn other()");
     repair(&mut p, false);
-    assert!(p.tasks[1].depends_on_keys.is_empty());
+    assert_eq!(p.tasks[1].depends_on_keys, ["add-item"]);
 }
