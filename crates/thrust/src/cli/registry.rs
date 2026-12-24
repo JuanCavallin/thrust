@@ -617,6 +617,14 @@ const COMMANDS: &[Cmd] = &[
         ..Cmd::NONE
     },
     Cmd {
+        usage: &[
+            "structure check [--base <rev>] [--all] [--json]   (.thrust/structure.json; exit 1 on a",
+            "                new violation in block mode, never with --all)",
+        ],
+        values: &["base"],
+        ..Cmd::NONE
+    },
+    Cmd {
         usage: &["doctor [--json]"],
         ..Cmd::NONE
     },
@@ -659,7 +667,13 @@ mod tests {
         "ui", "gate", "tune", "setup", "skill", "db", "doctor", "stats", "failures", "log", "loop",
         "study", "run", "mcp", "help", "handoff",
     ];
-    const UNGATED: &[&str] = &["board.map", "board.replay", "plan.recall", "plan.score"];
+    const UNGATED: &[&str] = &[
+        "board.map",
+        "board.replay",
+        "plan.recall",
+        "plan.score",
+        "structure.check",
+    ];
 
     fn every_entry() -> impl Iterator<Item = &'static Cmd> {
         std::iter::once(&HEADER).chain(COMMANDS)

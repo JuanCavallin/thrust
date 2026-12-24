@@ -207,3 +207,201 @@ fn the_guide_loads_and_git_failures_are_errors() {
     }
     assert!(!repo.root.join("x").exists());
 }
+
+/// `thrust structure check`: exit codes, the base it picks, and that it needs no board DB.
+mod command {
+    use std::path::Path;
+    use std::process::Command;
+
+    use serde_json::{Value, json};
+
+    use crate::gitrepo::*;
+
+    const BLOCK: &str = r#"{"version":1,"mode":"block","limits":{"fileLines":3}}"#;
+    const BIG: &str = "fn a() {}\nfn b() {}\nfn c() {}\nfn d() {}\nfn e() {}\n";
+    const SMALL: &str = "fn a() {}\n";
+
+    /// Exit code, stdout and stderr of `thrust structure check <args>` in `root`.
+    fn check(root: &Path, args: &[&str]) -> (i32, String, String) {
+        let out = Command::new(env!("CARGO_BIN_EXE_thrust"))
+            .args(["structure", "check"])
+            .args(args)
+            .current_dir(root)
+            .env("THRUST_BOARD_DB", root.join("../no-board/board.sqlite"))
+            .env("HOME", root.join(".."))
+            .env("USERPROFILE", root.join(".."))
+            .env_remove("THRUST_SESSION")
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    fn check_json(root: &Path, args: &[&str]) -> (i32, Value) {
+        let (code, out, err) = check(root, &[args, &["--json"]].concat());
+        let value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}{err}"));
+        (code, value)
+    }
+
+    /// A repo whose `main` holds `guide`.
+    fn repo(guide: &str) -> Repo {
+        let repo = Repo::new();
+        write(&repo.root, ".thrust/structure.json", guide);
+        commit_all(&repo.root, "guide");
+        repo
+    }
+
+    fn add(root: &Path, rel: &str, text: &str) -> String {
+        write(root, rel, text);
+        commit_all(root, rel)
+    }
+
+    #[test]
+    fn no_file_is_ok_and_says_so() {
+        let repo = Repo::new();
+        let (code, out, err) = check(&repo.root, &[]);
+        assert_eq!(code, 0, "{out}{err}");
+        assert!(out.contains("no .thrust/structure.json"), "{out}");
+        assert_eq!(
+            check_json(&repo.root, &["--all"]),
+            (
+                0,
+                json!({ "v": 1, "mode": null, "base": null, "ok": true, "findings": [] })
+            )
+        );
+    }
+
+    #[test]
+    fn block_mode_exits_1_on_a_new_violation() {
+        let repo = repo(BLOCK);
+        // Untracked: workers check before they commit.
+        write(&repo.root, "src/big.rs", BIG);
+        // From a subdirectory too.
+        let (code, out, err) = check(&repo.root.join("src"), &[]);
+        assert_eq!(code, 1, "{out}{err}");
+        assert!(out.contains("<untrusted-board-content>"), "{out}");
+        assert!(out.contains("fail FILE_TOO_LARGE: src/big.rs"), "{out}");
+
+        let (code, v) = check_json(&repo.root, &[]);
+        assert_eq!(code, 1);
+        assert_eq!(v["v"], 1);
+        assert_eq!(v["mode"], "block");
+        assert_eq!(v["base"], repo.sha("HEAD"));
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["findings"][0]["rule"], "FILE_TOO_LARGE");
+        assert_eq!(v["findings"][0]["path"], "src/big.rs");
+        assert_eq!(v["findings"][0]["actual"], 5);
+    }
+
+    #[test]
+    fn warn_mode_prints_it_and_exits_0() {
+        let repo = repo(r#"{"version":1,"limits":{"fileLines":3}}"#);
+        write(&repo.root, "src/big.rs", BIG);
+        let (code, out, err) = check(&repo.root, &[]);
+        assert_eq!(code, 0, "{out}{err}");
+        assert!(out.contains("warn FILE_TOO_LARGE: src/big.rs"), "{out}");
+        assert_eq!(check_json(&repo.root, &[]).1["ok"], true);
+    }
+
+    #[test]
+    fn all_reports_old_violations_and_exits_0() {
+        let repo = repo(BLOCK);
+        add(&repo.root, "src/old.rs", BIG);
+        // Over the architecture map's read cap.
+        add(&repo.root, "src/huge.rs", &"fn a() {}\n".repeat(30_000));
+        write(&repo.root, "src/untracked.rs", BIG);
+        assert_eq!(check(&repo.root, &["--base", "HEAD"]).0, 1, "untracked");
+
+        let (code, out, err) = check(&repo.root, &["--all"]);
+        assert_eq!(code, 0, "{out}{err}");
+        for path in ["src/old.rs", "src/huge.rs", "src/untracked.rs"] {
+            assert!(out.contains(path), "{path}: {out}");
+        }
+        let (code, v) = check_json(&repo.root, &["--all"]);
+        assert_eq!(
+            (code, &v["base"], &v["ok"]),
+            (0, &Value::Null, &json!(true))
+        );
+        assert_eq!(v["findings"].as_array().unwrap().len(), 3, "{v}");
+    }
+
+    #[test]
+    fn an_invalid_file_exits_nonzero_and_names_the_key() {
+        let repo = repo(r#"{"version":1,"limts":{}}"#);
+        for args in [&[][..], &["--all"], &["--json"]] {
+            let (code, out, err) = check(&repo.root, args);
+            assert_ne!(code, 0, "{args:?}: {out}");
+            assert!(format!("{out}{err}").contains("limts"), "{out}{err}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_base_is_an_error() {
+        let repo = repo(BLOCK);
+        let (code, out, err) = check(&repo.root, &["--base", "nope"]);
+        assert_ne!(code, 0, "{out}");
+        assert!(err.contains("unknown base nope"), "{err}");
+    }
+
+    #[test]
+    fn unrelated_history_is_an_error() {
+        let repo = repo(BLOCK);
+        git(&repo.root, &["checkout", "-q", "--orphan", "other"]);
+        commit_all(&repo.root, "orphan");
+        git(&repo.root, &["checkout", "-q", "main"]);
+        let (code, out, err) = check(&repo.root, &["--base", "other"]);
+        assert_ne!(code, 0, "{out}");
+        assert!(err.contains("fetch"), "{err}");
+    }
+
+    #[test]
+    fn the_default_base_is_the_merge_base_with_main() {
+        let repo = repo(BLOCK);
+        let fork = add(&repo.root, "src/old.rs", BIG);
+        git(&repo.root, &["branch", "topic"]);
+        add(&repo.root, "src/later.rs", BIG);
+        git(&repo.root, &["checkout", "-q", "topic"]);
+        add(&repo.root, "src/small.rs", SMALL);
+        let (code, v) = check_json(&repo.root, &[]);
+        assert_eq!((code, &v["base"]), (0, &json!(fork)), "{v}");
+        assert_eq!(v["findings"], json!([]));
+    }
+
+    #[test]
+    fn a_stale_remote_main_does_not_blame_the_branch() {
+        let repo = repo(BLOCK);
+        git(
+            &repo.root,
+            &["update-ref", "refs/remotes/origin/main", "HEAD"],
+        );
+        add(&repo.root, "src/one.rs", SMALL);
+        let tip = add(&repo.root, "src/old.rs", BIG);
+        git(&repo.root, &["checkout", "-q", "-b", "topic"]);
+        add(&repo.root, "src/small.rs", SMALL);
+        let (code, v) = check_json(&repo.root, &[]);
+        assert_eq!((code, &v["base"]), (0, &json!(tip)), "{v}");
+        assert_eq!(v["findings"], json!([]));
+    }
+
+    #[test]
+    fn without_a_main_branch_it_asks_for_base() {
+        let repo = repo(BLOCK);
+        git(&repo.root, &["branch", "-m", "trunk"]);
+        let (code, out, err) = check(&repo.root, &[]);
+        assert_ne!(code, 0, "{out}");
+        assert!(err.contains("--base"), "{err}");
+    }
+
+    #[test]
+    fn it_creates_no_database() {
+        let repo = repo(BLOCK);
+        for args in [&[][..], &["--all"], &["--session", "s1"]] {
+            let (code, out, err) = check(&repo.root, args);
+            assert_eq!(code, 0, "{args:?}: {out}{err}");
+        }
+        assert!(!repo.root.join("../no-board").exists());
+    }
+}

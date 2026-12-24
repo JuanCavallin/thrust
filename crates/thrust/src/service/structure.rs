@@ -6,10 +6,10 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 use thrust_core::archmap::{self, Lang, Manifest};
-use thrust_core::structure::{Change, Finding, Guide, STRUCTURE_FILE, Shape, judge};
-use thrust_git::{Git, snapshot::snapshot, validate_rev};
+use thrust_core::structure::{Change, Finding, Guide, STRUCTURE_FILE, Shape, judge, survey};
+use thrust_git::{Git, GitError, snapshot::snapshot, validate_rev};
 
-use super::archmap::{BINARY_SNIFF_BYTES, extract_in, git_err, run_git};
+use super::archmap::{BINARY_SNIFF_BYTES, build_map, extract_in, git_err, run_git};
 use super::{BoardError, Code, Result};
 
 /// A larger source file is only counted by its newlines.
@@ -89,6 +89,110 @@ pub fn check_revs(git: &Git, guide: &Guide, base: &str, head: &str) -> Result<Ve
     Ok(judge(guide, &changes))
 }
 
+/// The commit to compare the working tree with: `merge-base HEAD <base>`, or without `base`
+/// the common ancestor nearest to `HEAD` of every main branch there is.
+pub fn base_of(git: &Git, base: Option<&str>) -> Result<String> {
+    let invalid = |msg: String| BoardError::new(Code::Invalid, msg);
+    if resolve(git, "HEAD")?.is_none() {
+        return Err(invalid("no commit yet: there is no base".to_owned()));
+    }
+    let revs = match base {
+        Some(rev) => vec![resolve(git, rev)?.ok_or_else(|| {
+            invalid(format!(
+                "unknown base {rev}: fetch it, or pass another --base"
+            ))
+        })?],
+        None => {
+            let mut found = Vec::new();
+            for name in MAIN_REFS {
+                found.extend(resolve(git, name)?);
+            }
+            found
+        }
+    };
+    if revs.is_empty() {
+        return Err(invalid(
+            "no main branch found: pass --base <rev>".to_owned(),
+        ));
+    }
+    let mut args = vec!["merge-base", "HEAD"];
+    args.extend(revs.iter().map(String::as_str));
+    match git.run(&args) {
+        Ok(out) => Ok(out.text().trim().to_owned()),
+        Err(GitError::Failed { .. }) => Err(invalid(
+            "HEAD shares no history with the base: fetch the full history \
+             (git fetch --unshallow)"
+                .to_owned(),
+        )),
+        Err(e) => Err(git_err(e)),
+    }
+}
+
+/// Full names, so a tag or a path called `main` is not taken for the branch.
+const MAIN_REFS: [&str; 5] = [
+    "refs/heads/main",
+    "refs/heads/master",
+    "refs/remotes/origin/HEAD",
+    "refs/remotes/origin/main",
+    "refs/remotes/origin/master",
+];
+
+/// The commit `rev` names, or `None` when it names none.
+fn resolve(git: &Git, rev: &str) -> Result<Option<String>> {
+    validate_rev(rev).map_err(git_err)?;
+    let commit = format!("{rev}^{{commit}}");
+    match git.run(&["rev-parse", "--verify", "--quiet", &commit]) {
+        Ok(out) => Ok(Some(out.text().trim().to_owned())),
+        Err(GitError::Failed { .. }) => Ok(None),
+        Err(e) => Err(git_err(e)),
+    }
+}
+
+/// Every current violation in the working tree, untracked files included. `git` is at its
+/// top level.
+pub fn survey_worktree(git: &Git, guide: &Guide) -> Result<Vec<Finding>> {
+    let listed = run_git(
+        git,
+        &[
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ],
+    )?;
+    let all: BTreeSet<String> = listed
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|p| !p.is_empty())
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .collect();
+    let mut texts = Texts::default();
+    let mut manifests = Vec::new();
+    for path in &all {
+        let manifest = path == "Cargo.toml" || path.ends_with("/Cargo.toml");
+        if !manifest && archmap::lang_of(path) == Lang::Other {
+            continue;
+        }
+        let file = git.cwd().join(path);
+        // Not `metadata`: a tracked link may point outside the repo. A deleted file is skipped.
+        if !std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file()) {
+            continue;
+        }
+        let bytes = std::fs::read(&file)
+            .map_err(|e| BoardError::new(Code::Unavailable, format!("{path}: {e}")))?;
+        if manifest {
+            let text = String::from_utf8_lossy(&bytes);
+            manifests.extend(archmap::parse_manifest(path, &text));
+        } else {
+            texts.push(path, &bytes);
+        }
+    }
+    let files: Vec<Shape> = texts.shapes(all, &manifests).into_values().collect();
+    let has_head = resolve(git, "HEAD")?.is_some();
+    Ok(survey(guide, &files, &build_map(git, has_head)?.coupling))
+}
+
 /// A regular source file on one side of a change.
 struct Blob {
     path: String,
@@ -147,41 +251,56 @@ fn shapes<'a>(
     rev: &str,
     blobs: impl Iterator<Item = &'a Blob>,
 ) -> Result<BTreeMap<String, Shape>> {
-    let mut texts = Vec::new();
-    let mut large = BTreeMap::new();
+    let mut texts = Texts::default();
     for blob in blobs {
         let bytes = run_git(git, &["cat-file", "blob", &blob.sha])?.stdout;
-        if bytes[..bytes.len().min(BINARY_SNIFF_BYTES)].contains(&0) {
-            continue;
-        }
-        let text = if bytes.len() > MAX_READ_BYTES {
-            let newlines = bytes.iter().filter(|b| **b == b'\n').count();
-            large.insert(
-                blob.path.clone(),
-                u32::try_from(newlines).unwrap_or(u32::MAX),
-            );
-            String::new()
-        } else {
-            String::from_utf8_lossy(&bytes).into_owned()
-        };
-        texts.push((blob.path.clone(), text));
+        texts.push(&blob.path, &bytes);
     }
-    if texts.is_empty() {
+    if texts.files.is_empty() {
         return Ok(BTreeMap::new());
     }
     let (all, manifests) = tree(git, rev)?;
-    let facts = extract_in(&texts, all, &manifests);
-    Ok(facts
-        .into_iter()
-        .zip(&texts)
-        .map(|(mut facts, (path, text))| {
-            if let Some(&loc) = large.get(path) {
-                facts.loc = loc;
-            }
-            let comments = archmap::comments(path, text);
-            (path.clone(), Shape { facts, comments })
-        })
-        .collect())
+    Ok(texts.shapes(all, &manifests))
+}
+
+/// Source files read so far; `large` holds the line counts of those too large to scan.
+#[derive(Default)]
+struct Texts {
+    files: Vec<(String, String)>,
+    large: BTreeMap<String, u32>,
+}
+
+impl Texts {
+    /// Takes a text file; a binary one is left out.
+    fn push(&mut self, path: &str, bytes: &[u8]) {
+        if bytes[..bytes.len().min(BINARY_SNIFF_BYTES)].contains(&0) {
+            return;
+        }
+        let text = if bytes.len() > MAX_READ_BYTES {
+            let newlines = bytes.iter().filter(|b| **b == b'\n').count();
+            let newlines = u32::try_from(newlines).unwrap_or(u32::MAX);
+            self.large.insert(path.to_owned(), newlines);
+            String::new()
+        } else {
+            String::from_utf8_lossy(bytes).into_owned()
+        };
+        self.files.push((path.to_owned(), text));
+    }
+
+    /// Facts and comments by path; imports resolve against the paths in `all`.
+    fn shapes(self, all: BTreeSet<String>, manifests: &[Manifest]) -> BTreeMap<String, Shape> {
+        extract_in(&self.files, all, manifests)
+            .into_iter()
+            .zip(&self.files)
+            .map(|(mut facts, (path, text))| {
+                if let Some(&loc) = self.large.get(path) {
+                    facts.loc = loc;
+                }
+                let comments = archmap::comments(path, text);
+                (path.clone(), Shape { facts, comments })
+            })
+            .collect()
+    }
 }
 
 /// Every path of `rev`'s tree, and its Cargo manifests.

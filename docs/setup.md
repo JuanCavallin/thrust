@@ -137,6 +137,83 @@ effective value and where it comes from.
 | `experiments.subagentHint` | absent | `off` or `on`. `THRUST_SUBAGENT_HINT` wins. |
 | `verifier.mode`, `verifier.model` | absent | `mode` is the earlier name of `experiments.verifier`, which wins when both are set. `shadow` turns on the fresh read-only verifier that reviews each gated task's diff and changes nothing; `model` names the model, `sonnet` by default. `THRUST_VERIFIER` and `THRUST_VERIFIER_MODEL` win ([operations.md](operations.md#fresh-read-only-verifier-shadow)). Not written by `thrust setup`; `--write` keeps them. |
 
+## `.thrust/structure.json`
+
+A repo states its structure here. A person writes it; `.thrust` is protected, so workers cannot.
+Without the file nothing is checked.
+
+```json
+{
+  "version": 1,
+  "mode": "block",
+  "limits": { "fileLines": 800, "headerLines": 10, "commentBlock": 5 },
+  "areas": [
+    { "path": "crates/thrust-core/src/**", "owns": "pure logic, no I/O" },
+    { "path": "crates/thrust/src/service/**", "owns": "board operations",
+      "mayNotImport": ["crates/thrust/src/cli/**"] }
+  ],
+  "placement": ["New command: cli/<name>.rs, with its logic in service/<name>.rs"],
+  "allow": [{ "path": "src/generated.rs", "rule": "FILE_TOO_LARGE", "reason": "generated table" }]
+}
+```
+
+- Every field except `version` is optional. A missing limit is not checked.
+- `mode` is `warn` (the default) or `block`.
+- `path` and `mayNotImport` are globs with the syntax of a task's `writeScope`. If several areas
+  match a file, the one with the longest literal prefix wins.
+- An unknown key, unknown version or bad glob is an error that names it.
+- `allow` needs a reason.
+
+| Code | Fails when |
+| --- | --- |
+| `FILE_TOO_LARGE` | non-blank lines exceed `fileLines`; Rust inline tests do not count |
+| `HEADER_TOO_LONG` | the comment block at the top of the file exceeds `headerLines` |
+| `COMMENT_TOO_LONG` | another run of comment lines exceeds `commentBlock` |
+| `FORBIDDEN_IMPORT` | a file imports a path in its area's `mayNotImport` |
+| `MISPLACED_FILE` | a new source file is in no area (only when `areas` is set) |
+
+`THIN_FILE` (a new file under 30 lines with one importer) and `CHANGES_TOGETHER` (two files the
+history couples, only with `--all`) are warnings in either mode. Test files are exempt from all
+rules.
+
+### `thrust structure check`
+
+```
+thrust structure check [--base <rev>] [--all] [--json]
+```
+
+It judges the working tree, untracked files included, with the working tree's guide. A change
+fails only if it adds a violation or worsens one. The base is `git merge-base HEAD <rev>`; without
+`--base` it is the common ancestor nearest to `HEAD` of `main`, `master`, `origin/HEAD`,
+`origin/main` and `origin/master`. A shallow clone needs its full history.
+
+- Exit 1: a new violation in `block` mode, an invalid file, or no usable base.
+- `--all` lists every current violation. It is a report, so it exits 0 when the file is valid.
+- Without the file it says so and exits 0.
+- It reads only, and never opens the board DB.
+
+`--json` prints `{ "v": 1, "mode", "base", "ok", "findings" }`. `mode` is the file's, and `base`
+is the commit compared with (`null` with `--all`; both are `null` without the file). A finding has
+`rule`, `level`, `path`, `line`, `actual`, `limit`, `base` and `message`. `actual` and `base` are
+line counts for size rules, but violation counts for `COMMENT_TOO_LONG` and `FORBIDDEN_IMPORT`.
+For `THIN_FILE` they are lines, and for `CHANGES_TOGETHER` the coupling degree.
+
+### When to split
+
+Split by responsibility. The line count triggers a review; it is not a target. These bands are
+judgment calls:
+
+| Non-blank production lines | Guidance |
+| --- | --- |
+| under 100 | fine with a clear purpose; question it if it only forwards calls |
+| 150-500 | normal |
+| 500-800 | split if it holds several responsibilities |
+| over 800 | split, or a person records the reason in `allow` |
+
+A split is good when the new file's job can be named without "and", "utils" or "part 2", it exposes
+much less than it contains, and a typical change touches fewer unrelated lines without touching
+more files.
+
 ## The plugin catalog
 
 The catalog is `plugins/thrust-board/catalog.toml`, a hand-written text file. Its format is a

@@ -24,6 +24,7 @@ mod session_window;
 mod setup;
 mod skill;
 mod stats;
+mod structure;
 #[cfg(unix)]
 mod terminal;
 mod tune;
@@ -681,6 +682,9 @@ impl Cx {
         }
         if action_name == "plan.recall" {
             return self.plan_recall(&e);
+        }
+        if action_name == "structure.check" {
+            return self.structure_check(&e);
         }
         // A read of a plan file and a file list; the DB only caches the architecture map.
         if action_name == "plan.score" {

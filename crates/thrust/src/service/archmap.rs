@@ -199,7 +199,7 @@ fn is_dirty(git: &Git) -> Result<bool> {
     Ok(!out.text().trim().is_empty())
 }
 
-fn build_map(git: &Git, has_head: bool) -> Result<ArchMap> {
+pub(crate) fn build_map(git: &Git, has_head: bool) -> Result<ArchMap> {
     let listed = run_git(git, &["ls-files", "-z"])?;
     let texts: Vec<(String, String)> = listed
         .stdout
