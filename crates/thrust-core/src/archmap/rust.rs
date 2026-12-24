@@ -285,6 +285,11 @@ impl<'a> Ctx<'a> {
 /// (`"..."` becomes `""`, `'x'` becomes `' '`), so braces and keywords inside them are not
 /// seen. Block comments nest; strings and raw strings may span lines.
 pub(super) fn code_lines(text: &str) -> Vec<String> {
+    lex_lines(text).into_iter().map(|(code, _)| code).collect()
+}
+
+/// Per line: its code as in [`code_lines`], and whether it holds only a `//` comment.
+pub(super) fn lex_lines(text: &str) -> Vec<(String, bool)> {
     #[derive(Clone, Copy)]
     enum St {
         Code,
@@ -295,6 +300,7 @@ pub(super) fn code_lines(text: &str) -> Vec<String> {
     let mut st = St::Code;
     let mut out = Vec::new();
     for line in text.lines() {
+        let comment = matches!(st, St::Code) && line.trim_start().starts_with("//");
         let c: Vec<char> = line.chars().collect();
         let mut s = String::new();
         let mut i = 0;
@@ -385,7 +391,7 @@ pub(super) fn code_lines(text: &str) -> Vec<String> {
                 }
             }
         }
-        out.push(s);
+        out.push((s, comment));
     }
     out
 }

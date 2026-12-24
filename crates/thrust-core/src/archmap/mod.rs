@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 mod build;
+mod comments;
 mod extract;
 mod golang;
 mod js;
@@ -23,6 +24,8 @@ mod render;
 mod rust;
 #[cfg(test)]
 mod tests;
+
+pub use comments::{CommentRun, Comments, comments};
 
 /// A source language the extractor understands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

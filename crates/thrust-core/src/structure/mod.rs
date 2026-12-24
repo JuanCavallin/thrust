@@ -5,6 +5,10 @@ use serde::{Deserialize, Serialize};
 use crate::glob::Glob;
 use crate::scope::{Scope, to_repo_path};
 
+mod judge;
+
+pub use judge::{Change, Finding, Level, Shape, judge, survey};
+
 /// The guide's repo-relative path.
 pub const STRUCTURE_FILE: &str = ".thrust/structure.json";
 
