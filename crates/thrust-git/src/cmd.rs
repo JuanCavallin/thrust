@@ -59,6 +59,16 @@ impl Git {
         &self.cwd
     }
 
+    /// Where git starts: `cwd`, or the folder holding it when `cwd` is a repository's `.git`.
+    /// Both name the same repository, but git before 2.45 refuses to start inside `.git` when
+    /// `safe.bareRepository` is `explicit`.
+    fn start_dir(&self) -> &Path {
+        match self.cwd.parent() {
+            Some(dir) if self.cwd.file_name().is_some_and(|n| n == ".git") => dir,
+            _ => &self.cwd,
+        }
+    }
+
     /// Runs `git <hardening options> <args>` in `cwd`. A non-zero exit is
     /// [`GitError::Failed`]; a lock held by another git process is retried after 100, 300
     /// and 900 ms before it is reported.
@@ -125,7 +135,7 @@ impl Git {
         };
         let mut cmd = Command::new(git_program());
         cmd.args(["-c", &hooks, "maintenance", "run", "--auto", "--quiet"])
-            .current_dir(&self.cwd)
+            .current_dir(self.start_dir())
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -152,7 +162,7 @@ impl Git {
             cmd.args(["-c", "core.longpaths=true"]);
         }
         cmd.args(args)
-            .current_dir(&self.cwd)
+            .current_dir(self.start_dir())
             .env("GIT_TERMINAL_PROMPT", "0")
             // Callers match stderr text ("not a git repository", "index.lock"), so git must
             // speak untranslated English whatever the user's locale is.
