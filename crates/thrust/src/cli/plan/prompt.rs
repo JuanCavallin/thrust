@@ -80,7 +80,9 @@ pub(in crate::cli) const RULES: [&str; 12] = [
      runs first, e.g. [\"cargo\", \"check\"] (preflight NoFastCheck when they are missing).",
     "Narrow, disjoint write scopes. `writeScope` lists forward-slash globs for exactly the files \
      the task writes, its tests included; start from the map's modules. A glob without a `/` \
-     matches that name in every directory, so a root-level file is written `./README.md`. Tasks \
+     matches that name in every directory, so a root-level file is written `./README.md`. A \
+     package manifest or lockfile (`Cargo.toml`, `package.json`, `go.mod`) is never granted by a \
+     wildcard: name each one by its full path in the task that writes it. Tasks \
      that can run at the same time never overlap; tasks whose scopes overlap or whose files change together \
      (coupling 40 or more) get a dependency.",
     "Deferred `expand` only for a large node whose breakdown depends on work that has not \

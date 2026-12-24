@@ -88,11 +88,12 @@ Temporal, which it lacks.
 So the board was not run on any of the three. Tide's Redis project is the same: 95 to 99% for a plain
 agent. One-hour projects with a clear statement leave nothing for a board to improve in correctness.
 
-**Proposed next, not approved:** put the C compiler, SQL engine, JavaScript engine and Redis server in
-one repository as one request, and grade each part with the grader it already has at 30 and 60 minutes.
-The first three took about 73 minutes in a row to reach their scores, so one agent should not finish
-in the hour, while a board can build parts side by side. This tests speed, which is where a board
-could still win.
+**Approved 2026-12-24, one paid hour per arm:** the C compiler, SQL engine, JavaScript engine and Redis
+server go in one repository as one request, and each part is graded with the grader it already has at
+30 and 60 minutes. The first three took about 73 minutes in a row to reach their scores, so this tests
+speed, which is where a board could still win. The plain agent is told it may use subagents; the rest
+of the request and the settings are the same for both. The board has 2 workers because of the 16 GB
+limit, while the plain agent chooses how many subagents it starts.
 
 ### B2. Cut the overhead of a board task (free)
 

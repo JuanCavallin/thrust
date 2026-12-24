@@ -1734,6 +1734,17 @@ fn runner(words: &[&str]) -> Option<One> {
         // Not `-o`, `-c`, `-coverprofile`, `-cpuprofile`, `-memprofile`, `-trace`,
         // `-outputdir`, `-vettool`, `-exec`, `-toolexec`. Packages are `./dir/...` paths.
         "go" => {
+            // `-C <dir>`, before or right after the command (go takes no other place), runs it in
+            // `dir`: packages are under it.
+            let (sub, base, rest) = match &words[1..] {
+                ["-C", dir, sub, tail @ ..] | [sub, "-C", dir, tail @ ..] => {
+                    (*sub, Some(*dir), tail)
+                }
+                _ => (sub, None, rest),
+            };
+            if base.is_some() && !matches!(sub, "test" | "vet") {
+                return None;
+            }
             let pkgs = |ops: &[&str]| {
                 let dirs: Vec<&str> = ops
                     .iter()
@@ -1744,6 +1755,13 @@ fn runner(words: &[&str]) -> Option<One> {
                     })
                     .map(|o| if o.is_empty() { "." } else { o })
                     .collect();
+                let dirs: Vec<String> = match base {
+                    Some(b) => std::iter::once(b.to_owned())
+                        .chain(dirs.iter().map(|d| format!("{b}/{d}")))
+                        .collect(),
+                    None => dirs.iter().map(|d| (*d).to_owned()).collect(),
+                };
+                let dirs: Vec<&str> = dirs.iter().map(String::as_str).collect();
                 // Import paths (`github.com/x/y`) name code outside the worktree.
                 ops.iter()
                     .all(|o| o.starts_with("./") || o.starts_with("../") || *o == ".")
@@ -1796,6 +1814,16 @@ fn runner(words: &[&str]) -> Option<One> {
                 _ => None,
             }
         }
+        // Lists or shows what is not formatted. Not `-w`, which rewrites files.
+        "gofmt" => runner_args(
+            &words[1..],
+            &Opts {
+                go: true,
+                long: &["l", "d", "s", "e"],
+                ..Opts::default()
+            },
+            |ops| (!ops.is_empty()).then(|| within(ops)),
+        ),
         // Test paths, maybe with a node id (`tests/test_x.py::test_y`).
         "pytest" => runner_args(&words[1..], &PYTEST, |ops| {
             let p: Vec<&str> = ops
@@ -2414,6 +2442,13 @@ fn git(words: &[&str]) -> One {
             } else {
                 One::Writes(paths(&ops))
             }
+        }
+        "worktree" => {
+            let list = matches!(
+                rest,
+                ["list"] | ["list", "-v" | "--verbose" | "--porcelain"]
+            );
+            if list { One::ReadOnly } else { One::Unknown }
         }
         // Listing only: a name creates, renames or deletes a branch.
         "branch" => {
@@ -5249,6 +5284,30 @@ mod tests {
             ("pnpm run test -- --watch=false", B, Unknown),
             ("pytest -q tests", B, inside(&["tests"])),
             ("go test ./...", B, inside(&["."])),
+            ("go test -C hello ./...", B, inside(&["hello", "hello/."])),
+            (
+                "go vet -C hello ./a/...",
+                B,
+                inside(&["hello", "hello/./a"]),
+            ),
+            ("go test -C hello", B, inside(&["hello"])),
+            ("go test -C", B, Unknown),
+            (
+                "go -C hello test -count=1 ./...",
+                B,
+                inside(&["hello", "hello/."]),
+            ),
+            ("go -C hello vet ./...", B, inside(&["hello", "hello/."])),
+            ("go -C hello build ./...", B, Unknown),
+            ("go -C hello test -C other ./...", B, Unknown),
+            ("go -C", B, Unknown),
+            ("go test -C hello -o x ./...", B, Unknown),
+            ("go test -C hello github.com/x/y", B, Unknown),
+            ("gofmt -l hello sum", B, inside(&["hello", "sum"])),
+            ("gofmt -d a.go", B, inside(&["a.go"])),
+            ("gofmt -w a.go", B, Unknown),
+            ("gofmt -l -w a.go", B, Unknown),
+            ("gofmt -l -cpuprofile=x a.go", B, Unknown),
             ("python -m pytest", B, ReadOnly),
             ("uv run --frozen pytest -q tests", B, inside(&["tests"])),
             ("uv run --locked python -m pytest", B, ReadOnly),
@@ -5406,6 +5465,8 @@ mod tests {
             ("git config core.hooksPath ../h", B, Unknown),
             ("git config core.fsmonitor ./x.sh", B, Unknown),
             ("git branch -f main HEAD", B, Unknown),
+            ("git worktree list --porcelain", B, ReadOnly),
+            ("git worktree prune", B, Unknown),
             ("git tag -d v1", B, Unknown),
             ("git worktree remove --force ../other", B, Unknown),
             ("git remote set-url origin x", B, Unknown),

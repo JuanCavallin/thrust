@@ -34,6 +34,47 @@ class CheckpointTest(unittest.TestCase):
             names = [wave.git(tmp, "log", "-1", "--format=%s", wave.checkpoint(tmp, 1000, m)) for m in (1, 60, None)]
         self.assertEqual(names, ["empty", "early", "late"])
 
+    def test_work_merged_after_the_time_does_not_count(self):
+        def at(minute, *command):
+            os.environ["GIT_COMMITTER_DATE"] = f"@{1000 + minute * 60} +0000"
+            try:
+                wave.git(tmp, *command)
+            finally:
+                del os.environ["GIT_COMMITTER_DATE"]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wave.git(tmp, "init", "-q", "-b", "main")
+            at(0, "commit", "-q", "--allow-empty", "-m", "request")
+            wave.git(tmp, "switch", "-q", "-c", "side")
+            at(20, "commit", "-q", "--allow-empty", "-m", "work")
+            wave.git(tmp, "switch", "-q", "main")
+            at(40, "merge", "-q", "--ff-only", "side")
+            names = [wave.git(tmp, "log", "-1", "--format=%s", wave.checkpoint(tmp, 1000, m)) for m in (30, 60)]
+        self.assertEqual(names, ["request", "work"])
+
+
+class BoundedTest(unittest.TestCase):
+    """A session's background process must not outlive it, even one whose own parent has exited."""
+
+    def stray_survives(self, after, seconds):
+        beat = "import sys,time\nwhile 1: open(sys.argv[1],'a').write('x'); time.sleep(.1)"
+        middle = f"import subprocess,sys; subprocess.Popen([sys.executable,'-c',{beat!r},sys.argv[1]])"
+        outer = (f"import subprocess,sys,time; sys.stdin.read(); "
+                 f"subprocess.run([sys.executable,'-c',{middle!r},sys.argv[1]]); time.sleep({after})")
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            mark = Path(tmp) / "beat"
+            late = wave.bounded([sys.executable, "-c", outer, str(mark)], tmp, None, seconds, Path(tmp) / "log")
+            time.sleep(0.5)
+            size = mark.stat().st_size
+            time.sleep(1)
+            return late, mark.stat().st_size > size
+
+    def test_a_finished_session_leaves_nothing_running(self):
+        self.assertEqual(self.stray_survives(after=1, seconds=30), (False, False))
+
+    def test_the_time_limit_stops_a_process_whose_parent_is_gone(self):
+        self.assertEqual(self.stray_survives(after=60, seconds=4), (True, False))
+
 
 class PartsTest(unittest.TestCase):
     def setUp(self):

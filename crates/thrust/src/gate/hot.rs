@@ -54,7 +54,9 @@ pub fn is_hot(path: &str) -> bool {
 pub fn granted(scope: &Scope, path: &RepoPath, exists: bool) -> bool {
     let fold = scope.fold_case();
     let literal = scope.globs().iter().any(|g| {
+        // A root file is written `./name` in a scope: without the `./` it matches any directory.
         let s = g.as_str();
+        let s = s.strip_prefix("./").unwrap_or(s);
         !s.contains(['*', '?', '[', '{'])
             && if fold {
                 s.to_lowercase() == path.as_str().to_lowercase()
@@ -89,6 +91,11 @@ mod tests {
         assert!(granted(&lit, &p, true));
         let folded = Scope::parse(&["Web/Package.json"], true).unwrap();
         assert!(granted(&folded, &p, true));
+        // The planner is told to write a root file as `./name`.
+        let root = to_repo_path("go.work").unwrap();
+        let dotted = Scope::parse(&["./go.work"], false).unwrap();
+        assert!(granted(&dotted, &root, true));
+        assert!(!granted(&dotted, &to_repo_path("x/go.work").unwrap(), true));
     }
 
     #[test]

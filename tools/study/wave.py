@@ -6,8 +6,10 @@ checkout, which is only read.
 """
 
 import argparse
+import ctypes
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -90,21 +92,50 @@ def capped_env(out, claude, cap, session_cap, model):
             "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS": "0"}
 
 
+def contain(child):
+    """Put a new process in a job, which also holds processes whose own parent has exited."""
+    if os.name != "nt":
+        return None
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateJobObjectW.restype = ctypes.c_void_p
+    job = ctypes.c_void_p(kernel.CreateJobObjectW(None, None))
+    # JOBOBJECT_EXTENDED_LIMIT_INFORMATION, with only LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
+    limits = bytearray(144 if ctypes.sizeof(ctypes.c_void_p) == 8 else 112)
+    limits[16:20] = (0x2000).to_bytes(4, "little")
+    if not (job and kernel.SetInformationJobObject(job, 9, bytes(limits), len(limits))
+            and kernel.AssignProcessToJobObject(job, ctypes.c_void_p(int(child._handle)))):
+        child.kill()
+        raise ctypes.WinError(ctypes.get_last_error())
+    return job
+
+
+def end_tree(child, job):
+    """Stop everything the process started."""
+    if job:
+        kernel = ctypes.WinDLL("kernel32")
+        kernel.TerminateJobObject(job, 1)
+        kernel.CloseHandle(job)
+    else:
+        try:
+            os.killpg(child.pid, 9)
+        except ProcessLookupError:
+            pass
+
+
 def bounded(command, cwd, env, seconds, log, stdin=""):
-    """Run a command, stopping its whole process tree at the time limit; True if it was stopped."""
+    """Run a command until it ends or the time limit; True if it was stopped. Nothing it started stays."""
     with open(log, "ab") as sink:
         child = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=sink, stderr=sink,
                                  start_new_session=os.name != "nt")
+        job = contain(child)
         try:
             child.communicate(stdin.encode(), timeout=max(1, seconds))
             return False
         except subprocess.TimeoutExpired:
-            if os.name == "nt":
-                subprocess.run(["taskkill", "/T", "/F", "/PID", str(child.pid)], capture_output=True)
-            else:
-                os.killpg(child.pid, 9)
-            child.wait()
             return True
+        finally:
+            end_tree(child, job)
+            child.wait()
 
 
 def thrust(args, env, *command):
@@ -225,8 +256,12 @@ def unsettled(out):
 
 
 def checkpoint(repo, started, minutes):
-    """The last commit on main made within `minutes` of the start."""
-    rows = [r.split() for r in git(repo, "log", "--first-parent", "--format=%H %ct", "main").splitlines()]
+    """What main held `minutes` after the start, by git's record of when main moved.
+
+    A commit's own time is no guide: work done on a side branch can reach main much later.
+    """
+    rows = [re.fullmatch(r"(\w+) .*@\{(\d+)\}", r).groups()
+            for r in git(repo, "log", "-g", "--date=unix", "--format=%H %gd", "main").splitlines()]
     limit = float("inf") if minutes is None else started + minutes * 60
     return next((sha for sha, at in rows if int(at) <= limit), rows[-1][0])
 
