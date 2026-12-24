@@ -33,131 +33,59 @@
     "unit/other"
   ],
   "reference": {
-    "measuredAt": "2026-11-28T17:28:27.624Z",
+    "measuredAt": "2026-12-24T14:30:45.395Z",
     "server": "redis:7.2.12",
     "units": {
-      "unit/type/string": {
-        "passed": 82,
+      "unit/scripting": {
+        "passed": 204,
+        "failed": 0,
+        "errored": 0,
+        "skipped": 23
+      },
+      "unit/functions": {
+        "passed": 91,
+        "failed": 0,
+        "errored": 0,
+        "skipped": 7
+      },
+      "unit/geo": {
+        "passed": 64,
         "failed": 0,
         "errored": 0,
         "skipped": 0
       },
-      "unit/type/incr": {
-        "passed": 31,
+      "unit/hyperloglog": {
+        "passed": 27,
         "failed": 0,
         "errored": 0,
         "skipped": 1
       },
-      "unit/type/list": {
-        "passed": 249,
-        "failed": 0,
-        "errored": 0,
-        "skipped": 31
-      },
-      "unit/type/list-2": {
-        "passed": 2,
-        "failed": 0,
-        "errored": 0,
-        "skipped": 0
-      },
-      "unit/type/list-3": {
-        "passed": 11,
-        "failed": 0,
-        "errored": 0,
-        "skipped": 0
-      },
-      "unit/type/hash": {
-        "passed": 72,
-        "failed": 0,
-        "errored": 0,
-        "skipped": 1
-      },
-      "unit/type/set": {
-        "passed": 115,
-        "failed": 0,
-        "errored": 0,
-        "skipped": 5
-      },
-      "unit/type/zset": {
-        "passed": 312,
-        "failed": 0,
-        "errored": 0,
-        "skipped": 4
-      },
-      "unit/type/stream": {
-        "passed": 66,
-        "failed": 0,
-        "errored": 0,
-        "skipped": 8
-      },
-      "unit/type/stream-cgroups": {
-        "passed": 57,
-        "failed": 0,
-        "errored": 0,
-        "skipped": 6
-      },
-      "unit/sort": {
-        "passed": 53,
-        "failed": 0,
-        "errored": 0,
-        "skipped": 0
-      },
-      "unit/expire": {
-        "passed": 60,
-        "failed": 0,
-        "errored": 0,
-        "skipped": 9
-      },
-      "unit/keyspace": {
+      "unit/tracking": {
         "passed": 55,
-        "failed": 0,
-        "errored": 0,
-        "skipped": 1
-      },
-      "unit/multi": {
-        "passed": 53,
-        "failed": 0,
-        "errored": 0,
-        "skipped": 10
-      },
-      "unit/pubsub": {
-        "passed": 29,
-        "failed": 0,
-        "errored": 0,
-        "skipped": 4
-      },
-      "unit/protocol": {
-        "passed": 19,
-        "failed": 0,
-        "errored": 0,
-        "skipped": 6
-      },
-      "unit/quit": {
-        "passed": 3,
-        "failed": 0,
-        "errored": 0,
-        "skipped": 0
-      },
-      "unit/scan": {
-        "passed": 18,
         "failed": 0,
         "errored": 0,
         "skipped": 3
       },
-      "unit/bitops": {
-        "passed": 45,
-        "failed": 0,
-        "errored": 0,
-        "skipped": 2
-      },
-      "unit/bitfield": {
-        "passed": 18,
+      "unit/introspection-2": {
+        "passed": 46,
         "failed": 0,
         "errored": 0,
         "skipped": 1
+      },
+      "unit/dump": {
+        "passed": 12,
+        "failed": 0,
+        "errored": 0,
+        "skipped": 15
+      },
+      "unit/other": {
+        "passed": 20,
+        "failed": 0,
+        "errored": 0,
+        "skipped": 8
       }
     },
-    "passed": 1350,
-    "total": 1350
+    "passed": 519,
+    "total": 519
   }
 }
