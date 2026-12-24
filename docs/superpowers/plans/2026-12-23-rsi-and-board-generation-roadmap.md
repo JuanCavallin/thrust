@@ -72,6 +72,15 @@ is missing). It wrote 8,686 lines of Go but only 117 lines of tests. It searched
 test collections once and found none. Over 90%, so no board was paid for and the wave moves to the
 SQL engine, with the same rules.
 
+**SQL engine, 2026-12-24:** the plain agent passed 100% of the hidden tests, and its first commit, 14
+minutes in, already did. The run cost $6.90 recorded, plus one session cut off by the time limit, for
+11,477 lines of Go and 135 lines of tests. At 25 to 28 minutes it stopped every `python.exe` on the
+computer to clear a hung test, which also stopped the run controller. A timer took over, and the run
+was resumed after its first session with about 30 seconds lost.
+
+So the board was not run on either project. Tide's Redis project is the same: 98 to 99% for a plain
+agent. One-hour projects with a clear statement leave nothing for a board to improve in correctness.
+
 ### B2. Cut the overhead of a board task (free)
 
 - A one-task board does the same work as the plain agent and takes 1.7 times as long. The saved
