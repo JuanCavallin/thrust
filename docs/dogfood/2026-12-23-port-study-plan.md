@@ -135,3 +135,20 @@ Step times from five boards that ran one 21-step plan:
 Tide's `ccompiler`, `sqlengine` and `raftkv` projects have graders, but no run records were found.
 Tide also warns that small tasks favor a single agent, so a short wave can reject a setup but not
 prove one.
+
+## Size and grading of the large ports (checked 2026-12-24)
+
+Counted from the files at each pull request's base and head, blank lines left out. Nothing was built.
+
+| repo | hand-written Rust added | grading | result |
+|---|---:|---|---|
+| wevm/zyzz | about 65,500 | Rust tests use the port's internals; the public TypeScript tests already pass before the port | dropped: also under 100,000 lines |
+| tolimsuite/BrainID | about 145,000 | HTTP contract, but only about 160 lines of browser tests; needs PostgreSQL, Redis, RabbitMQ and Elasticsearch | dropped: too few neutral tests |
+| celestiaorg/recur | about 484,000 | desktop app for macOS and Linux only | dropped: cannot run here |
+| Stewart86/hamr | about 44,600 | - | too small |
+| WillIsback/grammaria-rc | about 26,000 | - | too small |
+| wecode-ai/Wegent | about 61,000 net | - | Rust before and after, not a port |
+| athasdev/athas | about 314,700 | desktop app, not examined further | not chosen |
+
+The pull request totals are misleading: zyzz's 113,000 lines include about 19,000 generated ones.
+Better candidates have a public test suite that is independent of any one implementation.
