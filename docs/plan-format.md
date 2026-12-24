@@ -127,6 +127,9 @@ Pick the cheapest tier that can do the task without guessing:
 - `standard`: everything else.
 - `local`: only when `.thrust/settings.json` `tiers` maps it to a model.
 
+The board's own fix tasks keep the tier of the task they fix. When its tests failed at the merge
+gate, the fix gets the next tier up, once: a second fix gets no higher one.
+
 A task without a tier is lint `TIER_MISSING` (a warning: the runner then picks the default model).
 
 ## Lint codes

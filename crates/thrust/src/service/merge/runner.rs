@@ -51,6 +51,7 @@ use crate::proc::{
     DiskGuard, EXIT_CANCELLED, EXIT_TIMEOUT, EnvPolicy, RunResult, RunSpec, build_volume,
     run_bounded_until,
 };
+use crate::runner::claude::tier_up;
 use crate::service::scope::main_checkout;
 use crate::service::verifier::{self, Verifier};
 use crate::service::{
@@ -1462,7 +1463,8 @@ impl Run<'_, '_, '_> {
     /// A fix task for a conflict or an owned red, or the reason none can be made (`Err`). For an
     /// owned red (`tail`), a fix that failed with its predecessor's signature gets no successor,
     /// and a new fix gets the failing test files in its scope. Every fix also gets the stub and
-    /// placeholder test files the board's scaffold gave the task.
+    /// placeholder test files the board's scaffold gave the task. A fix keeps its task's plan
+    /// `tier`; for an owned red it gets the one above the first task's, whose model fell short.
     #[allow(clippy::too_many_arguments)]
     fn fix(
         &self,
@@ -1536,6 +1538,14 @@ impl Run<'_, '_, '_> {
             ]
             .into_iter()
             .collect();
+            let tier_of = |t: &Task| {
+                let tier = t.plan.as_ref()?.extra.get("tier")?.as_str()?;
+                Some(tier.to_owned())
+            };
+            let tier = match tail {
+                Some(_) => tier_of(&root).map(|t| tier_up(&t).to_owned()),
+                None => tier_of(task),
+            };
             let planned = PlannedTask {
                 key: fix_key.clone(),
                 title: format!("Fix {} of {}", kind.replace('_', " "), task.key),
@@ -1546,7 +1556,10 @@ impl Run<'_, '_, '_> {
                 depends_on_keys: task.depends_on.clone(),
                 workflow_id: "default".into(),
                 criteria: None,
-                extra: Default::default(),
+                extra: tier
+                    .into_iter()
+                    .map(|t| ("tier".to_owned(), json!(t)))
+                    .collect(),
             };
             self.svc.insert_planned(tx, &task.board_id, &planned, &ids, &tx.now())?;
             let pending = must_task(tx, &fix_id)?;

@@ -316,6 +316,51 @@ fn the_same_red_waits_for_the_first_fix() {
     assert_eq!(keys(&svc, &b), ["a-fix-1", "b-fix-1"]);
 }
 
+fn set_tier(f: &Fixture, t: &Task, tier: &str) {
+    let c = rusqlite::Connection::open(f.path()).unwrap();
+    c.execute(
+        "UPDATE tasks SET plan_json = json_set(plan_json, '$.tier', ?2) WHERE id = ?1",
+        [&t.id, tier],
+    )
+    .unwrap();
+}
+
+fn tier(svc: &Service<'_>, b: &str, key: &str) -> Option<String> {
+    let plan = task_by_key(svc, b, key).plan?;
+    Some(plan.extra.get("tier")?.as_str()?.to_owned())
+}
+
+#[test]
+fn a_red_fix_gets_the_next_tier_and_a_conflict_fix_its_own() {
+    let repo = repo_with("");
+    let f = setup();
+    let svc = f.svc();
+    let b = wboard(&svc, &repo);
+    for (key, t) in [("a", "cheap"), ("b", "frontier")] {
+        set_tier(&f, &task_by_key(&svc, &b, key), t);
+    }
+    for key in ["a", "b", "c"] {
+        done(&svc, &repo, &b, key, |wt| {
+            write(wt, &format!("RED_{key}"), "x\n")
+        });
+    }
+    run(&svc, &f);
+    assert_eq!(tier(&svc, &b, "a-fix-1").as_deref(), Some("standard"));
+    assert_eq!(tier(&svc, &b, "b-fix-1").as_deref(), Some("frontier"));
+    assert_eq!(tier(&svc, &b, "c-fix-1"), None);
+
+    let repo = repo_with("");
+    let f = setup();
+    let svc = f.svc();
+    let b = wboard(&svc, &repo);
+    set_tier(&f, &task_by_key(&svc, &b, "b"), "cheap");
+    for key in ["a", "b"] {
+        done(&svc, &repo, &b, key, |wt| write(wt, BIG, &big(&[(5, key)])));
+    }
+    run(&svc, &f);
+    assert_eq!(tier(&svc, &b, "b-fix-1").as_deref(), Some("cheap"));
+}
+
 #[test]
 fn an_item_stops_waiting_for_a_fix_that_is_stuck() {
     let repo = repo_with(r#""waitForFix": true, "batch": 1"#);
