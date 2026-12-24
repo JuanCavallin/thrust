@@ -15,8 +15,8 @@ back, propose features, and publish to a branch the user can review.
 1. Every agent session in a git repository feeds the database and the loop, board or not, and gets back what
    was learned.
 2. Work that passes its checks reaches a remote integration branch without the user pushing it.
-3. The loop can try several changes side by side, each in its own worktree, and keep following one that
-   first makes things worse.
+3. The loop can try several ideas side by side, each in its own worktree. An early setback does not end an
+   idea; it gets a few steps to pay off.
 4. The loop can suggest features and improvements from goals the user wrote.
 
 ## Non-goals
@@ -139,9 +139,9 @@ An **exploration** asks one question ("make the gate faster") with a fixed score
 ### Shape
 
 ```
-start commit ──┬── variant A: step 1 (worse) → step 2 → step 3 (best so far)
-               ├── variant B: step 1 → step 2 → step 3
-               └── variant C: step 1 → broken twice, stopped
+start commit ──┬── variant A: step 1 (worse) → step 2 → step 3 (does what it said) → step 4 (best)
+               ├── variant B: step 1 → step 2 → two missed expectations, stopped
+               └── variant C: step 1 → same route as A, asked for another → step 2
                                   |
                      best step of the best variant
                                   |
@@ -154,12 +154,41 @@ The winner is filed as a one-task board marked as loop-made, holding the variant
 the merge queue like any other; it waits while another board is open. If `main` moved since the start, the
 queue's `verify` on the merged result is enough and the score is not run again.
 
-- Defaults: 3 variants, 3 steps each. A planner session writes the 3 different ideas first, so the variants
-  do not start as copies.
+- Defaults: 3 variants. A planner session writes 3 different ideas first, so they do not start as copies.
 - Each step is one worker session that sees the variant's earlier steps and scores, then commits.
-- **No variant is dropped for a bad score** before its last step. It stops early only if its checks cannot
-  run twice in a row, or the budget ends.
-- Variants do not see each other. They run side by side when memory and job limits allow, otherwise in turn.
+- Variants run side by side when memory and job limits allow, otherwise in turn.
+
+### When a variant goes on
+
+- Every variant gets 2 steps, whatever it scores.
+- To get another, it names its next step and one thing code can check afterwards: the score passes a named
+  value, or a named test that fails now passes.
+- It stops after two missed expectations in a row, when it has nothing new to try, when its checks cannot run
+  twice in a row, when the budget ends, or at 6 steps.
+- A worse score alone never stops it. An easy expectation only costs budget: landing still needs a better
+  result than the start.
+
+### Routes: keeping variants apart
+
+A **route** is one or two sentences saying what a variant is trying. Each variant claims its route in the
+exploration's own records.
+
+- No two variants of an exploration hold the same route. A next step that changes the route is a new claim.
+- A planner session judges whether a claim repeats another. If so, the later or weaker variant is asked for a
+  different one, and stops if it has none.
+- A stopped variant's route stays recorded with its result, so nobody tries it again by accident.
+
+This borrows the idea of a task lease and **none of its code**. A lease lets one session hold a task, and a
+claim also refuses a task whose write scope overlaps running work, which would block variants that must edit
+the same files. Board claims, leases and scopes stay exactly as they are.
+
+### What variants tell each other
+
+- Nothing during their first 2 steps, so they do not drift to the same idea.
+- After that, each step is shown the others' routes, scores, dead ends and short notes. No code. Notes are
+  untrusted text.
+- No variant can stop another.
+- Optionally one last variant sees everything and combines the best parts, under the same checks.
 
 ### Scoring
 
@@ -189,6 +218,30 @@ A study may let a hypothesis have code variants: each launches from its own comm
 the commit. **Changes the loop spec:** one open run per study becomes one per variant, within the job and
 GPU-hour limits, and the two-misses rule counts whole explorations, not steps. This runs agent-written code
 on the cluster unattended, so it needs its own grant: `thrust loop allow --study <name> --code-variants`.
+
+### When the loop uses variants
+
+One attempt is the default, since 3 variants cost about 3 times as much. The loop starts an exploration only
+for an approved goal with a score whose budget covers it, and only if:
+
+- a single attempt missed its prediction, or the same failure came back after a fix, or
+- a planner can name at least 2 materially different routes.
+
+It does not explore a bug with a known cause, or work with no score.
+
+### Finding runtime improvements
+
+From measurements, not from an agent reading code and guessing:
+
+| What the loop notices | What it does |
+|---|---|
+| A goal's score got worse after a landing, beyond normal noise | One fix attempt aimed at that landing, then variants if it misses |
+| A goal's score is flat and nothing more urgent is waiting | An exploration, at most one per goal until a landing changes the goal's `paths` |
+| A command or check with no goal takes much of the time (part 1 and gate steps record durations) | Suggests a goal with a score command, for the user to approve |
+
+The score is measured on `main` after a landing that touches the goal's `paths`. That run counts against the
+limits, and a noisy score needs repeated runs before "worse" is believed. Nothing is optimized that the user
+has not named in a goal.
 
 ### Who starts one
 
@@ -225,7 +278,7 @@ its score files change (as for studies). The file is a protected path.
 | `land` | `hold` (default) or `auto` |
 | `score` | Optional: command, direction, time limit |
 | `confirm` | Optional: the untouched check |
-| `variants`, `steps`, `tokens` | Budget of one exploration |
+| `variants`, `steps`, `tokens` | Budget of one exploration (`steps` is the most one variant may take) |
 
 ### Suggestions
 
@@ -236,8 +289,20 @@ its score files change (as for studies). The file is a protected path.
 - In `full` mode the loop may build a prototype of a suggestion on its own branch. **A new feature never
   lands without the user's yes**, because no score can say it was wanted.
 - A goal with a score may be explored and landed as in part 3. What started as a suggestion is always held.
-- Order of spending: causes first, then approved explorations, then suggestions, which get at most a fifth of
-  the daily tokens.
+- Order of spending: causes first, then approved TODO items, then approved explorations, then suggestions,
+  which get at most a fifth of the daily tokens.
+
+### TODO items
+
+A TODO is done once; a goal is a standing direction. So the list stays its own file (`TODO.md`, or the path in
+`loop.todo`), one `##` heading per item.
+
+- The loop picks up only items approved with `thrust loop allow --todo "<title>"`. Approval covers the item's
+  exact text, so an agent cannot add or reword work for itself.
+- An item starts when no other board is open. A study running on the cluster does not block it.
+- In `manual` and `bounded` it is filed as a proposal. In `full` it is planned and run within the daily
+  limits, and a new feature still waits for the user's yes before landing.
+- An item that still needs a design is not approved. The loop never brainstorms one unattended.
 
 ## Taken from autoresearch, and not
 
@@ -260,7 +325,7 @@ improves at once (part 3 allows a step back), running forever, and judging by a 
 1. Sessions feed the loop (part 1). Useful alone, in `manual` mode.
 2. Integration branch (part 2). Small.
 3. The goals file and its approval, and explorations the user starts (part 3).
-4. Suggestions (part 4).
+4. TODO items and suggestions (part 4).
 5. Code variants in studies.
 
 Unattended use of 3 to 5 needs `full` mode, which still needs its limits and 10 judged proposals.
@@ -270,7 +335,9 @@ Unattended use of 3 to 5 needs `full` mode, which still needs its limits and 10 
 - The integration branch is a new branch on the remote, fed from local `main`.
 - Recording is on by default, stores no arguments or output, and counts a failure only if left unfixed.
 - 3 lessons at start, 30-minute cap on time lost.
-- 3 variants of 3 steps, no dropping by score.
+- 3 variants; 2 guaranteed steps, at most 6.
+- Routes are compared by a model, and variants first hear of each other after step 2.
+- When the loop explores instead of trying once, and how it spots runtime regressions.
 - A winner waits for the user unless the goal allows landing by itself.
 - Only merge queue landings push.
 - A new feature never lands by itself; suggestions are capped at 3 and a fifth of the tokens.
