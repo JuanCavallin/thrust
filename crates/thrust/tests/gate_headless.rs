@@ -617,3 +617,53 @@ fn scoped_subagents_write_only_their_part() {
     );
     assert_eq!(dispatch(&env, &nested), "none");
 }
+
+/// `mktemp` and `cp` into the task's scope or into that temp folder are readable parts of a
+/// compound command.
+#[test]
+fn compound_commands_with_a_temp_folder() {
+    let env = Env::new(&[("a", &["src/**"])]);
+    env.expect(
+        "Bash",
+        "allow",
+        &all(&[
+            "d=$(mktemp -d) && cp src/a.rs \"$d\"/ && git status",
+            "d=\"$(mktemp -d)\" && cp -r README.md src \"$d\" && git status",
+            "f=$(mktemp) && cp README.md \"$f\"",
+            "export RUST_BACKTRACE=1 && d=$(mktemp -d) && cp README.md ${d}/r.md && cp \"$d/r.md\" src/b.rs",
+            "cp src/a.rs src/b.rs && d=$(mktemp -d) && cp src/b.rs $d",
+        ]),
+    );
+    env.expect(
+        "Bash",
+        "deny",
+        &all(&[
+            // Outside the scope, through or past the temp folder.
+            "d=$(mktemp -d) && cp src/a.rs \"$d\" && cp src/a.rs README.md",
+            "d=$(mktemp -d) && cp README.md \"$d\" && cp \"$d/README.md\" ./",
+            "d=$(mktemp -d) && cp src/a.rs \"$d/../x\"",
+            "d=$(mktemp -d) && cp src/a.rs \"$d\"-x",
+            // The variable may be empty or changed by then.
+            "d=$(mktemp -d); cp src/a.rs \"$d\"/",
+            "true || d=$(mktemp -d) && cp src/a.rs \"$d\"/",
+            "export d=$(mktemp -d) && cp src/a.rs \"$d\"/",
+            "d=$(mktemp -d) && unset d && cp src/a.rs \"$d\"/",
+            "d=$(mktemp -d) && read d && cp src/a.rs \"$d\"/",
+            "d='$(mktemp -d)' && cp src/a.rs \"$d\"/",
+            "d=$(mktemp -d)/.. && cp src/a.rs \"$d\"/",
+            "d=$(mktemp -d -p .) && cp src/a.rs \"$d\"/",
+            "PATH=$(mktemp -d) && cp src/a.rs \"$PATH\"/git && git status",
+            "cp src/a.rs \"$d\"/",
+            // A copied tree may hold links out of the folder.
+            "d=$(mktemp -d) && cp -r src \"$d\" && cp README.md \"$d/src/link\"",
+            // Not part of this: other writers, and what cannot be read.
+            "d=$(mktemp -d) && cp -r src \"$d\" '$d'",
+            "d=$(mktemp -d) && mv src/a.rs \"$d\"",
+            "d=$(mktemp -d) && rm -rf \"$d\"",
+            "d=$(mktemp -d) && echo x > \"$d/x\"",
+            "d=$(mktemp -d) && cp src/a.rs '$d'/",
+            "d=$(mktemp -d) && cd \"$d\" && cargo test",
+            "export FOO=bar && git status",
+        ]),
+    );
+}

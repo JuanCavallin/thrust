@@ -486,6 +486,7 @@ pub(crate) struct TaskPatch {
     pub lease_expires_at: Option<Option<String>>,
     pub note: Option<Option<String>>,
     pub plan: Option<PlannedTask>,
+    pub executor: Option<Executor>,
     pub review_worktree: Option<Option<String>>,
     pub review_branch: Option<Option<String>>,
     pub review_head: Option<Option<String>>,
@@ -679,6 +680,9 @@ impl<'s> Service<'s> {
         }
         if let Some(v) = p.plan {
             sets.push(("plan_json", SqlValue::Text(to_json(&v))));
+        }
+        if let Some(v) = p.executor {
+            sets.push(("executor", SqlValue::Text(v.name().into())));
         }
         if let Some(v) = p.claim_token {
             sets.push(("claim_token", v.map_or(SqlValue::Null, SqlValue::Integer)));

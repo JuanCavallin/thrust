@@ -430,10 +430,18 @@ impl<'s> Service<'s> {
                         depends_on,
                         to_pending: pend,
                     } => {
+                        // The column follows the plan only when the plan's choice changed.
+                        let changed = current.iter().any(|t| {
+                            t.id == *id
+                                && t.plan_or_fallback().extra.get("executor")
+                                    != plan.extra.get("executor")
+                        });
+                        let executor = changed.then(|| self.planned_executor(plan)).transpose()?;
                         Self::patch(
                             tx,
                             id,
                             TaskPatch {
+                                executor,
                                 title: Some(plan.title.clone()),
                                 acceptance: Some(plan.acceptance.clone()),
                                 write_scope: Some(plan.write_scope.clone()),
@@ -633,6 +641,17 @@ impl<'s> Service<'s> {
         Ok(())
     }
 
+    /// The plan's `executor`, else the service's default.
+    fn planned_executor(&self, p: &PlannedTask) -> Result<thrust_core::executor::Executor> {
+        match p.extra.get("executor") {
+            Some(v) => v
+                .as_str()
+                .and_then(thrust_core::executor::Executor::parse)
+                .ok_or_else(|| BoardError::new(Code::Invalid, "executor must be claude or codex")),
+            None => Ok(self.executor.unwrap_or(self.provider)),
+        }
+    }
+
     pub(crate) fn insert_planned(
         &self,
         tx: &Tx,
@@ -648,15 +667,7 @@ impl<'s> Service<'s> {
             .iter()
             .map(|k| ids.get(k).map_or(k.as_str(), String::as_str))
             .collect();
-        let executor = match p.extra.get("executor") {
-            Some(v) => v
-                .as_str()
-                .and_then(thrust_core::executor::Executor::parse)
-                .ok_or_else(|| {
-                    BoardError::new(Code::Invalid, "executor must be claude or codex")
-                })?,
-            None => self.executor.unwrap_or(self.provider),
-        };
+        let executor = self.planned_executor(p)?;
         tx.execute(
             "INSERT INTO tasks (id, board_id, key, title, acceptance, write_scope_json,
                depends_on_json, status, plan_json, created_at, updated_at, created_by, executor)

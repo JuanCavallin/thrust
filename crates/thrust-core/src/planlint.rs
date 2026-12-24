@@ -1463,18 +1463,24 @@ struct Providers {
 
 impl Providers {
     fn new(plan: &PlanFile) -> Self {
-        let n = plan.tasks.len();
-        let mut names = vec![BTreeSet::new(); n];
-        let mut sigs = vec![BTreeSet::new(); n];
+        let mut out = Self::stubbed(plan);
         for (i, t) in plan.tasks.iter().enumerate() {
             for p in t.interfaces().1 {
                 let p = norm_sig(&p);
                 if let Some(name) = declared_name(&p) {
-                    names[i].insert(name.to_owned());
+                    out.names[i].insert(name.to_owned());
                 }
-                sigs[i].insert(p);
+                out.sigs[i].insert(p);
             }
         }
+        out
+    }
+
+    /// Only what the scaffold stubs: the `interfaces.spec` entries, by owner.
+    fn stubbed(plan: &PlanFile) -> Self {
+        let n = plan.tasks.len();
+        let mut names = vec![BTreeSet::new(); n];
+        let mut sigs = vec![BTreeSet::new(); n];
         for s in stubs(plan) {
             let Some(o) = position(&plan.tasks, &s.owner) else {
                 continue;
@@ -1532,12 +1538,13 @@ pub fn behavior_deps_missing(plan: &PlanFile) -> Vec<(usize, usize, String)> {
 }
 
 /// `(task, dependency)` edges that exist only for `needs: compile` consumes, which the scaffold's
-/// stubs satisfy: the task consumes something the dependency provides, every such consume needs
-/// only compile, no criterion of the task calls the dependency's stubs, and the two scopes do not
+/// stubs satisfy: the task consumes something the dependency provides, every such consume is
+/// stubbed and needs only compile, no criterion of the task calls the dependency's stubs, and the two scopes do not
 /// overlap (an overlap is ordered for its own sake).
 pub fn compile_only_edges(plan: &PlanFile, fold_case: bool) -> Vec<(usize, usize)> {
     let tasks = &plan.tasks;
     let prov = Providers::new(plan);
+    let stubbed = Providers::stubbed(plan);
     let scopes: Vec<Option<Scope>> = tasks
         .iter()
         .map(|t| check_scope(&t.write_scope, fold_case).ok().map(|(_, s)| s))
@@ -1549,13 +1556,14 @@ pub fn compile_only_edges(plan: &PlanFile, fold_case: bool) -> Vec<(usize, usize
             let Some(d) = position(tasks, dk).filter(|&d| d != i) else {
                 continue;
             };
-            let from_d: Vec<Needs> = needs
+            let from_d: Vec<&(String, Needs)> = needs
                 .iter()
                 .filter(|(c, _)| prov.of(i, c).contains(&d))
-                .map(|(_, n)| *n)
                 .collect();
             if from_d.is_empty()
-                || from_d.contains(&Needs::Behavior)
+                || from_d
+                    .iter()
+                    .any(|(c, n)| *n == Needs::Behavior || !stubbed.of(i, c).contains(&d))
                 || criterion_calls(t, &prov.names[d])
             {
                 continue;

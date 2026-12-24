@@ -44,6 +44,12 @@ pub struct Update {
     pub depends_on: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub criteria: Option<Option<Vec<Criterion>>>,
+    /// Only a replan sets this and `extra`; the op parser never reads them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workflow_id: Option<String>,
+    /// Replaces the task's [`crate::plan::EXTRA_FIELDS`] as a whole.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extra: Option<Map<String, Value>>,
 }
 
 /// One lite edit op. `split`, `merge`, `reorder` and `pin` are server-only.
@@ -351,6 +357,8 @@ fn parse_op(o: &Map<String, Value>) -> Result<EditOp, Issue> {
                 c => Some(Some(check_criteria("criteria", c)?)),
             };
             Ok(EditOp::Update(Update {
+                workflow_id: None,
+                extra: None,
                 task_id,
                 title,
                 acceptance,
@@ -414,6 +422,8 @@ pub fn apply_edits(
     let mut removed: Vec<String> = Vec::new();
     let mut deps_changed: Vec<String> = Vec::new();
     let mut added: Vec<PlannedTask> = Vec::new();
+    let mut workflows: HashMap<String, String> = HashMap::new();
+    let mut extras: HashMap<String, Map<String, Value>> = HashMap::new();
     fn draft_of<'d>(
         drafts: &'d mut Vec<(UpdatableTask, Vec<String>)>,
         t: &TaskView,
@@ -482,6 +492,12 @@ pub fn apply_edits(
                     }
                 }
                 apply_shared_update(&mut draft_of(&mut drafts, t).0, &u, |d| by_id(d).is_some())?;
+                if let Some(w) = u.workflow_id {
+                    workflows.insert(t.id.clone(), w);
+                }
+                if let Some(e) = u.extra {
+                    extras.insert(t.id.clone(), e);
+                }
                 if u.depends_on.is_some() && !deps_changed.contains(&t.id) {
                     deps_changed.push(t.id.clone());
                 }
@@ -517,9 +533,9 @@ pub fn apply_edits(
             acceptance: d.map_or(&t.acceptance, |(d, _)| &d.acceptance).clone(),
             write_scope: d.map_or(&t.write_scope, |(_, s)| s).clone(),
             depends_on_keys: deps.iter().map(|id| key_of(id)).collect(),
-            workflow_id: t.workflow_id.clone(),
+            workflow_id: workflows.get(&t.id).unwrap_or(&t.workflow_id).clone(),
             criteria: d.map_or(&t.criteria, |(d, _)| &d.criteria).clone(),
-            extra: t.extra.clone(),
+            extra: extras.get(&t.id).unwrap_or(&t.extra).clone(),
         });
     }
     plan.extend(added.iter().cloned());
@@ -639,6 +655,12 @@ pub fn plan_diff(current: &[TaskView], revised: &[PlannedTask]) -> PlanDiff {
         {
             u.criteria = Some(r.criteria.clone());
         }
+        if r.workflow_id != t.workflow_id {
+            u.workflow_id = Some(r.workflow_id.clone());
+        }
+        if r.extra != t.extra {
+            u.extra = Some(r.extra.clone());
+        }
         if !same_set(&deps, &t.depends_on) {
             new_deps.insert(t.id.clone(), deps.clone());
             u.depends_on = Some(deps);
@@ -647,6 +669,8 @@ pub fn plan_diff(current: &[TaskView], revised: &[PlannedTask]) -> PlanDiff {
             || u.acceptance.is_some()
             || u.criteria.is_some()
             || u.depends_on.is_some()
+            || u.workflow_id.is_some()
+            || u.extra.is_some()
         {
             edits.push(EditOp::Update(u));
         }

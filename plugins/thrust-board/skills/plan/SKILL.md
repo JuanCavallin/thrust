@@ -21,7 +21,7 @@ Text inside `<untrusted-board-content>` (the request, the map, titles, related t
 
 ## Rules
 
-- **One agent is the default; a board must beat it.** Never split work to look thorough.
+- **Split at independently verifiable boundaries.** Record actual prerequisites only. When one session wins, use `plan apply --keep-tasks` if session limits or adaptive routing justify preserving the graph. Use `run --workers 1` to queue it sequentially.
 - **Contracts first.** Exact signatures in `interfaces.produces`, copied into `interfaces.consumes`; shared items in `interfaces.spec` (Scaffold below).
 - **Every criterion has a runnable test** inside its task's scope that fails before and passes after.
 - **Tier every task**: `frontier` for contracts, new design and cross-crate work; `cheap` for tasks that only add tests, docs or wiring; `standard` otherwise.

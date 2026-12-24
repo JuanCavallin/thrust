@@ -10,6 +10,8 @@
 //! It follows `cd <dir>` (the directory must stay inside the worktree, and later relative
 //! targets are judged from it), safe environment assignments (`K=v cmd`, `export K=v`,
 //! `$env:K = 'v'`), and calls of this binary on the session's own task.
+//! In bash, `d=$(mktemp -d)` names a temp folder while the `&&` chain lasts: `cp` may write into
+//! it, and copy named files out of it into the worktree.
 //!
 //! Anything it cannot resolve is [`ShellVerdict::Unknown`]: command substitution, arithmetic,
 //! variables (except as arguments of a command that only prints or reads), `eval`, `bash -c`,
@@ -431,6 +433,10 @@ fn substitution(c: &[char], start: usize) -> Result<usize, Unresolvable> {
     let inner: String = c[start..end].iter().collect();
     if inner.trim().is_empty() {
         return Err(Unresolvable);
+    }
+    // Makes a new, empty file or directory under the system temp folder.
+    if matches!(inner.as_str(), "mktemp" | "mktemp -d") {
+        return Ok(end + 1);
     }
     match write_targets_on(&inner, Dialect::Bash, false, None) {
         ShellVerdict::ReadOnly => Ok(end + 1),
@@ -4394,6 +4400,97 @@ fn write_targets_on(
     classify(cmd, dialect, windows, own, None)
 }
 
+/// Commands that cannot assign a shell variable: a temp-folder variable outlives only these.
+const KEEPS_VARS: &[&str] = &[
+    "cat", "cargo", "cd", "cp", "echo", "export", "git", "grep", "head", "ls", "mkdir", "rustfmt",
+    "tail", "true", "wc",
+];
+
+/// Variables holding a fresh `mktemp` path, each with whether a tree was copied into it.
+type Temps = std::collections::HashMap<String, bool>;
+
+/// `name` of a lone `name=$(mktemp [-d])`. A lowercase name, so it is no variable a program
+/// reads; not `export name=...`, which succeeds when `mktemp` fails and leaves `name` empty.
+fn temp_assignment(c: &Cmd) -> Option<&str> {
+    let [w] = c.words.as_slice() else {
+        return None;
+    };
+    let (name, value) = w.text.split_once('=')?;
+    let plain = name.starts_with(|ch: char| ch.is_ascii_lowercase())
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit());
+    (w.expands
+        && plain
+        && c.redirects.is_empty()
+        && matches!(c.joined, Join::Start | Join::Seq | Join::And)
+        && matches!(value, "$(mktemp)" | "$(mktemp -d)"))
+    .then_some(name)
+}
+
+/// The temp variable `w` is a path under (`$d`, `${d}/x`), and what follows it.
+fn temp_path<'a>(w: &'a Word, temps: &Temps) -> Option<(&'a str, &'a str)> {
+    if !w.expands || w.glob {
+        return None;
+    }
+    let t = w.text.strip_prefix('$')?;
+    let (name, rest) = match t.strip_prefix('{') {
+        Some(t) => t.split_once('}')?,
+        None => t.split_at(t.find('/').unwrap_or(t.len())),
+    };
+    let under = rest.is_empty()
+        || rest.starts_with('/')
+            && rest.split('/').all(|s| s != "..")
+            && rest
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || "._-/".contains(ch));
+    (temps.contains_key(name) && under).then_some((name, rest))
+}
+
+/// A `cp` into or out of a temp folder; `None` when it is neither (it is judged as usual).
+fn temp_copy(words: &[&Word], temps: &mut Temps) -> Option<One> {
+    let args: Vec<&str> = words[1..].iter().map(|w| w.text.as_str()).collect();
+    let ops = parse_opts(
+        &args,
+        &Opts {
+            short: "pfivnrR",
+            long: &["force", "interactive", "verbose", "no-clobber", "recursive"],
+            ..Opts::default()
+        },
+    )?;
+    let (dest, sources) = ops.split_last()?;
+    let recursive = args.iter().any(|a| {
+        *a == "--recursive" || a.starts_with('-') && !a.starts_with("--") && a.contains(['r', 'R'])
+    });
+    let word = |t: &str| {
+        words[1..]
+            .iter()
+            .find(|w| std::ptr::eq(w.text.as_str(), t))
+            .copied()
+    };
+    let under = |t: &str| word(t).and_then(|w| temp_path(w, temps));
+    let plain = |t: &str| word(t).is_some_and(|w| !w.expands && !w.glob);
+    if sources.is_empty() {
+        return None;
+    }
+    if let Some((name, _)) = under(dest) {
+        let name = name.to_owned();
+        // A copied tree keeps its links, and a later copy into it would write through them.
+        if temps[&name] || !sources.iter().all(|s| plain(s) || under(s).is_some()) {
+            return Some(One::Unknown);
+        }
+        temps.insert(name, recursive);
+        return Some(One::ReadOnly);
+    }
+    // Out of the folder: files by name only, so the name written is the one judged.
+    let named = |s: &str| plain(s) || under(s).is_some_and(|(_, rest)| rest.len() > 1);
+    (!recursive
+        && plain(dest)
+        && sources.iter().any(|s| under(s).is_some())
+        && sources.iter().all(|s| named(s)))
+    .then(|| copy_to(sources, dest, false))
+}
+
 /// [`write_targets_on`], with the tiers when `tier` is set.
 fn classify(
     cmd: &str,
@@ -4415,6 +4512,7 @@ fn classify(
     let mut dirs: Vec<Option<String>> = vec![None];
     // Open `for`/`while`/`until` loops (bash): a body repeats, so it may not `cd`.
     let mut loops = 0usize;
+    let mut temps = Temps::new();
     for (n, c) in cmds.iter().enumerate() {
         for r in &c.redirects {
             if r.expands || r.glob {
@@ -4425,6 +4523,23 @@ fn classify(
                     dirs.iter()
                         .map(|d| Target::Path(rebase(d.as_deref(), &r.text))),
                 );
+            }
+        }
+        if dialect == Dialect::Bash {
+            // After `;`, `||`, `|` or `&`, a `mktemp` may not have run, or not in this shell.
+            if c.joined != Join::And {
+                temps.clear();
+            }
+            if let Some(name) = temp_assignment(c) {
+                temps.insert(name.to_owned(), false);
+                continue;
+            }
+            if !c
+                .words
+                .first()
+                .is_some_and(|w| KEEPS_VARS.contains(&w.text.as_str()))
+            {
+                temps.clear();
             }
         }
         // `VAR=value cmd`: only variables that cannot redirect a program (`GIT_DIR`,
@@ -4549,7 +4664,10 @@ fn classify(
                 Dialect::Bash => HARMLESS.contains(&texts[0]) || NO_WRITE_OPTS.contains(&texts[0]),
                 Dialect::PowerShell => ps_prints_only(texts[0], windows),
             };
-        if !prints_only && words.iter().any(|w| w.expands) {
+        let temp = (dialect == Dialect::Bash && words[0].text == "cp" && !temps.is_empty())
+            .then(|| temp_copy(&words, &mut temps))
+            .flatten();
+        if temp.is_none() && !prints_only && words.iter().any(|w| w.expands) {
             return ShellVerdict::Unknown;
         }
         if (dialect == Dialect::Bash || !words[0].quoted)
@@ -4617,10 +4735,10 @@ fn classify(
                 }
             }
         }
-        let one = match dialect {
+        let one = temp.unwrap_or_else(|| match dialect {
             Dialect::Bash => posix_one(&texts),
             Dialect::PowerShell => ps_one(&texts, c.joined == Join::Pipe, windows),
-        };
+        });
         match one {
             One::ReadOnly => {}
             // A glob names files the gate cannot list.
