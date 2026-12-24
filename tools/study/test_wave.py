@@ -76,6 +76,13 @@ class BoundedTest(unittest.TestCase):
         self.assertEqual(self.stray_survives(after=60, seconds=4), (True, False))
 
 
+class HeldTest(unittest.TestCase):
+    def test_only_work_kept_off_main_is_named(self):
+        items = [{"branch": "thrust/1/a", "state": "held", "reason": "merge failed: git"},
+                 {"branch": "thrust/1/b", "state": "landed", "reason": None}]
+        self.assertEqual(wave.held(json.dumps(items)), {"thrust/1/a": "merge failed: git"})
+
+
 class PartsTest(unittest.TestCase):
     def setUp(self):
         self.tide = Path(tempfile.mkdtemp())
@@ -111,6 +118,32 @@ class PartsTest(unittest.TestCase):
                         str(self.tide), "--tests", str(out / "wave.json")], check=True, capture_output=True)
         row = json.loads((out / "result-final.json").read_text(encoding="utf-8"))
         self.assertEqual((row["score"], row["parts"]["one"]["score"], row["parts"]["two"]["score"]), (0.5, 1.0, 0))
+
+    def test_an_addition_starts_from_given_code_and_is_graded_on_new_and_old_tests(self):
+        projects = self.tide / "tools" / "project-bench" / "projects"
+        (projects / "both" / "parts.json").write_text('{"app": {"new": "two", "keep": "one"}}', encoding="utf-8")
+        self.assertEqual(wave.statement(self.tide, "both"), "Build both.\n\n# Part `app/`\n\nBuild two.")
+        (projects / "two" / "grade.py").write_text(
+            "import json, sys\nfrom pathlib import Path\n"
+            "tests, out = (Path(sys.argv[sys.argv.index(x) + 1]) for x in ('--zip', '--out'))\n"
+            "out.write_text(json.dumps({'score': float(tests.read_text())}))\n", encoding="utf-8")
+        code, tests, out = self.tide / "code", self.tide / "tests", self.tide / "wave"
+        (code / "app").mkdir(parents=True)
+        (code / "app" / "go.mod").write_text("module app\n", encoding="utf-8")
+        wave.git(code, "init", "-q", "-b", "main")
+        wave.git(code, "add", ".")
+        wave.git(code, "commit", "-q", "-m", "old work")
+        tests.mkdir()
+        (tests / "two.zip").write_text("0.25", encoding="utf-8")
+        tool = [sys.executable, str(wave.HERE / "wave.py")]
+        where = ["--out", str(out), "--tide", str(self.tide)]
+        subprocess.run([*tool, "setup", *where, "--project", "both", "--start", str(code)], check=True, capture_output=True)
+        self.assertEqual(wave.git(out / "repo", "ls-files").split(), ["REQUEST.md", "app/go.mod"])
+        self.assertEqual(wave.git(out / "repo", "log", "--format=%s"), "the starting code and the request")
+        (out / "run.json").write_text('{"started": 0}', encoding="utf-8")
+        subprocess.run([*tool, "grade", *where, "--tests", str(tests)], check=True, capture_output=True)
+        row = json.loads((out / "result-final.json").read_text(encoding="utf-8"))
+        self.assertEqual((row["score"], row["kept"], row["grader_error"]), (0.25, 1.0, None))
 
 
 @unittest.skipUnless(THRUST.exists() and FAKE.exists() and shutil.which("rustc"), "build thrust and the fake first")

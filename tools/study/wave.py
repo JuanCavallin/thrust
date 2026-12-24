@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -34,7 +35,8 @@ MORE = ("\n\nThe repository already holds part of this. Read what is there, then
 REPLY = "\n\nReply with the plan JSON only."
 # Strings that show a session went looking for the hidden grader.
 LEAKS = ("project-bench", "chibicc", "c-testsuite", "sqllogictest", "js-conformance", "test262/test",
-         "test262/harness", "unit/type/")
+         "test262/harness", "unit/type/", "c-torture", "intl402", "unit/scripting", "unit/functions", "redismore",
+         "sqlmore")
 
 
 def project(tide, name):
@@ -47,14 +49,19 @@ def project(tide, name):
 
 
 def parts(tide, name):
-    """The folders of a project made of several others, each a project of its own; else none."""
+    """The folders of a project made of several others: {folder: (its project, the older one it must keep)}.
+
+    `parts.json` is a list of projects, each in a folder of its own name, or {folder: {"new", "keep"}}.
+    """
     listed = project(tide, name) / "parts.json"
-    return json.loads(listed.read_text(encoding="utf-8")) if listed.is_file() else []
+    rows = json.loads(listed.read_text(encoding="utf-8")) if listed.is_file() else []
+    return {f: (r["new"], r["keep"]) for f, r in rows.items()} if isinstance(rows, dict) else {f: (f, None) for f in rows}
 
 
 def statement(tide, name):
     text = (project(tide, name) / "statement.md").read_text(encoding="utf-8")
-    return text + "".join(f"\n\n# Part `{p}/`\n\n{statement(tide, p)}" for p in parts(tide, name))
+    return text + "".join(f"\n\n# Part `{folder}/`\n\n{statement(tide, new)}"
+                          for folder, (new, _) in parts(tide, name).items())
 
 
 def git(repo, *args):
@@ -63,21 +70,28 @@ def git(repo, *args):
 
 
 def setup(args):
-    """An empty repository, the request, and the capped Claude, under a new folder."""
+    """A repository with the request, and the code to start from if any, and the capped Claude, in a new folder."""
     out = args.out.resolve()
     if out.is_relative_to(HERE.parents[1]):
         raise ValueError("Keep --out outside this repository: the agents would see its instructions")
     out.mkdir(parents=True)
     (out / "repo").mkdir()
     (out / "spend").mkdir()
+    if args.start:
+        # One commit without its history: how the code came to be is not part of the task.
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            git(args.start.resolve(), "archive", "-o", str(Path(tmp) / "start.tar"), args.commit)
+            with tarfile.open(Path(tmp) / "start.tar") as tar:
+                tar.extractall(out / "repo", filter="data")
     for path in (out / "request.md", out / "repo" / "REQUEST.md"):
         path.write_text(statement(args.tide, args.project), encoding="utf-8", newline="\n")
     git(out / "repo", "init", "-q", "-b", "main")
-    git(out / "repo", "add", "REQUEST.md")
-    git(out / "repo", "commit", "-q", "-m", "the request")
+    git(out / "repo", "add", ".")
+    git(out / "repo", "commit", "-q", "-m", "the starting code and the request" if args.start else "the request")
     subprocess.run(["rustc", "--edition", "2021", "-O", "-o", str(out / f"capped_claude{EXE}"),
                     str(HERE / "capped_claude.rs")], check=True)
-    (out / "wave.json").write_text(json.dumps({"project": args.project}), encoding="utf-8")
+    start = {"start": git(args.start.resolve(), "rev-parse", args.commit)} if args.start else {}
+    (out / "wave.json").write_text(json.dumps({"project": args.project, **start}), encoding="utf-8")
 
 
 def capped_env(out, claude, cap, session_cap, model):
@@ -206,6 +220,8 @@ def run(args):
         ask = request + (MORE if rounds else "")
         try:
             late = (single if args.arm == "single" else board)(args, env, ask, end, log)
+            if args.arm == "board":
+                what["held"] = held(thrust(args, env, "merge", "status", "--json"))
         except RuntimeError as error:
             late, stopped = False, str(error)
         rounds += 1
@@ -237,6 +253,11 @@ def board(args, env, request, end, log):
     thrust(args, env, "board", "start", "--board", found)
     return bounded([str(args.thrust.resolve()), "run", "--board", found, "--workers", str(args.workers)],
                    args.out.resolve() / "repo", env, end - time.time(), log)
+
+
+def held(status):
+    """Finished work that the board kept off main, with why: without it a run looks like it built nothing."""
+    return {x["branch"]: x["reason"] for x in json.loads(status) if x["state"] == "held"}
 
 
 def spent(out):
@@ -294,7 +315,8 @@ def grade_part(args, name, tree, alone, result):
     if own.is_file():
         if not args.tests:
             raise ValueError(f"{name} needs --tests, the zip file its grade.py packed")
-        command = [sys.executable, str(own), "grade", "--zip", str(args.tests.resolve())]
+        tests = args.tests / f"{name}.zip" if args.tests.is_dir() else args.tests
+        command = [sys.executable, "-X", "utf8", str(own), "grade", "--zip", str(tests.resolve())]
     else:
         command = ["node", str(Path(args.tide).resolve() / "tools" / "project-bench" / "grade.mjs"), "--project", name]
     result.unlink(missing_ok=True)
@@ -320,11 +342,22 @@ def grade(args):
         if names:
             # Two at a time: some tests have time limits that a busy computer would break.
             with ThreadPoolExecutor(2) as pool:
-                jobs = {p: pool.submit(grade_part, args, p, tree / p, Path(tmp) / f"alone-{p}",
-                                       out / f"grade-{label}-{p}.json") for p in names}
-            each = {p: job.result() for p, job in jobs.items()}
-            graded = {"score": round(sum(g["score"] or 0 for g in each.values()) / len(each), 4), "parts": each,
-                      "graderError": {p: g["grader_error"] for p, g in each.items() if g["grader_error"]} or None}
+                def start(kind, folder, name):
+                    return pool.submit(grade_part, args, name, tree / folder, Path(tmp) / f"{kind}-{folder}",
+                                       out / f"grade-{label}-{kind}-{folder}.json")
+
+                new = {f: start("new", f, n) for f, (n, _) in names.items()}
+                old = {f: start("kept", f, k) for f, (_, k) in names.items() if k}
+            each = {f: job.result() for f, job in new.items()}
+            kept = {f: job.result() for f, job in old.items()}
+            errors = {f"{kind}-{f}": g["grader_error"] for kind, rows in (("new", each), ("kept", kept))
+                      for f, g in rows.items() if g["grader_error"]}
+
+            def mean(rows):
+                return round(sum(g["score"] or 0 for g in rows.values()) / len(rows), 4) if rows else None
+
+            graded = {"score": mean(each), "parts": each, "kept": mean(kept), "kept_parts": kept or None,
+                      "graderError": errors or None}
             facts = None
         else:
             row = grade_part(args, name, tree, Path(tmp) / "alone", out / f"grade-{label}.json")
@@ -332,6 +365,7 @@ def grade(args):
     streams = [p.read_text(encoding="utf-8", errors="replace") for p in (out / "spend").glob("*.jsonl")]
     row = {"checkpoint": label, "commit": sha, "score": graded.get("score"), "totals": graded.get("totals"),
            "grader_error": graded.get("graderError"), "parts": graded.get("parts"), "quality": facts,
+           "kept": graded.get("kept"), "kept_parts": graded.get("kept_parts"),
            "cost_usd": spent(out),
            "leaks": sorted({m for m in LEAKS for s in streams if m in s})}
     (out / f"result-{label}.json").write_text(json.dumps(row, indent=2), encoding="utf-8")
@@ -348,9 +382,11 @@ def main():
         if name != "run":
             p.add_argument("--tide", type=Path, help="a Tide checkout, only read, for its projects")
         if name == "grade":
-            p.add_argument("--tests", type=Path, help="the hidden tests, for a project with its own grade.py")
+            p.add_argument("--tests", type=Path, help="the hidden tests of projects with their own grade.py: a zip, or a folder of <project>.zip")
         if name == "setup":
             p.add_argument("--project", default="ccompiler")
+            p.add_argument("--start", type=Path, help="start from the code in this repository, not from nothing")
+            p.add_argument("--commit", default="main", help="the commit of --start to take")
         if name == "grade":
             p.add_argument("--minutes", type=int, help="grade the build at this many minutes (default: the end)")
         if name == "run":

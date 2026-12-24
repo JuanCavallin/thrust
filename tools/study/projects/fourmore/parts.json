@@ -1,0 +1,6 @@
+{
+  "redis": {"new": "redismore", "keep": "redis"},
+  "ccompiler": {"new": "ctorture", "keep": "ccompiler"},
+  "sqlengine": {"new": "sqlmore", "keep": "sqlengine"},
+  "jsengine": {"new": "intl", "keep": "jsengine"}
+}

@@ -52,9 +52,12 @@ def proposals(text):
 
 def pack(args):
     root, future = args.suite.resolve(), proposals((args.suite / "features.txt").read_text(encoding="utf-8"))
-    names = [p.relative_to(root).as_posix() for a in ("annexB", "built-ins", "language")
+    names = [p.relative_to(root).as_posix() for a in args.areas
              for p in (root / "test" / a).rglob("*.js") if "_FIXTURE" not in p.name]
     names.sort(key=lambda n: hashlib.sha256(n.encode()).hexdigest())
+    if args.only:
+        known = json.loads(args.only.read_text(encoding="utf-8"))
+        names = [n for n in names if n not in {f[0] for f in known["failed"]}]
     tests, files, skipped = [], set(), 0
     for name in names:
         if len(tests) == args.size:
@@ -198,6 +201,8 @@ def main():
     p.add_argument("--suite", type=Path, required=True)
     p.add_argument("--zip", type=Path, required=True)
     p.add_argument("--size", type=int, default=SIZE)
+    p.add_argument("--areas", nargs="+", default=["annexB", "built-ins", "language"])
+    p.add_argument("--only", type=Path, help="a grade of a finished engine: keep only the tests it passed")
     p = sub.add_parser("grade")
     p.set_defaults(act=grade)
     p.add_argument("--zip", type=Path, required=True)

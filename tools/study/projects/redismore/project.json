@@ -1,0 +1,163 @@
+{
+  "schema": "project-bench/1",
+  "id": "redismore",
+  "title": "Lua scripting, functions, geo, HyperLogLog and RESP3 for a Redis-compatible server",
+  "language": "go",
+  "timeBudgetMin": 240,
+  "suite": {
+    "version": "7.2.12",
+    "tag": "7.2.12",
+    "license": "BSD-3-Clause",
+    "tarballUrl": "https://download.redis.io/releases/redis-7.2.12.tar.gz",
+    "sha256": "97c60478a7c777ac914ca9d87a7e88ba265926456107e758c62d8f971d0196bc"
+  },
+  "runtest": {
+    "args": [
+      "--ignore-encoding",
+      "--ignore-digest",
+      "--tags",
+      "-needs:debug",
+      "--durable"
+    ],
+    "note": "external-server mode; tests tagged external:skip are skipped by the suite itself, needs:debug tests are denied because a from-scratch server has no DEBUG; --durable: an exception inside one test (e.g. an unimplemented command) counts as that test failing instead of aborting the rest of the unit, so partial implementations get partial credit; -resp3: the statement scopes the server to RESP2, and RESP3 iterations (HELLO 3) otherwise end list and pub/sub after one NOPROTO (2026-11-28)"
+  },
+  "unitTimeoutSec": 600,
+  "units": [
+    "unit/scripting",
+    "unit/functions",
+    "unit/geo",
+    "unit/hyperloglog",
+    "unit/tracking",
+    "unit/introspection-2",
+    "unit/dump",
+    "unit/other"
+  ],
+  "reference": {
+    "measuredAt": "2026-11-28T17:28:27.624Z",
+    "server": "redis:7.2.12",
+    "units": {
+      "unit/type/string": {
+        "passed": 82,
+        "failed": 0,
+        "errored": 0,
+        "skipped": 0
+      },
+      "unit/type/incr": {
+        "passed": 31,
+        "failed": 0,
+        "errored": 0,
+        "skipped": 1
+      },
+      "unit/type/list": {
+        "passed": 249,
+        "failed": 0,
+        "errored": 0,
+        "skipped": 31
+      },
+      "unit/type/list-2": {
+        "passed": 2,
+        "failed": 0,
+        "errored": 0,
+        "skipped": 0
+      },
+      "unit/type/list-3": {
+        "passed": 11,
+        "failed": 0,
+        "errored": 0,
+        "skipped": 0
+      },
+      "unit/type/hash": {
+        "passed": 72,
+        "failed": 0,
+        "errored": 0,
+        "skipped": 1
+      },
+      "unit/type/set": {
+        "passed": 115,
+        "failed": 0,
+        "errored": 0,
+        "skipped": 5
+      },
+      "unit/type/zset": {
+        "passed": 312,
+        "failed": 0,
+        "errored": 0,
+        "skipped": 4
+      },
+      "unit/type/stream": {
+        "passed": 66,
+        "failed": 0,
+        "errored": 0,
+        "skipped": 8
+      },
+      "unit/type/stream-cgroups": {
+        "passed": 57,
+        "failed": 0,
+        "errored": 0,
+        "skipped": 6
+      },
+      "unit/sort": {
+        "passed": 53,
+        "failed": 0,
+        "errored": 0,
+        "skipped": 0
+      },
+      "unit/expire": {
+        "passed": 60,
+        "failed": 0,
+        "errored": 0,
+        "skipped": 9
+      },
+      "unit/keyspace": {
+        "passed": 55,
+        "failed": 0,
+        "errored": 0,
+        "skipped": 1
+      },
+      "unit/multi": {
+        "passed": 53,
+        "failed": 0,
+        "errored": 0,
+        "skipped": 10
+      },
+      "unit/pubsub": {
+        "passed": 29,
+        "failed": 0,
+        "errored": 0,
+        "skipped": 4
+      },
+      "unit/protocol": {
+        "passed": 19,
+        "failed": 0,
+        "errored": 0,
+        "skipped": 6
+      },
+      "unit/quit": {
+        "passed": 3,
+        "failed": 0,
+        "errored": 0,
+        "skipped": 0
+      },
+      "unit/scan": {
+        "passed": 18,
+        "failed": 0,
+        "errored": 0,
+        "skipped": 3
+      },
+      "unit/bitops": {
+        "passed": 45,
+        "failed": 0,
+        "errored": 0,
+        "skipped": 2
+      },
+      "unit/bitfield": {
+        "passed": 18,
+        "failed": 0,
+        "errored": 0,
+        "skipped": 1
+      }
+    },
+    "passed": 1350,
+    "total": 1350
+  }
+}
