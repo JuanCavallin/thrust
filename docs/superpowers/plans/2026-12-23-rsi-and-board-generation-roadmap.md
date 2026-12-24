@@ -49,7 +49,7 @@ verifier. Without a cap it only records the cost. A session can pass its limit b
 
 - Two arms: the plain agent, and a thrust board with the current planner. Both get the same request,
   model (Sonnet) and 60 minutes, without a spending cap, and keep going in rounds until time or
-  progress runs out. The board has two workers, the most this machine's memory allows.
+  progress runs out. The board had two workers until 2026-12-24; free memory now decides, up to eight.
 - Graded by Tide's hidden suite of 891 tests at 30 minutes, 60 minutes and the end, with fixed code
   checks (build, vet, formatting, own tests, largest file). Session output is searched for signs that
   an agent looked for the grader.
@@ -92,8 +92,8 @@ agent. One-hour projects with a clear statement leave nothing for a board to imp
 server go in one repository as one request, and each part is graded with the grader it already has at
 30 and 60 minutes. The first three took about 73 minutes in a row to reach their scores, so this tests
 speed, which is where a board could still win. The plain agent is told it may use subagents; the rest
-of the request and the settings are the same for both. The board has 2 workers because of the 16 GB
-limit, while the plain agent chooses how many subagents it starts.
+of the request and the settings are the same for both. The board has 2 workers, a limit
+set from Rust builds that proved too low for Go (see below), while the plain agent chooses how many subagents it starts.
 
 **Result, one run each, so no winner is proven:**
 
@@ -119,6 +119,44 @@ addition per program, because existing programs show what a board should be good
 breaking. The additions are native code without gcc, real SQLite files with full-text search, Intl, and
 the rest of Redis. Each part has a score on new hidden tests and a "kept" score on the old ones. Both
 requests name the 5,000-line landing limit. The planner itself still does not know that limit.
+
+Two board tries landed nothing and don't count: one had a broken `bash` and a request cut at 4,000
+characters (fixed in `612ed99`), one was held for skipped tests (rule now in the request, `edee50e`).
+
+**Result, one run each (starting code scores 0% on C, 8% on SQL, 15% on JS and about 8% on Redis):**
+
+| | Cost | New | Redis | C | SQL | JS | Kept |
+|---|---|---|---|---|---|---|---|
+| Plain agent, 30 min | | 88.9% | 93.1 | 93.1 | 71.6 | 97.9 | 95.9% |
+| Plain agent, end | about $70 | 96.0% | 93.4 | 93.1 | 99.4 | 98.0 | 95.9% |
+| Board, 2 workers, 30 min | | 45.2% | 30.6 | 46.2 | 61.3 | 42.6 | 95.5% |
+| Board, 2 workers, end | $23.60 | 92.6% | 86.5 | 92.5 | 99.1 | 92.3 | 95.9% |
+
+- Level at 60 minutes, far behind at 30. Neither broke existing behaviour.
+- The board was held back by the study: its planner asked for 4 workers and the script forced 2, while
+  the plain agent ran up to 9 helpers at once. The plain agent's cost is an estimate, and the board's
+  leaves out one session that was cut off.
+- The rerun `more-b4` uses the same request and code with `--workers auto:8`. Apps were closed first,
+  so it has more free memory than the plain agent had.
+
+**Why more workers alone won't be enough.** The plan gave every SQL task `sqlengine/**` and every JS task
+`jsengine/**`, so they ran one after another although the features barely need each other. Replaying
+the first round with its real task times gives 47 minutes with 2 workers, 33 with 4 and 28 with 6 or 8.
+Without those chains it would be 26 with 4 and 18 with 8.
+
+The plain agent had 9 helpers working within a few minutes, one per feature, in the same folders and
+with no order between them. SQL helpers changed 11 to 13 of the same files and git merged nearly all of
+it. It ended with 3 helpers looking for gaps in the finished code.
+
+Claiming doesn't block overlapping tasks within one board. The order comes only from the planner's
+instruction (`cli/plan/prompt.rs`) and from `order_conflicts` in `repair.rs`, which adds the dependency.
+Planned changes, each tested on its own after the rerun:
+
+1. Warn when a run is given fewer workers than its plan asks for.
+2. Let feature tasks in one folder run at once and leave overlap to the merge queue and its checks. Keep
+   a dependency where one task needs another's working code.
+3. Plan a last round that looks for gaps in what landed.
+4. Compare the same plan with and without scaffolding first (ADR 0002). It is Rust only so far.
 
 ### B2. Cut the overhead of a board task (free)
 
@@ -246,6 +284,7 @@ requests name the 5,000-line landing limit. The planner itself still does not kn
   a winner.
 - **The model may already know these projects.** All arms share that advantage, so compare arms, not
   absolute scores.
-- **16 GB of memory** limits boards to two workers, so results understate what a larger machine gains.
+- **16 GB of memory** limits how many workers fit: about 0.65 GB per Sonnet session on Go code, several
+  GB on Rust builds. Results understate what a larger machine gains.
 - **$9 may be too little** to get far into the compiler. If both arms score under 10%, raise the cap
   or shrink the scope before another pair.
