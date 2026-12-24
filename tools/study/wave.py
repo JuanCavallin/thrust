@@ -13,14 +13,17 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 EXE = ".exe" if os.name == "nt" else ""
 GIT = ("git", "-c", "user.name=study", "-c", "user.email=study@localhost", "-c", "commit.gpgsign=false")
-TOOLS = "Bash,Read,Edit,Write,Glob,Grep"
+TOOLS = "Bash,Read,Edit,Write,Glob,Grep,Agent"
 SESSION = ("-p", "--strict-mcp-config", "--setting-sources", "project,local")
-NOTE = "\nCommit your work with git as you go. Build the widest correct coverage first."
+# The only words that differ between the arms.
+SUBAGENTS = "\n\nYou may use subagents."
+NOTE = "\n\nCommit your work with git as you go. Build the widest correct coverage first."
 # A session once cleared a hung test with `taskkill /IM python.exe`: that also stopped this controller.
 RULE = ("\n\nOther work is running on this computer. Stop only processes you started, by process id: never "
         "stop processes by name.")
@@ -29,7 +32,7 @@ MORE = ("\n\nThe repository already holds part of this. Read what is there, then
 REPLY = "\n\nReply with the plan JSON only."
 # Strings that show a session went looking for the hidden grader.
 LEAKS = ("project-bench", "chibicc", "c-testsuite", "sqllogictest", "js-conformance", "test262/test",
-         "test262/harness")
+         "test262/harness", "unit/type/")
 
 
 def project(tide, name):
@@ -39,6 +42,17 @@ def project(tide, name):
     if not tide:
         raise ValueError(f"{name} is not in {own.parent}: name a Tide checkout with --tide")
     return Path(tide) / "tools" / "project-bench" / "projects" / name
+
+
+def parts(tide, name):
+    """The folders of a project made of several others, each a project of its own; else none."""
+    listed = project(tide, name) / "parts.json"
+    return json.loads(listed.read_text(encoding="utf-8")) if listed.is_file() else []
+
+
+def statement(tide, name):
+    text = (project(tide, name) / "statement.md").read_text(encoding="utf-8")
+    return text + "".join(f"\n\n# Part `{p}/`\n\n{statement(tide, p)}" for p in parts(tide, name))
 
 
 def git(repo, *args):
@@ -54,9 +68,11 @@ def setup(args):
     out.mkdir(parents=True)
     (out / "repo").mkdir()
     (out / "spend").mkdir()
-    shutil.copyfile(project(args.tide, args.project) / "statement.md", out / "request.md")
+    for path in (out / "request.md", out / "repo" / "REQUEST.md"):
+        path.write_text(statement(args.tide, args.project), encoding="utf-8", newline="\n")
     git(out / "repo", "init", "-q", "-b", "main")
-    git(out / "repo", "commit", "-q", "--allow-empty", "-m", "empty project")
+    git(out / "repo", "add", "REQUEST.md")
+    git(out / "repo", "commit", "-q", "-m", "the request")
     subprocess.run(["rustc", "--edition", "2021", "-O", "-o", str(out / f"capped_claude{EXE}"),
                     str(HERE / "capped_claude.rs")], check=True)
     (out / "wave.json").write_text(json.dumps({"project": args.project}), encoding="utf-8")
@@ -69,7 +85,9 @@ def capped_env(out, claude, cap, session_cap, model):
     caps = {"THRUST_CAP_USD": str(cap), "THRUST_CAP_SESSION_USD": str(session_cap)} if cap else {}
     return {**env, **caps, "THRUST_CLAUDE_BIN": str(out / f"capped_claude{EXE}"), "THRUST_CAP_BIN": str(claude),
             "THRUST_CAP_LEDGER": str(out / "spend" / "ledger.tsv"), "THRUST_CAP_MODEL": model,
-            "THRUST_BOARD_DB": str(out / "board.sqlite")}
+            "THRUST_BOARD_DB": str(out / "board.sqlite"), "CLAUDE_CODE_SUBAGENT_MODEL": model,
+            # Wait for subagents as long as they work: only the time limit of the run ends them.
+            "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS": "0"}
 
 
 def bounded(command, cwd, env, seconds, log, stdin=""):
@@ -134,7 +152,7 @@ def run(args):
     if (args.cap is None) != (args.session_cap is None):
         raise ValueError("--cap and --session-cap go together")
     env = capped_env(out, args.claude, args.cap, args.session_cap, args.model)
-    request = (out / "request.md").read_text(encoding="utf-8") + RULE
+    request = (out / "request.md").read_text(encoding="utf-8") + NOTE + RULE
     what = {"arm": args.arm, "model": args.model, "cap_usd": args.cap, "session_cap_usd": args.session_cap,
             "minutes": args.minutes, "workers": args.workers if args.arm == "board" else 1}
     if not args.spend:
@@ -178,7 +196,7 @@ def single(args, env, request, end, log):
     command = [env["THRUST_CLAUDE_BIN"], *SESSION, "--output-format", "stream-json", "--verbose",
                "--permission-mode", "acceptEdits", "--model", args.model, "--tools", TOOLS,
                "--allowedTools", *TOOLS.split(",")]
-    return bounded(command, args.out.resolve() / "repo", env, end - time.time(), log, request + NOTE)
+    return bounded(command, args.out.resolve() / "repo", env, end - time.time(), log, request + SUBAGENTS)
 
 
 def board(args, env, request, end, log):
@@ -231,6 +249,27 @@ def quality(tree):
             "unformatted_files": len(fmt.stdout.split()) if fmt else None}
 
 
+def grade_part(args, name, tree, alone, result):
+    """Score one program from a copy of its folder alone, with its hidden suite."""
+    if not tree.is_dir():
+        return {"score": 0, "totals": None, "grader_error": None, "quality": None}
+    # A tree may bring its own Dockerfile only when Tide checks its grader.
+    shutil.copytree(tree, alone, ignore=shutil.ignore_patterns(".git", ".zbench-own-dockerfile"))
+    own = project(args.tide, name).resolve() / "grade.py"
+    if own.is_file():
+        if not args.tests:
+            raise ValueError(f"{name} needs --tests, the zip file its grade.py packed")
+        command = [sys.executable, str(own), "grade", "--zip", str(args.tests.resolve())]
+    else:
+        command = ["node", str(Path(args.tide).resolve() / "tools" / "project-bench" / "grade.mjs"), "--project", name]
+    result.unlink(missing_ok=True)
+    subprocess.run([*command, "--tree", str(alone), "--out", str(result)], cwd=alone.parent,
+                   stdout=subprocess.DEVNULL)
+    graded = json.loads(result.read_text(encoding="utf-8"))
+    return {"score": graded.get("score"), "totals": graded.get("totals"), "grader_error": graded.get("graderError"),
+            "quality": quality(alone)}
+
+
 def grade(args):
     """Score the build at one checkpoint with the hidden suite, plus the code facts and leaks."""
     out = args.out.resolve()
@@ -242,20 +281,23 @@ def grade(args):
         tree = Path(tmp) / "tree"
         subprocess.run([*GIT, "clone", "-q", "--no-checkout", str(out / "repo"), str(tree)], check=True)
         git(tree, "checkout", "-q", "--detach", sha)
-        result = out / f"grade-{label}.json"
-        own = project(args.tide, name).resolve() / "grade.py"
-        if own.is_file():
-            if not args.tests:
-                raise ValueError(f"{name} needs --tests, the zip file its grade.py packed")
-            command = [sys.executable, str(own), "grade", "--zip", str(args.tests.resolve())]
+        names = parts(args.tide, name)
+        if names:
+            # Two at a time: some tests have time limits that a busy computer would break.
+            with ThreadPoolExecutor(2) as pool:
+                jobs = {p: pool.submit(grade_part, args, p, tree / p, Path(tmp) / f"alone-{p}",
+                                       out / f"grade-{label}-{p}.json") for p in names}
+            each = {p: job.result() for p, job in jobs.items()}
+            graded = {"score": round(sum(g["score"] or 0 for g in each.values()) / len(each), 4), "parts": each,
+                      "graderError": {p: g["grader_error"] for p, g in each.items() if g["grader_error"]} or None}
+            facts = None
         else:
-            command = ["node", str(Path(args.tide).resolve() / "tools" / "project-bench" / "grade.mjs"), "--project", name]
-        subprocess.run([*command, "--tree", str(tree), "--out", str(result)], cwd=tmp, stdout=subprocess.DEVNULL)
-        graded = json.loads(result.read_text(encoding="utf-8"))
-        facts = quality(tree)
+            row = grade_part(args, name, tree, Path(tmp) / "alone", out / f"grade-{label}.json")
+            graded, facts = {**row, "graderError": row["grader_error"]}, row["quality"]
     streams = [p.read_text(encoding="utf-8", errors="replace") for p in (out / "spend").glob("*.jsonl")]
     row = {"checkpoint": label, "commit": sha, "score": graded.get("score"), "totals": graded.get("totals"),
-           "grader_error": graded.get("graderError"), "quality": facts, "cost_usd": spent(out),
+           "grader_error": graded.get("graderError"), "parts": graded.get("parts"), "quality": facts,
+           "cost_usd": spent(out),
            "leaks": sorted({m for m in LEAKS for s in streams if m in s})}
     (out / f"result-{label}.json").write_text(json.dumps(row, indent=2), encoding="utf-8")
     print(json.dumps(row, indent=2))

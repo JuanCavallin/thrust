@@ -35,6 +35,43 @@ class CheckpointTest(unittest.TestCase):
         self.assertEqual(names, ["empty", "early", "late"])
 
 
+class PartsTest(unittest.TestCase):
+    def setUp(self):
+        self.tide = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tide, ignore_errors=True)
+        projects = self.tide / "tools" / "project-bench" / "projects"
+        for name in ("both", "one", "two"):
+            (projects / name).mkdir(parents=True)
+            (projects / name / "statement.md").write_text(f"Build {name}.", encoding="utf-8")
+        (projects / "both" / "parts.json").write_text('["one", "two"]', encoding="utf-8")
+        for name in ("one", "two"):
+            (projects / name / "grade.py").write_text(
+                "import json, os, sys\nfrom pathlib import Path\n"
+                "tree, out = (Path(sys.argv[sys.argv.index(x) + 1]) for x in ('--tree', '--out'))\n"
+                "alone = sorted(os.listdir(tree)) == ['go.mod'] and not (tree.parent / 'two').exists()\n"
+                "out.write_text(json.dumps({'score': 1.0 if alone else 0.5}))\n", encoding="utf-8")
+
+    def test_the_request_holds_every_part(self):
+        self.assertEqual(wave.statement(self.tide, "both"),
+                         "Build both.\n\n# Part `one/`\n\nBuild one.\n\n# Part `two/`\n\nBuild two.")
+
+    def test_each_part_is_graded_alone_and_a_missing_one_scores_zero(self):
+        out = self.tide / "wave"
+        (out / "repo" / "one").mkdir(parents=True)
+        (out / "spend").mkdir()
+        (out / "repo" / "one" / "go.mod").write_text("module one\n", encoding="utf-8")
+        (out / "repo" / "one" / ".zbench-own-dockerfile").write_text("", encoding="utf-8")
+        wave.git(out / "repo", "init", "-q", "-b", "main")
+        wave.git(out / "repo", "add", ".")
+        wave.git(out / "repo", "commit", "-q", "-m", "one")
+        (out / "wave.json").write_text('{"project": "both"}', encoding="utf-8")
+        (out / "run.json").write_text('{"started": 0}', encoding="utf-8")
+        subprocess.run([sys.executable, str(wave.HERE / "wave.py"), "grade", "--out", str(out), "--tide",
+                        str(self.tide), "--tests", str(out / "wave.json")], check=True, capture_output=True)
+        row = json.loads((out / "result-final.json").read_text(encoding="utf-8"))
+        self.assertEqual((row["score"], row["parts"]["one"]["score"], row["parts"]["two"]["score"]), (0.5, 1.0, 0))
+
+
 @unittest.skipUnless(THRUST.exists() and FAKE.exists() and shutil.which("rustc"), "build thrust and the fake first")
 class CapTest(unittest.TestCase):
     def setUp(self):
