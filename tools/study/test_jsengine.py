@@ -53,7 +53,7 @@ class GraderTest(unittest.TestCase):
                                       "commit", "-q", "--allow-empty", "-m", "x")):
             subprocess.run(["git", *args], cwd=suite, check=True)
         with contextlib.redirect_stdout(io.StringIO()):
-            grade.pack(argparse.Namespace(suite=suite, zip=self.tmp / "tests.zip", size=100))
+            grade.pack(argparse.Namespace(suite=suite, zip=self.tmp / "tests.zip", size=100, areas=["annexB", "built-ins", "language"], only=None))
 
     def score(self, source):
         (self.tmp / "engine.py").write_text(source, encoding="utf-8")

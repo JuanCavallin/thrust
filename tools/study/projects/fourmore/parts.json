@@ -1,6 +1,6 @@
 {
   "redis": {"new": "redismore", "keep": "redis"},
-  "ccompiler": {"new": "ctorture", "keep": "ccompiler"},
-  "sqlengine": {"new": "sqlmore", "keep": "sqlengine"},
+  "ccompiler": {"new": "cnative", "keep": "ccompiler"},
+  "sqlengine": {"new": "sqlfiles", "keep": "sqlengine"},
   "jsengine": {"new": "intl", "keep": "jsengine"}
 }

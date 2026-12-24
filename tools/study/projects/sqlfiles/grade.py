@@ -1,11 +1,13 @@
-"""Grade the newer SQL features of an engine, with SQLite's own answers as the reference.
+"""Grade an engine's work on SQLite files, JSON, foreign keys, full-text search and R-trees.
 
 `pack` runs every sequence of `cases.py` in Python's SQLite and stores the answers of the queries. `grade`
-runs the same sequences in the engine, each on a fresh process, over the protocol of Tide's `sqlengine`
-project. Only statements that return rows count: a statement that must fail counts through the next query.
+runs the same sequences in the engine, each on a fresh process in a folder of its own, over the protocol of
+Tide's `sqlengine` project. Files the engine wrote are opened by SQLite itself. Only steps that return rows
+count: a statement that must fail counts through the next query.
 """
 
 import argparse
+import base64
 import collections
 import concurrent.futures
 import json
@@ -21,29 +23,62 @@ import threading
 import zipfile
 from pathlib import Path
 
+import cases
+
 SECONDS = 10
 
 
-def pack(args):
-    import cases
-    out, refused = [], []
-    for name, statements in cases.sequences(args.seed):
-        db, steps = sqlite3.connect(":memory:", isolation_level=None), []
-        for sql in statements:
+def look(path, sql):
+    """What SQLite itself finds in a file."""
+    db = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, isolation_level=None)
+    try:
+        return db.execute(sql).fetchall()
+    finally:
+        db.close()
+
+
+def make(path, statements):
+    db = sqlite3.connect(path, isolation_level=None)
+    for sql in statements:
+        db.execute(sql).fetchall()
+    db.close()
+    return base64.b64encode(path.read_bytes()).decode()
+
+
+def record(home, steps, refused):
+    """One sequence with SQLite's answers. Attached files are found from the current folder."""
+    os.chdir(home)
+    files = {s.file: make(home / s.file, s.statements) for s in steps if isinstance(s, cases.Make)}
+    db, out = sqlite3.connect(":memory:", isolation_level=None), []
+    for step in steps:
+        if isinstance(step, cases.Make):
+            continue
+        if isinstance(step, cases.Check):
+            out.append({"file": step.file, "sql": step.sql, "rows": look(home / step.file, step.sql)})
+        else:
             try:
-                cursor = db.execute(sql)
+                cursor = db.execute(step)
                 rows = cursor.fetchall() if cursor.description else None
             except sqlite3.Error as error:
-                rows, _ = None, refused.append([name, sql, str(error)])
-            ordered = bool(re.search(r"ORDER BY [^()]*(\([^()]*\)[^()]*)*$", sql))
-            steps.append({"sql": sql, "rows": rows, "ordered": ordered})
-        out.append({"name": name, "steps": steps})
+                rows, _ = None, refused.append([step, str(error)])
+            out.append({"sql": step, "rows": rows})
+        out[-1]["ordered"] = bool(re.search(r"ORDER BY [^()]*(\([^()]*\)[^()]*)*$", out[-1]["sql"]))
+    db.close()
+    return {"files": files, "steps": out}
+
+
+def pack(args):
+    out, args.zip, here = [], args.zip.resolve(), Path.cwd()
+    for name, steps in cases.sequences(args.seed):
+        refused = []
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            out.append({"name": name, **record(Path(tmp), steps, refused)})
+            os.chdir(here)
+        for sql, error in refused if name.endswith("-0") else []:
+            print(f"SQLite refused, {name}: {error}: {sql[:110]}")
     with zipfile.ZipFile(args.zip, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("tests.json", json.dumps({"sqlite": sqlite3.sqlite_version, "sequences": out}))
     print(json.dumps({"sequences": len(out), "checks": sum(s["rows"] is not None for q in out for s in q["steps"])}))
-    for name, sql, error in refused:
-        if name.endswith("-0"):
-            print(f"SQLite refused, {name}: {error}: {sql[:110]}")
 
 
 def value(text):
@@ -92,13 +127,25 @@ class Engine:
         self.child.wait()
 
 
-def play(command, home, sequence):
+def ask_file(path, sql):
+    """None when SQLite cannot read the file: the rest of the sequence still runs."""
+    try:
+        return [list(row) for row in look(path, sql)]
+    except (sqlite3.Error, UnicodeError):
+        return None
+
+
+def play(command, tmp, sequence):
+    home = Path(tmp) / sequence["name"]
+    home.mkdir()
+    for name, data in sequence["files"].items():
+        (home / name).write_bytes(base64.b64decode(data))
     engine, results = Engine(command, home), []
     try:
         for i, step in enumerate(sequence["steps"]):
             why = None
             try:
-                got = engine.ask(step["sql"])
+                got = ask_file(home / step["file"], step["sql"]) if "file" in step else engine.ask(step["sql"])
                 if step["rows"] is not None:
                     want = step["rows"]
                     if got is None:

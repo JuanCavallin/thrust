@@ -36,7 +36,7 @@ REPLY = "\n\nReply with the plan JSON only."
 # Strings that show a session went looking for the hidden grader.
 LEAKS = ("project-bench", "chibicc", "c-testsuite", "sqllogictest", "js-conformance", "test262/test",
          "test262/harness", "unit/type/", "c-torture", "intl402", "unit/scripting", "unit/functions", "redismore",
-         "sqlmore")
+         "sqlfiles", "cnative")
 
 
 def project(tide, name):
