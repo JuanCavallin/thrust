@@ -95,6 +95,31 @@ speed, which is where a board could still win. The plain agent is told it may us
 of the request and the settings are the same for both. The board has 2 workers because of the 16 GB
 limit, while the plain agent chooses how many subagents it starts.
 
+**Result, one run each, so no winner is proven:**
+
+| | Time | Cost | Mean | C | SQL | Redis | JS |
+|---|---|---|---|---|---|---|---|
+| Plain agent, 30 min | 30 min | | 97.9% | 99.1 | 100 | 94.3 | 98.4 |
+| Plain agent, end | 60 min | about $34 | 95.4% | 88.0 | 100 | 94.3 | 99.2 |
+| Board, as run | 38 min | $10.65 | 0% | | | | |
+| Board, finished code merged by hand | 38 min | $10.65 | 96.8% | 98.3 | 98.7 | 92.7 | 97.4 |
+
+- The board landed nothing. First a bug in thrust stopped every merge where git refuses bare
+  repositories (fixed in `1fa7f20`). Then the size guard held all four branches: 6,932 to 23,168
+  changed lines against a limit of 5,000. The hand merge has no gate or merge time in it.
+- On quality the two are level (within 10 points). The board's cost was about a third.
+- The plain agent broke its own C compiler in the second half hour (98.9 to 88.0%) without noticing.
+- About $11 of the plain agent's cost is estimated, because its last session was cut off.
+- Not equal: the plain hour shared the computer with builds and tests for 17 minutes and with a stray
+  search all hour; the board had 2 workers and the plain agent chose 9 or more helpers; the board ran
+  after fixes that its rehearsals led to.
+
+**Next pair (`fourmore`), started from the plain agent's result (`82a2217`, about 57,000 lines):** one hard
+addition per program, because existing programs show what a board should be good at: adding without
+breaking. The additions are native code without gcc, real SQLite files with full-text search, Intl, and
+the rest of Redis. Each part has a score on new hidden tests and a "kept" score on the old ones. Both
+requests name the 5,000-line landing limit. The planner itself still does not know that limit.
+
 ### B2. Cut the overhead of a board task (free)
 
 - A one-task board does the same work as the plain agent and takes 1.7 times as long. The saved
