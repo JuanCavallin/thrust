@@ -141,6 +141,26 @@ impl Service<'_> {
         self.block_with(task_id, reason, until, true)
     }
 
+    /// Whether `until` waits only for programs and files that are there already. A worker that
+    /// blocks on those misses something else (the gate refuses the program, say): released at
+    /// once, it would block again for the same reason, over and over.
+    fn already_there(&self, task_id: &str, until: &Unblock, now: i64) -> Result<bool> {
+        if !until
+            .conds()
+            .iter()
+            .all(|c| matches!(c, Cond::Needs(_) | Cond::File(_)))
+        {
+            return Ok(false);
+        }
+        let board = self.read(|c| must_board(c, &must_task(c, task_id)?.board_id))?;
+        let root = main_worktree(&board.repo_root);
+        // Without a worktree to look in, a file never counts as there.
+        if root.is_none() && until.conds().iter().any(|c| matches!(c, Cond::File(_))) {
+            return Ok(false);
+        }
+        Ok(until.holds(&SystemProbe::new(root.unwrap_or_default(), now)))
+    }
+
     fn block_with(
         &self,
         task_id: &str,
@@ -149,11 +169,13 @@ impl Service<'_> {
         by_holder: bool,
     ) -> Result<Task> {
         let cond = match until {
-            Some(u) => Some(
-                Unblock::parse(u, self.unix_now()?)
-                    .map_err(|e| BoardError::new(Code::Invalid, e.to_string()))?
-                    .to_string(),
-            ),
+            Some(u) => {
+                let now = self.unix_now()?;
+                let until = Unblock::parse(u, now)
+                    .map_err(|e| BoardError::new(Code::Invalid, e.to_string()))?;
+                (!by_holder || !self.already_there(task_id, &until, now)?)
+                    .then(|| until.to_string())
+            }
             None => None,
         };
         self.tx(|tx| {
