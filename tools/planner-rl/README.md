@@ -162,6 +162,12 @@ interface contracts and realistic estimates, and run `thrust plan check`,
 and tokens before choosing a plan. A live run is needed to measure first-pass
 quality, elapsed time and worker token spend.
 
+When the forecast favors a single session but the work needs separate checkpoints,
+preview `thrust plan apply plan.json --keep-tasks`. Carry that flag through apply.
+Use `thrust run --board <id> --workers 1` to queue the graph sequentially or
+`--workers 2 --adaptive-route shadow` to record live forecasts before enabling
+`--adaptive-route on`. See [adaptive routing](../../docs/operations.md#adaptive-routing).
+
 ## Training
 
 The Python lock pins TRL `1.21.0.dev0` by commit. LoRA targets all linear layers.

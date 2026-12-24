@@ -42,10 +42,10 @@
 
 References:
 
-- [ExecMode implementation](../../crates/thrust-core/src/execmode.rs)
-- [Runner mode resolution](../../crates/thrust/src/runner/mode.rs)
-- [Machine admission](../../crates/thrust/src/runner/admit.rs)
-- [Existing operations documentation](../../docs/operations.md)
+- [ExecMode implementation](../../../crates/thrust-core/src/execmode.rs)
+- [Runner mode resolution](../../../crates/thrust/src/runner/mode.rs)
+- [Machine admission](../../../crates/thrust/src/runner/admit.rs)
+- [Existing operations documentation](../../operations.md)
 
 ## Global Constraints
 

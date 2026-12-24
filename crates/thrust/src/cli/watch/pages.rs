@@ -356,6 +356,13 @@ impl View<'_> {
                 self.session_rows(&mut out, t);
             }
         }
+        if !self.snap.ui.notices.is_empty() {
+            out.push(rule(self.w));
+            out.push(heading("Changes on main", self.snap.ui.notices.len()));
+            for n in &self.snap.ui.notices {
+                out.push(Line::of(fit(n, self.w), DIM));
+            }
+        }
         out
     }
 

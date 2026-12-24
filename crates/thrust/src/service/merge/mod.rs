@@ -9,6 +9,7 @@ pub mod conflict;
 pub mod gate;
 pub mod holds;
 pub mod lock;
+pub(crate) mod notices;
 pub mod pool;
 pub mod prefetch;
 mod quality;

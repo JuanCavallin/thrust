@@ -42,7 +42,8 @@ fn fixture() -> Snapshot {
                      row("docs", json!({"merge": "awaiting_approval", "branch": "thrust/docs"})),
                      row("ui", json!({}))],
             "questions": [{"id": "q1", "from": "w1", "body": "Which port?"}],
-            "proposals": [], "resolved": []
+            "proposals": [], "resolved": [],
+            "notices": ["told docs: api landed 0123456: src/api.rs"]
         }
     });
     clean(&mut v);
@@ -478,4 +479,11 @@ fn typing_into_a_field_a_refresh_removed_runs_nothing() {
     assert_eq!(a.key(Key::Esc, &[]), None);
     assert_eq!(a.page, Page::Agent);
     assert_eq!(a.key(Key::Char('q'), &[]), Some(Effect::Quit));
+}
+
+#[test]
+fn the_sessions_page_lists_changes_on_main() {
+    let out = text(&mut app(), 120, 0);
+    assert!(out.contains("Changes on main"), "{out}");
+    assert!(out.contains("told docs: api landed 0123456"), "{out}");
 }

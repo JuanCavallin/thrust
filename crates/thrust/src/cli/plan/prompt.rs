@@ -42,9 +42,10 @@ const REQUEST_CAP: usize = 40_000;
 pub(in crate::cli) const RULES: [&str; 12] = [
     "One agent is the default, and a board must beat it. `plan route` simulates one session \
      against 1 to N workers (each task costs a session spin-up, its own context's tokens and a \
-     turn in the serial merge queue, calibrated from the repo's runs); only a `board` or `skeleton` route justifies several tasks. \
-     When the route is one session, `plan apply` creates one task. Never split work to look \
-     thorough.",
+     turn in the serial merge queue, calibrated from the repo's runs). Split at independently \
+     verifiable boundaries. Record actual prerequisites only. A single-session route collapses \
+     the graph by default. Use `plan apply --keep-tasks` to preserve it for session limits or \
+     adaptive routing. Use `run --workers 1` to serialize it.",
     "Contracts first, with exact interfaces. Every type, schema, trait, endpoint, command shape \
      or file format that two tasks share is written by a wave-0 task (no dependencies) whose \
      `interfaces.produces` lists the exact signatures, e.g. `pub fn route(input: \

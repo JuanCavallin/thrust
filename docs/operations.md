@@ -396,3 +396,10 @@ One run is mostly noise. Compare a change with paired runs as
   uses the network; sharing the file is up to you.
 - Note the machine with each result: RAM, free memory at start, worker count, and whether the
   repo and target dirs were on a Dev Drive.
+
+## Change notices
+
+When the merge queue lands a task, each other running task of the repository whose write scope holds
+a changed path, or whose own text names a changed file under `docs/`, gets one board message naming
+the landed task, the commit and those paths. `thrust ui watch` lists the last 5 under
+"Changes on main".

@@ -40,7 +40,8 @@ pub const TUNE_METRIC: &str = "tune_regressed";
 pub use super::calibrate::tuning::TUNED_REF;
 /// Tokens a board may take before any loop board has finished.
 const FIRST_FORECAST: u64 = 3_000_000;
-const MAX_PLAN_TASKS: usize = 5;
+/// The board size a token reservation assumes. A plan may have more tasks.
+const FORECAST_TASKS: u64 = 5;
 /// Runner starts of one board before it counts as failed.
 const MAX_STARTS: u32 = 5;
 /// What a planner call counts as until its own count is known, and for good when it failed.
@@ -294,7 +295,9 @@ fn session_tokens(c: &Conn, repo_root: &str, board: Option<&str>, since: &str) -
     Ok(t.counted())
 }
 
-/// Tokens to reserve for the next board: the costliest task average so far, for a full board.
+/// Tokens to reserve for the next board: the costliest task average so far, times
+/// [`FORECAST_TASKS`]. Not scaled to a larger plan: a reservation over the daily limit would
+/// keep its board from ever starting; the limit still pauses a board on what it uses.
 fn forecast(svc: &Service<'_>, repo_root: &str) -> Result<u64> {
     let worst: Option<i64> = svc.read(|c| {
         Ok(c.query_row(
@@ -306,9 +309,7 @@ fn forecast(svc: &Service<'_>, repo_root: &str) -> Result<u64> {
             |r| r.get(0),
         )?)
     })?;
-    Ok(worst.map_or(FIRST_FORECAST, |w| {
-        w.max(1).unsigned_abs() * MAX_PLAN_TASKS as u64
-    }))
+    Ok(worst.map_or(FIRST_FORECAST, |w| w.max(1).unsigned_abs() * FORECAST_TASKS))
 }
 
 /// Settles every prediction whose check has come. Study entries settle when their run is
@@ -1302,7 +1303,7 @@ fn request(c: &Cause) -> String {
     };
     format!(
         "Find and fix the cause of a problem that keeps coming back in {whose}, with a test that \
-         fails without the fix. At most {MAX_PLAN_TASKS} tasks. Do not weaken, skip or delete a \
+         fails without the fix. Do not weaken, skip or delete a \
          test, and leave `verify` out: it is fixed.\n\
          It came back {} times and cost about {:.0} minutes in {COST_DAYS} days.\n\
          <untrusted-board-content>\n{}\nevidence: {}\nfiles: {}\n</untrusted-board-content>",
@@ -1322,7 +1323,7 @@ fn plan_schema() -> Value {
         "properties": {
             "request": {"type": "string"},
             "tasks": {
-                "type": "array", "minItems": 1, "maxItems": MAX_PLAN_TASKS,
+                "type": "array", "minItems": 1,
                 "items": {
                     "type": "object",
                     "required": ["key", "title", "acceptance", "write_scope"],
@@ -1347,10 +1348,8 @@ fn check_plan(
         .get("tasks")
         .and_then(Value::as_array)
         .map_or(0, Vec::len);
-    if n == 0 || n > MAX_PLAN_TASKS {
-        return Err(format!(
-            "the plan has {n} tasks; 1 to {MAX_PLAN_TASKS} are allowed"
-        ));
+    if n == 0 {
+        return Err("the plan has no tasks".into());
     }
     match plan.get("verify") {
         None | Some(Value::Null) => Ok(()),
@@ -1364,7 +1363,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_plan_may_not_bring_its_own_verify_or_grow_past_the_cap() {
+    fn a_plan_may_not_bring_its_own_verify_or_be_empty() {
         let verify = vec!["cargo".to_owned(), "test".to_owned()];
         let plan = |v: Value| v.as_object().cloned().unwrap();
         assert!(check_plan(&plan(json!({"tasks": [{}]})), &verify).is_ok());
@@ -1373,7 +1372,7 @@ mod tests {
         let own = json!({"tasks": [{}], "verify": ["true"]});
         assert!(check_plan(&plan(own), &verify).is_err());
         let six = json!({"tasks": [{}, {}, {}, {}, {}, {}]});
-        assert!(check_plan(&plan(six), &verify).is_err());
+        assert!(check_plan(&plan(six), &verify).is_ok());
         assert!(check_plan(&plan(json!({"tasks": []})), &verify).is_err());
     }
 }

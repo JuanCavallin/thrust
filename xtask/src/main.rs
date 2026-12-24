@@ -1,7 +1,7 @@
 //! Release and fixture helpers. `golden` is the normalizer the golden-fixture harness uses;
 //! `sync-skills` copies the plan-format block into the skills; `cards` regenerates every copy of
 //! the session card (the skill's worker block and the golden files) from `docs/card.md`; `ci`
-//! checks the card copies and runs fmt, clippy and tests;
+//! checks the card copies and the docs (`docs`) and runs fmt, clippy and tests;
 //! `size` builds the release binary and checks it against the 6 MiB budget; `bench orch` runs the
 //! orchestration benchmark on the fake `claude` (`--check`: against the stored thresholds); `eval`
 //! runs paired arms on the eval set and the bench fixtures (docs/eval.md); `brief` runs cargo and
@@ -12,6 +12,7 @@ mod affected;
 mod bench_orch;
 mod brief;
 mod cards;
+mod docs;
 mod eval;
 mod golden;
 mod sim_sweep;
@@ -27,6 +28,7 @@ fn main() -> anyhow::Result<()> {
     let root = root.as_path();
     match args.first().map(String::as_str) {
         Some("suite") => suite::run(root),
+        Some("docs") => docs::run(root, &args[1..]),
         Some("sync-skills") => sync_skills::run(root, &args[1..]).map_err(anyhow::Error::msg),
         Some("cards") => cards::run(root, &args[1..]),
         Some("ci") => ci(root, args.get(1).map(String::as_str) == Some("--brief")),
@@ -75,6 +77,8 @@ fn ci(root: &Path, brief: bool) -> anyhow::Result<()> {
         started.elapsed().as_millis()
     );
     cards?;
+    eprintln!("xtask ci: docs");
+    docs::run(root, &[])?;
     let steps: [(&str, Vec<Vec<&str>>); 4] = [
         ("fmt", vec![vec!["fmt", "--all", "--check"]]),
         (

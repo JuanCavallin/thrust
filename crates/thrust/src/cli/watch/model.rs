@@ -80,6 +80,7 @@ pub(super) struct Ui {
     pub questions: Vec<Question>,
     pub proposals: Vec<Proposal>,
     pub resolved: Vec<String>,
+    pub notices: Vec<String>,
     pub db: String,
 }
 

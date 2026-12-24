@@ -277,7 +277,7 @@ A cause becomes a candidate when one of these holds:
   evidence count has doubled since. If the duplicate check errors, nothing is filed.
 - The existing proposal caps stay.
 - With an open board, a candidate is a normal proposal on it. Without one, `full` mode has a headless
-  planner session write a board of at most 5 tasks, which must pass plan check, lint and route.
+  planner session write a board (any number of tasks), which must pass plan check, lint and route.
 - The board's prediction is that its cause does not recur in the next 10 landings.
 - `thrust` causes seen in another repo are only recorded there. They become work when the loop runs in
   thrust's own checkout.
