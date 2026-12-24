@@ -156,6 +156,11 @@ characters (fixed in `612ed99`), one was held for skipped tests (rule now in the
   git-ignored file, and the gate had not tested a clean copy (fixed in `171c530`). It cost $17.82 plus about $4
   in cut-off sessions. Four red gates had that one cause and opened four fix tasks. One task was
   blocked and released 17 times over a program that workers may not run.
+- `calc-b` and `calc-b2`, short trials of the `more-b7` bundle on a tiny Go calculator. `calc-b` ($0.23)
+  died in planning: the planner wrote a struct field's key as `type`, not `ty`. In `calc-b2` the first
+  board landed all 4 tasks and 1 fix for $1.68, but its scaffold was dropped without a word: one entry gave
+  both a struct body and `fields`, which `plan check` accepts. The wave now tries each plan's scaffold on
+  a branch of its own while the planner can still correct it, and allows two corrections, not one.
 - So conflicts were cheap. Finished work that got stuck, and one cause fixed several times, cost more.
   `more-b7` carries the answers to both: see `2026-12-24-more-b7-bundle.md`.
 

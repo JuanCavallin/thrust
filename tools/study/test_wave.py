@@ -14,6 +14,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import wave
 
@@ -292,6 +293,55 @@ class CapTest(unittest.TestCase):
         told = wave.leftovers(self.out)
         self.assertIn("<untrusted-board-content>\n- a.go:3 is # bad\n", told)
         self.assertTrue(told.endswith("</untrusted-board-content>\n"))
+
+    def plan(self, scaffolds, off=(), replies=("{}",) * 3):
+        """Plan a board whose scaffolds end in turn as `scaffolds` say: the prompts and the commands."""
+        prompts, ran, ends = [], [], iter(scaffolds)
+
+        def thrust(_args, _env, *command):
+            ran.append(command)
+            if command[:2] == ("plan", "scaffold"):
+                self.assertEqual(wave.git(self.out / "repo", "branch", "--list", command[-1]), command[-1])
+                end = next(ends)
+                if isinstance(end, Exception):
+                    raise end
+                return end
+            if command[:2] == ("plan", "check") and "bad" in Path(command[2]).read_text(encoding="utf-8"):
+                raise RuntimeError("INVALID")
+            return "brief"
+
+        def bounded(_command, _cwd, _env, _seconds, log, stdin):
+            prompts.append(stdin)
+            log.write_text(json.dumps({"type": "result", "result": replies[len(prompts) - 1]}), encoding="utf-8")
+            return False
+
+        args = argparse.Namespace(out=self.out, plan=None, allow_overlap=False, model="m", off=off)
+        with mock.patch.multiple(wave, thrust=thrust, bounded=bounded, close_open_boards=lambda *_: None):
+            wave.plan_board(args, {"THRUST_CLAUDE_BIN": "claude"}, "", 60)
+        self.assertEqual(ran[-1][:2], ("plan", "apply"))
+        self.assertEqual(wave.git(self.out / "repo", "branch", "--format=%(refname:short)"), "main")
+        return prompts, ran
+
+    def test_the_planner_corrects_a_plan_whose_scaffold_fails(self):
+        prompts, _ = self.plan([RuntimeError("INVALID: `Num`: give `fields` only"),
+                                "scaffold: failed at build; the target is unchanged\n- output: undefined: Nmu",
+                                "scaffold: landed 5 ops as abc"])
+        self.assertEqual(len(prompts), 3)
+        self.assertIn("give `fields` only", prompts[1])
+        self.assertIn("undefined: Nmu", prompts[2])
+
+    def test_a_scaffold_that_never_works_does_not_end_the_run(self):
+        prompts, _ = self.plan(["scaffold: failed at build"] * 3)
+        self.assertEqual(len(prompts), 3)
+
+    def test_a_worse_or_missing_correction_leaves_the_plan_that_passed(self):
+        for last in ('{"bad": 1}', ""):
+            self.plan(["scaffold: failed at build"], replies=('{"good": 1}', last, last))
+            self.assertEqual((self.out / "plan.json").read_text(encoding="utf-8"), '{"good": 1}')
+
+    def test_no_scaffold_is_tried_when_it_is_off(self):
+        _, ran = self.plan([], off=("scaffold",))
+        self.assertNotIn(("plan", "scaffold"), [x[:2] for x in ran])
 
     def test_the_memory_an_earlier_wave_measured_is_the_first_estimate(self):
         last = self.tmp / "last"

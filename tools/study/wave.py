@@ -45,8 +45,9 @@ ROUTING = ("\n\nGive every task a `tier`, the cheapest that can do it without gu
            "tests, docs or wiring, `frontier` for contracts, new designs and algorithms that are hard to get right, "
            "`standard` for the rest.")
 SCAFFOLD = ("\n\nIn `interfaces.spec`, give every function and type that tasks share, each with `at` (its source file), "
-            "the exact `sig`, `fields` for a struct, and `implementer` (the key of the task that writes it). They are "
-            "written as stubs before any task starts, so tasks that only call them need not wait for each other.")
+            "the exact `sig` (for a struct its whole body, and no `fields`) and `implementer` (the key of the task that "
+            "writes it). Give every type that another entry names. They are written as stubs before any task starts, so "
+            "tasks that only call them need not wait for each other.")
 TELL = {"gaps": GAPS, "commands": COMMANDS, "routing": ROUTING, "scaffold": SCAFFOLD}
 TIERS = {"cheap": "claude-haiku-5-5", "standard": "claude-sonnet-5-6", "frontier": "claude-opus-5-6"}
 MERGE = {"fix-scope": "fixScope", "wait-for-fix": "waitForFix", "group-conflicts": "groupConflicts"}
@@ -236,8 +237,23 @@ def close_open_boards(args, env):
             thrust(args, env, "board", "cancel", "--board", row["id"])
 
 
+def try_scaffold(args, env, path):
+    """Why the plan's stubs don't land, tried on a branch of their own; "" if they do. A board starts without them."""
+    repo, branch = args.out.resolve() / "repo", "scaffold-try"
+    git(repo, "branch", "-f", branch, "main")
+    try:
+        said = thrust(args, env, "plan", "scaffold", str(path), "--write", "--target", branch)
+    except RuntimeError as error:
+        said = f"scaffold: failed: {error}"
+    finally:
+        git(repo, "branch", "-D", branch)
+    return said if said.startswith("scaffold: failed") else ""
+
+
 def plan_board(args, env, request, seconds):
-    """Apply the given plan, or ask Claude for one with one correction turn, as a new board."""
+    """Apply the given plan, or ask Claude for one with two correction turns, as a new board.
+
+    The last plan that passes its check is used even if its scaffold fails."""
     out = args.out.resolve()
     # Without --keep-tasks the route may fold the plan into one task, and its choice varies between runs.
     apply = ("--yes", "--keep-tasks", "--mode", "worktree", "--target", "main", "--approval", "auto")
@@ -247,26 +263,33 @@ def plan_board(args, env, request, seconds):
         return
     overlap = ("--allow-overlap",) if args.allow_overlap else ()
     brief = thrust(args, env, "plan", "prompt", "--request", request, "--no-intake", *overlap)
-    prompt, path = brief + REPLY, out / "plan.json"
-    for _ in range(2):
+    prompt, path, sound = brief + REPLY, out / "plan.json", None
+    for _ in range(3):
         log = out / f"planning-{time.time_ns()}.jsonl"
         late = bounded([env["THRUST_CLAUDE_BIN"], *SESSION, "--output-format", "stream-json", "--verbose",
                         "--tools", "", "--model", args.model], out / "repo", env, seconds, log, prompt)
         text = log.read_text(encoding="utf-8", errors="replace")
         rows = [json.loads(x) for x in text.splitlines() if x.startswith("{")]
         reply = next((r.get("result") or "" for r in reversed(rows) if r.get("type") == "result"), "")
+        if sound and (late or not reply):
+            break
         if late or not reply:
             raise RuntimeError(f"no plan ({'out of time' if late else text[-300:].strip()})")
         path.write_text(reply[reply.find("{"):reply.rfind("}") + 1], encoding="utf-8")
         try:
             thrust(args, env, "plan", "repair", str(path), "--write", *overlap)
             thrust(args, env, "plan", "check", str(path))
-            break
+            sound = path.read_text(encoding="utf-8")
+            problem = "" if "scaffold" in args.off else try_scaffold(args, env, path)
+            if not problem:
+                break
         except RuntimeError as error:
             problem = str(error)
-            prompt = f"{brief}\n\n## Your last reply\n\n{reply}\n\n## Its errors\n\n{problem}{REPLY}"
-    else:
+        print(f"the plan needs a correction: {problem}", flush=True)
+        prompt = f"{brief}\n\n## Your last reply\n\n{reply}\n\n## Its errors\n\n{problem}{REPLY}"
+    if not sound:
         raise RuntimeError(f"the plan fails its check: {problem}")
+    path.write_text(sound, encoding="utf-8")
     close_open_boards(args, env)
     thrust(args, env, "plan", "apply", str(path), *apply)
 
