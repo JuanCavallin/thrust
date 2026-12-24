@@ -9,6 +9,7 @@
 //! Build with `rustc -O -o capped_claude.exe capped_claude.rs`, then point `THRUST_CLAUDE_BIN` at it.
 //! `THRUST_CAP_BIN` is the real Claude, `THRUST_CAP_LEDGER` a file outside the repository,
 //! `THRUST_CAP_USD` the cap for the run, `THRUST_CAP_SESSION_USD` the most one session may take,
+//! Without `THRUST_CAP_USD` nothing is capped and the ledger only records what was spent.
 //! `THRUST_CAP_MODEL` the model every session uses, whatever it was asked to use.
 
 use std::env;
@@ -125,7 +126,8 @@ fn main() {
         .args(["--model", &var("THRUST_CAP_MODEL")])
         .args(&args);
 
-    let (cap, per_session) = (dollars("THRUST_CAP_USD"), dollars("THRUST_CAP_SESSION_USD"));
+    let caps = env::var_os("THRUST_CAP_USD")
+        .map(|_| (dollars("THRUST_CAP_USD"), dollars("THRUST_CAP_SESSION_USD")));
     let path = var("THRUST_CAP_LEDGER");
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let id = format!("{}-{}", now.as_millis(), std::process::id());
@@ -135,24 +137,24 @@ fn main() {
     if ledger.seek(SeekFrom::Start(0)).is_err() || ledger.read_to_string(&mut text).is_err() {
         refuse("cannot read the ledger");
     }
-    let allowance = per_session.min(cap - charged(&text));
-    // Too little to finish anything: starting would only waste what is left.
-    if allowance < per_session / 4.0 {
-        refuse("the run's spending cap is reached; no session was started");
+    let mut allowance = 0.0;
+    if let Some((cap, per_session)) = caps {
+        allowance = per_session.min(cap - charged(&text));
+        // Too little to finish anything: starting would only waste what is left.
+        if allowance < per_session / 4.0 {
+            refuse("the run's spending cap is reached; no session was started");
+        }
+        child.args(["--max-budget-usd", &format!("{allowance:.6}")]);
     }
     if writeln!(ledger, "{id}\treserve\t{allowance:.6}").is_err() {
         refuse("cannot write the ledger");
     }
     drop(ledger);
 
-    let mut child = child
-        .args(["--max-budget-usd", &format!("{allowance:.6}")])
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap_or_else(|e| {
-            let _ = writeln!(open_ledger(&path), "{id}\tspent\t0");
-            refuse(&format!("cannot start Claude: {e}"))
-        });
+    let mut child = child.stdout(Stdio::piped()).spawn().unwrap_or_else(|e| {
+        let _ = writeln!(open_ledger(&path), "{id}\tspent\t0");
+        refuse(&format!("cannot start Claude: {e}"))
+    });
     let kept = std::path::Path::new(&path).with_file_name(format!("{id}.jsonl"));
     let mut kept = File::create(kept).ok();
     let mut out = std::io::stdout();

@@ -1,4 +1,4 @@
-"""Run and grade one spending-capped wave of a large task: one plain agent, or a thrust board.
+"""Run and grade one wave of a large task: one plain agent, or a thrust board.
 
 `setup` and `grade` cost nothing. `run` starts paid sessions only with `--spend`; without it, it
 prints what it would do. The task and its grader come from a Tide checkout, which is only read.
@@ -56,9 +56,9 @@ def capped_env(out, claude, cap, session_cap, model):
     """The environment every session of the wave runs in: no API keys, no outer session."""
     drop = ("ANTHROPIC_", "CLAUDE", "THRUST_")
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith(drop)}
-    return {**env, "THRUST_CLAUDE_BIN": str(out / f"capped_claude{EXE}"), "THRUST_CAP_BIN": str(claude),
-            "THRUST_CAP_LEDGER": str(out / "spend" / "ledger.tsv"), "THRUST_CAP_USD": str(cap),
-            "THRUST_CAP_SESSION_USD": str(session_cap), "THRUST_CAP_MODEL": model,
+    caps = {"THRUST_CAP_USD": str(cap), "THRUST_CAP_SESSION_USD": str(session_cap)} if cap else {}
+    return {**env, **caps, "THRUST_CLAUDE_BIN": str(out / f"capped_claude{EXE}"), "THRUST_CAP_BIN": str(claude),
+            "THRUST_CAP_LEDGER": str(out / "spend" / "ledger.tsv"), "THRUST_CAP_MODEL": model,
             "THRUST_BOARD_DB": str(out / "board.sqlite")}
 
 
@@ -120,6 +120,8 @@ def plan_board(args, env, request, seconds):
 
 def run(args):
     out = args.out.resolve()
+    if (args.cap is None) != (args.session_cap is None):
+        raise ValueError("--cap and --session-cap go together")
     env = capped_env(out, args.claude, args.cap, args.session_cap, args.model)
     request = (out / "request.md").read_text(encoding="utf-8")
     what = {"arm": args.arm, "model": args.model, "cap_usd": args.cap, "session_cap_usd": args.session_cap,
@@ -149,7 +151,8 @@ def run(args):
         elif args.plan:
             stopped = stopped or "the given plan is finished"
         record.write_text(json.dumps({**what, "started": started, "wall_sec": round(time.time() - started),
-                                      "rounds": rounds, "stopped": stopped, "cost_usd": spent(out)}, indent=2),
+                                      "rounds": rounds, "stopped": stopped, "cost_usd": spent(out),
+                                      "sessions_without_a_cost": unsettled(out)}, indent=2),
                           encoding="utf-8")
     print(record.read_text(encoding="utf-8"))
 
@@ -178,6 +181,13 @@ def spent(out):
         key, _, amount = line.split("\t")
         rows[key] = float(amount)
     return round(sum(rows.values()), 4)
+
+
+def unsettled(out):
+    """Sessions stopped before they reported a cost: `spent` misses theirs when there is no cap."""
+    ledger = out / "spend" / "ledger.tsv"
+    rows = [x.split("\t") for x in ledger.read_text(encoding="utf-8").splitlines()] if ledger.exists() else []
+    return len({r[0] for r in rows} - {r[0] for r in rows if r[1] == "spent"})
 
 
 def checkpoint(repo, started, minutes):
@@ -248,8 +258,8 @@ def main():
             p.add_argument("--claude", type=Path, required=True, help="the native Claude Code program")
             p.add_argument("--thrust", type=Path, help="the thrust binary, for a board")
             p.add_argument("--plan", type=Path, help="use this plan instead of asking for one")
-            p.add_argument("--cap", type=float, required=True, help="dollars for the whole wave")
-            p.add_argument("--session-cap", type=float, required=True, help="dollars for one session")
+            p.add_argument("--cap", type=float, help="dollars for the whole wave (default: no cap)")
+            p.add_argument("--session-cap", type=float, help="dollars for one session, with --cap")
             p.add_argument("--minutes", type=float, default=60)
             p.add_argument("--workers", type=int, default=2)
             p.add_argument("--model", default="sonnet", help="the model of every session, on either arm")

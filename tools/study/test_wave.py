@@ -49,7 +49,8 @@ class CapTest(unittest.TestCase):
         path = self.tmp / "script.txt"
         path.write_text(script, encoding="utf-8")
         done = subprocess.run([sys.executable, str(wave.HERE / "wave.py"), command, "--out", str(self.out), *args],
-                              env={**os.environ, "FAKE_CLAUDE_SCRIPT": str(path), "PYTHONDONTWRITEBYTECODE": "1"},
+                              env={**os.environ, "FAKE_CLAUDE_SCRIPT": str(path), "PYTHONDONTWRITEBYTECODE": "1",
+                                   "FAKE_CLAUDE_ARGV_LOG": str(self.tmp / "argv.log")},
                               capture_output=True, text=True, encoding="utf-8", timeout=300)
         self.assertEqual(done.returncode, 0, done.stderr)
 
@@ -61,9 +62,10 @@ class CapTest(unittest.TestCase):
         return subprocess.run([env["THRUST_CLAUDE_BIN"], *(argv or ("-p",))], env=env, input="hi",
                               capture_output=True, text=True, timeout=60)
 
-    def run_wave(self, *args, cap, script):
-        self.wave("run", "--claude", str(FAKE), "--thrust", str(THRUST), "--cap", str(cap),
-                  "--session-cap", str(COST), "--minutes", "2", "--spend", *args, script=script)
+    def run_wave(self, *args, cap, script="init\nresult\n"):
+        caps = () if cap is None else ("--cap", str(cap), "--session-cap", str(COST))
+        self.wave("run", "--claude", str(FAKE), "--thrust", str(THRUST), *caps,
+                  "--minutes", "2", "--spend", *args, script=script)
         return json.loads((self.out / "run.json").read_text(encoding="utf-8"))
 
     def sessions(self):
@@ -110,6 +112,16 @@ class CapTest(unittest.TestCase):
     def test_a_single_agent_goes_on_until_the_money_is_spent(self):
         ran = self.run_wave("--arm", "single", cap=3 * COST, script="init\ncommit src\nresult\n")
         self.assertEqual((ran["rounds"], ran["cost_usd"], ran["stopped"]), (4, 0.0375, "no new commit"))
+
+    def test_without_a_cap_the_cost_is_still_recorded_and_the_run_can_be_watched(self):
+        ran = self.run_wave("--arm", "single", cap=None)
+        self.assertEqual((ran["cap_usd"], ran["sessions_without_a_cost"]), (None, 0))
+        self.assertGreater(ran["cost_usd"], 0)
+        self.assertNotIn("--max-budget-usd", (self.tmp / "argv.log").read_text(encoding="utf-8"))
+        seen = subprocess.run([sys.executable, str(wave.HERE / "watch.py"), str(self.out)], capture_output=True,
+                              text=True, encoding="utf-8", timeout=60)
+        self.assertIn("SESSION ENDED", seen.stdout, seen.stderr)
+        self.assertIn("RUN ENDED", seen.stdout)
 
     def test_the_time_limit_stops_the_session_and_keeps_it_charged(self):
         self.wave("run", "--claude", str(FAKE), "--arm", "single", "--cap", "1", "--session-cap", "1",
