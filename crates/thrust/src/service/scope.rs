@@ -18,6 +18,7 @@
 //! `max_added_per_generation` of them in one generation, a request goes to the planner. A repeat
 //! of a request that did not widen goes to the planner too.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -92,13 +93,31 @@ fn scope_matches(globs: &[String], path: &str, fold: bool) -> bool {
     s.matches(&p)
 }
 
-/// Who holds `path`: a running task on any open board of the repo first, then a pending one,
-/// then a landed one of this board.
+/// The ids of the tasks among `tasks` that wait on `me`, directly or through others.
+fn waiting_on(tasks: &[Task], me: &str) -> HashSet<String> {
+    let mut found = HashSet::new();
+    let mut next = vec![me];
+    while let Some(id) = next.pop() {
+        for t in tasks {
+            if t.depends_on.iter().any(|d| d == id) && found.insert(t.id.clone()) {
+                next.push(&t.id);
+            }
+        }
+    }
+    found
+}
+
+/// Who holds `path`: a running task on any open board of the repo first, then an unfinished one
+/// that does not wait on `me`, then one that does, then a landed one.
+/// Leaving a file to a task that waits on `me` would leave each waiting on the other.
 fn owner_of(c: &Conn, board: &Board, me: &Task, path: &str, fold: bool) -> Result<Owner> {
     let mut pending = None;
+    let mut waiting = None;
     let mut landed = false;
     for b in list_boards(c, Some(&board.repo_root), true)? {
-        for t in list_tasks(c, &b.id)? {
+        let tasks = list_tasks(c, &b.id)?;
+        let after = waiting_on(&tasks, &me.id);
+        for t in tasks {
             if t.id == me.id || !scope_matches(&t.write_scope, path, fold) {
                 continue;
             }
@@ -106,15 +125,17 @@ fn owner_of(c: &Conn, board: &Board, me: &Task, path: &str, fold: bool) -> Resul
                 TaskStatus::Running => return Ok(Owner::Running(t.id)),
                 TaskStatus::Done => landed = true,
                 TaskStatus::Cancelled | TaskStatus::Failed => {}
+                TaskStatus::Pending if after.contains(&t.id) => waiting = Some(t.id),
                 _ if pending.is_none() => pending = Some(t.id),
                 _ => {}
             }
         }
     }
-    Ok(match (pending, landed) {
+    Ok(match (pending, waiting) {
         (Some(id), _) => Owner::Pending(id),
-        (None, true) => Owner::Landed,
-        (None, false) => Owner::Nobody,
+        (None, Some(id)) => Owner::Waiting(id),
+        (None, None) if landed => Owner::Landed,
+        (None, None) => Owner::Nobody,
     })
 }
 
@@ -402,7 +423,7 @@ fn widen(svc: &Service<'_>, r: Routed) -> Result<Value> {
 
 /// L3: the pending owner carries the change; the worker leaves the path alone.
 fn defer(svc: &Service<'_>, r: Routed) -> Result<Value> {
-    let Owner::Pending(owner) = &r.owner else {
+    let (Owner::Pending(owner) | Owner::Waiting(owner)) = &r.owner else {
         return to_planner(svc, r);
     };
     let owner = owner.clone();
@@ -492,6 +513,7 @@ fn owner_text(o: &Owner) -> String {
         Owner::Nobody => "none".to_owned(),
         Owner::Landed => "landed tasks".to_owned(),
         Owner::Pending(id) => format!("pending task {id}"),
+        Owner::Waiting(id) => format!("task {id}, which waits on this one"),
         Owner::Running(id) => format!("running task {id}"),
     }
 }

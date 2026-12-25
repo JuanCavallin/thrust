@@ -134,6 +134,115 @@ fn additive_overlap_with_a_pending_task_amends_it_and_a_repeat_goes_to_the_plann
     assert_eq!(v["reason"], "asked before");
 }
 
+fn after(key: &str, deps: &[&str], scope: &[&str]) -> PlannedTask {
+    let mut t = task(key, scope);
+    t.depends_on_keys = deps.iter().map(|d| (*d).to_owned()).collect();
+    t
+}
+
+#[test]
+fn a_file_owned_only_by_tasks_waiting_on_the_asker_is_granted() {
+    let f = setup();
+    let svc = f.svc();
+    // `c` waits on `a` through `b`, and both own the file: nobody else can write it before `a`.
+    let (b, a) = board(
+        &svc,
+        "/r",
+        vec![
+            task("a", &["src/a/**"]),
+            after("b", &["a"], &["src/gen/**"]),
+            after("c", &["b"], &["src/gen/call.go"]),
+        ],
+    );
+    let v = scope_request(&svc, &a, "src/gen/call.go", "modifying", "new types").unwrap();
+    assert_eq!(v["level"], "L2", "{v}");
+    assert_eq!(v["outcome"], "granted");
+    assert_eq!(v["owner"]["kind"], "waiting");
+    let v = scope_request(&svc, &a, "src/gen/expr.go", "additive", "new types").unwrap();
+    assert_eq!(v["level"], "L2", "{v}");
+    let t = svc.get_task(&a).unwrap().unwrap();
+    assert!(t.write_scope.contains(&"src/gen/call.go".to_owned()));
+    assert_eq!(autoedits(&svc, &b)[0]["edit"]["kind"], "widenScope");
+}
+
+#[test]
+fn one_owner_that_does_not_wait_on_the_asker_keeps_the_file() {
+    // Whichever of the two owners the board lists first.
+    for (first, second) in [("b", "c"), ("c", "b")] {
+        let f = setup();
+        let svc = f.svc();
+        let owner = |key| match key {
+            "b" => after("b", &["a"], &["src/gen/**"]),
+            _ => task("c", &["src/gen/**"]),
+        };
+        let (b, a) = board(
+            &svc,
+            "/r",
+            vec![task("a", &["src/a/**"]), owner(first), owner(second)],
+        );
+        let v = scope_request(&svc, &a, "src/gen/x.go", "modifying", "x").unwrap();
+        assert_eq!(v["level"], "L4", "{v}");
+        let c = task_by_key(&svc, &b, "c").id;
+        assert_eq!(v["owner"], json!({ "kind": "pending", "taskId": c }));
+    }
+}
+
+#[test]
+fn a_running_owner_keeps_the_file_beside_a_waiting_one() {
+    let f = setup();
+    let svc = f.svc();
+    let (b, a) = board(
+        &svc,
+        "/r",
+        vec![
+            task("a", &["src/a/**"]),
+            after("b", &["a"], &["src/gen/**"]),
+            task("c", &["src/gen/x.go"]),
+        ],
+    );
+    claim(&svc, &b, "c", "w2");
+    let v = scope_request(&svc, &a, "src/gen/x.go", "modifying", "x").unwrap();
+    assert_eq!(v["level"], "L4", "{v}");
+    assert_eq!(v["owner"]["kind"], "running");
+}
+
+#[test]
+fn a_hot_file_of_a_waiting_owner_is_not_granted() {
+    let f = setup();
+    let svc = f.svc();
+    let (_, a) = board(
+        &svc,
+        "/r",
+        vec![
+            task("a", &["src/a/**"]),
+            after("b", &["a"], &["Cargo.toml", "Cargo.lock"]),
+        ],
+    );
+    let v = scope_request(&svc, &a, "Cargo.toml", "modifying", "x").unwrap();
+    assert_eq!(v["level"], "L4", "{v}");
+    let v = scope_request(&svc, &a, "Cargo.lock", "additive", "x").unwrap();
+    assert_eq!(v["outcome"], "deferred", "{v}");
+}
+
+#[test]
+fn grants_of_waiting_owners_files_stay_inside_the_envelope() {
+    let f = setup();
+    let svc = f.svc();
+    let (_, a) = board(
+        &svc,
+        "/r",
+        vec![
+            task("a", &["src/a/**"]),
+            after("b", &["a"], &["src/gen/**"]),
+        ],
+    );
+    let max = thrust_core::treecaps::Envelope::default().max_added_per_generation;
+    for i in 0..=max {
+        let v = scope_request(&svc, &a, &format!("src/gen/{i}.go"), "modifying", "x").unwrap();
+        assert_eq!(v["level"], if i < max { "L2" } else { "L4" }, "{v}");
+    }
+}
+
 #[test]
 fn overlap_with_a_running_task_messages_the_planner_and_the_worker_continues() {
     let f = setup();

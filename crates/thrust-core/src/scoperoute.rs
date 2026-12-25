@@ -2,9 +2,10 @@
 //! owns the path, what kind of change it is and what kind of file. Pure.
 //!
 //! Cheapest first: L1 a mechanical change; L2 an additive edit to an unowned or landed file that
-//! is neither contract nor hot, or a linked test file; L3 an additive overlap with a pending
-//! task; L4 an overlap with a running task, a modifying change to another task's file (or a
-//! duplicate, which the caller knows about); L5 a breaking or one-way change.
+//! is neither contract nor hot, or a linked test file, or an edit to such a file whose owners all
+//! wait on the asker; L3 an additive overlap with a pending task; L4 an overlap with a running
+//! task, a modifying change to another task's file (or a duplicate, which the caller knows
+//! about); L5 a breaking or one-way change.
 
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +19,9 @@ pub enum Owner {
     Landed,
     /// A task not started yet (its id).
     Pending(String),
+    /// Only tasks not started yet that wait on the asker, directly or not (the id of one). None of
+    /// them can write it before the asker lands.
+    Waiting(String),
     /// A task being worked now (its id).
     Running(String),
 }
@@ -68,13 +72,13 @@ pub enum Level {
 /// Where a request about a path held by `owner`, of `kind`, on a file of `class` goes.
 ///
 /// `class` is [`FileClass::Test`] only for a file linked to the requesting task's in-scope
-/// sources (see [`test_linked`]); an unlinked test file is [`FileClass::Normal`]. A pending or
-/// running owner with no task id is an error.
+/// sources (see [`test_linked`]); an unlinked test file is [`FileClass::Normal`]. A pending,
+/// waiting or running owner with no task id is an error.
 pub fn route(owner: &Owner, kind: ChangeKind, class: FileClass) -> Result<Level, String> {
-    if let Owner::Pending(id) | Owner::Running(id) = owner
+    if let Owner::Pending(id) | Owner::Waiting(id) | Owner::Running(id) = owner
         && id.trim().is_empty()
     {
-        return Err("a pending or running owner needs a task id".to_owned());
+        return Err("a pending, waiting or running owner needs a task id".to_owned());
     }
     let open = matches!(owner, Owner::Nobody | Owner::Landed);
     let shared = matches!(class, FileClass::Contract | FileClass::Hot);
@@ -82,7 +86,8 @@ pub fn route(owner: &Owner, kind: ChangeKind, class: FileClass) -> Result<Level,
         (ChangeKind::Mechanical, _) => Level::L1Mechanical,
         (ChangeKind::Breaking, _) => Level::L5Decision,
         (_, Owner::Running(_)) => Level::L4Planner,
-        (ChangeKind::Additive, Owner::Pending(_)) => Level::L3Deferred,
+        (_, Owner::Waiting(_)) if !shared => Level::L2Granted,
+        (ChangeKind::Additive, Owner::Pending(_) | Owner::Waiting(_)) => Level::L3Deferred,
         (ChangeKind::Additive, _) if open && !shared => Level::L2Granted,
         (ChangeKind::Modifying, _) if open && class == FileClass::Test => Level::L2Granted,
         _ => Level::L4Planner,
@@ -157,6 +162,7 @@ mod tests {
         use FileClass::*;
         use Level::*;
         let p = Owner::Pending("t_p".into());
+        let w = Owner::Waiting("t_w".into());
         let r = Owner::Running("t_r".into());
         let cases = [
             (Owner::Nobody, Mechanical, Contract, L1Mechanical),
@@ -169,6 +175,12 @@ mod tests {
             (Owner::Landed, Modifying, Normal, L4Planner),
             (p.clone(), Additive, Normal, L3Deferred),
             (p.clone(), Modifying, Test, L4Planner),
+            (w.clone(), Additive, Normal, L2Granted),
+            (w.clone(), Modifying, Normal, L2Granted),
+            (w.clone(), Additive, Contract, L3Deferred),
+            (w.clone(), Modifying, Contract, L4Planner),
+            (w.clone(), Modifying, Hot, L4Planner),
+            (w, Breaking, Normal, L5Decision),
             (r.clone(), Additive, Test, L4Planner),
             (Owner::Nobody, Breaking, Test, L5Decision),
             (r, Breaking, Normal, L5Decision),
@@ -181,6 +193,7 @@ mod tests {
             );
         }
         assert!(route(&Owner::Pending(" ".into()), Additive, Normal).is_err());
+        assert!(route(&Owner::Waiting(" ".into()), Additive, Normal).is_err());
     }
 
     #[test]
