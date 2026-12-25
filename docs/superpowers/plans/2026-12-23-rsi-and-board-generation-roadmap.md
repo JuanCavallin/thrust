@@ -177,6 +177,14 @@ characters (fixed in `612ed99`), one was held for skipped tests (rule now in the
     refuses a branch with no change. A worker needs a way to dismiss a finding.
   - It mixes models, so it is not a like-for-like comparison with the plain agent, and it is the board's
     seventh try against the plain agent's first.
+- `more-b8` (2026-12-25, `--off routing`, so all Sonnet; unlimited workers, 1 GB reserve, one run) scored 93.7 on
+  new work at 60 minutes and 72.1 at 30, and kept 95.9 of the existing checks. It cost $42.48 plus four cut-off
+  sessions, all from a second round that had just begun. Its scaffold landed before any task started.
+  - At 60 minutes it ties with `more-b7`, `more-b4` and the plain agent. At 30 it is 16 points above `more-b7`, level
+    with `more-b4` and 17 below the plain agent. It differs from `more-b7` in routing and in the scaffold, so
+    neither gets the credit alone.
+  - Eight conflicts and four red gates: fix sessions cost $4.00. Verify took 34.9 minutes, reruns 5.0.
+  - Checkup tasks about copied code stalled again, for the same reason as in `more-b7`.
 
 **Why more workers alone won't be enough.** The plan gave every SQL task `sqlengine/**` and every JS task
 `jsengine/**`, so they ran one after another although the features barely need each other. Replaying
