@@ -280,6 +280,30 @@ Planned changes, each tested on its own after the rerun:
 - Compare code quality with two blind Haiku reviews per build, after checking Haiku against Tide's 16
   saved reviews.
 
+### B7. Three new large projects
+
+The user chose these on 2026-12-25, to be built in this order. They widen the mix, which is mostly
+compilers, databases and servers. Each counts as one project towards the 20 to 40 (the user now says
+10 to 20). None has a statement or a grader yet, and none is priced or scheduled.
+
+1. **Global economy simulator and forecaster**, with interactive visuals. Runs offline on frozen data.
+   Proposed grade: simulation engine 35% (expected outputs from `SDXorg/test-models`), world trade and
+   production model 30% (an independent solver, and accounts that must balance), forecasting 15% (exact
+   results on synthetic data, a small score against simple baselines), visuals 20% (browser checks).
+   Real-world forecast accuracy is too noisy to carry the grade.
+2. **WebAssembly runtime**, graded with the official scripts in `WebAssembly/testsuite` (297 files).
+3. **Full browser with its own search engine**, more visual customization and tab management than
+   Chrome, and faster than Chrome. This is several projects, so split it into parts and waves (B6):
+   page engine, browser window and tabs, customization, search engine.
+   - Proposed speed test: the same fixed offline pages in both browsers on this machine, counting only
+     pages that render correctly. Search is graded on a frozen set of pages.
+   - Open, for the user: write the page engine from scratch or build on an existing one. On Chromium,
+     pages would load about as fast as in Chrome, so any gain has to come from the rest of the browser.
+     From scratch, many real sites won't work.
+
+For each one: the user approves a design, then the grader must pass a correct sample and fail a broken
+one, then it gets paid runs. Check licences before copying any outside tests into the kit.
+
 ## Track R: self-improvement
 
 ### R1. Bounded loop on this repository
@@ -318,6 +342,8 @@ Planned changes, each tested on its own after the rerun:
 2. R1, as soon as the user allows it. It doesn't depend on B1.
 3. B3, then B4 as the loop's first study (R3). R2 runs beside them.
 4. B5, B6 and R4.
+5. B7, in its listed order. Its designs and graders are free to prepare earlier; when its paid runs fit
+   around the repeats and the next `more-*` run is still to be agreed.
 
 ## What is reused instead of retested
 
