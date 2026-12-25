@@ -194,6 +194,18 @@ characters (fixed in `612ed99`), one was held for skipped tests (rule now in the
     `more-b8` without it. Routing also cost more both times ($77.52 and $64.06 against $42.48). One run each, but
     nothing so far speaks for routing on this project.
   - Two conflicts and one red gate, three fix tasks.
+- `more-b10` (2026-12-25, `more-b8` plus `join-running` and `fold-ready`, on the newer binary `9c770d5`; one run)
+  scored 96.6 on new work at 60 minutes and 86.0 at 30, and kept 95.9 of the existing checks. It cost $47.92 plus two
+  cut-off sessions, over three rounds.
+  - It ties with the plain agent at both marks (96.0 and 88.9), and 86.0 is the best 30-minute score of a `more-*`
+    board. At 30 minutes the C compiler had 90.4, the SQL engine 99.4 and the JS engine 97.5; Redis had 56.6, as slow
+    as on the other boards, and ended at 92.5.
+  - The two new features cannot take the credit. `fold-ready` acted twice, both on SQL tasks. `join-running` never did:
+    all six conflicts got a fix task. The binary and the plan differ from `more-b8` too.
+  - Round one ended at minute 38 on a deadlock. `cc-types` asked for four files owned only by `cc-final`, which waited
+    on `cc-types`; the request went to a planner, which a headless run lacks. Round two closed the gap.
+  - Docker and the grader ran beside round two for under two minutes, by mistake. One task started about 45 seconds
+    late. The 30-minute score is from before that.
 
 **Why more workers alone won't be enough.** The plan gave every SQL task `sqlengine/**` and every JS task
 `jsengine/**`, so they ran one after another although the features barely need each other. Replaying
