@@ -29,6 +29,16 @@ impl World {
 
     fn without_db() -> World {
         let repo = Repo::new();
+        // Git keeps whole seconds, so a first commit made in the second of a failure would count
+        // as one that landed after it.
+        let old = "2020-01-01T00:00:00Z";
+        let o = Command::new("git")
+            .args(["commit", "-q", "--amend", "--no-edit", "--date", old])
+            .current_dir(&repo.root)
+            .env("GIT_COMMITTER_DATE", old)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
         let db = repo.dir.path().join("home/.thrust/board.sqlite");
         std::fs::create_dir_all(db.parent().unwrap()).unwrap();
         World { repo, db }
