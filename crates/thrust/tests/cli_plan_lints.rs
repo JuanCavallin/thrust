@@ -293,23 +293,16 @@ fn tier_missing_warns_without_failing_the_lint() {
 }
 
 /// Holds `path` so that reading it fails, as another program's lock would.
+#[cfg(windows)]
 fn lock(path: &Path) -> std::fs::File {
-    let file = std::fs::File::open(path).unwrap();
-    #[cfg(windows)]
-    let file = {
-        use std::os::windows::fs::OpenOptionsExt;
-        drop(file);
-        let mut open = std::fs::OpenOptions::new();
-        open.read(true).share_mode(0).open(path).unwrap()
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0)).unwrap();
-    }
-    file
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true).share_mode(0).open(path).unwrap()
 }
 
+/// Windows only: elsewhere `chmod` changes the ctime, git calls the file modified, and the lint
+/// skips the map.
+#[cfg(windows)]
 #[test]
 fn a_large_file_that_cannot_be_read_is_named_inside_the_untrusted_block() {
     let big = "fn a() {}\n".repeat(30_000);
