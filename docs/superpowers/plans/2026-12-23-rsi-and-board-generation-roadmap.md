@@ -185,6 +185,15 @@ characters (fixed in `612ed99`), one was held for skipped tests (rule now in the
     neither gets the credit alone.
   - Eight conflicts and four red gates: fix sessions cost $4.00. Verify took 34.9 minutes, reruns 5.0.
   - Checkup tasks about copied code stalled again, for the same reason as in `more-b7`.
+- `more-b9` (2026-12-25, all eight features, so `more-b8` plus routing; same binary, one run) scored 84.1 on new work
+  at 60 minutes and 47.9 at 30, and kept 95.8 of the existing checks. It cost $77.52 plus one cut-off session.
+  - Redis stayed at 41.4 from minute 30 on. Its Lua interpreter task came to 5,473 changed lines, over the 5,000-line
+    limit for merging unseen, so it was held for a person and three tasks behind it never started. No earlier
+    `more-*` board was held. The other three projects averaged 98.3 (97.8 in `more-b8`).
+  - Without Redis, the 30-minute score is 50.1 here and 53.7 in `more-b7`, both with routing, against 75.8 in
+    `more-b8` without it. Routing also cost more both times ($77.52 and $64.06 against $42.48). One run each, but
+    nothing so far speaks for routing on this project.
+  - Two conflicts and one red gate, three fix tasks.
 
 **Why more workers alone won't be enough.** The plan gave every SQL task `sqlengine/**` and every JS task
 `jsengine/**`, so they ran one after another although the features barely need each other. Replaying
