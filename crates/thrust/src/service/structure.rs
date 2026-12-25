@@ -94,7 +94,8 @@ pub fn check_revs(git: &Git, guide: &Guide, base: &str, head: &str) -> Result<Ve
 }
 
 /// The most findings the gate's report lists, and the most notes on a landing.
-const MAX_REPORTED: usize = 20;
+/// The report's characters: what is left of `FIX_NOTE_CAP` is for [`red_note`]'s lead-in.
+const REPORT_CHARS: usize = 1600;
 const MAX_NOTES: usize = 8;
 
 /// An owned red of the merge gate. `report` is repo text: it goes on as a verify output tail
@@ -103,6 +104,37 @@ pub struct Red {
     pub report: String,
     /// The sibling globs of the files too large, so their fix can create the parts.
     pub split: Vec<String>,
+}
+
+/// The header and as many whole finding lines as fit in [`REPORT_CHARS`], then how many are left.
+/// A fix note keeps the end of a longer text, which would lose the header and the first findings.
+fn report(failed: &[Finding]) -> String {
+    let mut out = format!(
+        "Structure check against {STRUCTURE_FILE} of the target: {} violations. Run \
+         `thrust structure check` to verify a fix.\n",
+        failed.len()
+    );
+    // Room kept for the "and N more" line.
+    let mut used = out.chars().count() + 30;
+    for (i, f) in failed.iter().enumerate() {
+        let line = format!("- {}: {}\n", f.rule.as_str(), f.message);
+        used += line.chars().count();
+        if used > REPORT_CHARS {
+            out.push_str(&format!("and {} more\n", failed.len() - i));
+            break;
+        }
+        out.push_str(&line);
+    }
+    out
+}
+
+/// The fix note of a structure red: the check ran once against the target, and verify never ran.
+pub fn red_note(target: &str, t0: &str, branch: &str, report: &str) -> String {
+    let t0 = t0.get(..12).unwrap_or(t0);
+    format!(
+        "Merge gate red on {branch}: the structure check failed against {target} at {t0}; \
+         verify did not run.\n{report}"
+    )
 }
 
 /// What fails between `base` (the target's tip, whose guide judges) and `head`. No red without
@@ -121,17 +153,7 @@ pub fn gate(git: &Git, base: &str, head: &str) -> Result<Option<Red>> {
         .filter(|f| f.rule == Rule::FileTooLarge)
         .filter_map(|f| sibling_glob(&f.path))
         .collect();
-    let mut report = format!(
-        "Structure check against {STRUCTURE_FILE} of the target: {} violations. Run \
-         `thrust structure check` to verify a fix.\n",
-        failed.len()
-    );
-    for f in failed.iter().take(MAX_REPORTED) {
-        report.push_str(&format!("- {}: {}\n", f.rule.as_str(), f.message));
-    }
-    if failed.len() > MAX_REPORTED {
-        report.push_str(&format!("and {} more\n", failed.len() - MAX_REPORTED));
-    }
+    let report = report(&failed);
     Ok(Some(Red { report, split }))
 }
 
@@ -389,4 +411,27 @@ fn tree(git: &Git, rev: &str) -> Result<(BTreeSet<String>, Vec<Manifest>)> {
         manifests.extend(archmap::parse_manifest(path, &text));
     }
     Ok((all, manifests))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_very_long_path_does_not_push_the_report_header_out() {
+        let long = Finding {
+            rule: Rule::FileTooLarge,
+            level: Level::Fail,
+            path: "a".repeat(3000),
+            line: None,
+            actual: 900,
+            limit: Some(800),
+            base: None,
+            message: "a".repeat(3000),
+        };
+        let out = report(&[long]);
+        assert!(out.chars().count() <= REPORT_CHARS, "{out}");
+        assert!(out.starts_with("Structure check against "), "{out}");
+        assert!(out.ends_with("and 1 more\n"), "{out}");
+    }
 }

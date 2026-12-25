@@ -62,7 +62,11 @@ pub enum GateOutcome {
     /// Verify passed at `sha`; `flaky` when only the rerun did.
     Green { sha: String, flaky: bool },
     /// The task's own failure: red twice here and green at the target, or a structure violation.
-    OwnedRed { tail: String, split: Vec<String> },
+    OwnedRed {
+        tail: String,
+        split: Vec<String>,
+        structure: bool,
+    },
     /// Red at the target too: nobody can merge until the base is fixed.
     BaseRed,
     /// The check could not run (timeout, missing program, signal).
@@ -177,6 +181,7 @@ pub fn run(cx: &mut GateCx<'_, '_>, item: &MergeItem) -> Result<GateOutcome> {
         return Ok(GateOutcome::OwnedRed {
             tail: red.report,
             split: red.split,
+            structure: true,
         });
     }
     let key = worktree_key(&wt_git, cx.worktree, cx.argv);
@@ -276,6 +281,7 @@ pub fn run(cx: &mut GateCx<'_, '_>, item: &MergeItem) -> Result<GateOutcome> {
         Ok(GateOutcome::OwnedRed {
             tail: tail_chars(&red_tail, VERIFY_OUTPUT_TAIL).to_owned(),
             split: Vec::new(),
+            structure: false,
         })
     } else {
         Ok(GateOutcome::BaseRed)
@@ -601,6 +607,7 @@ fn repo_commands(
         Base::Verdict(true) => Some(GateOutcome::OwnedRed {
             tail: tail_chars(&r.output_tail, VERIFY_OUTPUT_TAIL).to_owned(),
             split: Vec::new(),
+            structure: false,
         }),
         Base::Verdict(false) => Some(GateOutcome::BaseRed),
         Base::Env(exit) => Some(GateOutcome::Env { exit }),
