@@ -14,3 +14,7 @@ and compiler error codes; for a test, build or lint run whether it passed and ho
 paths edited while something failed; and commit ids. Arguments, environment variables, messages,
 prompts and file contents are not kept. `"learn": "off"` in `.thrust/settings.json` stops it for a
 repository. The records of a session are deleted after 30 days; the failures it left or fixed stay.
+
+Explorations and goals add to the same database: each step's route, note, commit, score and tokens, and a
+goal's score per commit. The commits of every attempt stay in the repository under `refs/thrust/attempts/`.
+Nothing of it is sent anywhere, except to the agent sessions that do the work.

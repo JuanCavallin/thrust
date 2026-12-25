@@ -5,6 +5,9 @@ plan reward by at least 0.02 over the untrained planner? Its commands are
 `tools/planner-rl/study.py facts|launch|status|collect`. `thrust help loop` describes studies and
 how you approve one.
 
+`study.py launch` does not read `THRUST_RUN_COMMIT` yet, so this study must not list code `variants`: every
+one would train the same code.
+
 ## When it launches
 
 Only with a `full` grant, your approval of the study, budget left, and all of:

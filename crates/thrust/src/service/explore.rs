@@ -54,6 +54,7 @@ pub struct Exploration {
     pub confirmed: Option<bool>,
     pub result: Option<String>,
     pub board_id: Option<String>,
+    /// The planner's calls and the steps that were started over.
     pub planner_tokens: u64,
     pub created_at: String,
     pub finished_at: Option<String>,
@@ -113,8 +114,9 @@ impl StepRow {
 
 const COLUMNS: &str = "id, repo_root, goal, goal_hash, goal_json, aim, start_commit, started_by,
     state, base_json, stop_asked, log_id, best_variant, best_step, best_score, confirmed, result,
-    board_id, planner_tokens, created_at, finished_at,
-    planner_tokens + (SELECT COALESCE(SUM(s.tokens), 0) FROM explore_steps s
+    board_id, (SELECT COALESCE(SUM(p.tokens), 0) FROM explore_spend p
+      WHERE p.exploration_id = explorations.id), created_at, finished_at,
+    (SELECT COALESCE(SUM(s.tokens), 0) FROM explore_steps s
       WHERE s.exploration_id = explorations.id)";
 
 fn json_column<T: serde::de::DeserializeOwned>(
@@ -134,6 +136,7 @@ fn count(r: &rusqlite::Row<'_>, i: usize) -> rusqlite::Result<u64> {
 }
 
 fn exploration(r: &rusqlite::Row<'_>) -> rusqlite::Result<Exploration> {
+    let planner_tokens = count(r, 18)?;
     Ok(Exploration {
         id: r.get(0)?,
         repo_root: r.get(1)?,
@@ -153,10 +156,10 @@ fn exploration(r: &rusqlite::Row<'_>) -> rusqlite::Result<Exploration> {
         confirmed: r.get(15)?,
         result: r.get(16)?,
         board_id: r.get(17)?,
-        planner_tokens: count(r, 18)?,
+        planner_tokens,
         created_at: r.get(19)?,
         finished_at: r.get(20)?,
-        tokens: count(r, 21)?,
+        tokens: planner_tokens.saturating_add(count(r, 21)?),
     })
 }
 
@@ -544,7 +547,7 @@ fn worktree_path(root: &Path, id: &str, name: &str) -> PathBuf {
 }
 
 /// A new detached worktree of `rev`, in place of whatever was at its path.
-fn fresh_worktree(root: &Path, id: &str, name: &str, rev: &str) -> Result<PathBuf> {
+pub(super) fn fresh_worktree(root: &Path, id: &str, name: &str, rev: &str) -> Result<PathBuf> {
     let git = Git::new(root);
     ensure_excluded(&git, &[WORKTREES_EXCLUDE.to_owned()])?;
     let path = worktree_path(root, id, name);
@@ -562,7 +565,7 @@ fn fresh_worktree(root: &Path, id: &str, name: &str, rev: &str) -> Result<PathBu
     Ok(path)
 }
 
-fn drop_worktree(svc: &Service<'_>, root: &Path, path: &Path) {
+pub(super) fn drop_worktree(svc: &Service<'_>, root: &Path, path: &Path) {
     if let Err(e) = worktree::remove(&Git::new(root), path, true) {
         crate::hooks::log_error(svc.store().path(), "explore", &format!("worktree: {e}"));
     }
@@ -597,13 +600,33 @@ pub enum Filed {
 }
 
 /// Files a confirmed winner as a board of one finished task, which lands through the merge queue
-/// like any other. It waits while another board is open.
-pub fn file(svc: &Service<'_>, root: &Path, e: &Exploration) -> Result<Filed> {
+/// like any other. It waits while another board is open. It lands by itself only while the person's
+/// approval of the goal, as it was explored, still stands.
+pub fn file(svc: &Service<'_>, home: &Path, root: &Path, e: &Exploration) -> Result<Filed> {
     let session = format!("explore-{}", e.id);
+    // An earlier try died after its board was complete.
+    let made: Option<(String, String)> = svc.read(|c| {
+        Ok(c.query_row(
+            "SELECT b.id, b.merge_approval FROM boards b JOIN loop_boards l ON l.board_id = b.id
+             WHERE b.repo_root = ?1 AND b.created_by_session = ?2 AND EXISTS
+               (SELECT 1 FROM tasks t WHERE t.board_id = b.id
+                AND t.status NOT IN ('pending', 'ready', 'running', 'cancelled'))",
+            [&e.repo_root, &session],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
+    })?;
+    if let Some((id, approval)) = made {
+        set_filed(svc, &e.id, "filed", Some(&id), "")?;
+        merge::trigger::maybe_spawn(svc.store());
+        return Ok(Filed::Board {
+            id,
+            held: approval == "manual",
+        });
+    }
     let open: Vec<(String, bool)> = svc.read(|c| {
         let mut st = c.prepare(
-            "SELECT id, COALESCE(created_by_session, '') = ?2
-                AND id NOT IN (SELECT board_id FROM loop_boards) FROM boards
+            "SELECT id, COALESCE(created_by_session, '') = ?2 FROM boards
              WHERE repo_root = ?1 AND status IN ('running', 'paused', 'draft')
                AND parent_task_id IS NULL",
         )?;
@@ -614,7 +637,7 @@ pub fn file(svc: &Service<'_>, root: &Path, e: &Exploration) -> Result<Filed> {
         if !half_made {
             return Ok(Filed::Waits(id));
         }
-        // An earlier try died before the board was the loop's.
+        // An earlier try died before the board was complete.
         svc.cancel(&id)?;
     }
     let (Some(v), Some(s)) = (e.best_variant, e.best_step) else {
@@ -637,7 +660,9 @@ pub fn file(svc: &Service<'_>, root: &Path, e: &Exploration) -> Result<Filed> {
     let approval = RepoSettings::read(root)
         .and_then(|s| s.approval())
         .map_err(|m| BoardError::new(Code::Invalid, m))?;
-    let held = goal.land != Land::Auto || approval == Some("manual");
+    let stands =
+        approved_goal(home, &e.repo_root, root, &e.goal).is_ok_and(|(_, hash)| hash == e.goal_hash);
+    let held = goal.land != Land::Auto || approval == Some("manual") || !stands;
     let repo = thrust_git::repo_key(root)
         .map_err(git_err)?
         .ok_or_else(|| BoardError::new(Code::Invalid, "not a git repository"))?;

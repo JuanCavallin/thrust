@@ -35,7 +35,11 @@ pub fn loop_paths(
     git: &Git,
     t0: &str,
     board_id: &str,
+    title: &str,
 ) -> Result<Option<String>> {
+    if let Some(why) = crate::service::loopwork::held(svc, board_id, title)? {
+        return Ok(Some(format!("{HOLD_MARK}{why}")));
+    }
     if !crate::service::looprun::is_loop_board(svc, board_id) {
         return Ok(None);
     }

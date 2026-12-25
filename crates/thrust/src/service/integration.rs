@@ -80,27 +80,40 @@ pub fn target(root: &Path, text: &str) -> std::result::Result<PushTarget, String
     }
     git.run(&["check-ref-format", &format!("refs/heads/{branch}")])
         .map_err(|_| format!("{branch} is not a branch name"))?;
-    if let Some(why) = refused(branch, default_branch(root, remote)?.as_deref()) {
-        return Err(why);
-    }
+    let urls = push_urls(&git, remote)?;
+    not_a_main_branch(root, &urls, branch)?;
     Ok(PushTarget {
         remote: remote.to_owned(),
         branch: branch.to_owned(),
-        address: address(&git, remote)?,
+        address: address(&urls),
     })
 }
 
-/// The hash of every address a push to `remote` goes to.
-fn address(git: &Git, remote: &str) -> std::result::Result<String, String> {
+/// Every address a push to `remote` goes to, one per line. They can differ from where it fetches.
+fn push_urls(git: &Git, remote: &str) -> std::result::Result<String, String> {
     let urls = git
         .run(&["remote", "get-url", "--push", "--all", remote])
         .map_err(|_| format!("no remote {remote}"))?;
-    Ok(hash_hex(urls.text().trim().as_bytes()))
+    Ok(urls.text().trim().to_owned())
 }
 
-/// The branch the remote's `HEAD` names, asked of the remote itself. `None`: an empty remote.
-fn default_branch(root: &Path, remote: &str) -> std::result::Result<Option<String>, String> {
-    let out = network(root, &["ls-remote", "--symref", remote, "HEAD"])?;
+fn address(urls: &str) -> String {
+    hash_hex(urls.as_bytes())
+}
+
+/// Refuses `branch` when it is a main branch anywhere a push would reach.
+fn not_a_main_branch(root: &Path, urls: &str, branch: &str) -> std::result::Result<(), String> {
+    for url in urls.lines() {
+        if let Some(why) = refused(branch, default_branch(root, url.trim())?.as_deref()) {
+            return Err(why);
+        }
+    }
+    Ok(())
+}
+
+/// The branch the `HEAD` at `url` names, asked of the remote itself. `None`: an empty remote.
+fn default_branch(root: &Path, url: &str) -> std::result::Result<Option<String>, String> {
+    let out = network(root, &["ls-remote", "--symref", "--", url, "HEAD"])?;
     Ok(out.lines().find_map(|l| {
         let name = l.strip_prefix("ref: refs/heads/")?;
         Some(name.split('\t').next()?.to_owned())
@@ -138,15 +151,14 @@ fn network(root: &Path, args: &[&str]) -> std::result::Result<String, String> {
 
 /// Pushes `sha` to the allowed branch as a fast-forward.
 fn push(root: &Path, to: &PushTarget, sha: &str) -> std::result::Result<(), String> {
-    if address(&Git::new(root), &to.remote)? != to.address {
+    let urls = push_urls(&Git::new(root), &to.remote)?;
+    if address(&urls) != to.address {
         return Err(format!(
             "the address of {} changed since you allowed it; allow it again",
             to.remote
         ));
     }
-    if let Some(why) = refused(&to.branch, default_branch(root, &to.remote)?.as_deref()) {
-        return Err(why);
-    }
+    not_a_main_branch(root, &urls, &to.branch)?;
     network(
         root,
         &[

@@ -15,9 +15,9 @@ use thrust_core::study::Study;
 use crate::cli::*;
 use crate::runner::{RunError, RunnerLock};
 use crate::service::grant::{self, Grant};
-use crate::service::integration;
 use crate::service::loopbuild::{self, CHILD_ENV, EXIT_ADOPT, EXIT_HELD};
 use crate::service::looprun::{self, Loop, Ticked};
+use crate::service::{explore, integration};
 use crate::service::{log as evlog, settings, studies, unblock};
 
 const DEFAULT_MINUTES: u64 = 5;
@@ -193,6 +193,10 @@ impl Cx {
             out["spend"] = json!(looprun::spend(&svc, &repo)?);
             out["loop"] = looprun::last(&svc, &repo)?;
             out["push"] = integration::last(&svc, &repo)?;
+            if let Some(x) = explore::open(&svc, &repo)? {
+                out["exploration"] = json!(x);
+                out["exploration"]["tokensLimit"] = json!(x.spec.tokens);
+            }
         }
         e.ok(&out, || status_text(&out))
     }
@@ -364,6 +368,7 @@ impl Cx {
                             "key": r.key, "hypothesis": r.hypothesis, "state": r.state.as_str(),
                             "attempt": r.attempt, "series": r.series, "value": r.value,
                             "verdict": r.verdict.map(|v| v.as_str()), "blockedBy": r.blocked_by,
+                            "commit": r.commit,
                         })
                     })
                     .collect();
@@ -387,9 +392,12 @@ impl Cx {
                     }
                     for r in runs {
                         t.push_str(&format!(
-                            "\n  {} {} {}{}{}",
+                            "\n  {} {}{} {}{}{}",
                             r.key,
                             r.hypothesis,
+                            r.commit
+                                .get(..12)
+                                .map_or(String::new(), |c| format!(" at {c}")),
                             r.state.as_str(),
                             r.verdict
                                 .map_or(String::new(), |v| format!(" {}", v.as_str())),
@@ -510,6 +518,13 @@ fn study_text(s: &Study, code: bool) -> String {
         ("collect", &c.collect),
     ] {
         t.push_str(&format!("\n  {name}: {}", argv.join(" ")));
+    }
+    for h in s.hypotheses.iter().filter(|h| !h.variants.is_empty()) {
+        t.push_str(&format!(
+            "\n  code variants of {}: {}",
+            h.id,
+            h.variants.join(", ")
+        ));
     }
     if code {
         t.push_str("\n  each code variant's job runs that variant's commit");
@@ -683,6 +698,18 @@ fn status_text(v: &Value) -> String {
         lines.push(format!(
             "not pushed to {}: {why}; the next landing tries again",
             v["push"]["target"].as_str().unwrap_or("")
+        ));
+    }
+    let x = &v["exploration"];
+    if let Some(id) = x["id"].as_str() {
+        let limit = match x["tokensLimit"].as_u64() {
+            Some(n) => format!(" of {n}"),
+            None => String::new(),
+        };
+        lines.push(format!(
+            "exploration {id} of goal {}: {}{limit} tokens; `thrust explore show {id}`",
+            x["goal"].as_str().unwrap_or(""),
+            x["tokens"],
         ));
     }
     for a in last["actions"].as_array().into_iter().flatten() {

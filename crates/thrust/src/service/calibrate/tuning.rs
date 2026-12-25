@@ -392,7 +392,10 @@ impl Service<'_> {
     pub fn tune_ready(&self, root: &Path, repo_root: &str) -> Result<Vec<String>> {
         let names: Vec<String> = self.read(|c| {
             let mut q = c.prepare(
-                "SELECT DISTINCT param FROM eval_runs WHERE repo_root = ?1 ORDER BY param",
+                "SELECT DISTINCT param FROM eval_runs WHERE repo_root = ?1
+                   AND run_key NOT IN (SELECT run_key FROM study_runs
+                       WHERE repo_root = ?1 AND commit_sha <> '')
+                 ORDER BY param",
             )?;
             let v = q
                 .query_map([repo_root], |r| r.get(0))?
@@ -415,7 +418,7 @@ impl Service<'_> {
     }
 
     /// The evidence for `name` from its last full eval run. Every earlier run of the parameter
-    /// counts as a try, whatever came of it. A screened fixture is not evidence for the
+    /// counts as a try, whatever came of it, but for a code variant's: its scores came from other code. A screened fixture is not evidence for the
     /// candidate it screened, and a run is used once and only against the config it ran under.
     fn recorded(&self, root: &Path, repo_root: &str, name: &str) -> Result<Recorded> {
         let config = load(root)?.fingerprint();
@@ -425,6 +428,8 @@ impl Service<'_> {
                 .query_row(
                     "SELECT run_key, candidate_json FROM eval_runs
                      WHERE repo_root = ?1 AND param = ?2 AND screen = 0
+                       AND run_key NOT IN (SELECT run_key FROM study_runs
+                       WHERE repo_root = ?1 AND commit_sha <> '')
                      ORDER BY id DESC LIMIT 1",
                     [repo_root, name],
                     |r| Ok((r.get(0)?, r.get(1)?)),
@@ -435,7 +440,9 @@ impl Service<'_> {
             };
             let nth: u32 = c.query_row(
                 "SELECT count(*) FROM (SELECT DISTINCT run_key, candidate_json FROM eval_runs
-                 WHERE repo_root = ?1 AND param = ?2 AND screen = 0)",
+                 WHERE repo_root = ?1 AND param = ?2 AND screen = 0
+                   AND run_key NOT IN (SELECT run_key FROM study_runs
+                       WHERE repo_root = ?1 AND commit_sha <> ''))",
                 [repo_root, name],
                 |r| r.get(0),
             )?;

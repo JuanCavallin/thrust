@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use common::*;
-use gitrepo::{Repo, commit_all, write};
+use gitrepo::{Repo, commit_all, git, write};
 use serde_json::json;
 use thrust_board::service::calibrate::tuning;
 use thrust_board::service::grant::{self, Grant};
@@ -23,7 +23,7 @@ use thrust_store::rusqlite::{ToSql, params_from_iter};
 const SCRIPT: &str = r#"case "$1" in
 facts) echo '{"metrics":{"ready":1},"manifest":"m1","series":1,"heldout":"h1"}' ;;
 launch) read -r code < fake/launch
-  if [ "$code" = 0 ]; then echo "$THRUST_RUN_KEY $THRUST_STUDY_TRY" >> fake/launches; echo '{"job_id":"7"}'; fi
+  if [ "$code" = 0 ]; then echo "$THRUST_RUN_KEY $THRUST_STUDY_TRY" >> fake/launches; echo "$THRUST_RUN_COMMIT" >> fake/commits; echo '{"job_id":"7"}'; fi
   exit "$code" ;;
 status) read -r state < fake/state; [ "$state" = offline ] && exit 1; echo "{\"state\":\"$state\"}" ;;
 collect) echo '{"metrics":{"gain":0.5},"artifacts":{},"gpu_hours":1.0,"evals":[]}' ;;
@@ -489,4 +489,105 @@ fn a_run_under_other_values_or_without_a_gain_is_not_promoted() {
         &[],
     );
     assert!(svc.tune_ready(&w.repo.root, &w.key).unwrap().is_empty());
+}
+
+/// A commit beside main that adds or changes `path`.
+fn variant(w: &World, name: &str, path: &str) -> String {
+    let root = &w.repo.root;
+    let main = git(root, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    git(root, &["checkout", "-q", "-b", name]);
+    write(root, path, &format!("# {name}\n"));
+    git(root, &["add", path]);
+    git(root, &["commit", "-q", "-m", name]);
+    let sha = git(root, &["rev-parse", "HEAD"]);
+    git(root, &["checkout", "-q", main.trim()]);
+    sha.trim().to_owned()
+}
+
+/// Puts the variants in the study and approves it, with or without the permission to run them.
+fn with_variants(w: &World, commits: &[&str], code: bool) {
+    let file = w.repo.root.join(".thrust/studies.json");
+    let mut v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    v["studies"][0]["hypotheses"][0]["variants"] = json!(commits);
+    std::fs::write(&file, v.to_string()).unwrap();
+    w.allow(true);
+    let mut g = grant::load(w.home.path(), &w.key).unwrap().unwrap();
+    g.limits.study_jobs = Some(3);
+    if code {
+        g.code_variants
+            .insert(g.studies.keys().next().unwrap().clone());
+    }
+    grant::save(w.home.path(), &w.key, &g).unwrap();
+}
+
+#[test]
+fn code_variants_run_side_by_side_from_their_commits_once_allowed() {
+    let w = World::new();
+    let (a, b) = (
+        variant(&w, "va", "src/model.py"),
+        variant(&w, "vb", "src/model.py"),
+    );
+    with_variants(&w, &[&a, &b], false);
+    let t = w.tick();
+    assert!(w.launches().is_empty());
+    assert!(
+        t.waiting.iter().any(|l| l.contains("--code-variants")),
+        "{:?}",
+        t.waiting
+    );
+
+    with_variants(&w, &[&a, &b], true);
+    w.tick();
+    w.tick();
+    w.tick();
+    let commits = std::fs::read_to_string(w.repo.root.join("fake/commits")).unwrap();
+    assert_eq!(commits.lines().collect::<Vec<_>>(), [&a, &b]);
+    let runs = studies::runs(&w.f.svc(), &w.key).unwrap();
+    assert_eq!(runs.len(), 2);
+    assert!(runs.iter().all(|r| r.state == RunState::Running));
+    assert_ne!(runs[0].key, runs[1].key);
+
+    // Both are followed to their result.
+    w.set("state", "done");
+    w.tick();
+    w.tick();
+    let runs = studies::runs(&w.f.svc(), &w.key).unwrap();
+    assert!(
+        runs.iter().all(|r| r.state == RunState::Collected),
+        "{runs:?}"
+    );
+    assert_eq!(w.launches().len(), 2);
+}
+
+#[test]
+fn a_variant_that_changes_how_it_is_measured_or_is_not_here_never_runs() {
+    let w = World::new();
+    let cheat = variant(&w, "cheat", "fake/study.sh");
+    for (commit, says) in [
+        (cheat, "changes fake/study.sh"),
+        ("0".repeat(40), "cannot be compared"),
+    ] {
+        with_variants(&w, &[&commit], true);
+        let t = w.tick();
+        assert!(w.launches().is_empty());
+        assert!(
+            t.waiting.iter().any(|l| l.contains(says)),
+            "{:?}",
+            t.waiting
+        );
+    }
+}
+
+#[test]
+fn scores_of_a_code_variant_promote_nothing() {
+    let w = World::new();
+    eval_run(&w, "r1", "0.2", 0.2);
+    let ready = || w.f.svc().tune_ready(&w.repo.root, &w.key).unwrap();
+    assert_eq!(ready(), [PARAM]);
+    w.sql(
+        "UPDATE study_runs SET commit_sha = 'abc' WHERE run_key = 'r1'",
+        &[],
+    );
+    assert!(ready().is_empty());
 }

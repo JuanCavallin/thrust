@@ -398,9 +398,12 @@ pub const MIGRATIONS: &[&str] = &[
      state TEXT NOT NULL CHECK(state IN ('running', 'won', 'filed', 'none', 'stopped')),
      base_json TEXT, stop_asked INTEGER NOT NULL DEFAULT 0, log_id TEXT,
      best_variant INTEGER, best_step INTEGER, best_score REAL, confirmed INTEGER,
-     result TEXT, board_id TEXT, planner_tokens INTEGER NOT NULL DEFAULT 0,
-     created_at TEXT NOT NULL, finished_at TEXT);
+     result TEXT, board_id TEXT, created_at TEXT NOT NULL, finished_at TEXT);
    CREATE INDEX explorations_repo ON explorations(repo_root, created_at);
+   -- Tokens no step holds: planner calls and steps that were started over.
+   CREATE TABLE explore_spend (
+     exploration_id TEXT NOT NULL, tokens INTEGER NOT NULL, at TEXT NOT NULL);
+   CREATE INDEX explore_spend_exploration ON explore_spend(exploration_id);
    CREATE TABLE explore_variants (
      exploration_id TEXT NOT NULL, variant INTEGER NOT NULL, route TEXT NOT NULL,
      first_plan TEXT NOT NULL DEFAULT '', state TEXT NOT NULL CHECK(state IN ('open', 'ended')),
@@ -416,7 +419,9 @@ pub const MIGRATIONS: &[&str] = &[
    CREATE TABLE goal_scores (
      repo_root TEXT NOT NULL, goal TEXT NOT NULL, goal_hash TEXT NOT NULL,
      commit_sha TEXT NOT NULL, scores_json TEXT NOT NULL, at TEXT NOT NULL,
-     PRIMARY KEY(repo_root, goal, goal_hash, commit_sha));"#,
+     PRIMARY KEY(repo_root, goal, goal_hash, commit_sha));
+   -- The code variant a study run ran; empty for the approved code.
+   ALTER TABLE study_runs ADD COLUMN commit_sha TEXT NOT NULL DEFAULT '';"#,
 ];
 
 /// The schema version this binary writes.

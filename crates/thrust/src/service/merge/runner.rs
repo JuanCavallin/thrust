@@ -1046,7 +1046,7 @@ impl Run<'_, '_, '_> {
             let held = match found.hold {
                 Some(why) => Some(why),
                 None if approved || hold_ok => None,
-                None => holds::loop_paths(self.svc, &wg, &t0, &task.board_id)?,
+                None => holds::loop_paths(self.svc, &wg, &t0, &task.board_id, &task.title)?,
             };
             if let Some(why) = held {
                 return Ok(End::Held(format!(

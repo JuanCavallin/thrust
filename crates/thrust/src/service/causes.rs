@@ -46,7 +46,7 @@ fn is_noise(path: &str) -> bool {
 }
 
 /// `now` minus `days`, as stored.
-fn days_ago(svc: &Service<'_>, days: i64) -> String {
+pub(super) fn days_ago(svc: &Service<'_>, days: i64) -> String {
     let now = clock::parse_iso(&svc.store().now()).unwrap_or_else(jiff::Timestamp::now);
     now.checked_sub(SignedDuration::from_hours(24 * days))
         .map(clock::iso)
@@ -391,11 +391,18 @@ fn landings(svc: &Service<'_>, repo_root: &str, since: &str) -> Result<Vec<Cause
 
 /// Predictions that did not come true. A study's own rules and a tuned parameter's regression
 /// name their next step themselves, so only boards' and workers' predictions count here.
+/// Metrics that follow a goal's score, which its watch and its explorations settle.
+pub(super) fn is_goal_metric(m: &str) -> bool {
+    [super::explore::SCORE_METRIC, super::goalwatch::WORSE_METRIC].contains(&m)
+}
+
 fn missed(svc: &Service<'_>, repo_root: &str) -> Result<Vec<Cause>> {
     use thrust_core::evlog::EntryKind::{Change, Decision};
     Ok(log::list(svc, repo_root, None, usize::MAX)?
         .into_iter()
         .filter(|e| e.verdict == Some(Verdict::Miss) && matches!(e.kind, Change | Decision))
+        // A goal comes back through its own score.
+        .filter(|e| !e.metric.as_deref().is_some_and(is_goal_metric))
         .map(|e| Cause {
             key: cause_key(CauseKind::Prediction, &e.id),
             kind: CauseKind::Prediction,

@@ -114,10 +114,9 @@ impl Command {
     /// `None` when no program can be named safely.
     pub fn parse(text: &str) -> Option<Command> {
         let segments = segments(text);
-        let words = segments
-            .iter()
-            .map(|s| &s[..])
-            .find(|s| !s.is_empty() && !PRELUDE.contains(&program(&s[0]).as_str()))?;
+        let words = segments.iter().map(|s| &s[..]).find(|s| {
+            !s.is_empty() && !sets_value(&s[0]) && !PRELUDE.contains(&program(&s[0]).as_str())
+        })?;
         let name = program(&words[0]);
         if !safe_word(&name) {
             return None;
@@ -167,7 +166,9 @@ fn segments(text: &str) -> Vec<Vec<String>> {
     let end_word = |word: &mut String, out: &mut Vec<Vec<String>>| {
         let w = std::mem::take(word);
         let seg = out.last_mut().expect("never empty");
-        if !w.is_empty() && !(seg.is_empty() && is_assignment(&w)) {
+        // The rest of `X=$(cat a/b)` is not a command either, so its first word stays to say so.
+        let open = w.matches('(').count() > w.matches(')').count() || w.matches('`').count() == 1;
+        if !w.is_empty() && !(seg.is_empty() && is_assignment(&w) && !open) {
             seg.push(w);
         }
     };
@@ -201,6 +202,11 @@ fn is_assignment(word: &str) -> bool {
             && !n.starts_with(|c: char| c.is_ascii_digit())
             && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
     })
+}
+
+/// `$env:TOKEN="a/b"` or `X=$(cat`: what follows the last slash is part of a value, not a program.
+fn sets_value(word: &str) -> bool {
+    word.starts_with('$') || word.contains('=')
 }
 
 /// The file name of a program, lower case, without `.exe`, `.cmd` and the like.
@@ -458,6 +464,19 @@ mod tests {
             (r#"& "C:\Program Files\Go\go.exe" vet"#, Some("go vet")),
             ("./gradlew.bat build", Some("gradlew build")),
             ("$(echo hi)", None),
+            (
+                r#"$env:TOKEN="ab/CD/tail"; cargo build"#,
+                Some("cargo build"),
+            ),
+            (
+                r#"$env:TOKEN = "ab/CD/tail"; cargo build"#,
+                Some("cargo build"),
+            ),
+            (r#"$env:TOKEN="ab/CD/tail""#, None),
+            ("X.Y=ab/CD/tail", None),
+            ("TOKEN=$(printf ab/CD/tail x)", None),
+            ("TOKEN=`printf ab/CD/tail`", None),
+            ("NOW=$(date) cargo build", Some("cargo build")),
             ("", None),
         ] {
             assert_eq!(label(cmd).as_deref(), want, "{cmd}");

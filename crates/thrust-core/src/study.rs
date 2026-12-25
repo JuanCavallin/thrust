@@ -19,8 +19,10 @@ pub const EXIT_LOGIN: i32 = 77;
 pub const MAX_UNKNOWN: u32 = 4;
 /// Times one run key may be launched: once, and once more after an infrastructure failure.
 pub const MAX_ATTEMPTS: u32 = 2;
-/// Misses that retire a hypothesis.
+/// Misses that retire a hypothesis. One miss is a whole exploration: every code variant tried.
 pub const MAX_MISSES: usize = 2;
+/// Code variants one hypothesis may have.
+pub const MAX_VARIANTS: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,6 +59,10 @@ pub struct Hypothesis {
     pub text: String,
     pub direction: Direction,
     pub threshold: f64,
+    /// Full commit ids whose code is compared: each gets its own run. They are part of what the
+    /// person approves, and running them needs `--code-variants` as well.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variants: Vec<String>,
 }
 
 /// The most one run may use.
@@ -231,6 +237,20 @@ impl Study {
             if !name_ok(&h.id) || !ids.insert(&h.id) || h.text.trim().is_empty() {
                 return Err(format!("hypothesis {}: needs a unique id and a text", h.id));
             }
+            let commit = |c: &String| {
+                matches!(c.len(), 40 | 64)
+                    && c.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            };
+            let unique: std::collections::BTreeSet<_> = h.variants.iter().collect();
+            if h.variants.len() > MAX_VARIANTS
+                || unique.len() != h.variants.len()
+                || !h.variants.iter().all(commit)
+            {
+                return Err(format!(
+                    "hypothesis {}: variants are at most {MAX_VARIANTS} different full commit ids",
+                    h.id
+                ));
+            }
         }
         for (n, r) in &self.params {
             let ok = [r.min, r.max, r.step, r.default]
@@ -268,10 +288,20 @@ impl Study {
     }
 }
 
-/// The key of a run: study, hypothesis, parameters and input manifest, nothing else. The same
-/// four always give the same key, which is also the job's name.
-pub fn run_key(study: &str, hypothesis: &str, params: &Params, manifest: &str) -> String {
-    let v: Value = serde_json::json!([study, hypothesis, params, manifest]);
+/// The key of a run: study, hypothesis, parameters, input manifest and, for a code variant, its
+/// commit; nothing else. The same ones always give the same key, which is also the job's name.
+pub fn run_key(
+    study: &str,
+    hypothesis: &str,
+    params: &Params,
+    manifest: &str,
+    commit: &str,
+) -> String {
+    let v: Value = if commit.is_empty() {
+        serde_json::json!([study, hypothesis, params, manifest])
+    } else {
+        serde_json::json!([study, hypothesis, params, manifest, commit])
+    };
     let text = v.to_string();
     // Two differently salted halves: one 64-bit hash is thin for a key that stops a paid job.
     format!(
@@ -329,6 +359,8 @@ pub struct Run {
     pub hypothesis: String,
     pub params: Params,
     pub manifest: String,
+    /// The code variant it ran; empty for the approved code.
+    pub commit: String,
     pub series: u32,
     pub heldout: String,
     pub state: RunState,
@@ -370,6 +402,8 @@ pub enum Plan {
         key: String,
         hypothesis: String,
         params: Params,
+        /// The code variant to run; empty for the approved code.
+        commit: String,
         attempt: u32,
     },
     Wait(String),
@@ -377,11 +411,25 @@ pub enum Plan {
     Exhausted(String),
 }
 
-/// Decides the next run of `study` from its facts and every run it ever had.
-pub fn plan_run(study: &Study, facts: &Facts, runs: &[Run], l: &Limits, s: &Spend) -> Plan {
+/// Decides the next run of `study` from its facts and every run it ever had. `code` is the
+/// person's separate permission to run code variants.
+pub fn plan_run(
+    study: &Study,
+    facts: &Facts,
+    runs: &[Run],
+    code: bool,
+    l: &Limits,
+    s: &Spend,
+) -> Plan {
     let runs: Vec<&Run> = runs.iter().filter(|r| r.study == study.name).collect();
-    if let Some(r) = runs.iter().find(|r| r.state.open()) {
-        return Plan::Wait(format!("run {} is {}", r.key, r.state.as_str()));
+    let open: Vec<&Run> = runs.iter().copied().filter(|r| r.state.open()).collect();
+    let busy = |r: &Run| Plan::Wait(format!("run {} is {}", r.key, r.state.as_str()));
+    // Only variants run next to each other. A result that waits to be read may settle the rest.
+    if let Some(r) = open
+        .iter()
+        .find(|r| !code || r.commit.is_empty() || r.state == RunState::Done)
+    {
+        return busy(r);
     }
     if let Some(why) = runs.iter().find_map(|r| r.blocked_by.as_deref()) {
         return Plan::Wait(format!("work named by a result has not landed: {why}"));
@@ -402,53 +450,143 @@ pub fn plan_run(study: &Study, facts: &Facts, runs: &[Run], l: &Limits, s: &Spen
             .map_or("not reported".to_owned(), |v| v.to_string());
         return Plan::Wait(format!("needs {c} (now {now})"));
     }
-    let Some((h, params, attempt)) = study
+    let allowed = |h: &&Hypothesis| code || h.variants.is_empty();
+    let Some(next) = study
         .hypotheses
         .iter()
-        .find_map(|h| next_for(study, h, facts, &runs))
+        .filter(allowed)
+        .find_map(|h| next_for(study, h, facts, &runs, &open))
     else {
+        if let Some(r) = open.first() {
+            return busy(r);
+        }
+        if let Some(h) = study.hypotheses.iter().find(|h| !allowed(h)) {
+            return Plan::Wait(format!(
+                "hypothesis {} runs code variants, which needs \
+                 `thrust loop allow --study {} --code-variants`",
+                h.id, study.name
+            ));
+        }
         return Plan::Exhausted("every hypothesis is settled or out of parameters to try".into());
     };
     match job_room(l, s, study.budget.gpu_hours()) {
         Room::Fits => Plan::Launch {
-            key: run_key(&study.name, &h.id, &params, &facts.manifest),
-            hypothesis: h.id.clone(),
-            params,
-            attempt,
+            key: run_key(
+                &study.name,
+                &next.hypothesis,
+                &next.params,
+                &facts.manifest,
+                &next.commit,
+            ),
+            hypothesis: next.hypothesis,
+            params: next.params,
+            commit: next.commit,
+            attempt: next.attempt,
         },
         Room::Wait(why) => Plan::Wait(why),
         Room::Stop(why) => Plan::Exhausted(why),
     }
 }
 
-/// The next parameters to try for a hypothesis, `None` when it is confirmed, retired, or out
-/// of values. The first run uses the defaults. After a miss the neighbours of the best run of
-/// this series are tried, one step of one parameter at a time.
-fn next_for<'a>(
+struct Next {
+    hypothesis: String,
+    params: Params,
+    commit: String,
+    attempt: u32,
+}
+
+/// The next run to try for a hypothesis, `None` when it is confirmed, retired, or out of
+/// values. One exploration is a set of parameters and an input manifest, tried by every code
+/// variant (by the one approved code when there are none). A started exploration is finished
+/// before another begins, and another begins only when no run is open. The first uses the
+/// defaults; after a miss the neighbours of the best run of this series are tried, one step of
+/// one parameter at a time.
+fn next_for(
     study: &Study,
-    h: &'a Hypothesis,
+    h: &Hypothesis,
     facts: &Facts,
     runs: &[&Run],
-) -> Option<(&'a Hypothesis, Params, u32)> {
-    let mine: Vec<&&Run> = runs.iter().filter(|r| r.hypothesis == h.id).collect();
-    let count = |v: Verdict| mine.iter().filter(|r| r.verdict == Some(v)).count();
-    if count(Verdict::Miss) >= MAX_MISSES {
+    open: &[&Run],
+) -> Option<Next> {
+    let commits: Vec<&str> = if h.variants.is_empty() {
+        vec![""]
+    } else {
+        h.variants.iter().map(String::as_str).collect()
+    };
+    if open
+        .iter()
+        .any(|r| r.hypothesis != h.id || r.manifest != facts.manifest)
+    {
         return None;
     }
-    let series: Vec<&&&Run> = mine.iter().filter(|r| r.series == facts.series).collect();
+    // Runs of code that is no longer a variant say nothing about the code that is.
+    let mine: Vec<&Run> = runs
+        .iter()
+        .copied()
+        .filter(|r| r.hypothesis == h.id && commits.contains(&r.commit.as_str()))
+        .collect();
+    let mut tried: Vec<(&Params, &str)> = Vec::new();
+    for r in &mine {
+        if !tried.contains(&(&r.params, r.manifest.as_str())) {
+            tried.push((&r.params, &r.manifest));
+        }
+    }
+    let retry = |r: &Run| r.state == RunState::Infra && r.attempt < MAX_ATTEMPTS;
+    let missed = |(p, manifest): &&(&Params, &str)| {
+        let of = |c: &&str| {
+            mine.iter()
+                .find(|r| r.commit == **c && r.params == **p && r.manifest == *manifest)
+        };
+        let whole = commits
+            .iter()
+            .all(|c| of(c).is_some_and(|r| !r.state.open() && !retry(r)));
+        whole
+            && commits
+                .iter()
+                .any(|c| of(c).is_some_and(|r| r.verdict == Some(Verdict::Miss)))
+            && !commits
+                .iter()
+                .any(|c| of(c).is_some_and(|r| r.verdict == Some(Verdict::Hit)))
+    };
+    if tried.iter().filter(missed).count() >= MAX_MISSES {
+        return None;
+    }
+    let series: Vec<&Run> = mine
+        .iter()
+        .copied()
+        .filter(|r| r.series == facts.series)
+        .collect();
     if series.iter().any(|r| r.verdict == Some(Verdict::Hit)) {
         return None;
     }
-    let attempt = |p: &Params| -> Option<u32> {
-        let key = run_key(&study.name, &h.id, p, &facts.manifest);
-        match runs.iter().find(|r| r.key == key) {
-            None => Some(1),
-            Some(r) if r.state == RunState::Infra && r.attempt < MAX_ATTEMPTS => {
-                Some(r.attempt + 1)
-            }
-            Some(_) => None,
-        }
-    };
+    let mut tries: Vec<Params> = tried
+        .iter()
+        .filter(|(p, m)| *m == facts.manifest && open.iter().all(|r| r.params == **p))
+        .map(|(p, _)| (*p).clone())
+        .collect();
+    if open.is_empty() {
+        tries.extend(neighbours(study, h, &series));
+    }
+    tries.into_iter().find_map(|p| {
+        commits.iter().find_map(|c| {
+            let key = run_key(&study.name, &h.id, &p, &facts.manifest, c);
+            let attempt = match runs.iter().find(|r| r.key == key) {
+                None => 1,
+                Some(r) if retry(r) => r.attempt + 1,
+                Some(_) => return None,
+            };
+            Some(Next {
+                hypothesis: h.id.clone(),
+                params: p.clone(),
+                commit: (*c).to_owned(),
+                attempt,
+            })
+        })
+    })
+}
+
+/// The defaults, then every step from the best run of the series.
+fn neighbours(study: &Study, h: &Hypothesis, series: &[&Run]) -> Vec<Params> {
     let defaults: Params = study
         .params
         .iter()
@@ -459,7 +597,7 @@ fn next_for<'a>(
         Direction::AtMost => a < b,
     };
     let mut best: Option<(&Params, f64)> = None;
-    for r in &series {
+    for r in series {
         if let Some(v) = r.value
             && best.is_none_or(|(_, b)| better(v, b))
         {
@@ -481,8 +619,6 @@ fn next_for<'a>(
         }
     }
     tries
-        .into_iter()
-        .find_map(|p| attempt(&p).map(|n| (h, p, n)))
 }
 
 #[cfg(test)]
@@ -529,11 +665,12 @@ mod tests {
     fn run(h: &str, lr: f64, state: RunState, verdict: Option<Verdict>) -> Run {
         let params: Params = [("lr".to_owned(), lr)].into();
         Run {
-            key: run_key("s", h, &params, "m1"),
+            key: run_key("s", h, &params, "m1", ""),
             study: "s".into(),
             hypothesis: h.into(),
             params,
             manifest: "m1".into(),
+            commit: String::new(),
             series: 1,
             heldout: "x".into(),
             state,
@@ -546,7 +683,14 @@ mod tests {
     }
 
     fn plan(runs: &[Run]) -> Plan {
-        plan_run(&study(), &facts(), runs, &limits(), &Spend::default())
+        plan_run(
+            &study(),
+            &facts(),
+            runs,
+            false,
+            &limits(),
+            &Spend::default(),
+        )
     }
 
     fn launched(p: Plan) -> (String, f64, u32) {
@@ -606,7 +750,7 @@ mod tests {
     fn conditions_heldout_and_budget_hold_a_launch() {
         let mut f = facts();
         f.metrics.insert("pairs".into(), 5.0);
-        let go = |f: &Facts, l: &Limits| plan_run(&study(), f, &[], l, &Spend::default());
+        let go = |f: &Facts, l: &Limits| plan_run(&study(), f, &[], false, l, &Spend::default());
         assert_eq!(
             go(&f, &limits()),
             Plan::Wait("needs pairs >= 6 (now 5)".into())
@@ -667,5 +811,118 @@ mod tests {
         assert_eq!(s.next_step(&m(5.0, 1.0)).unwrap().next, "collect live runs");
         assert_eq!(s.next_step(&m(6.0, 1.0)).unwrap().next, "propose promotion");
         assert!(s.next_step(&m(6.0, 0.0)).is_none());
+    }
+
+    fn varied() -> Study {
+        let mut s = study();
+        s.hypotheses[0].variants = vec!["a".repeat(40), "b".repeat(40)];
+        s
+    }
+
+    fn coded(c: &str, lr: f64, state: RunState, verdict: Option<Verdict>) -> Run {
+        let mut r = run("h1", lr, state, verdict);
+        r.commit = c.repeat(40);
+        r.key = run_key("s", "h1", &r.params, "m1", &r.commit);
+        r
+    }
+
+    fn plan_code(runs: &[Run], code: bool) -> Plan {
+        let two = Limits {
+            study_jobs: Some(2),
+            ..limits()
+        };
+        plan_run(&varied(), &facts(), runs, code, &two, &Spend::default())
+    }
+
+    fn code(p: Plan) -> (String, String, f64) {
+        match p {
+            Plan::Launch {
+                hypothesis,
+                commit,
+                params,
+                ..
+            } => (hypothesis, commit.chars().take(1).collect(), params["lr"]),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn variants_of_one_exploration_run_side_by_side_and_need_their_own_grant() {
+        // Without the grant the hypothesis is passed over; alone, it says what it needs.
+        assert_eq!(code(plan_code(&[], false)), ("h2".into(), "".into(), 1.0));
+        let mut only = varied();
+        only.hypotheses.truncate(1);
+        let p = plan_run(&only, &facts(), &[], false, &limits(), &Spend::default());
+        assert!(matches!(p, Plan::Wait(w) if w.contains("--code-variants")));
+
+        let a = coded("a", 1.0, RunState::Running, None);
+        assert_eq!(code(plan_code(&[], true)), ("h1".into(), "a".into(), 1.0));
+        assert_eq!(
+            code(plan_code(std::slice::from_ref(&a), true)),
+            ("h1".into(), "b".into(), 1.0)
+        );
+        // Taken back, the grant launches nothing next to what runs.
+        assert!(matches!(
+            plan_code(std::slice::from_ref(&a), false),
+            Plan::Wait(_)
+        ));
+        // Both out: no other parameters and no other hypothesis start beside them.
+        let b = coded("b", 1.0, RunState::Running, None);
+        assert!(matches!(plan_code(&[a.clone(), b], true), Plan::Wait(_)));
+        // A finished job may settle the hypothesis, so it is read first.
+        let done = coded("a", 1.0, RunState::Done, None);
+        assert!(matches!(plan_code(&[done], true), Plan::Wait(_)));
+        // The inputs changed while a run is out: it ends before the next exploration.
+        let mut old = a;
+        old.manifest = "m0".into();
+        assert!(matches!(plan_code(&[old], true), Plan::Wait(_)));
+    }
+
+    #[test]
+    fn two_missed_explorations_retire_a_hypothesis_not_two_missed_variants() {
+        let miss = Some(Verdict::Miss);
+        let a = coded("a", 1.0, RunState::Collected, miss);
+        let b = coded("b", 1.0, RunState::Collected, miss);
+        assert_eq!(
+            code(plan_code(std::slice::from_ref(&a), true)),
+            ("h1".into(), "b".into(), 1.0)
+        );
+        assert_eq!(
+            code(plan_code(&[a.clone(), b.clone()], true)),
+            ("h1".into(), "a".into(), 2.0)
+        );
+        let c = coded("a", 2.0, RunState::Collected, miss);
+        let first = [a.clone(), b.clone(), c.clone()];
+        assert_eq!(
+            code(plan_code(&first, true)),
+            ("h1".into(), "b".into(), 2.0)
+        );
+        let d = coded("b", 2.0, RunState::Failed, None);
+        assert_eq!(
+            code(plan_code(&[a.clone(), b, c, d], true)).0,
+            "h2",
+            "one miss and one failure is a missed exploration"
+        );
+        // One variant that works settles it.
+        let hit = coded("b", 1.0, RunState::Collected, Some(Verdict::Hit));
+        assert_eq!(code(plan_code(&[a, hit], true)).0, "h2");
+        // Runs of commits that are no longer variants do not count.
+        let gone = [1.0, 2.0].map(|lr| coded("c", lr, RunState::Collected, miss));
+        assert_eq!(code(plan_code(&gone, true)), ("h1".into(), "a".into(), 1.0));
+    }
+
+    #[test]
+    fn a_commit_is_part_of_the_key_and_only_full_ids_are_variants() {
+        let p = Params::new();
+        let plain = run_key("s", "h", &p, "m", "");
+        assert_ne!(plain, run_key("s", "h", &p, "m", &"a".repeat(40)));
+        let text = |v: Study| serde_json::json!({"schema_version": 1, "studies": [v]}).to_string();
+        assert!(!text(study()).contains("variants"), "old approvals hold");
+        assert!(StudyFile::parse(&text(varied())).is_ok());
+        for bad in ["main", "abc1234", &"A".repeat(40), &"b".repeat(40)] {
+            let mut s = varied();
+            s.hypotheses[0].variants[0] = bad.to_owned();
+            assert!(StudyFile::parse(&text(s)).is_err(), "{bad}");
+        }
     }
 }

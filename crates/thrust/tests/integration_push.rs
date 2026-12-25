@@ -156,6 +156,26 @@ fn main_branches_and_unknown_remotes_are_refused() {
 }
 
 #[test]
+fn the_default_branch_is_asked_where_pushes_go() {
+    let w = World::new();
+    let other = w.dirs.path().join("other.git");
+    std::fs::create_dir_all(&other).unwrap();
+    git(&other, &["init", "-q", "--bare", "-b", "release"]);
+    let url = other.to_string_lossy().into_owned();
+    git(
+        &w.repo.root,
+        &["push", "-q", &url, "HEAD:refs/heads/release"],
+    );
+    git(
+        &w.repo.root,
+        &["remote", "set-url", "--push", "origin", &url],
+    );
+    let why = w.target("origin/release").unwrap_err();
+    assert!(why.contains("default branch"), "{why}");
+    assert!(w.target("origin/agents").is_ok());
+}
+
+#[test]
 fn a_landing_on_another_branch_stays_here() {
     let w = World::new();
     w.allow("origin/agents");

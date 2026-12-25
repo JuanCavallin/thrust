@@ -11,11 +11,11 @@ use std::time::Duration;
 use jiff::{SignedDuration, Timestamp};
 use serde::Serialize;
 use serde_json::{Value, json};
-use thrust_core::causes::{COST_DAYS, Cause, candidates};
+use thrust_core::causes::{COST_DAYS, Cause, CauseKind, candidates};
 use thrust_core::evlog::{Check, Direction, EntryKind, Prediction, Subject};
 use thrust_core::failures::clip;
 use thrust_core::limits::{Spend, Tokens};
-use thrust_core::looptick::{self, Action, LoopBoard, State, StudyView, Tick};
+use thrust_core::looptick::{self, Action, Exploring, Ideas, LoopBoard, State, StudyView, Tick};
 use thrust_core::reeval::Autonomy;
 use thrust_core::study::{Facts, Plan, RunState, plan_run};
 use thrust_store::rusqlite::{OptionalExtension, params};
@@ -26,12 +26,16 @@ use super::judge::{self, Judge};
 use super::proposals::{NewProposal, ProposalOp};
 use super::settings::RepoSettings;
 use super::studies::{self, Miss};
-use super::{Code, Result, Service, causes, err, failures, landings, log};
+use super::{
+    Code, Result, Service, causes, err, explore, failures, goalwatch, landings, log, loopwork,
+};
 use crate::clock::{self, iso};
 use crate::runner::{RunError, RunnerLock};
 
 /// The session name the loop acts under.
 pub const LOOP_SESSION: &str = "thrust-loop";
+/// Suggestions are proposed under this and the action's id.
+pub const IDEA_SESSION: &str = "loop-ideas-";
 /// Boards the loop's planner made carry this and the action's id.
 pub const PLANNER_SESSION: &str = "loop-planner-";
 /// The metric of `tune` entries: 1 when the parameter's change made tasks land less often.
@@ -48,6 +52,8 @@ const MAX_STARTS: u32 = 5;
 const PLANNER_TOKENS: u64 = 200_000;
 const PLANNER_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// Times the loop starts the driver of one exploration again before it gives it up.
+const MAX_RESUMES: u32 = 3;
 /// Landings a fixed cause must stay away for.
 const PREDICT_LANDINGS: u32 = 10;
 
@@ -214,7 +220,13 @@ pub fn spend(svc: &Service<'_>, repo_root: &str) -> Result<Spend> {
             "SELECT (SELECT COALESCE(SUM(tokens), 0) FROM loop_actions
                       WHERE repo_root = ?1 AND intent_at >= ?2)
                   + (SELECT COALESCE(SUM(tokens), 0) FROM eval_runs
-                      WHERE repo_root = ?1 AND at >= ?2)",
+                      WHERE repo_root = ?1 AND at >= ?2)
+                  + (SELECT COALESCE(SUM(p.tokens), 0) FROM explore_spend p
+                      JOIN explorations x ON x.id = p.exploration_id
+                      WHERE x.repo_root = ?1 AND p.at >= ?2)
+                  + (SELECT COALESCE(SUM(s.tokens), 0) FROM explore_steps s
+                      JOIN explorations x ON x.id = s.exploration_id
+                      WHERE x.repo_root = ?1 AND s.started_at >= ?2)",
             [repo_root, &day],
             |r| r.get(0),
         )?;
@@ -232,6 +244,17 @@ pub fn spend(svc: &Service<'_>, repo_root: &str) -> Result<Spend> {
             let used = session_tokens(c, repo_root, Some(&board), "")?;
             s.tokens_reserved += reserved.max(0).unsigned_abs().saturating_sub(used);
         }
+        let left: i64 = c.query_row(
+            "SELECT COALESCE(SUM(MAX(0, COALESCE(json_extract(x.goal_json, '$.tokens'), 0)
+                      - (SELECT COALESCE(SUM(tokens), 0) FROM explore_spend
+                         WHERE exploration_id = x.id)
+                      - (SELECT COALESCE(SUM(tokens), 0) FROM explore_steps
+                         WHERE exploration_id = x.id))), 0)
+             FROM explorations x WHERE x.repo_root = ?1 AND x.state = 'running'",
+            [repo_root],
+            |r| r.get(0),
+        )?;
+        s.tokens_reserved += left.max(0).unsigned_abs();
         s.boards = c.query_row(
             "SELECT count(*) FROM loop_boards WHERE repo_root = ?1 AND created_at >= ?2",
             [repo_root, &day],
@@ -321,6 +344,9 @@ pub fn settle_due(svc: &Service<'_>, repo_root: &str) -> Result<usize> {
         let Some(since) = base(svc, &e)? else {
             continue;
         };
+        if causes::is_goal_metric(&p.metric) && !matches!(since, Base::Never) {
+            continue;
+        }
         let measured = match since {
             Base::Never => None,
             Base::At(at) => {
@@ -455,6 +481,7 @@ pub struct Loop<'a, 's> {
     /// A newer build to move to, from [`super::loopbuild`].
     pub new_build: RefCell<Option<String>>,
     runner: RefCell<Option<(String, Child)>>,
+    explorer: RefCell<Option<Child>>,
     planned: RefCell<BTreeMap<String, Facts>>,
     filing: Cell<bool>,
 }
@@ -505,6 +532,7 @@ impl<'a, 's> Loop<'a, 's> {
             planner: None,
             new_build: RefCell::default(),
             runner: RefCell::default(),
+            explorer: RefCell::default(),
             planned: RefCell::default(),
             filing: Cell::new(true),
         }
@@ -607,19 +635,40 @@ impl<'a, 's> Loop<'a, 's> {
             None => Vec::new(),
         };
         self.orphans(&mut views, g.is_some())?;
+        let watch = match g.as_ref() {
+            Some(g) => goalwatch::watch(self.svc, &self.repo_root, &self.root, g)?,
+            None => goalwatch::Watch::default(),
+        };
+        let mut notes = watch.notes;
+        // Neither a TODO item, which the person wrote, nor a suggestion says how good the loop is
+        // at finding causes.
         let (judged, worth, unjudged) = self.svc.read(|c| {
             Ok(c.query_row(
                 "SELECT COALESCE(SUM(p.status IN ('accepted', 'dismissed')), 0),
                         COALESCE(SUM(p.status = 'accepted'), 0),
                         COALESCE(SUM(p.status = 'proposed'), 0)
                  FROM loop_filed f JOIN task_proposals p ON p.id = f.proposal_id
-                 WHERE f.repo_root = ?1",
+                 WHERE f.repo_root = ?1 AND f.cause_key NOT LIKE 'todo:%'
+                   AND f.cause_key NOT LIKE 'idea:%'",
                 [&self.repo_root],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, u32>(2)?)),
             )?)
         })?;
         let mut ranked = Vec::new();
-        for c in candidates(causes::collect(self.svc, &self.repo_root)?) {
+        let mut found = causes::collect(self.svc, &self.repo_root)?;
+        found.extend(watch.causes);
+        let mut found = candidates(found);
+        let mut ideas = Ideas::default();
+        if let Some(g) = g.as_ref() {
+            match loopwork::todos(&self.root, g) {
+                Ok(items) => found.extend(items),
+                Err(e) => notes.push(e),
+            }
+            if mode == Autonomy::Full {
+                ideas = loopwork::ideas(self.svc, &self.repo_root, &self.root, g, PLANNER_TOKENS)?;
+            }
+        }
+        for c in found {
             let last = self.svc.read(|db| {
                 Ok(db.query_row(
                     "SELECT MAX(count) FROM loop_filed WHERE repo_root = ?1 AND cause_key = ?2",
@@ -648,9 +697,32 @@ impl<'a, 's> Loop<'a, 's> {
             studies: views,
             forecast: forecast(self.svc, &self.repo_root)?,
             new_build: self.new_build.borrow().clone(),
+            goals: watch.views,
+            exploration: self.exploration()?,
+            ideas,
+            notes,
         };
         let tick = looptick::tick(&state);
         Ok((state, tick))
+    }
+
+    fn exploration(&self) -> Result<Option<(String, Exploring)>> {
+        if let Some(e) = explore::open(self.svc, &self.repo_root)? {
+            // A driver just started may not hold its lock yet.
+            let alive = self
+                .explorer
+                .borrow_mut()
+                .as_mut()
+                .is_some_and(|c| matches!(c.try_wait(), Ok(None)));
+            let now = if alive || explore::driven(&self.db, &e.id)? {
+                Exploring::Running
+            } else {
+                Exploring::Idle(e.started_by == "loop")
+            };
+            return Ok(Some((e.id, now)));
+        }
+        let won = explore::unfiled(self.svc, &self.repo_root)?;
+        Ok(won.into_iter().next().map(|e| (e.id, Exploring::Won)))
     }
 
     fn ingest(&self) -> Result<()> {
@@ -799,8 +871,11 @@ impl<'a, 's> Loop<'a, 's> {
         }
     }
 
-    /// Waits for the board this process started, for `loop --once`.
+    /// Waits for the board and the exploration this process started, for `loop --once`.
     pub fn wait_runner(&self) {
+        if let Some(mut child) = self.explorer.borrow_mut().take() {
+            let _ = child.wait();
+        }
         if let Some((_, mut child)) = self.runner.borrow_mut().take() {
             let _ = child.wait();
         }
@@ -830,14 +905,25 @@ impl<'a, 's> Loop<'a, 's> {
             let runs = studies::runs(self.svc, &self.repo_root)?;
             v.open = runs
                 .iter()
-                .find(|r| r.study == s.name && r.state.open())
-                .map(|r| (r.key.clone(), r.state, r.unknown_checks));
-            if v.approved && mode == Autonomy::Full && v.open.is_none() {
+                .filter(|r| r.study == s.name && r.state.open())
+                .map(|r| (r.key.clone(), r.state, r.unknown_checks))
+                .collect();
+            let code = g.code_variants.contains(&s.name);
+            // Code variants run next to each other; anything else holds the study's one slot.
+            let room = !runs
+                .iter()
+                .any(|r| r.study == s.name && r.state.open() && !(code && !r.commit.is_empty()));
+            if v.approved && mode == Autonomy::Full && room {
+                if code && let Some(p) = studies::variants_problem(&self.root, s) {
+                    v.problem = Some(p);
+                    views.push(v);
+                    continue;
+                }
                 match studies::facts(&self.root, s, g.ssh_host.as_deref()) {
                     Ok(f) => {
                         studies::release_blocks(self.svc, &self.repo_root, &s.name, &f)?;
                         let runs = studies::runs(self.svc, &self.repo_root)?;
-                        v.plan = Some(plan_run(s, &f, &runs, &g.limits, spend));
+                        v.plan = Some(plan_run(s, &f, &runs, code, &g.limits, spend));
                         self.planned.borrow_mut().insert(s.name.clone(), f);
                     }
                     Err(e) => v.problem = Some(e.to_string()),
@@ -862,7 +948,7 @@ impl<'a, 's> Loop<'a, 's> {
             if r.state.open() && !views.iter().any(|v| v.name == r.study) {
                 views.push(StudyView {
                     name: r.study,
-                    open: Some((r.key, r.state, r.unknown_checks)),
+                    open: vec![(r.key, r.state, r.unknown_checks)],
                     problem: Some(why.clone()),
                     ..StudyView::default()
                 });
@@ -957,7 +1043,170 @@ impl<'a, 's> Loop<'a, 's> {
                     // The same commit is not tried again; only the next one can work.
                     .map_err(|e| (format!("build {build} was not adopted: {e}"), false))
             }
+            Action::ScoreGoal { goal } => {
+                let g = self.grant().map_err(broke)?.unwrap_or_default();
+                goalwatch::measure(self.svc, &self.repo_root, &self.root, &g, goal).map_err(broke)
+            }
+            Action::Explore { goal, aim } => self.explore(goal, aim),
+            Action::ResumeExploration { id } => self.resume(id),
+            Action::FileWinner { id } => {
+                let e = explore::get(self.svc, &self.repo_root, id).map_err(broke)?;
+                Ok(
+                    match explore::file(self.svc, &self.home, &self.root, &e).map_err(broke)? {
+                        explore::Filed::Waits(b) => format!("waits until board {b} is over"),
+                        explore::Filed::Board { id, held: true } => {
+                            format!(
+                                "the winner is on board {id} and waits for your approval to land"
+                            )
+                        }
+                        explore::Filed::Board { id, held: false } => {
+                            format!("the winner is on board {id} and lands through the merge queue")
+                        }
+                        explore::Filed::Conflict => "the winner conflicts with main".into(),
+                    },
+                )
+            }
+            Action::Suggest { goal, board } => self.suggest(goal, board, id, tokens),
         }
+    }
+
+    fn explore(&self, name: &str, aim: &str) -> Acted {
+        let g = self.grant().map_err(broke)?.unwrap_or_default();
+        let goals = goalwatch::approved(&self.root, &g).map_err(broke)?;
+        let goal = goals
+            .iter()
+            .find(|x| x.name == name)
+            .ok_or_else(|| broke(format!("goal {name} is no longer approved")))?;
+        let hash = grant::goal_hash(&self.root, goal).map_err(broke)?;
+        let id = explore::begin(
+            self.svc,
+            &self.repo_root,
+            &self.root,
+            (goal, &hash),
+            "loop",
+            aim,
+        )
+        .map_err(broke)?;
+        self.drive(&id, name)?;
+        Ok(format!("exploration {id} of goal {name} runs"))
+    }
+
+    /// Starts the driver of an exploration of the loop's again, a few times at most.
+    fn resume(&self, id: &str) -> Acted {
+        let e = explore::get(self.svc, &self.repo_root, id).map_err(broke)?;
+        let tried: u32 = self
+            .svc
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT count(*) FROM loop_actions WHERE repo_root = ?1
+                       AND json_extract(action_json, '$.action') = 'resumeExploration'
+                       AND json_extract(action_json, '$.id') = ?2",
+                    [&self.repo_root, id],
+                    |r| r.get(0),
+                )?)
+            })
+            .map_err(broke)?;
+        // This try is counted already.
+        if tried > MAX_RESUMES {
+            explore::stop(self.svc, &self.db, &self.root, &e).map_err(broke)?;
+            return Err(broke(format!(
+                "exploration {id} ended {MAX_RESUMES} more times without a result, so it was \
+                 stopped"
+            )));
+        }
+        self.drive(id, &e.goal)?;
+        Ok(format!("exploration {id} goes on"))
+    }
+
+    fn drive(&self, id: &str, goal: &str) -> std::result::Result<(), (String, bool)> {
+        let (log, errs) = self.child_log(&format!("explore-{id}.log"))?;
+        let child = self
+            .thrust(&["explore", "start", goal])
+            .stdout(log)
+            .stderr(errs)
+            .spawn()
+            .map_err(broke)?;
+        *self.explorer.borrow_mut() = Some(child);
+        Ok(())
+    }
+
+    fn child_log(
+        &self,
+        name: &str,
+    ) -> std::result::Result<(std::fs::File, std::fs::File), (String, bool)> {
+        let dir = self.db.with_file_name("loop");
+        std::fs::create_dir_all(&dir).map_err(broke)?;
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join(name))
+            .map_err(broke)?;
+        let errs = log.try_clone().map_err(broke)?;
+        Ok((log, errs))
+    }
+
+    /// Asks a planner that can only read, and counts what it used.
+    fn ask(
+        &self,
+        prompt: &str,
+        schema: &str,
+        tokens: &Cell<u64>,
+    ) -> std::result::Result<serde_json::Map<String, Value>, (String, bool)> {
+        let planner = match &self.planner {
+            Some(j) => j.clone(),
+            None => Judge::cli(PLANNER_TIMEOUT).ok_or_else(|| broke("claude was not found"))?,
+        };
+        tokens.set(PLANNER_TOKENS);
+        let out = planner
+            .ask(
+                &[
+                    "--tools",
+                    "Read,Grep,Glob",
+                    "--allowedTools",
+                    "Read,Grep,Glob",
+                    "--json-schema",
+                    schema,
+                ],
+                self.root.clone(),
+                prompt,
+            )
+            .map_err(broke)?;
+        if let n @ 1.. = judge::result_tokens(&out) {
+            tokens.set(n);
+        }
+        judge::answer_object(&out).map_err(broke)
+    }
+
+    fn suggest(&self, name: &str, board: &str, id: i64, tokens: &Cell<u64>) -> Acted {
+        let g = self.grant().map_err(broke)?.unwrap_or_default();
+        let goals = goalwatch::approved(&self.root, &g).map_err(broke)?;
+        let goal = goals
+            .iter()
+            .find(|x| x.name == name)
+            .ok_or_else(|| broke(format!("goal {name} is no longer approved")))?;
+        let prompt = loopwork::idea_prompt(self.svc, &self.repo_root, goal).map_err(broke)?;
+        let answer = self.ask(&prompt, &loopwork::idea_schema().to_string(), tokens)?;
+        let ideas = loopwork::new_ideas(self.svc, &self.repo_root, &answer).map_err(broke)?;
+        let (mut filed, mut refused) = (0, Vec::new());
+        for (key, idea) in &ideas {
+            let new = loopwork::idea_proposal(name, idea);
+            // Its own session, so that suggestions never use up the room for causes.
+            match self
+                .svc
+                .propose(board, &format!("{IDEA_SESSION}{id}"), None, &new)
+            {
+                Ok(p) => {
+                    self.filed(key, 1, Some(&p.id), board).map_err(broke)?;
+                    filed += 1;
+                }
+                Err(e) => refused.push(e.to_string()),
+            }
+        }
+        let mut said = format!("{filed} suggestions for goal {name} on board {board}");
+        if !refused.is_empty() {
+            said.push_str(&format!("; not filed: {}", refused.join("; ")));
+        }
+        Ok(said)
     }
 
     fn verify(&self) -> std::result::Result<Vec<String>, (String, bool)> {
@@ -977,31 +1226,34 @@ impl<'a, 's> Loop<'a, 's> {
         })
     }
 
-    fn filed(&self, c: &Cause, proposal: Option<&str>, board: &str) -> Result<()> {
+    fn filed(&self, key: &str, count: u32, proposal: Option<&str>, board: &str) -> Result<()> {
         self.svc.tx(|tx| {
             tx.execute(
                 "INSERT INTO loop_filed (repo_root, cause_key, count, proposal_id, board_id, at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![self.repo_root, c.key, c.count, proposal, board, tx.now()],
+                params![self.repo_root, key, count, proposal, board, tx.now()],
             )?;
             Ok(())
         })
     }
 
     fn file(&self, c: &Cause, board: &str) -> Result<String> {
-        let p = self.svc.propose(
-            board,
-            LOOP_SESSION,
-            None,
-            &NewProposal {
+        let new = match c.kind {
+            CauseKind::Todo => loopwork::todo_proposal(&self.todo(c)?, &c.paths),
+            _ => NewProposal {
                 op: ProposalOp::Add,
                 task_id: None,
                 title: Some(clip(&format!("Fix: {}", c.summary), 120)),
-                acceptance: Some(format!(
-                    "The cause of {} is found and fixed, with a test that fails without the fix. \
-                     It does not come back in the next {PREDICT_LANDINGS} landings.",
-                    c.key
-                )),
+                acceptance: Some(match c.kind {
+                    CauseKind::Goal => "The score is back to what it was before, measured with \
+                                        the goal's own command, and the goal's checks pass."
+                        .into(),
+                    _ => format!(
+                        "The cause of {} is found and fixed, with a test that fails without the \
+                         fix. It does not come back in the next {PREDICT_LANDINGS} landings.",
+                        c.key
+                    ),
+                }),
                 write_scope: Some(c.paths.clone()),
                 depends_on_keys: Vec::new(),
                 reason: clip(
@@ -1014,9 +1266,15 @@ impl<'a, 's> Loop<'a, 's> {
                     400,
                 ),
             },
-        )?;
-        self.filed(c, Some(&p.id), board)?;
+        };
+        let p = self.svc.propose(board, LOOP_SESSION, None, &new)?;
+        self.filed(&c.key, c.count, Some(&p.id), board)?;
         Ok(format!("proposal {} on board {board}", p.id))
+    }
+
+    fn todo(&self, c: &Cause) -> Result<thrust_core::todo::Item> {
+        let g = self.grant()?.unwrap_or_default();
+        loopwork::item(&self.root, &g, &c.key).map_err(|e| super::BoardError::new(Code::Invalid, e))
     }
 
     fn revert(&self, param: &str) -> Result<String> {
@@ -1070,33 +1328,14 @@ impl<'a, 's> Loop<'a, 's> {
 
     fn plan(&self, state: &State, c: &Cause, id: i64, tokens: &Cell<u64>) -> Acted {
         let verify = self.verify()?;
-        let planner = match &self.planner {
-            Some(j) => j.clone(),
-            None => Judge::cli(PLANNER_TIMEOUT).ok_or_else(|| broke("claude was not found"))?,
+        let request = match c.kind {
+            CauseKind::Todo => loopwork::todo_request(&self.todo(c).map_err(broke)?),
+            _ => request(c),
         };
         let prompt = self
-            .call(&["plan", "prompt", "--no-intake", "--request", &request(c)])
+            .call(&["plan", "prompt", "--no-intake", "--request", &request])
             .map_err(broke)?;
-        let schema = plan_schema().to_string();
-        tokens.set(PLANNER_TOKENS);
-        let out = planner
-            .ask(
-                &[
-                    "--tools",
-                    "Read,Grep,Glob",
-                    "--allowedTools",
-                    "Read,Grep,Glob",
-                    "--json-schema",
-                    &schema,
-                ],
-                self.root.clone(),
-                &prompt,
-            )
-            .map_err(broke)?;
-        if let n @ 1.. = judge::result_tokens(&out) {
-            tokens.set(n);
-        }
-        let mut plan = judge::answer_object(&out).map_err(broke)?;
+        let mut plan = self.ask(&prompt, &plan_schema().to_string(), tokens)?;
         check_plan(&plan, &verify).map_err(broke)?;
         plan.insert("verify".into(), json!(verify));
         let dir = self.db.with_file_name("loop");
@@ -1138,27 +1377,42 @@ impl<'a, 's> Loop<'a, 's> {
                 ))
             })?;
         self.record(state, c, &board, &verify).map_err(broke)?;
-        Ok(format!("board {board} plans a fix for {}", c.key))
+        Ok(match c.kind {
+            CauseKind::Todo => format!("board {board} plans TODO item \"{}\"", c.summary),
+            _ => format!("board {board} plans a fix for {}", c.key),
+        })
     }
 
     /// The log entry with its prediction, the board's row and the cause's.
     fn record(&self, state: &State, c: &Cause, board: &str, verify: &[String]) -> Result<()> {
+        let (verb, prediction) = match c.kind {
+            // Nothing comes back when an item of the person's list is done.
+            CauseKind::Todo => ("Do", None),
+            CauseKind::Goal => (
+                "Fix",
+                Some((goalwatch::WORSE_METRIC, Check::Landings(PREDICT_LANDINGS))),
+            ),
+            _ => (
+                "Fix",
+                Some((causes::RECURRENCES, Check::Landings(PREDICT_LANDINGS))),
+            ),
+        };
         let entry = log::record(
             self.svc,
             &self.repo_root,
             &log::NewEntry {
                 subject: c.subject,
                 kind: EntryKind::Change,
-                choice: clip(&format!("Fix {}", c.summary), log::MAX_CHOICE_CHARS),
+                choice: clip(&format!("{verb} {}", c.summary), log::MAX_CHOICE_CHARS),
                 rejected: Vec::new(),
                 evidence: vec![format!("{}{}", causes::CAUSE_REF, c.key)],
                 board_id: Some(board.to_owned()),
                 task_id: None,
-                prediction: Some(Prediction {
-                    metric: causes::RECURRENCES.into(),
+                prediction: prediction.map(|(metric, check)| Prediction {
+                    metric: metric.into(),
                     direction: Direction::AtMost,
                     threshold: 0.0,
-                    check: Check::Landings(PREDICT_LANDINGS),
+                    check,
                 }),
                 by: LOOP_SESSION.into(),
             },
@@ -1180,7 +1434,7 @@ impl<'a, 's> Loop<'a, 's> {
             )?;
             Ok(())
         })?;
-        self.filed(c, None, board)
+        self.filed(&c.key, c.count, None, board)
     }
 
     fn run(&self, board: &str) -> Acted {
@@ -1203,14 +1457,7 @@ impl<'a, 's> Loop<'a, 's> {
             self.mark(board, "paused = 0").map_err(broke)?;
             return Ok(format!("board {board} goes on"));
         }
-        let dir = self.db.with_file_name("loop");
-        std::fs::create_dir_all(&dir).map_err(broke)?;
-        let log = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join(format!("run-{board}.log")))
-            .map_err(broke)?;
-        let errs = log.try_clone().map_err(broke)?;
+        let (log, errs) = self.child_log(&format!("run-{board}.log"))?;
         // Marked first: after a crash here the lock tells whether a runner is up.
         self.svc
             .tx(|tx| {
@@ -1286,6 +1533,7 @@ impl<'a, 's> Loop<'a, 's> {
                         key,
                         hypothesis,
                         params,
+                        commit,
                         attempt,
                     }),
                 ) = (planned.get(name), plan.and_then(|v| v.plan.as_ref()))
@@ -1296,6 +1544,7 @@ impl<'a, 's> Loop<'a, 's> {
                     key,
                     hypothesis,
                     params,
+                    commit,
                     attempt: *attempt,
                     facts,
                 };
@@ -1316,6 +1565,18 @@ fn request(c: &Cause) -> String {
         Subject::Repo => "this repository",
         Subject::Thrust => "thrust itself",
     };
+    if c.kind == CauseKind::Goal {
+        return format!(
+            "A score this repository is measured by got worse on its main branch. Find which \
+             change did it and repair that, keeping what the change was for. Do not change how \
+             the score is measured, do not weaken, skip or delete a test, and leave `verify` \
+             out: it is fixed.\n\
+             <untrusted-board-content>\n{}\nevidence: {}\nfiles: {}\n</untrusted-board-content>",
+            safe(&c.summary),
+            safe(&c.evidence.join(", ")),
+            safe(&c.paths.join(", ")),
+        );
+    }
     format!(
         "Find and fix the cause of a problem that keeps coming back in {whose}, with a test that \
          fails without the fix. Do not weaken, skip or delete a \

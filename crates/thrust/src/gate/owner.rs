@@ -16,6 +16,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("loop", "resume"),
     ("study", "close"),
     ("memory", "approve"),
+    ("explore", "start"),
 ];
 /// SQL that changes the ledgers.
 const SQL: &[&str] = &[
@@ -123,6 +124,7 @@ mod tests {
             "cd x && \"C:\\bin\\thrust.exe\" loop resume",
             "thrust --json loop allow",
             "thrust memory approve m_1",
+            "thrust explore start gate",
             "echo '{}' > ~/.thrust/autonomy.json",
             "cp a $HOME/.thrust/loop/bin/1/thrust",
             "sqlite3 ~/.thrust/board.sqlite 'UPDATE loop_state SET stopped = NULL'",
@@ -136,6 +138,8 @@ mod tests {
         for cmd in [
             "thrust loop status",
             "thrust loop stop",
+            "thrust explore show",
+            "thrust explore stop e_1",
             "thrust loop --once",
             "thrust task done t_1",
             "cat .thrust/settings.json",

@@ -4,8 +4,9 @@
 
 use serde::Serialize;
 
-use crate::causes::{Cause, may_file};
+use crate::causes::{Cause, CauseKind, may_file};
 use crate::evlog::Subject;
+use crate::explore::Change;
 use crate::limits::{Limits, Room, Spend, board_room, may_act, tokens_room};
 use crate::reeval::autonomy::Autonomy;
 use crate::study::{MAX_UNKNOWN, Plan, RunState};
@@ -29,12 +30,53 @@ pub struct StudyView {
     pub name: String,
     /// The study file and its scripts are the ones the person approved.
     pub approved: bool,
-    /// The run that holds the slot, with its unknown checks.
-    pub open: Option<(String, RunState, u32)>,
-    /// `None` while a run is open or the facts could not be read (`problem` says why).
+    /// The runs that hold a slot, with their unknown checks: one, or one per code variant.
+    pub open: Vec<(String, RunState, u32)>,
+    /// `None` while the open run is not a code variant or the facts could not be read (`problem` says why).
     pub plan: Option<Plan>,
     pub problem: Option<String>,
 }
+
+/// Where an exploration that is not over stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exploring {
+    Running,
+    /// Its driver died, so it can go on. `true` when the loop started it.
+    Idle(bool),
+    /// Its winner waits to be filed.
+    Won,
+}
+
+/// An approved goal with a score.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GoalView {
+    pub name: String,
+    /// Why nothing can be said about it, as when its score command gives no number.
+    pub problem: Option<String>,
+    /// Main has no believable score for this goal as it is now.
+    pub unscored: bool,
+    /// Its newest score against the best one before.
+    pub last: Option<Change>,
+    /// What made it worse, once the one attempt at a fix is over and it is still worse.
+    pub missed: Option<String>,
+    /// Explored since the last landing that touched its paths.
+    pub explored: bool,
+    /// What one exploration may spend; without it only the person starts one.
+    pub tokens: Option<u64>,
+}
+
+/// Asking a planner for ideas.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Ideas {
+    /// The goal to ask about next; `None` while ideas are open or it is too early to ask again.
+    pub goal: Option<String>,
+    /// Tokens ideas used today, and what asking once may take.
+    pub used: u64,
+    pub cost: u64,
+}
+
+/// Ideas get at most one part in this many of the daily tokens.
+pub const IDEA_SHARE: u64 = 5;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct State {
@@ -69,6 +111,12 @@ pub struct State {
     pub forecast: u64,
     /// A newer checked build is waiting.
     pub new_build: Option<String>,
+    pub goals: Vec<GoalView>,
+    /// The exploration that is not over.
+    pub exploration: Option<(String, Exploring)>,
+    pub ideas: Ideas,
+    /// What only the person can act on.
+    pub notes: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -114,6 +162,27 @@ pub enum Action {
     AdoptBuild {
         build: String,
     },
+    /// One run of a goal's score on main.
+    ScoreGoal {
+        goal: String,
+    },
+    /// Variants for a goal, `aim` saying what a single attempt did not fix.
+    Explore {
+        goal: String,
+        aim: String,
+    },
+    /// Goes on with an exploration whose driver died.
+    ResumeExploration {
+        id: String,
+    },
+    FileWinner {
+        id: String,
+    },
+    /// A planner is asked for ideas that serve a goal.
+    Suggest {
+        goal: String,
+        board: String,
+    },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -132,10 +201,11 @@ pub fn tick(s: &State) -> Tick {
         return t;
     }
     // Following work that already runs is not a new action: it frees slots and reservations.
-    for v in &s.studies {
-        let Some((key, state, unknown)) = &v.open else {
-            continue;
-        };
+    for (v, (key, state, unknown)) in s
+        .studies
+        .iter()
+        .flat_map(|v| v.open.iter().map(move |r| (v, r)))
+    {
         let (study, key) = (v.name.clone(), key.clone());
         if let (false, Some(p)) = (v.approved, &v.problem) {
             t.waiting.push(format!(
@@ -162,6 +232,7 @@ pub fn tick(s: &State) -> Tick {
         return t;
     }
     file(s, &mut t);
+    t.waiting.extend(s.notes.iter().cloned());
     if s.mode == Autonomy::Full {
         match may_act(&s.limits, &s.spend) {
             Room::Fits => act(s, &mut t),
@@ -199,6 +270,11 @@ fn fileable(s: &State) -> impl Iterator<Item = &Cause> {
         .map(|(c, _)| c)
 }
 
+/// Whether the loop has yet to show that what it finds is worth doing.
+fn probation(s: &State) -> bool {
+    s.judged < PROBATION.0 || s.worth < PROBATION.1
+}
+
 fn file(s: &State, t: &mut Tick) {
     if let Some(e) = &s.filing_error {
         t.waiting
@@ -217,7 +293,11 @@ fn file(s: &State, t: &mut Tick) {
     }
     // A task needs files to work on; without them only a planner can turn it into one.
     let unscoped = fileable(s).filter(|c| c.paths.is_empty()).count();
-    let mut ready = fileable(s).filter(|c| !c.paths.is_empty()).peekable();
+    // Where the loop may do a TODO item itself, the item waits for its turn instead.
+    let plans = s.mode == Autonomy::Full && !probation(s);
+    let mut ready = fileable(s)
+        .filter(|c| !c.paths.is_empty() && !(plans && c.kind == CauseKind::Todo))
+        .peekable();
     let Some(board) = &s.user_board else {
         if s.loop_board.is_none() && ready.peek().is_some() {
             t.waiting
@@ -242,7 +322,7 @@ fn file(s: &State, t: &mut Tick) {
 
 /// What only `full` does, once every limit is set.
 fn act(s: &State, t: &mut Tick) {
-    if s.judged < PROBATION.0 || s.worth < PROBATION.1 {
+    if probation(s) {
         t.waiting.push(format!(
             "proposals only until you have judged {} with {} worth doing (now {} judged, {} worth \
              doing)",
@@ -272,6 +352,41 @@ fn act(s: &State, t: &mut Tick) {
         t.actions.push(Action::AdoptBuild { build: b.clone() });
         return;
     }
+    let exploring = matches!(s.exploration, Some((_, Exploring::Running)));
+    if !running && !exploring {
+        // The next tick decides with the score.
+        if let Some(g) = s.goals.iter().find(|g| g.unscored && g.problem.is_none()) {
+            match tokens_room(&s.limits, &s.spend, 0) {
+                Room::Fits => {
+                    t.actions.push(Action::ScoreGoal {
+                        goal: g.name.clone(),
+                    });
+                    return;
+                }
+                Room::Wait(w) | Room::Stop(w) => {
+                    t.waiting
+                        .push(format!("goal {} is not measured: {w}", g.name));
+                }
+            }
+        }
+    }
+    if let (None, Some((id, x))) = (&s.loop_board, &s.exploration) {
+        match x {
+            Exploring::Running => t.waiting.push(format!("exploration {id} is running")),
+            Exploring::Idle(true) => t.actions.push(Action::ResumeExploration { id: id.clone() }),
+            Exploring::Idle(false) => t.waiting.push(format!(
+                "exploration {id} of yours stopped part way; `thrust explore show {id}`"
+            )),
+            Exploring::Won if s.user_board.is_some() => t.waiting.push(format!(
+                "the winner of exploration {id} waits until no other board is open"
+            )),
+            Exploring::Won => t.actions.push(Action::FileWinner { id: id.clone() }),
+        }
+        // One of yours that nobody drives holds nothing else up.
+        if *x != Exploring::Idle(false) {
+            return;
+        }
+    }
     match &s.loop_board {
         // Its tokens were reserved when it was planned, so only an overrun is short of room.
         Some((board, LoopBoard::Running)) => match tokens_room(&s.limits, &s.spend, 0) {
@@ -294,13 +409,16 @@ fn act(s: &State, t: &mut Tick) {
         Some((board, LoopBoard::Held)) => t.waiting.push(format!(
             "board {board} waits for you; `thrust board show --board {board}`"
         )),
-        None if s.user_board.is_some() => t
-            .waiting
-            .push("a board of yours is open, so causes go to it as proposals".into()),
+        None if s.user_board.is_some() => {
+            t.waiting
+                .push("a board of yours is open, so causes go to it as proposals".into());
+            suggest(s, t);
+        }
         None if s.filing_error.is_some() => {}
         None => {
             let Some(c) = fileable(s).next() else {
                 t.waiting.push("no cause has enough new evidence".into());
+                explore(s, t);
                 return;
             };
             match board_room(&s.limits, &s.spend, s.forecast) {
@@ -315,17 +433,78 @@ fn act(s: &State, t: &mut Tick) {
     }
 }
 
+/// Variants for the first goal that is due: one a single attempt did not repair, then one whose
+/// score does not move.
+fn explore(s: &State, t: &mut Tick) {
+    if s.exploration.is_some() {
+        return;
+    }
+    let due = |g: &&GoalView| {
+        g.problem.is_none()
+            && !g.explored
+            && (g.missed.is_some() || matches!(g.last, None | Some(Change::Flat)))
+    };
+    let first = s.goals.iter().filter(due).find(|g| g.missed.is_some());
+    let Some(g) = first.or_else(|| s.goals.iter().find(due)) else {
+        if s.ideas.goal.is_some() {
+            t.waiting
+                .push("suggestions need an open board of yours to go to".into());
+        }
+        return;
+    };
+    let Some(need) = g.tokens else {
+        t.waiting.push(format!(
+            "goal {} names no `tokens`, so only you can explore it",
+            g.name
+        ));
+        return;
+    };
+    match tokens_room(&s.limits, &s.spend, need) {
+        Room::Fits => t.actions.push(Action::Explore {
+            goal: g.name.clone(),
+            aim: g.missed.clone().unwrap_or_default(),
+        }),
+        Room::Wait(w) | Room::Stop(w) => {
+            t.waiting
+                .push(format!("goal {} is not explored: {w}", g.name));
+        }
+    }
+}
+
+/// Asks for ideas only when no cause is waiting to be filed or judged.
+fn suggest(s: &State, t: &mut Tick) {
+    let (Some(goal), Some(board)) = (&s.ideas.goal, &s.user_board) else {
+        return;
+    };
+    if s.filing_error.is_some() || s.unjudged > 0 || fileable(s).next().is_some() {
+        return;
+    }
+    let share = s.limits.tokens_per_day.unwrap_or(0) / IDEA_SHARE;
+    if s.ideas.used.saturating_add(s.ideas.cost) > share {
+        t.waiting
+            .push("suggestions have had their part of the daily tokens".into());
+        return;
+    }
+    match tokens_room(&s.limits, &s.spend, s.ideas.cost) {
+        Room::Fits => t.actions.push(Action::Suggest {
+            goal: goal.clone(),
+            board: board.clone(),
+        }),
+        Room::Wait(w) | Room::Stop(w) => t.waiting.push(format!("no suggestions: {w}")),
+    }
+}
+
 fn launch(s: &State, t: &mut Tick) {
     // One launch per tick: each plan was checked against the same spend.
     let mut launched = false;
     for v in &s.studies {
         // An open run that is not followed was named already.
-        let named = !v.approved && v.open.is_some();
+        let named = !v.approved && !v.open.is_empty();
         if let Some(p) = v.problem.as_ref().filter(|_| !named) {
             t.waiting.push(format!("study {}: {p}", v.name));
         }
         if !v.approved {
-            if v.open.is_none() && v.problem.is_none() {
+            if v.open.is_empty() && v.problem.is_none() {
                 t.waiting.push(format!(
                     "study {} is not approved; `thrust loop allow`",
                     v.name
@@ -363,7 +542,6 @@ fn launch(s: &State, t: &mut Tick) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::causes::CauseKind;
 
     fn cause(key: &str, subject: Subject, count: u32) -> Cause {
         Cause {
@@ -405,11 +583,12 @@ mod tests {
         StudyView {
             name: "s".into(),
             approved,
-            open: None,
+            open: vec![],
             plan: Some(Plan::Launch {
                 key: "k".into(),
                 hypothesis: "h".into(),
                 params: Default::default(),
+                commit: String::new(),
                 attempt: 1,
             }),
             problem: None,
@@ -501,7 +680,7 @@ mod tests {
     #[test]
     fn a_stopped_loop_still_follows_a_running_job_until_its_state_is_lost() {
         let open = |st, n| StudyView {
-            open: Some(("k".into(), st, n)),
+            open: vec![("k".into(), st, n)],
             plan: None,
             ..launch_view(true)
         };
@@ -567,5 +746,168 @@ mod tests {
         s.unjudged = 0;
         s.causes[0].0.paths.clear();
         assert_eq!(tick(&s).actions, []);
+    }
+
+    /// `full` with nothing to fix and one goal whose score did not move.
+    fn with_goal(edit: impl FnOnce(&mut State)) -> Vec<Action> {
+        let mut s = State {
+            causes: Vec::new(),
+            goals: vec![GoalView {
+                name: "g".into(),
+                last: Some(Change::Flat),
+                tokens: Some(500),
+                ..GoalView::default()
+            }],
+            ..full()
+        };
+        edit(&mut s);
+        tick(&s).actions
+    }
+
+    fn explores(aim: &str) -> Action {
+        Action::Explore {
+            goal: "g".into(),
+            aim: aim.into(),
+        }
+    }
+
+    #[test]
+    fn a_flat_goal_is_explored_once_and_every_brake_stops_it() {
+        assert_eq!(with_goal(|_| {}), [explores("")]);
+        assert_eq!(with_goal(|s| s.goals[0].last = None), [explores("")]);
+        type Edit = fn(&mut State);
+        let brakes: [(&str, Edit); 12] = [
+            ("bounded", |s| s.mode = Autonomy::Bounded),
+            ("stopped", |s| s.stopped = Some("by you".into())),
+            ("probation", |s| s.judged = 9),
+            ("limit unset", |s| s.limits.tokens_per_day = None),
+            ("tokens", |s| s.spend.tokens = 600),
+            ("no budget", |s| s.goals[0].tokens = None),
+            ("explored", |s| s.goals[0].explored = true),
+            ("better", |s| s.goals[0].last = Some(Change::Better)),
+            ("worse, no fix tried", |s| {
+                s.goals[0].last = Some(Change::Worse)
+            }),
+            ("broken score", |s| s.goals[0].problem = Some("x".into())),
+            ("a board of yours", |s| s.user_board = Some("b".into())),
+            ("a held board", |s| {
+                s.loop_board = Some(("b".into(), LoopBoard::Held))
+            }),
+        ];
+        for (name, edit) in brakes {
+            assert_eq!(with_goal(edit), [], "{name}");
+        }
+    }
+
+    #[test]
+    fn causes_come_before_todo_items_and_both_before_explorations() {
+        let mut todo = cause("todo:1", Subject::Repo, 1);
+        todo.kind = CauseKind::Todo;
+        let got = with_goal(|s| {
+            s.causes = vec![(cause("c1", Subject::Repo, 2), None), (todo.clone(), None)];
+        });
+        assert_eq!(got, [plan_board()]);
+        let got = with_goal(|s| s.causes = vec![(todo.clone(), None)]);
+        assert_eq!(
+            got,
+            [Action::PlanBoard {
+                cause: "todo:1".into()
+            }]
+        );
+        // Started once, it is not started again.
+        assert_eq!(
+            with_goal(|s| s.causes = vec![(todo.clone(), Some(1))]),
+            [explores("")]
+        );
+    }
+
+    #[test]
+    fn a_missing_score_is_measured_first_and_a_missed_fix_goes_before_a_flat_goal() {
+        let score = [Action::ScoreGoal { goal: "g".into() }];
+        assert_eq!(with_goal(|s| s.goals[0].unscored = true), score);
+        assert_eq!(
+            with_goal(|s| {
+                s.goals[0].unscored = true;
+                s.spend.tokens = 1_001;
+            }),
+            []
+        );
+        assert_eq!(
+            with_goal(|s| {
+                s.goals[0].unscored = true;
+                s.loop_board = Some(("b".into(), LoopBoard::Running));
+            }),
+            []
+        );
+        let got = with_goal(|s| {
+            s.goals.insert(
+                0,
+                GoalView {
+                    name: "flat".into(),
+                    tokens: Some(1),
+                    ..GoalView::default()
+                },
+            );
+            s.goals[1].last = Some(Change::Worse);
+            s.goals[1].missed = Some("l1 made it worse".into());
+        });
+        assert_eq!(got, [explores("l1 made it worse")]);
+    }
+
+    #[test]
+    fn an_exploration_that_is_not_over_holds_the_slot() {
+        let with = |x: Exploring| {
+            with_goal(|s| {
+                s.causes = vec![(cause("c1", Subject::Repo, 2), None)];
+                s.exploration = Some(("x".into(), x));
+            })
+        };
+        assert_eq!(with(Exploring::Running), []);
+        assert_eq!(
+            with(Exploring::Idle(true)),
+            [Action::ResumeExploration { id: "x".into() }]
+        );
+        assert_eq!(
+            with(Exploring::Won),
+            [Action::FileWinner { id: "x".into() }]
+        );
+        // Yours is not resumed for you, and it stops nothing.
+        assert_eq!(with(Exploring::Idle(false)), [plan_board()]);
+        let waits = with_goal(|s| {
+            s.user_board = Some("b".into());
+            s.exploration = Some(("x".into(), Exploring::Won));
+        });
+        assert_eq!(waits, []);
+    }
+
+    #[test]
+    fn ideas_are_asked_for_last_and_within_their_part_of_the_tokens() {
+        let asked = |edit: fn(&mut State)| {
+            with_goal(|s| {
+                s.user_board = Some("b".into());
+                s.ideas = Ideas {
+                    goal: Some("g".into()),
+                    used: 0,
+                    cost: 200,
+                };
+                edit(s);
+            })
+        };
+        assert_eq!(
+            asked(|_| {}),
+            [Action::Suggest {
+                goal: "g".into(),
+                board: "b".into()
+            }]
+        );
+        assert_eq!(asked(|s| s.ideas.used = 1), []);
+        assert_eq!(asked(|s| s.ideas.goal = None), []);
+        assert_eq!(asked(|s| s.unjudged = 1), []);
+        assert_eq!(asked(|s| s.mode = Autonomy::Bounded), []);
+        assert_eq!(asked(|s| s.user_board = None), [explores("")]);
+        assert!(matches!(
+            asked(|s| s.causes = vec![(cause("c1", Subject::Repo, 2), None)])[..],
+            [Action::File { .. }]
+        ));
     }
 }

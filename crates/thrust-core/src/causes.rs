@@ -14,6 +14,8 @@ CauseKind {
     Prediction => "prediction",
     Tuned => "tuned",
     Study => "study",
+    Goal => "goal",
+    Todo => "todo",
 });
 
 impl CauseKind {
@@ -23,7 +25,11 @@ impl CauseKind {
         match self {
             CauseKind::Failure | CauseKind::Landing => 2,
             CauseKind::Infra => 3,
-            CauseKind::Prediction | CauseKind::Tuned | CauseKind::Study => 1,
+            CauseKind::Prediction
+            | CauseKind::Tuned
+            | CauseKind::Study
+            | CauseKind::Goal
+            | CauseKind::Todo => 1,
         }
     }
 }
