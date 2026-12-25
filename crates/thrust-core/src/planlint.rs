@@ -137,7 +137,8 @@ pub struct LintContext<'a> {
     pub learned: Option<&'a crate::learned::Learned>,
     /// The repo's structure guide, for the three structure lints.
     pub structure: Option<&'a crate::structure::Guide>,
-    /// Non-blank lines of the map's non-test files.
+    /// Non-blank lines of the map's non-test files; a file too large for the map counts its
+    /// newlines.
     pub locs: Option<&'a BTreeMap<String, u32>>,
     /// Every tracked path, for the files `files` (the map's) leaves out.
     pub tracked: Option<&'a BTreeSet<String>>,

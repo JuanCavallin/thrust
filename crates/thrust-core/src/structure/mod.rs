@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::glob::Glob;
+use crate::glob::{Glob, expand_braces};
 use crate::scope::{Scope, to_repo_path};
 
 mod judge;
@@ -94,7 +94,8 @@ pub struct Guide {
 impl Guide {
     /// `text` as a guide; `Err` names what is wrong.
     pub fn parse(text: &str) -> Result<Guide, String> {
-        let guide: Guide = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        let guide: Guide = serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(text))
+            .map_err(|e| e.to_string())?;
         guide.check()?;
         Ok(guide)
     }
@@ -157,14 +158,32 @@ impl Guide {
 /// A `repo:` prefix is refused: the guide belongs to one repo.
 fn check_glob(raw: &str) -> Result<(), String> {
     let glob = Glob::parse(raw, false).map_err(|e| e.to_string())?;
+    let expanded = expand_braces(raw).map_err(|e| e.to_string())?;
+    if let Some(dir) = expanded.iter().find(|g| g.ends_with('/')) {
+        return Err(format!("a trailing slash matches nothing: write `{dir}**`"));
+    }
     match glob.repo() {
         Some(_) => Err("a `repo:` prefix is not allowed".to_owned()),
         None => Ok(()),
     }
 }
 
-fn matches(glob: &str, path: &str) -> bool {
-    match (Scope::parse(&[glob], false), to_repo_path(path)) {
+/// The globs an area, `mayNotImport` or allow entry stands for: a last segment without a wildcard
+/// also covers everything under it.
+pub fn entry_globs(entry: &str) -> Vec<String> {
+    let mut globs = Vec::new();
+    for glob in expand_braces(entry).unwrap_or_else(|_| vec![entry.to_owned()]) {
+        let last = glob.rsplit('/').next().unwrap_or_default();
+        if !last.contains(['*', '?']) {
+            globs.push(format!("{glob}/**"));
+        }
+        globs.push(glob);
+    }
+    globs
+}
+
+fn matches(entry: &str, path: &str) -> bool {
+    match (Scope::parse(&entry_globs(entry), false), to_repo_path(path)) {
         (Ok(scope), Ok(path)) => scope.matches(&path),
         _ => false,
     }
@@ -394,5 +413,58 @@ mod tests {
             }
         );
         assert!(g.areas.is_empty());
+    }
+
+    #[test]
+    fn a_name_without_a_wildcard_covers_what_is_under_it() {
+        let cases = [
+            ("src/db", "src/db", true),
+            ("src/db", "src/db/a.rs", true),
+            ("src/db", "src/db/x/a.rs", true),
+            ("src/db", "src/dbx/a.rs", false),
+            ("src/{db,api}", "src/api/a.rs", true),
+            ("src", "src/a.rs", true),
+            ("src", "web/src", true),
+            ("src", "web/src/a.rs", false),
+            ("src", "srcx/a.rs", false),
+            ("src/*", "src/db/a.rs", false),
+        ];
+        for (entry, path, want) in cases {
+            let g = guide(&format!(
+                r#"{{"version":1,"areas":[{{"path":"{entry}"}},
+                {{"path":"**/*.zz","mayNotImport":["{entry}"]}}],
+                "allow":[{{"path":"{entry}","rule":"THIN_FILE","reason":"r"}}]}}"#
+            ));
+            assert_eq!(g.area_for(path).is_some(), want, "{entry} {path}");
+            assert_eq!(g.allows(path, Rule::ThinFile), want, "allow {entry} {path}");
+            let banned = &g.areas[1].may_not_import[0];
+            assert_eq!(matches(banned, path), want, "import {entry} {path}");
+        }
+    }
+
+    #[test]
+    fn a_trailing_slash_is_an_error_that_says_what_to_write() {
+        let cases = [
+            (r#""areas":[{"path":"{src/db/,lib}"}]"#, "areas[0].path"),
+            (r#""areas":[{"path":"src/db/"}]"#, "areas[0].path"),
+            (
+                r#""areas":[{"path":"a/**","mayNotImport":["src/db/"]}]"#,
+                "areas[0].mayNotImport[0]",
+            ),
+            (
+                r#""allow":[{"path":"src/db/","rule":"THIN_FILE","reason":"r"}]"#,
+                "allow[0].path",
+            ),
+        ];
+        for (rest, key) in cases {
+            let e = Guide::parse(&format!(r#"{{"version":1,{rest}}}"#)).unwrap_err();
+            assert!(e.contains(key) && e.contains("`src/db/**`"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_ignored() {
+        guide("\u{feff}{\"version\":1}");
+        assert!(Guide::parse("\u{feff}\u{feff}{\"version\":1}").is_err());
     }
 }

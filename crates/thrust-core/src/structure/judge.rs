@@ -51,8 +51,10 @@ pub struct Finding {
 pub fn judge(guide: &Guide, changes: &[Change<'_>]) -> Vec<Finding> {
     let mut out = Vec::new();
     for change in changes.iter().filter(|c| has_rules(c.head)) {
-        file(guide, change.head, change.base, &mut out);
-        if change.base.is_none() {
+        // A file entering the judged set has no base.
+        let base = change.base.filter(|b| has_rules(b));
+        file(guide, change.head, base, &mut out);
+        if base.is_none() {
             thin(guide, change.head, changes, &mut out);
         }
     }
@@ -501,5 +503,15 @@ mod tests {
         assert_eq!(json["rule"], "FILE_TOO_LARGE");
         assert_eq!(json["level"], "fail");
         assert_eq!(json["actual"], 801);
+    }
+
+    #[test]
+    fn a_file_that_stops_being_a_test_has_no_base() {
+        let mut old = shape("tests/a.rs", 900);
+        old.facts.is_test = true;
+        let new = shape("src/a.rs", 900);
+        let found = one(&block(), &new, Some(&old));
+        assert_eq!(rules(&found), [Rule::FileTooLarge]);
+        assert_eq!(found[0].base, None);
     }
 }
