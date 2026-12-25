@@ -296,6 +296,44 @@ pub fn change(better: Better, before: &[f64], after: &[f64]) -> Change {
     }
 }
 
+/// What a goal's measurements on main say, oldest first.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Trend {
+    /// The newest measurement against the reference; `None` while there is nothing to compare.
+    pub last: Option<Change>,
+    /// The measurement the newest one is compared with.
+    pub reference: usize,
+    /// The first measurement of the worse stretch the newest one is in.
+    pub worse_from: Option<usize>,
+}
+
+/// Follows a score over its measurements. The reference moves only to a better one, so many small
+/// steps down are noticed too. Empty measurements say nothing.
+pub fn trend(better: Better, runs: &[Vec<f64>]) -> Trend {
+    let mut t = Trend::default();
+    let mut seen = runs.iter().enumerate().filter(|(_, r)| !r.is_empty());
+    let Some((first, _)) = seen.next() else {
+        return t;
+    };
+    t.reference = first;
+    for (i, r) in seen {
+        let c = change(better, &runs[t.reference], r);
+        t.last = Some(c);
+        match c {
+            Change::Better => {
+                t.reference = i;
+                t.worse_from = None;
+            }
+            Change::Flat => t.worse_from = None,
+            Change::Worse => {
+                t.worse_from.get_or_insert(i);
+            }
+            Change::Unknown => {}
+        }
+    }
+    t
+}
+
 /// The number a score command printed: its last line that is not blank.
 pub fn read_score(output: &str) -> Option<f64> {
     output
@@ -520,5 +558,23 @@ mod tests {
         assert!(score_met(Better::Lower, 5.0, Some(5.0)));
         assert!(!score_met(Better::Lower, 5.0, Some(5.1)));
         assert!(!score_met(Better::Lower, 5.0, None));
+    }
+
+    #[test]
+    fn a_trend_keeps_the_best_score_as_its_reference() {
+        let two = |v: f64| vec![v, v];
+        let t = |v: &[Vec<f64>]| trend(Better::Higher, v);
+        assert_eq!(t(&[]), Trend::default());
+        assert_eq!(t(&[two(1.0)]).last, None);
+        let up = t(&[two(1.0), two(2.0)]);
+        assert_eq!((up.last, up.reference), (Some(Change::Better), 1));
+        // Worse twice: the first landing that made it worse stays the one to look at.
+        let down = t(&[two(3.0), vec![], two(2.0), two(1.0)]);
+        assert_eq!(down.last, Some(Change::Worse));
+        assert_eq!((down.reference, down.worse_from), (0, Some(2)));
+        let back = t(&[two(3.0), two(2.0), two(3.0)]);
+        assert_eq!((back.last, back.worse_from), (Some(Change::Flat), None));
+        // One run of a noisy score proves nothing.
+        assert_eq!(t(&[two(3.0), vec![1.0]]).last, Some(Change::Unknown));
     }
 }

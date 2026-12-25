@@ -416,7 +416,9 @@ pub const MIGRATIONS: &[&str] = &[
    CREATE TABLE goal_scores (
      repo_root TEXT NOT NULL, goal TEXT NOT NULL, goal_hash TEXT NOT NULL,
      commit_sha TEXT NOT NULL, scores_json TEXT NOT NULL, at TEXT NOT NULL,
-     PRIMARY KEY(repo_root, goal, goal_hash, commit_sha));"#,
+     PRIMARY KEY(repo_root, goal, goal_hash, commit_sha));
+   -- The code variant a study run ran; empty for the approved code.
+   ALTER TABLE study_runs ADD COLUMN commit_sha TEXT NOT NULL DEFAULT '';"#,
 ];
 
 /// The schema version this binary writes.

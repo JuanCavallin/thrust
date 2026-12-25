@@ -544,7 +544,7 @@ fn worktree_path(root: &Path, id: &str, name: &str) -> PathBuf {
 }
 
 /// A new detached worktree of `rev`, in place of whatever was at its path.
-fn fresh_worktree(root: &Path, id: &str, name: &str, rev: &str) -> Result<PathBuf> {
+pub(super) fn fresh_worktree(root: &Path, id: &str, name: &str, rev: &str) -> Result<PathBuf> {
     let git = Git::new(root);
     ensure_excluded(&git, &[WORKTREES_EXCLUDE.to_owned()])?;
     let path = worktree_path(root, id, name);
@@ -562,7 +562,7 @@ fn fresh_worktree(root: &Path, id: &str, name: &str, rev: &str) -> Result<PathBu
     Ok(path)
 }
 
-fn drop_worktree(svc: &Service<'_>, root: &Path, path: &Path) {
+pub(super) fn drop_worktree(svc: &Service<'_>, root: &Path, path: &Path) {
     if let Err(e) = worktree::remove(&Git::new(root), path, true) {
         crate::hooks::log_error(svc.store().path(), "explore", &format!("worktree: {e}"));
     }

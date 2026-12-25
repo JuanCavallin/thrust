@@ -185,7 +185,7 @@ impl<'a> Driver<'a> {
         let mut base = e.base.clone();
         if base.is_empty() {
             for _ in 0..BASE_RUNS {
-                match self.score(&base_wt, &e.start_commit, &score.command, score)? {
+                match run_score(&base_wt, &e.start_commit, &score.command, score)? {
                     Some(v) => base.push(v),
                     None => {
                         return Ok(Outcome::none(
@@ -865,40 +865,11 @@ impl<'a> Driver<'a> {
 
     // ---- scores --------------------------------------------------------------------------------
 
-    fn command(&self, wt: &Path, argv: &[String], timeout: Duration) -> Option<(i32, String)> {
-        let run = run_bounded(RunSpec {
-            argv: argv.iter().map(OsString::from).collect(),
-            cwd: wt.to_path_buf(),
-            env: EnvPolicy::StripBilling.with_overrides(
-                Vec::new(),
-                vec!["THRUST_SESSION".into(), "THRUST_HEADLESS".into()],
-            ),
-            stdin: None,
-            timeout,
-            output_cap: OUTPUT_CAP,
-        });
-        (!run.timed_out).then_some((run.exit, run.output_tail))
-    }
-
-    /// One run of a command that prints a score, on exactly `rev`. `None` when it fails, runs too
-    /// long or prints no number.
-    fn score(&self, wt: &Path, rev: &str, argv: &[String], score: &Score) -> Result<Option<f64>> {
-        put_at(wt, rev)?;
-        let timeout = Duration::from_secs(u64::from(score.timeout_minutes) * 60);
-        Ok(match self.command(wt, argv, timeout) {
-            Some((0, out)) => read_score(&out),
-            _ => None,
-        })
-    }
-
     /// The goal's checks, or one named test of them.
     fn passes(&self, wt: &Path, goal: &Goal, test: Option<&str>) -> Result<bool> {
         let mut argv = goal.verify.clone();
         argv.extend(test.map(str::to_owned));
-        Ok(matches!(
-            self.command(wt, &argv, VERIFY_TIMEOUT),
-            Some((0, _))
-        ))
+        Ok(matches!(command(wt, &argv, VERIFY_TIMEOUT), Some((0, _))))
     }
 
     fn score_step(&self, e: &Exploration, s: &StepRow, ready: &mut HashSet<u32>) -> Result<()> {
@@ -906,7 +877,7 @@ impl<'a> Driver<'a> {
         let score = score_of(goal)?;
         let rev = s.commit.as_deref().unwrap_or(&e.start_commit);
         let wt = self.worktree(e, s.variant, rev, ready)?;
-        let got = self.score(&wt, rev, &score.command, score)?;
+        let got = run_score(&wt, rev, &score.command, score)?;
         let met = match &s.expect {
             None => None,
             Some(Expect::Score(v)) => Some(score_met(score.better, *v, got)),
@@ -1031,7 +1002,7 @@ impl<'a> Driver<'a> {
         let goal = &e.spec;
         let score = score_of(goal)?;
         let argv = goal.confirm.as_ref().unwrap_or(&score.command);
-        let at_start = || self.score(base_wt, &e.start_commit, argv, score);
+        let at_start = || run_score(base_wt, &e.start_commit, argv, score);
         let same = if goal.confirm.is_some() {
             let (Some(a), Some(b)) = (at_start()?, at_start()?) else {
                 return Ok(Err("the confirm command gave no number at the start".into()));
@@ -1045,7 +1016,7 @@ impl<'a> Driver<'a> {
             if self.stop_asked(&e.id)? {
                 return Ok(Err(STOPPED.into()));
             }
-            let won = || self.score(wt, commit, argv, score);
+            let won = || run_score(wt, commit, argv, score);
             // Taking turns at going first keeps a drift of the machine out of the difference.
             let (a, b) = if i % 2 == 0 {
                 let a = at_start()?;
@@ -1291,6 +1262,37 @@ fn best_score(goal: &Goal, all: &[StepRow], variant: u32) -> Option<f64> {
 
 /// The worktree at `rev` without anything a worker or a check left. Ignored files stay: build
 /// caches are worth keeping, and the winner is confirmed in a worktree without them.
+fn command(wt: &Path, argv: &[String], timeout: Duration) -> Option<(i32, String)> {
+    let run = run_bounded(RunSpec {
+        argv: argv.iter().map(OsString::from).collect(),
+        cwd: wt.to_path_buf(),
+        env: EnvPolicy::StripBilling.with_overrides(
+            Vec::new(),
+            vec!["THRUST_SESSION".into(), "THRUST_HEADLESS".into()],
+        ),
+        stdin: None,
+        timeout,
+        output_cap: OUTPUT_CAP,
+    });
+    (!run.timed_out).then_some((run.exit, run.output_tail))
+}
+
+/// One run of a command that prints a score, on exactly `rev`. `None` when it fails, runs too
+/// long or prints no number.
+pub(in crate::service) fn run_score(
+    wt: &Path,
+    rev: &str,
+    argv: &[String],
+    score: &Score,
+) -> Result<Option<f64>> {
+    put_at(wt, rev)?;
+    let timeout = Duration::from_secs(u64::from(score.timeout_minutes) * 60);
+    Ok(match command(wt, argv, timeout) {
+        Some((0, out)) => read_score(&out),
+        _ => None,
+    })
+}
+
 fn put_at(wt: &Path, rev: &str) -> Result<()> {
     let git = Git::new(wt);
     git.run(&["update-ref", "--no-deref", "HEAD", rev])

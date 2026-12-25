@@ -10,6 +10,8 @@
 //!
 //! It gets its arguments from the environment (`THRUST_RUN_KEY`, `THRUST_STUDY_PARAMS`,
 //! `THRUST_STUDY_HYPOTHESIS`, `THRUST_STUDY_TRY`, `THRUST_SSH_HOST`), never from a shell line.
+//! A code variant's commands also get `THRUST_RUN_COMMIT`: the approved scripts run as they are,
+//! and the job they submit has to run the code of that commit.
 //! Exit 75 means no capacity, 77 a login the person has to do.
 
 use std::collections::BTreeMap;
@@ -25,6 +27,7 @@ use thrust_core::failures::clip;
 use thrust_core::study::{
     EXIT_CAPACITY, EXIT_LOGIN, Facts, JobState, Params, Run, RunState, Study, after_status,
 };
+use thrust_git::Git;
 use thrust_store::rusqlite::params;
 
 use super::{Result, Service, log};
@@ -114,7 +117,7 @@ pub fn runs(svc: &Service<'_>, repo_root: &str) -> Result<Vec<Run>> {
         let mut st = c.prepare_cached(
             "SELECT s.run_key, s.study, s.hypothesis, s.params_json, s.manifest, s.series,
                     s.heldout, s.state, s.attempt, s.unknown_checks, s.value, s.blocked_by,
-                    l.verdict
+                    l.verdict, s.commit_sha
              FROM study_runs s LEFT JOIN log_entries l ON l.id = s.log_id
              WHERE s.repo_root = ?1 ORDER BY s.launched_at, s.rowid",
         )?;
@@ -136,6 +139,7 @@ pub fn runs(svc: &Service<'_>, repo_root: &str) -> Result<Vec<Run>> {
                 verdict: r
                     .get::<_, Option<String>>(12)?
                     .and_then(|v| Verdict::parse(&v)),
+                commit: r.get(13)?,
             })
         })?;
         Ok(rows.collect::<thrust_store::rusqlite::Result<_>>()?)
@@ -161,6 +165,8 @@ pub struct Launch<'a> {
     pub key: &'a str,
     pub hypothesis: &'a str,
     pub params: &'a Params,
+    /// The code variant's commit; empty for the approved code.
+    pub commit: &'a str,
     pub attempt: u32,
     pub facts: &'a Facts,
 }
@@ -192,7 +198,10 @@ pub fn launch(
             &log::NewEntry {
                 subject: Subject::Repo,
                 kind: EntryKind::Study,
-                choice: clip(&format!("run {} {}: {}", s.name, h.id, h.text), 400),
+                choice: clip(
+                    &format!("run {} {}{}: {}", s.name, h.id, code_note(l.commit), h.text),
+                    400,
+                ),
                 rejected: vec![],
                 evidence: vec![format!("study_runs:{}", l.key)],
                 board_id: None,
@@ -211,8 +220,9 @@ pub fn launch(
         let at = tx.now();
         let n = tx.execute(
             "INSERT INTO study_runs(repo_root, run_key, study, hypothesis, params_json, manifest, config,
-               series, heldout, state, attempt, gpu_hours, log_id, launched_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?13, ?7, ?8, 'launching', ?9, ?10, ?11, ?12, ?12)
+               series, heldout, state, attempt, gpu_hours, log_id, launched_at, updated_at,
+               commit_sha)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?13, ?7, ?8, 'launching', ?9, ?10, ?11, ?12, ?12, ?14)
              ON CONFLICT(repo_root, run_key) DO UPDATE SET state = 'launching', attempt = ?9,
                unknown_checks = 0, job_id = NULL, log_id = ?11, launched_at = ?12, updated_at = ?12,
                config = ?13, prior_gpu_hours = prior_gpu_hours + gpu_hours
@@ -230,7 +240,8 @@ pub fn launch(
                 s.budget.gpu_hours(),
                 log_id,
                 at,
-                config
+                config,
+                l.commit
             ],
         )?;
         if n == 0 {
@@ -252,6 +263,7 @@ pub fn launch(
     env.push(("THRUST_STUDY_HYPOTHESIS", l.hypothesis.to_owned()));
     env.push(("THRUST_STUDY_TRY", nth.to_string()));
     env.push(("THRUST_STUDY_ATTEMPT", l.attempt.to_string()));
+    env.extend(run_commit(l.commit));
     match command(root, &s.commands.launch, &env, SLOW) {
         Ok(v) => {
             let job = match &v["job_id"] {
@@ -308,7 +320,57 @@ fn run_env(host: Option<&str>, run: &Run, nth: usize) -> Vec<(&'static str, Stri
     env.push(("THRUST_STUDY_HYPOTHESIS", run.hypothesis.clone()));
     env.push(("THRUST_STUDY_TRY", nth.to_string()));
     env.push(("THRUST_STUDY_ATTEMPT", run.attempt.to_string()));
+    env.extend(run_commit(&run.commit));
     env
+}
+
+fn run_commit(commit: &str) -> Option<(&'static str, String)> {
+    (!commit.is_empty()).then(|| ("THRUST_RUN_COMMIT", commit.to_owned()))
+}
+
+/// How a text names the code variant it is about.
+fn code_note(commit: &str) -> String {
+    match commit.get(..12) {
+        Some(c) => format!(" (code variant {c})"),
+        None => String::new(),
+    }
+}
+
+/// Why a code variant of `s` cannot be compared: its commit is not here, or it changes the study
+/// file or a script, so it would change how it is measured.
+pub fn variants_problem(root: &Path, s: &Study) -> Option<String> {
+    let git = Git::new(root);
+    for c in s.hypotheses.iter().flat_map(|h| &h.variants) {
+        let short = &c[..12];
+        let out = match git.run(&[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            &format!("HEAD...{c}"),
+        ]) {
+            Ok(o) => o,
+            Err(e) => {
+                return Some(format!(
+                    "code variant {short} cannot be compared with HEAD: {}",
+                    clean(&e.to_string(), 300)
+                ));
+            }
+        };
+        let changed = String::from_utf8_lossy(&out.stdout).into_owned();
+        let changed = changed.split('\0').find(|p| {
+            *p == thrust_core::study::STUDIES_FILE
+                || s.scripts
+                    .iter()
+                    .any(|x| thrust_core::scope::to_repo_path(x).is_ok_and(|x| x.as_str() == *p))
+        });
+        if let Some(p) = changed {
+            return Some(format!(
+                "code variant {short} changes {p}, which measures it"
+            ));
+        }
+    }
+    None
 }
 
 fn find(svc: &Service<'_>, repo_root: &str, key: &str) -> Result<(Run, usize)> {
@@ -529,17 +591,19 @@ pub fn collect(
 
 /// The step each study's latest result asks for.
 pub fn causes(svc: &Service<'_>, repo_root: &str) -> Result<Vec<Cause>> {
-    let latest: Vec<(String, String, Option<String>)> = svc.read(|c| {
+    let latest: Vec<(String, String, Option<String>, String)> = svc.read(|c| {
         let mut st = c.prepare_cached(
-            "SELECT study, run_key, next_step, max(collected_at) FROM study_runs
+            "SELECT study, run_key, next_step, commit_sha, max(collected_at) FROM study_runs
              WHERE repo_root = ?1 AND state = 'collected' GROUP BY study ORDER BY study",
         )?;
-        let rows = st.query_map([repo_root], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let rows = st.query_map([repo_root], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
         Ok(rows.collect::<thrust_store::rusqlite::Result<_>>()?)
     })?;
     Ok(latest
         .into_iter()
-        .filter_map(|(study, key, next)| {
+        .filter_map(|(study, key, next, commit)| {
             let next = next?;
             Some(Cause {
                 key: cause_key(CauseKind::Study, &format!("{study}:{key}")),
@@ -547,7 +611,7 @@ pub fn causes(svc: &Service<'_>, repo_root: &str) -> Result<Vec<Cause>> {
                 subject: Subject::Repo,
                 count: 1,
                 minutes: 0.0,
-                summary: clip(&format!("study {study}: {next}"), 200),
+                summary: clip(&format!("study {study}{}: {next}", code_note(&commit)), 200),
                 evidence: vec![format!("study_runs:{key}")],
                 paths: vec![],
             })
