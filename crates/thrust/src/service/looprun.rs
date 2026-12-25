@@ -221,8 +221,9 @@ pub fn spend(svc: &Service<'_>, repo_root: &str) -> Result<Spend> {
                       WHERE repo_root = ?1 AND intent_at >= ?2)
                   + (SELECT COALESCE(SUM(tokens), 0) FROM eval_runs
                       WHERE repo_root = ?1 AND at >= ?2)
-                  + (SELECT COALESCE(SUM(planner_tokens), 0) FROM explorations
-                      WHERE repo_root = ?1 AND created_at >= ?2)
+                  + (SELECT COALESCE(SUM(p.tokens), 0) FROM explore_spend p
+                      JOIN explorations x ON x.id = p.exploration_id
+                      WHERE x.repo_root = ?1 AND p.at >= ?2)
                   + (SELECT COALESCE(SUM(s.tokens), 0) FROM explore_steps s
                       JOIN explorations x ON x.id = s.exploration_id
                       WHERE x.repo_root = ?1 AND s.started_at >= ?2)",
@@ -245,8 +246,10 @@ pub fn spend(svc: &Service<'_>, repo_root: &str) -> Result<Spend> {
         }
         let left: i64 = c.query_row(
             "SELECT COALESCE(SUM(MAX(0, COALESCE(json_extract(x.goal_json, '$.tokens'), 0)
-                      - x.planner_tokens - (SELECT COALESCE(SUM(tokens), 0) FROM explore_steps
-                                            WHERE exploration_id = x.id))), 0)
+                      - (SELECT COALESCE(SUM(tokens), 0) FROM explore_spend
+                         WHERE exploration_id = x.id)
+                      - (SELECT COALESCE(SUM(tokens), 0) FROM explore_steps
+                         WHERE exploration_id = x.id))), 0)
              FROM explorations x WHERE x.repo_root = ?1 AND x.state = 'running'",
             [repo_root],
             |r| r.get(0),
@@ -1049,7 +1052,7 @@ impl<'a, 's> Loop<'a, 's> {
             Action::FileWinner { id } => {
                 let e = explore::get(self.svc, &self.repo_root, id).map_err(broke)?;
                 Ok(
-                    match explore::file(self.svc, &self.root, &e).map_err(broke)? {
+                    match explore::file(self.svc, &self.home, &self.root, &e).map_err(broke)? {
                         explore::Filed::Waits(b) => format!("waits until board {b} is over"),
                         explore::Filed::Board { id, held: true } => {
                             format!(

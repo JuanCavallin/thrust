@@ -108,7 +108,7 @@ impl Cx {
     ) -> Out {
         let mut said = String::new();
         if x.state == "won" {
-            said = match explore::file(svc, root, &x)? {
+            said = match explore::file(svc, &grant::default_dir(), root, &x)? {
                 Filed::Waits(board) => format!(
                     "The winner waits: board {board} is open. `thrust explore start {}` files it \
                      afterwards.",

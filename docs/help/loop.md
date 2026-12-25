@@ -58,12 +58,12 @@ The score's last line is a number; `files` is what it reads, put back before eac
 `confirm` (a last check on other data), `land` (`hold`, or `auto` with a `confirm`), `variants` (3), `steps`
 (6), `tokens`, `combine`. Approve one with `thrust loop allow --goal <name>`, until it or its files change.
 
-- `thrust explore start <goal>`, in any mode: tries several ideas side by side, each in its own worktree,
-  and files the best one if it beats the start. It waits for you unless the goal says `auto`.
+- `thrust explore start <goal>`, typed by you, in any mode: tries several ideas side by side, each
+  in its own worktree, and files the best one if it beats the start. It waits for you unless the goal says `auto`.
 - `thrust explore ls`, `show [<id>]`, `stop [<id>]`: the steps, scores and spend. Every attempt is kept at
   `refs/thrust/attempts/<id>/<variant>`.
-- `full` measures approved goals after landings. A worse score gets one fix, then an exploration if the fix
-  misses. A flat one is explored when nothing else waits.
+- `full` measures approved goals after landings, while the day has tokens left. A measurement uses this
+  computer's time and no tokens. A worse score gets one fix, then an exploration if the fix misses. A flat one is explored when nothing else waits.
 - With nothing to fix, it may suggest up to 3 ideas for a goal. They never land without your yes.
 
 The loop also takes up items of `TODO.md` (or the file `{"loop": {"todo": "docs/TODO.md"}}` names), one `##`

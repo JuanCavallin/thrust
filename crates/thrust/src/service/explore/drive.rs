@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use jiff::{SignedDuration, Timestamp};
+use jiff::Timestamp;
 use serde_json::{Map, Value, json};
 use thrust_core::evlog::{Check, Direction, EntryKind, Prediction, Subject};
 use thrust_core::explore::{
@@ -43,8 +43,6 @@ use crate::service::{BoardError, Code, Result, Service, err, grant};
 const BASE_RUNS: usize = 3;
 const PLANNER_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(60 * 60);
-/// How long to wait on a plan limit that names no reset time.
-const LIMIT_WAIT: Duration = Duration::from_secs(15 * 60);
 const OUTPUT_CAP: usize = 64 * 1024;
 /// Paths handed to one git command.
 const PATHS_PER_CALL: usize = 100;
@@ -80,6 +78,8 @@ struct Job {
     route: String,
     plan: String,
     expect: Option<Expect>,
+    /// `Some(false)`: the test it is to make pass passes already, which would show nothing.
+    met: Option<bool>,
 }
 
 struct Active {
@@ -241,8 +241,8 @@ impl<'a> Driver<'a> {
     fn charge(&self, id: &str, tokens: u64) -> Result<()> {
         self.svc.tx(|tx| {
             tx.execute(
-                "UPDATE explorations SET planner_tokens = planner_tokens + ?2 WHERE id = ?1",
-                params![id, i64::try_from(tokens).unwrap_or(i64::MAX)],
+                "INSERT INTO explore_spend (exploration_id, tokens, at) VALUES (?1, ?2, ?3)",
+                params![id, i64::try_from(tokens).unwrap_or(i64::MAX), tx.now()],
             )?;
             Ok(())
         })
@@ -320,9 +320,8 @@ impl<'a> Driver<'a> {
             }
             Ok(())
         })?;
-        for (n, (route, _)) in (1u32..).zip(&routes) {
-            (self.say)(&format!("variant {n}: {}", clip(route, 160)));
-        }
+        // The routes are the planner's words, so they are only in `explore show`.
+        (self.say)(&format!("{} routes to try", routes.len()));
         Ok(None)
     }
 
@@ -441,6 +440,16 @@ impl<'a> Driver<'a> {
                     }
                 }
             }
+            // Before any worker runs: a long test must not keep the batch from watching them.
+            for job in &mut jobs {
+                if self.stop_asked(&e.id)? {
+                    break;
+                }
+                if let Some(Expect::Test(t)) = &job.expect {
+                    let wt = self.worktree(e, job.variant, &job.from, &mut ready)?;
+                    job.met = self.passes(&wt, goal, Some(t))?.then_some(false);
+                }
+            }
             self.batch(e, base, jobs, &mut ready)?;
         }
     }
@@ -466,6 +475,7 @@ impl<'a> Driver<'a> {
             route: last.map_or_else(|| v.route.clone(), |s| s.route.clone()),
             plan: v.first_plan.clone(),
             expect: None,
+            met: None,
         };
         let Some(last) = last else {
             return Ok(Some(job));
@@ -560,8 +570,7 @@ impl<'a> Driver<'a> {
                 let a = active.remove(i);
                 mem.observe(a.session.memory_bytes());
                 if let End::PlanLimit(l) = &end {
-                    let after = SignedDuration::try_from(LIMIT_WAIT).unwrap_or_default();
-                    let at = l.reset_at.unwrap_or_else(|| Clock::now() + after);
+                    let at = crate::runner::pause_until(l, Clock::now());
                     (self.say)(&format!("plan limit: workers wait until {at}"));
                     resume_at = Some(resume_at.map_or(at, |t| t.max(at)));
                     self.requeue(e, a, &mut waiting, ready)?;
@@ -658,10 +667,9 @@ impl<'a> Driver<'a> {
     fn forget_running(&self, id: &str, variant: Option<u32>) -> Result<()> {
         self.svc.tx(|tx| {
             tx.execute(
-                "UPDATE explorations SET planner_tokens = planner_tokens +
-                   (SELECT COALESCE(SUM(tokens), 0) FROM explore_steps
-                    WHERE exploration_id = ?1 AND state = 'running' AND variant = COALESCE(?2, variant))
-                 WHERE id = ?1",
+                "INSERT INTO explore_spend (exploration_id, tokens, at)
+                 SELECT exploration_id, tokens, started_at FROM explore_steps
+                 WHERE exploration_id = ?1 AND state = 'running' AND variant = COALESCE(?2, variant)",
                 params![id, variant],
             )?;
             tx.execute(
@@ -700,11 +708,6 @@ impl<'a> Driver<'a> {
         ready: &mut HashSet<u32>,
     ) -> Result<Active> {
         let worktree = self.worktree(e, job.variant, &job.from, ready)?;
-        // A test that passes already shows nothing, so it is a miss from the start.
-        let met = match &job.expect {
-            Some(Expect::Test(t)) if self.passes(&worktree, &e.spec, Some(t))? => Some(false),
-            _ => None,
-        };
         let session = uuid::Uuid::new_v4().to_string();
         let wt = worktree.to_string_lossy().into_owned();
         let expect = job
@@ -726,7 +729,7 @@ impl<'a> Driver<'a> {
                     job.route,
                     job.plan,
                     expect,
-                    met,
+                    job.met,
                     wt,
                     tx.now()
                 ],

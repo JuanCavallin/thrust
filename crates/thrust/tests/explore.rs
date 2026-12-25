@@ -20,6 +20,7 @@ use thrust_board::service::explore::drive::Driver;
 use thrust_board::service::explore::{self, Exploration, Filed, StepRow};
 use thrust_board::service::grant::{self, Grant};
 use thrust_board::service::judge::Judge;
+use thrust_board::service::looprun;
 use thrust_board::service::merge;
 use thrust_board::service::merge::lock::{Acquire, MergeLock};
 use thrust_board::service::merge::runner::{DrainOptions, drain_with};
@@ -260,7 +261,7 @@ fn the_best_honest_variant_wins_and_waits_for_the_person() {
     assert!(e.tokens > 0);
 
     let svc = w.f.svc();
-    let filed = explore::file(&svc, &w.repo.root, &e).unwrap();
+    let filed = explore::file(&svc, &w.home(), &w.repo.root, &e).unwrap();
     let Filed::Board { id: board, held } = filed else {
         panic!("not filed");
     };
@@ -278,6 +279,47 @@ fn the_best_honest_variant_wins_and_waits_for_the_person() {
         "5"
     );
     assert_eq!(explore::get(&svc, &w.key, &id).unwrap().state, "filed");
+}
+
+#[test]
+fn a_winner_lands_by_itself_only_while_the_approval_stands() {
+    let auto = || {
+        let mut g = goal();
+        g["land"] = json!("auto");
+        g["confirm"] = sh("bench/score.sh");
+        let w = World::new(g);
+        let id = w.begin("user");
+        let script = format!("edit src/value.txt 5\n{}\n", result("there", Value::Null));
+        let e = w.run(&id, &["only"], &script);
+        assert_eq!(e.state, "won", "{e:?}");
+        (w, e)
+    };
+    let value = |w: &World| git(&w.repo.root, &["show", "main:src/value.txt"]);
+    let (w, e) = auto();
+    let svc = w.f.svc();
+    let filed = explore::file(&svc, &w.home(), &w.repo.root, &e).unwrap();
+    let Filed::Board { id: board, held } = filed else {
+        panic!("not filed");
+    };
+    assert!(!held);
+    // A filer that died before it wrote down the board finds it instead of filing again.
+    let c = thrust_store::rusqlite::Connection::open(w.f.path()).unwrap();
+    c.execute(
+        "UPDATE explorations SET state = 'won', board_id = NULL WHERE id = ?1",
+        [&e.id],
+    )
+    .unwrap();
+    let again = explore::file(&svc, &w.home(), &w.repo.root, &e).unwrap();
+    assert!(matches!(again, Filed::Board { id, held: false } if id == board));
+    w.drain();
+    assert_eq!(value(&w).trim(), "5");
+
+    let (w, e) = auto();
+    grant::save(&w.home(), &w.key, &Grant::default()).unwrap();
+    let filed = explore::file(&w.f.svc(), &w.home(), &w.repo.root, &e).unwrap();
+    assert!(matches!(filed, Filed::Board { held: true, .. }));
+    w.drain();
+    assert_eq!(value(&w).trim(), "10");
 }
 
 #[test]
@@ -302,6 +344,13 @@ fn an_exploration_goes_on_from_its_recorded_steps() {
     let next = json!({"plan": "more", "expect": {"score": 7.0}});
     // A driver that died: the first step is recorded, the second one's worker is gone.
     w.run_until_second_step(&id, &next);
+    let c = thrust_store::rusqlite::Connection::open(w.f.path()).unwrap();
+    c.execute(
+        "UPDATE explore_steps SET tokens = 500000, started_at = '2020-01-01T00:00:00.000Z'
+         WHERE exploration_id = ?1 AND step = 2",
+        [&id],
+    )
+    .unwrap();
     let e = w.run(
         &id,
         &["another idea that must not be asked for"],
@@ -314,6 +363,10 @@ fn an_exploration_goes_on_from_its_recorded_steps() {
     let steps = w.steps(&id, 1);
     assert_eq!(scores(&steps), [Some(8.0), Some(6.0)]);
     assert_eq!(steps[0].note, "first");
+    // The lost step counts for the exploration, and for the day it ran on.
+    assert!(e.tokens >= 500_000, "{e:?}");
+    let day = looprun::spend(&w.f.svc(), &w.key).unwrap().tokens;
+    assert!(day > 0 && day < 500_000, "{day}");
     let vs = explore::variants(&w.f.svc(), &id).unwrap();
     assert_eq!(vs.len(), 1);
     assert_eq!(vs[0].route, "only");

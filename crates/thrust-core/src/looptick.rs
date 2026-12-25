@@ -356,10 +356,18 @@ fn act(s: &State, t: &mut Tick) {
     if !running && !exploring {
         // The next tick decides with the score.
         if let Some(g) = s.goals.iter().find(|g| g.unscored && g.problem.is_none()) {
-            t.actions.push(Action::ScoreGoal {
-                goal: g.name.clone(),
-            });
-            return;
+            match tokens_room(&s.limits, &s.spend, 0) {
+                Room::Fits => {
+                    t.actions.push(Action::ScoreGoal {
+                        goal: g.name.clone(),
+                    });
+                    return;
+                }
+                Room::Wait(w) | Room::Stop(w) => {
+                    t.waiting
+                        .push(format!("goal {} is not measured: {w}", g.name));
+                }
+            }
         }
     }
     if let (None, Some((id, x))) = (&s.loop_board, &s.exploration) {
@@ -817,6 +825,13 @@ mod tests {
     fn a_missing_score_is_measured_first_and_a_missed_fix_goes_before_a_flat_goal() {
         let score = [Action::ScoreGoal { goal: "g".into() }];
         assert_eq!(with_goal(|s| s.goals[0].unscored = true), score);
+        assert_eq!(
+            with_goal(|s| {
+                s.goals[0].unscored = true;
+                s.spend.tokens = 1_001;
+            }),
+            []
+        );
         assert_eq!(
             with_goal(|s| {
                 s.goals[0].unscored = true;
