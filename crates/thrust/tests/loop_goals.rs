@@ -388,3 +388,35 @@ fn suggestions_wait_for_judgement_and_are_not_repeated() {
         3
     );
 }
+
+#[test]
+fn a_loop_board_with_only_a_merge_left_is_kept() {
+    let w = World::new(&[]);
+    w.allow(true, false, false);
+    let b = w.board("c");
+    w.sql(
+        "UPDATE tasks SET status = 'review' WHERE board_id = ?1",
+        &[&b],
+    );
+    w.sql(
+        "INSERT INTO loop_boards (board_id, repo_root, cause_key, log_id, verify, state,
+                                  tokens_reserved, created_at)
+         VALUES (?1, ?2, 'goal:small', 'e1', '[]', 'running', 0, '2000-01-01T00:00:00.000Z')",
+        &[&b, &w.key],
+    );
+    w.sql(
+        "INSERT INTO merge_items (id, board_id, task_id, claim_token, branch, head_sha, state,
+                                  updated_at)
+         SELECT 'm1', board_id, id, 1, 'br', 'h', 'queued', 'now' FROM tasks WHERE board_id = ?1",
+        &[&b],
+    );
+    let kept = "SELECT count(*) FROM boards b JOIN loop_boards l ON l.board_id = b.id
+                WHERE b.status = 'running' AND l.state = 'running'";
+    let t = w.quiet();
+    assert_eq!(w.count(kept), 1, "{}", said(&t));
+
+    // With nothing left to finish it, it ends.
+    w.sql("UPDATE merge_items SET state = 'rejected'", &[]);
+    let t = w.quiet();
+    assert_eq!(w.count(kept), 0, "{}", said(&t));
+}
