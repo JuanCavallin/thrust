@@ -330,6 +330,17 @@ class CapTest(unittest.TestCase):
         self.assertIn("give `fields` only", prompts[1])
         self.assertIn("undefined: Nmu", prompts[2])
 
+    def test_the_planner_moves_shared_items_out_of_the_top_of_the_plan(self):
+        empty = "scaffold: the plan's interfaces.spec implies no file op"
+        prompts, _ = self.plan([empty, "scaffold: landed 5 ops as abc"],
+                               replies=('{"interfaces": {"spec": [{"name": "f"}]}}', "{}"))
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("of the task that writes it", prompts[1])
+
+    def test_a_plan_that_shares_nothing_is_not_corrected(self):
+        prompts, _ = self.plan(["scaffold: the plan's interfaces.spec implies no file op"])
+        self.assertEqual(len(prompts), 1)
+
     def test_a_scaffold_that_never_works_does_not_end_the_run(self):
         prompts, _ = self.plan(["scaffold: failed at build"] * 3)
         self.assertEqual(len(prompts), 3)

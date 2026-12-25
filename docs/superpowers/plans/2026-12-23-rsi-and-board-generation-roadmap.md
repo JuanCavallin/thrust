@@ -163,6 +163,20 @@ characters (fixed in `612ed99`), one was held for skipped tests (rule now in the
   a branch of its own while the planner can still correct it, and allows two corrections, not one.
 - So conflicts were cheap. Finished work that got stuck, and one cause fixed several times, cost more.
   `more-b7` carries the answers to both: see `2026-12-24-more-b7-bundle.md`.
+- `more-b7` (2026-12-24, unlimited workers, 1 GB reserve, one run) scored 96.2 on new work at 60 minutes and
+  55.7 at 30, and kept 95.9 of the existing checks. It cost $64.06 plus one cut-off session. At 60 minutes it is
+  level with the plain agent (96.0, about $70) and `more-b4` (94.9, $31.21); within 10 points is a tie. At 30
+  minutes it is behind both (88.9 and 71.3).
+  - It tested 7 of the 8 features. No scaffold landed: the planner put the shared items in the plan's top-level
+    `interfaces.spec`, which thrust ignores without an error. The wave now asks for a correction.
+  - Opus was $39.41 of the cost, Sonnet $23.33 and Haiku $1.32. The attach task took 21 minutes and $7.46,
+    against 8 minutes and $1.87 in `more-b4`. Attach, dates and the C linker all landed after minute 30.
+  - Merge checks took 30.7 minutes over 30 checks, against 39.0 over 22. Five conflicts took five short fix
+    sessions, $0.64 in all.
+  - Three checkup tasks about copied code ended as NO_PROGRESS: the worker judged the finding wrong, and `task done`
+    refuses a branch with no change. A worker needs a way to dismiss a finding.
+  - It mixes models, so it is not a like-for-like comparison with the plain agent, and it is the board's
+    seventh try against the plain agent's first.
 
 **Why more workers alone won't be enough.** The plan gave every SQL task `sqlengine/**` and every JS task
 `jsengine/**`, so they ran one after another although the features barely need each other. Replaying

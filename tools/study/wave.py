@@ -44,7 +44,8 @@ COMMANDS = ("\n\nWorkers are refused `go run`, `go build`, `sqlite3`, `git add -
 ROUTING = ("\n\nGive every task a `tier`, the cheapest that can do it without guessing: `cheap` for one that only adds "
            "tests, docs or wiring, `frontier` for contracts, new designs and algorithms that are hard to get right, "
            "`standard` for the rest.")
-SCAFFOLD = ("\n\nIn `interfaces.spec`, give every function and type that tasks share, each with `at` (its source file), "
+SCAFFOLD = ("\n\nIn the `interfaces.spec` of the task that writes it (a list at the top of the plan is ignored), give every "
+            "function and type that tasks share, each with `at` (its source file), "
             "the exact `sig` (for a struct its whole body, and no `fields`) and `implementer` (the key of the task that "
             "writes it). Give every type that another entry names. They are written as stubs before any task starts, so "
             "tasks that only call them need not wait for each other.")
@@ -247,6 +248,12 @@ def try_scaffold(args, env, path):
         said = f"scaffold: failed: {error}"
     finally:
         git(repo, "branch", "-D", branch)
+    if "implies no file op" in said:
+        # Thrust reads only the tasks' own lists, so entries at the top of the plan are dropped without a word.
+        top = json.loads(path.read_text(encoding="utf-8")).get("interfaces")
+        if isinstance(top, dict) and top.get("spec"):
+            return ("the plan's top-level `interfaces.spec` is ignored: move each entry into the `interfaces.spec` "
+                    "of the task that writes it")
     return said if said.startswith("scaffold: failed") else ""
 
 
