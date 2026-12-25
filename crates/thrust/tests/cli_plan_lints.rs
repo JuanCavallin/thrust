@@ -291,3 +291,66 @@ fn tier_missing_warns_without_failing_the_lint() {
     assert_eq!(tier[0]["severity"], "warn");
     assert!(!db.exists());
 }
+
+#[test]
+fn an_invalid_structure_file_fails_plan_lint() {
+    let bad = r#"{"version":1,"limits":{"fileLines":0}}"#;
+    let (d, db) = mapped_repo(&[("src/lib.rs", "pub fn a() {}\n")]);
+    let r = d.path();
+    std::fs::create_dir_all(r.join(".thrust")).unwrap();
+    std::fs::write(r.join(".thrust/structure.json"), bad).unwrap();
+    let plan = write_plan(
+        r,
+        "p.json",
+        "edit a",
+        vec![task("a", &["src/lib.rs"], &[], "cargo test", json!({}))],
+    );
+    // With a DB and without one, which lint still does not create.
+    let absent = r.join("none").join("board.sqlite");
+    for db in [&db, &absent] {
+        let (code, out, err) = thrust(r, db, &["plan", "lint", &plan]);
+        assert_ne!(code, 0, "{out}{err}");
+        let all = format!("{out}{err}");
+        assert!(all.contains("limits.fileLines"), "{all}");
+        assert!(all.contains("<untrusted-board-content>"), "{all}");
+    }
+    assert!(!absent.exists());
+}
+
+#[test]
+fn the_structure_guide_warns_about_full_and_misplaced_files() {
+    let full = "pub fn a() {}\n".repeat(11);
+    let guide = r#"{"version":1,"mode":"block","limits":{"fileLines":10},
+        "areas":[{"path":"src/**"}]}"#;
+    let (d, db) = mapped_repo(&[
+        ("src/lib.rs", "pub mod big;\n"),
+        ("src/big.rs", &full),
+        (".thrust/structure.json", guide),
+    ]);
+    let r = d.path();
+    let plan = write_plan(
+        r,
+        "p.json",
+        "edit",
+        vec![task(
+            "a",
+            &["src/big.rs", "tools/new.rs"],
+            &[],
+            "cargo test",
+            json!({}),
+        )],
+    );
+    let v = json_of(r, &db, &["plan", "lint", &plan], 1);
+    let large = lints_of(&v, "FILE_TOO_LARGE");
+    assert_eq!(large.len(), 1, "{v}");
+    assert_eq!(large[0]["severity"], "warn");
+    let misplaced = lints_of(&v, "MISPLACED_FILE");
+    assert_eq!(misplaced.len(), 1, "{v}");
+    assert_eq!(misplaced[0]["severity"], "error");
+
+    // Without a map the repo's files are unknown, so nothing is called new.
+    let absent = r.join("none").join("board.sqlite");
+    let v = json_of(r, &absent, &["plan", "lint", &plan], 0);
+    assert!(lints_of(&v, "MISPLACED_FILE").is_empty(), "{v}");
+    assert!(!absent.exists());
+}

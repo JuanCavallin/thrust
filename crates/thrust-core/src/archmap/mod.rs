@@ -43,6 +43,11 @@ pub fn lang_of(path: &str) -> Lang {
     extract::lang_of(path)
 }
 
+/// Whether a repo path is a test by its name or directory.
+pub(crate) fn is_test_path(path: &str) -> bool {
+    extract::is_test_path(path)
+}
+
 /// One file to extract facts from.
 pub struct SourceFile<'a> {
     pub path: &'a str,

@@ -619,3 +619,19 @@ fn plan_subplan_accepts_rejects_and_names_the_nesting() {
         .collect();
     assert_eq!(codes, ["CRITERIA_NOT_CONSERVED", "SCOPE_ESCAPES"]);
 }
+
+#[test]
+fn an_invalid_structure_file_fails_the_plan_lint_tool() {
+    let (d, db) = repo();
+    std::fs::create_dir_all(d.path().join(".thrust")).unwrap();
+    std::fs::write(
+        d.path().join(".thrust/structure.json"),
+        r#"{"version":1,"limits":{"fileLines":0}}"#,
+    )
+    .unwrap();
+    let args = json!({"plan": [task("a", "src/lib.rs")]});
+    let r = tool(d.path(), &db, None, "plan_lint", args);
+    assert!(is_error(&r), "{r}");
+    assert!(text(&r).contains("limits.fileLines"), "{r}");
+    assert!(!db.exists(), "plan lint never creates the DB");
+}

@@ -265,8 +265,14 @@ impl<'a> Cx<'a> {
         let Some(repo) = self.repo()?.cloned() else {
             return Ok((RepoFacts::default(), Priors::default()));
         };
+        let structure = crate::service::structure::load(&repo.toplevel)
+            .map_err(|msg| board_err(Code::Invalid, msg))?;
         if !build && !db_path().exists() {
-            return Ok((RepoFacts::default(), Priors::default()));
+            let facts = RepoFacts {
+                structure,
+                ..RepoFacts::default()
+            };
+            return Ok((facts, Priors::default()));
         }
         let svc = self.svc()?;
         let map = if build {
@@ -275,7 +281,9 @@ impl<'a> Cx<'a> {
             svc.arch_map_cached(&repo.toplevel)?
         };
         let priors = svc.calibrate_priors(&repo.key)?;
-        Ok((RepoFacts::from_map(map.as_ref()), priors))
+        let mut facts = RepoFacts::from_map(map.as_ref());
+        facts.structure = structure;
+        Ok((facts, priors))
     }
 
     fn lint(&self, args: &Map<String, Value>) -> Result<Value, CliError> {

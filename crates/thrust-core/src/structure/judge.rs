@@ -48,7 +48,7 @@ pub struct Finding {
 /// because an unchanged file cannot import a new one.
 pub fn judge(guide: &Guide, changes: &[Change<'_>]) -> Vec<Finding> {
     let mut out = Vec::new();
-    for change in changes.iter().filter(|c| judged(c.head)) {
+    for change in changes.iter().filter(|c| has_rules(c.head)) {
         file(guide, change.head, change.base, &mut out);
         if change.base.is_none() {
             thin(guide, change.head, changes, &mut out);
@@ -60,10 +60,10 @@ pub fn judge(guide: &Guide, changes: &[Change<'_>]) -> Vec<Finding> {
 /// Every current violation of `files`, and the pairs of them that change together.
 pub fn survey(guide: &Guide, files: &[Shape], coupling: &[Coupling]) -> Vec<Finding> {
     let mut out = Vec::new();
-    for shape in files.iter().filter(|s| judged(s)) {
+    for shape in files.iter().filter(|s| has_rules(s)) {
         file(guide, shape, None, &mut out);
     }
-    let known = |path: &str| files.iter().any(|s| s.facts.path == path && judged(s));
+    let known = |path: &str| files.iter().any(|s| s.facts.path == path && has_rules(s));
     for pair in coupling {
         let Coupling { a, b, degree, .. } = pair;
         if *degree < MIN_COCHANGE_DEGREE
@@ -91,8 +91,12 @@ pub fn survey(guide: &Guide, files: &[Shape], coupling: &[Coupling]) -> Vec<Find
 }
 
 /// Tests are exempt, and only source files have rules.
-fn judged(shape: &Shape) -> bool {
-    !shape.facts.is_test && shape.facts.lang != Lang::Other
+pub(crate) fn judged(is_test: bool, lang: Lang) -> bool {
+    !is_test && lang != Lang::Other
+}
+
+fn has_rules(shape: &Shape) -> bool {
+    judged(shape.facts.is_test, shape.facts.lang)
 }
 
 /// The rules that compare a file with its base.

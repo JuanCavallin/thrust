@@ -7,6 +7,7 @@ use crate::scope::{Scope, to_repo_path};
 
 mod judge;
 
+pub(crate) use judge::judged;
 pub use judge::{Change, Finding, Level, Shape, judge, survey};
 
 /// The guide's repo-relative path.
