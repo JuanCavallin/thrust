@@ -167,6 +167,10 @@ with or without `--force`, even if it cannot be parsed or is a dangling link.
 - `mode` is `warn` (the default) or `block`.
 - `path` and `mayNotImport` are globs with the syntax of a task's `writeScope`. If several areas
   match a file, the one with the longest literal prefix wins.
+- A `path` or `mayNotImport` entry whose last segment has no `*` or `?` also covers everything
+  under it (`src/db` is `src/db` and `src/db/**`); a trailing slash is an error.
+- The gate reads the file at the target branch and a worker reads its worktree's, so commit it to
+  the target branch.
 - An unknown key, unknown version or bad glob is an error that names it.
 - `allow` needs a reason.
 
@@ -178,9 +182,9 @@ with or without `--force`, even if it cannot be parsed or is a dangling link.
 | `FORBIDDEN_IMPORT` | a file imports a path in its area's `mayNotImport` |
 | `MISPLACED_FILE` | a new source file is in no area (only when `areas` is set) |
 
-`THIN_FILE` (a new file under 30 lines with one importer) and `CHANGES_TOGETHER` (two files the
-history couples, only with `--all`) are warnings in either mode. Test files are exempt from all
-rules.
+`THIN_FILE` (a new file under 30 non-blank lines with one importer; module roots and binaries are
+exempt) and `CHANGES_TOGETHER` (two files the history couples, only with `--all`) are warnings in
+either mode. Test files are exempt from all rules.
 
 ### `thrust structure check`
 
@@ -195,8 +199,10 @@ fails only if it adds a violation or worsens one. The base is `git merge-base HE
 
 - Exit 1: a new violation in `block` mode, an invalid file, or no usable base.
 - `--all` lists every current violation. It is a report, so it exits 0 when the file is valid.
+  It compares with no base, so `--all` with `--base` is refused.
 - Without the file it says so and exits 0.
-- It reads only, and never opens the board DB.
+- It leaves `HEAD`, the index and your files alone, but stores a snapshot of the tree in git's
+  object database. It never opens the board DB.
 
 `--json` prints `{ "v": 1, "mode", "base", "ok", "findings" }`. `mode` is the file's, and `base`
 is the commit compared with (`null` with `--all`; both are `null` without the file). A finding has

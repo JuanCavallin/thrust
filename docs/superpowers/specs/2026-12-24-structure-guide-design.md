@@ -85,6 +85,8 @@ For old violations:
   (default) or `block`.
 - `path` and `mayNotImport` are globs with the syntax of a task's `writeScope`. If several areas
   match a file, the one with the longest literal prefix wins.
+- An entry whose last segment has no `*` or `?` also covers everything under it (`src/db` is
+  `src/db` and `src/db/**`); a trailing slash is an error that says to write `src/db/**`.
 - An unknown key, unknown version or bad glob is an error that names the key.
 - `allow` needs a reason. `.thrust` is protected, so only a person edits this file.
 - No file means no feature: no output changes anywhere.
@@ -119,7 +121,8 @@ judged as a whole against the same tip.
 - `FILE_TOO_LARGE`, `HEADER_TOO_LONG`: fails if the file is over the limit and larger than at base.
 - `COMMENT_TOO_LONG`, `FORBIDDEN_IMPORT`: fails if the file has more violations than at base.
 - A renamed file is compared with its old path. A new file has no base, so each part of a split
-  must be within the limits.
+  must be within the limits. A file entering the judged set (a test renamed to production) has no
+  base either.
 
 The facts come from the architecture map (`FileFacts.loc`, `FileFacts.imports`), so the planner and
 the gate count in the same way. Comment blocks need a new scan next to it.
@@ -129,7 +132,8 @@ the gate count in the same way. Comment blocks need a new scan next to it.
 1. **Command:** `thrust structure check [--base <rev>] [--all] [--json]`. The default base is the
    merge base with the main branch. `--all` lists every current violation and is a report, so it
    exits 0. Otherwise it exits nonzero on a new violation in `block` mode or an invalid file. An
-   unknown base is an error, not a pass. It is read-only and needs no board.
+   unknown base is an error, not a pass. It leaves `HEAD`, the index and the files alone, stores a
+   snapshot of the tree in the object database, and needs no board.
 2. **Planner prompt:** a Structure section with the areas, placement rules, limits and the likely
    files that are at 80% of the limit or more. It is capped at 3,000 characters. With a
    structure file, the `minimal` angle asks for the fewest responsibilities touched, not the fewest
