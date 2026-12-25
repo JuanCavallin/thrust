@@ -352,6 +352,7 @@ fn green(
     Ok(GateOutcome::OwnedRed {
         tail: format!("{out}{why}"),
         split: Vec::new(),
+        structure: false,
     })
 }
 
