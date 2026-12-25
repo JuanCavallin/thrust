@@ -214,6 +214,7 @@ mod command {
     use std::process::Command;
 
     use serde_json::{Value, json};
+    use thrust_board::service::structure::prompt::MINIMAL_ANGLE;
 
     use crate::gitrepo::*;
 
@@ -403,5 +404,71 @@ mod command {
             assert_eq!(code, 0, "{args:?}: {out}{err}");
         }
         assert!(!repo.root.join("../no-board").exists());
+    }
+
+    /// `thrust plan prompt` for a request about `src/big.rs`, as JSON and as text.
+    fn planner(root: &Path) -> (Value, String) {
+        let run = |json: &[&str]| {
+            let out = Command::new(env!("CARGO_BIN_EXE_thrust"))
+                .args(["plan", "prompt", "--request", "split the big parser"])
+                .args(json)
+                .current_dir(root)
+                .env("THRUST_BOARD_DB", root.join("../no-board/board.sqlite"))
+                .env("HOME", root.join(".."))
+                .env("USERPROFILE", root.join(".."))
+                .env_remove("THRUST_SESSION")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        (serde_json::from_str(&run(&["--json"])).unwrap(), run(&[]))
+    }
+
+    fn minimal(prompt: &Value) -> &str {
+        let angles = prompt["angles"].as_array().unwrap();
+        let angle = angles.iter().find(|a| a["name"] == "minimal").unwrap();
+        angle["guidance"].as_str().unwrap()
+    }
+
+    #[test]
+    fn prompts_are_unchanged_without_a_guide() {
+        let repo = Repo::new();
+        add(&repo.root, "src/big.rs", BIG);
+        let (json, text) = planner(&repo.root);
+        assert!(json.get("structure").is_none(), "{json}");
+        assert!(!text.contains("## Structure"), "{text}");
+        assert!(!minimal(&json).contains("file limit"), "{json}");
+    }
+
+    #[test]
+    fn a_guide_shows_in_the_planner_prompt() {
+        let repo = repo(r#"{"version":1,"limits":{"fileLines":6}}"#);
+        add(&repo.root, "src/big.rs", BIG);
+        let (json, text) = planner(&repo.root);
+        assert_eq!(minimal(&json), MINIMAL_ANGLE);
+        let section = json["structure"].as_str().unwrap();
+        assert!(section.contains("src/big.rs (5 of 6 lines)"), "{section}");
+        assert!(text.contains(section), "{text}");
+        let at = |heading: &str| text.find(heading).unwrap();
+        assert!(at("## Likely files") < at("## Structure"), "{text}");
+        assert!(at("## Structure") < at("## Board state"), "{text}");
+    }
+
+    #[test]
+    fn an_invalid_guide_is_named_in_the_planner_prompt() {
+        let repo = repo(r#"{"version":1,"<bad>":true}"#);
+        add(&repo.root, "src/big.rs", BIG);
+        let (json, text) = planner(&repo.root);
+        let section = json["structure"].as_str().unwrap();
+        let named: Vec<&str> = section
+            .lines()
+            .filter(|l| l.contains(".thrust/structure.json"))
+            .collect();
+        assert_eq!(named.len(), 1, "{section}");
+        assert!(named[0].starts_with("- "), "{section}");
+        assert!(named[0].contains("&lt;bad>"), "{section}");
+        assert!(!text.contains("<bad>"), "{text}");
+        assert!(minimal(&json) != MINIMAL_ANGLE, "{json}");
     }
 }

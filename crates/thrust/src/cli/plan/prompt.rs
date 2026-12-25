@@ -24,6 +24,7 @@ use thrust_core::sim::estimate::{self as est, Priors, TaskFacts};
 use crate::cli::map::DEFAULT_BUDGET;
 use crate::cli::*;
 use crate::service::calibrate::{RepoFacts, plan_estimates};
+use crate::service::structure::prompt as structure;
 use crate::service::{MemoryStatus, Role};
 
 /// Likely files listed in the brief at most.
@@ -220,6 +221,8 @@ struct PromptOut {
     arch_map: MapOut,
     /// Files the request likely changes, from names and similar past landings.
     likely: Vec<LikelyOut>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    structure: Option<String>,
     boards: Vec<BoardOut>,
     related: Vec<RelatedOut>,
     memory: Vec<MemoryOut>,
@@ -305,7 +308,7 @@ impl Cx {
             fold,
         );
         // History is read only when there is a map to rank against.
-        let likely = match (&map, &repo, &svc) {
+        let likely: Vec<LikelyOut> = match (&map, &repo, &svc) {
             (Some(m), Some(r), Some(s)) if !request_text.trim().is_empty() => {
                 let history = s.landing_history(&r.toplevel).unwrap_or_default();
                 archmap::likely::likely_files(m, &request_text, &history, MAX_LIKELY)
@@ -319,6 +322,10 @@ impl Cx {
             }
             _ => Vec::new(),
         };
+        let (structure, guided) = repo.as_ref().map_or((None, false), |r| {
+            let paths: Vec<String> = likely.iter().map(|l| l.path.clone()).collect();
+            structure::for_planner(&r.toplevel, map.as_ref(), &paths)
+        });
         let arch_map = MapOut {
             available: map.is_some(),
             budget,
@@ -445,10 +452,17 @@ impl Cx {
             sections: &SECTIONS,
             angles: ANGLES
                 .iter()
-                .map(|&(name, guidance)| AngleOut { name, guidance })
+                .map(|&(name, guidance)| AngleOut {
+                    name,
+                    guidance: match name {
+                        "minimal" if guided => structure::MINIMAL_ANGLE,
+                        _ => guidance,
+                    },
+                })
                 .collect(),
             arch_map,
             likely,
+            structure,
             boards,
             related,
             memory,
@@ -798,6 +812,11 @@ fn render(o: &PromptOut) -> String {
             })
             .collect();
         s.push(untrusted(&lines, Cap::ALL));
+    }
+
+    if let Some(structure) = &o.structure {
+        s.push(String::new());
+        s.push(structure.clone());
     }
 
     s.push(String::new());

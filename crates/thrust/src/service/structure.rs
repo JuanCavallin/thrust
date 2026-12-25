@@ -1,6 +1,8 @@
 //! Reads the structure guide and judges what one commit changes against another (spec
 //! 2026-12-24). Both sides are read from git objects, so nothing is checked out.
 
+pub mod prompt;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
 use std::path::Path;

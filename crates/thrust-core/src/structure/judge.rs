@@ -1,5 +1,7 @@
 //! Judges files against the guide: changes against their base, or every file for a report.
 
+use std::collections::BTreeSet;
+
 use serde::Serialize;
 
 use super::{Guide, Mode, Rule, STRUCTURE_FILE, matches, sibling_glob};
@@ -63,17 +65,8 @@ pub fn survey(guide: &Guide, files: &[Shape], coupling: &[Coupling]) -> Vec<Find
     for shape in files.iter().filter(|s| has_rules(s)) {
         file(guide, shape, None, &mut out);
     }
-    let known = |path: &str| files.iter().any(|s| s.facts.path == path && has_rules(s));
-    for pair in coupling {
+    for pair in coupled(guide, files.iter().map(|s| &s.facts), coupling) {
         let Coupling { a, b, degree, .. } = pair;
-        if *degree < MIN_COCHANGE_DEGREE
-            || !known(a)
-            || !known(b)
-            || guide.allows(a, Rule::ChangesTogether)
-            || guide.allows(b, Rule::ChangesTogether)
-        {
-            continue;
-        }
         out.push(Finding {
             rule: Rule::ChangesTogether,
             level: Level::Warn,
@@ -90,8 +83,26 @@ pub fn survey(guide: &Guide, files: &[Shape], coupling: &[Coupling]) -> Vec<Find
     out
 }
 
+/// The pairs of source files among `files` that change together often enough to report.
+pub fn coupled<'a, 'f>(
+    guide: &Guide,
+    files: impl IntoIterator<Item = &'f FileFacts>,
+    coupling: &'a [Coupling],
+) -> Vec<&'a Coupling> {
+    let known: BTreeSet<&str> = files
+        .into_iter()
+        .filter(|f| judged(f.is_test, f.lang))
+        .map(|f| f.path.as_str())
+        .collect();
+    let reported = |path: &str| known.contains(path) && !guide.allows(path, Rule::ChangesTogether);
+    coupling
+        .iter()
+        .filter(|p| p.degree >= MIN_COCHANGE_DEGREE && reported(&p.a) && reported(&p.b))
+        .collect()
+}
+
 /// Tests are exempt, and only source files have rules.
-pub(crate) fn judged(is_test: bool, lang: Lang) -> bool {
+pub fn judged(is_test: bool, lang: Lang) -> bool {
     !is_test && lang != Lang::Other
 }
 

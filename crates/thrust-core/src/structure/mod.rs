@@ -7,8 +7,7 @@ use crate::scope::{Scope, to_repo_path};
 
 mod judge;
 
-pub(crate) use judge::judged;
-pub use judge::{Change, Finding, Level, Shape, judge, survey};
+pub use judge::{Change, Finding, Level, Shape, coupled, judge, judged, survey};
 
 /// The guide's repo-relative path.
 pub const STRUCTURE_FILE: &str = ".thrust/structure.json";
