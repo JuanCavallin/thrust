@@ -22,13 +22,18 @@ const MAX_READ_BYTES: usize = 4 * 1024 * 1024;
 
 /// The working tree's guide; `None` without the file.
 pub fn load(root: &Path) -> std::result::Result<Option<Guide>, String> {
-    let text = match std::fs::read_to_string(root.join(STRUCTURE_FILE)) {
-        Ok(text) => text,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{STRUCTURE_FILE}: {e}")),
-    };
-    Guide::parse(&text)
-        .map(Some)
+    match std::fs::read(root.join(STRUCTURE_FILE)) {
+        Ok(bytes) => parse(&bytes).map(Some),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{STRUCTURE_FILE}: {e}")),
+    }
+}
+
+/// The guide in `bytes`, the same for a working tree and a commit.
+fn parse(bytes: &[u8]) -> std::result::Result<Guide, String> {
+    std::str::from_utf8(bytes)
+        .map_err(|e| format!("not UTF-8: {e}"))
+        .and_then(Guide::parse)
         .map_err(|e| format!("{STRUCTURE_FILE}: {e}"))
 }
 
@@ -94,10 +99,7 @@ pub fn load_at(git: &Git, rev: &str) -> Result<Option<std::result::Result<Guide,
         git,
         &["cat-file", "blob", &format!("{rev}:{STRUCTURE_FILE}")],
     )?;
-    Ok(Some(
-        Guide::parse(&String::from_utf8_lossy(&blob.stdout))
-            .map_err(|e| format!("{STRUCTURE_FILE}: {e}")),
-    ))
+    Ok(Some(parse(&blob.stdout)))
 }
 
 /// The worktree's state as a commit, untracked files included; `HEAD` when it is clean.
@@ -144,9 +146,9 @@ pub fn check_revs(git: &Git, guide: &Guide, base: &str, head: &str) -> Result<Ve
     Ok(judge(guide, &changes))
 }
 
-/// The most findings the gate's report lists, and the most notes on a landing.
 /// The report's characters: what is left of `FIX_NOTE_CAP` is for [`red_note`]'s lead-in.
 const REPORT_CHARS: usize = 1600;
+/// The most notes on a landing.
 const MAX_NOTES: usize = 8;
 
 /// An owned red of the merge gate. `report` is repo text: it goes on as a verify output tail
@@ -165,6 +167,12 @@ fn report(failed: &[Finding]) -> String {
          `thrust structure check` to verify a fix.\n",
         failed.len()
     );
+    if failed.iter().any(|f| f.rule == Rule::MisplacedFile) {
+        out.push_str(
+            "A MISPLACED_FILE has to move into an area, which may need a wider scope than \
+             this task's.\n",
+        );
+    }
     // Room kept for the "and N more" line.
     let mut used = out.chars().count() + 30;
     for (i, f) in failed.iter().enumerate() {
@@ -188,13 +196,9 @@ pub fn red_note(target: &str, t0: &str, branch: &str, report: &str) -> String {
     )
 }
 
-/// What fails between `base` (the target's tip, whose guide judges) and `head`. No red without
-/// a guide, or with an invalid one: [`merge_notes`] says that.
-pub fn gate(git: &Git, base: &str, head: &str) -> Result<Option<Red>> {
-    let Some(Ok(guide)) = load_at(git, base)? else {
-        return Ok(None);
-    };
-    let mut failed = check_revs(git, &guide, base, head)?;
+/// What fails between `base` (the target's tip, whose `guide` judges) and `head`.
+pub fn gate(git: &Git, guide: &Guide, base: &str, head: &str) -> Result<Option<Red>> {
+    let mut failed = check_revs(git, guide, base, head)?;
     failed.retain(|f| f.level == Level::Fail);
     if failed.is_empty() {
         return Ok(None);
@@ -256,7 +260,7 @@ pub fn base_of(git: &Git, base: Option<&str>) -> Result<String> {
     args.extend(revs.iter().map(String::as_str));
     match git.run(&args) {
         Ok(out) => Ok(out.text().trim().to_owned()),
-        Err(GitError::Failed { .. }) => Err(invalid(
+        Err(GitError::Failed { code: Some(1), .. }) => Err(invalid(
             "HEAD shares no history with the base: fetch the full history \
              (git fetch --unshallow)"
                 .to_owned(),
@@ -280,7 +284,7 @@ fn resolve(git: &Git, rev: &str) -> Result<Option<String>> {
     let commit = format!("{rev}^{{commit}}");
     match git.run(&["rev-parse", "--verify", "--quiet", &commit]) {
         Ok(out) => Ok(Some(out.text().trim().to_owned())),
-        Err(GitError::Failed { .. }) => Ok(None),
+        Err(GitError::Failed { code: Some(1), .. }) => Ok(None),
         Err(e) => Err(git_err(e)),
     }
 }
@@ -482,5 +486,24 @@ mod tests {
         assert!(out.chars().count() <= REPORT_CHARS, "{out}");
         assert!(out.starts_with("Structure check against "), "{out}");
         assert!(out.ends_with("and 1 more\n"), "{out}");
+    }
+
+    #[test]
+    fn a_misplaced_file_says_it_has_to_move_and_may_need_a_wider_scope() {
+        let finding = |rule| Finding {
+            rule,
+            level: Level::Fail,
+            path: "src/a.rs".to_owned(),
+            line: None,
+            actual: 1,
+            limit: None,
+            base: None,
+            message: "m".to_owned(),
+        };
+        let out = report(&[finding(Rule::MisplacedFile)]);
+        assert!(out.contains("move into an area"), "{out}");
+        assert!(out.contains("wider scope"), "{out}");
+        let out = report(&[finding(Rule::FileTooLarge)]);
+        assert!(!out.contains("wider scope"), "{out}");
     }
 }

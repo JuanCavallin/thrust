@@ -292,6 +292,57 @@ fn tier_missing_warns_without_failing_the_lint() {
     assert!(!db.exists());
 }
 
+/// Holds `path` so that reading it fails, as another program's lock would.
+fn lock(path: &Path) -> std::fs::File {
+    let file = std::fs::File::open(path).unwrap();
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        drop(file);
+        let mut open = std::fs::OpenOptions::new();
+        open.read(true).share_mode(0).open(path).unwrap()
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0)).unwrap();
+    }
+    file
+}
+
+#[test]
+fn a_large_file_that_cannot_be_read_is_named_inside_the_untrusted_block() {
+    let big = "fn a() {}\n".repeat(30_000);
+    let (d, db) = mapped_repo(&[("src/lib.rs", "pub fn a() {}\n"), ("src/held.rs", &big)]);
+    let r = d.path();
+    std::fs::create_dir_all(r.join(".thrust")).unwrap();
+    std::fs::write(r.join(".thrust/structure.json"), r#"{"version":1}"#).unwrap();
+    let plan = write_plan(
+        r,
+        "p.json",
+        "edit a",
+        vec![task("a", &["src/lib.rs"], &[], "cargo test", json!({}))],
+    );
+    // An old stamp lets `git status` call the file clean without reading it.
+    let hour = std::time::Duration::from_secs(3600);
+    let file = std::fs::File::options()
+        .write(true)
+        .open(r.join("src/held.rs"))
+        .unwrap();
+    file.set_modified(std::time::SystemTime::now() - hour)
+        .unwrap();
+    drop(file);
+    git(r, &["update-index", "--refresh"]);
+    let _held = lock(&r.join("src/held.rs"));
+    let (code, out, err) = thrust(r, &db, &["plan", "lint", &plan]);
+    let all = format!("{out}{err}");
+    assert_ne!(code, 0, "{all}");
+    assert!(
+        all.contains("<untrusted-board-content>\n- src/held.rs: "),
+        "{all}"
+    );
+}
+
 #[test]
 fn an_invalid_structure_file_fails_plan_lint() {
     let bad = r#"{"version":1,"limits":{"fileLines":0}}"#;

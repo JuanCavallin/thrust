@@ -695,7 +695,8 @@ pub struct RepoFacts {
     pub learned: Option<thrust_core::learned::Learned>,
     /// The repo's structure guide (`LintContext::structure`).
     pub structure: Option<thrust_core::structure::Guide>,
-    /// Non-blank lines of the map's non-test files (`LintContext::locs`).
+    /// Non-blank lines of the map's non-test files, and the newlines of the files too large for
+    /// the map (`LintContext::locs`).
     pub locs: BTreeMap<String, u32>,
     /// Every tracked path, filled beside a structure guide (`LintContext::tracked`).
     pub tracked: Option<BTreeSet<String>>,

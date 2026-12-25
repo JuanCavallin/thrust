@@ -5,7 +5,7 @@ mod gitrepo;
 use std::path::Path;
 
 use gitrepo::{Repo, commit_all, git, write};
-use thrust_board::service::structure::{check_revs, head_with_changes, load, load_at};
+use thrust_board::service::structure::{base_of, check_revs, head_with_changes, load, load_at};
 use thrust_core::structure::{Finding, Guide, Rule, STRUCTURE_FILE};
 use thrust_git::Git;
 
@@ -208,6 +208,29 @@ fn the_guide_loads_and_git_failures_are_errors() {
     assert!(!repo.root.join("x").exists());
 }
 
+#[test]
+fn a_guide_that_is_not_utf_8_is_invalid_in_the_tree_and_at_a_commit() {
+    let (repo, _) = repo(&[]);
+    write(&repo.root, STRUCTURE_FILE, "{}");
+    let bytes = b"{\"version\":1,\"placement\":[\"\xff\"]}";
+    std::fs::write(repo.root.join(STRUCTURE_FILE), bytes).unwrap();
+    let bad = commit_all(&repo.root, "not UTF-8");
+    let here = load(&repo.root).unwrap_err();
+    let there = load_at(&Git::new(&repo.root), &bad)
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(here, there);
+    assert!(here.contains("UTF-8"), "{here}");
+}
+
+#[test]
+fn a_git_failure_is_not_read_as_no_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let err = base_of(&Git::new(dir.path()), None).unwrap_err().message;
+    assert!(err.contains("not a git repository"), "{err}");
+}
+
 /// `thrust structure check`: exit codes, the base it picks, and that it needs no board DB.
 mod command {
     use std::path::Path;
@@ -335,8 +358,54 @@ mod command {
         for args in [&[][..], &["--all"], &["--json"]] {
             let (code, out, err) = check(&repo.root, args);
             assert_ne!(code, 0, "{args:?}: {out}");
-            assert!(format!("{out}{err}").contains("limts"), "{out}{err}");
+            let all = format!("{out}{err}");
+            assert!(all.contains("limts"), "{all}");
+            let wrapped = all.contains("<untrusted-board-content>");
+            assert_eq!(wrapped, !args.contains(&"--json"), "{all}");
         }
+    }
+
+    #[test]
+    fn all_takes_no_base() {
+        let repo = repo(BLOCK);
+        let (code, out, err) = check(&repo.root, &["--all", "--base", "main"]);
+        assert_ne!(code, 0, "{out}");
+        assert!(err.contains("--all takes no --base"), "{out}{err}");
+    }
+
+    #[test]
+    fn a_read_error_names_its_path_inside_the_untrusted_block() {
+        let repo = repo(BLOCK);
+        add(&repo.root, "src/held.rs", SMALL);
+        let _held = lock(&repo.root.join("src/held.rs"));
+        let (code, out, err) = check(&repo.root, &["--all"]);
+        assert_ne!(code, 0, "{out}");
+        let all = format!("{out}{err}");
+        assert!(
+            all.contains("<untrusted-board-content>\n- src/held.rs: "),
+            "{all}"
+        );
+        let (_, out, err) = check(&repo.root, &["--all", "--json"]);
+        let all = format!("{out}{err}");
+        assert!(all.contains("src/held.rs: "), "{all}");
+        assert!(!all.contains("untrusted"), "{all}");
+    }
+    /// Holds `path` so that reading it fails, as another program's lock would.
+    fn lock(path: &Path) -> std::fs::File {
+        let file = std::fs::File::open(path).unwrap();
+        #[cfg(windows)]
+        let file = {
+            use std::os::windows::fs::OpenOptionsExt;
+            drop(file);
+            let mut open = std::fs::OpenOptions::new();
+            open.read(true).share_mode(0).open(path).unwrap()
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0)).unwrap();
+        }
+        file
     }
 
     #[test]
@@ -438,7 +507,12 @@ mod command {
         let (json, text) = planner(&repo.root);
         assert!(json.get("structure").is_none(), "{json}");
         assert!(!text.contains("## Structure"), "{text}");
-        assert!(!minimal(&json).contains("file limit"), "{json}");
+        assert_eq!(
+            minimal(&json),
+            "The fewest tasks and files that meet every requirement: no speculative \
+             abstractions, no task that only moves code, one task unless the route shows a \
+             board is faster."
+        );
     }
 
     #[test]

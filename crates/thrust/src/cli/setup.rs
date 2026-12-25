@@ -1,8 +1,8 @@
 //! `thrust setup`: report the repo's stack, verify command, Claude assets, tool versions and
 //! architecture summary with plugin recommendations (`--json` writes nothing); `--write` writes
-//! `.thrust/settings.json`, `.thrust/architecture.md` and the worker profile under
-//! `.thrust/worker` (`--force` over edited files, a starter `.thrust/structure.json` only where
-//! there is none, `--skills` also `.claude/skills/self-test/SKILL.md` and
+//! `.thrust/settings.json`, `.thrust/architecture.md`, a starter `.thrust/structure.json` (only
+//! where there is none) and the worker profile under `.thrust/worker` (`--force` over edited
+//! files, `--skills` also `.claude/skills/self-test/SKILL.md` and
 //! `.claude/skills/repo-architecture/SKILL.md`). Never opens or creates the board DB; no
 //! network. The work is in [`crate::service::setup`].
 
@@ -293,10 +293,20 @@ fn setup_text(o: &SetupOut<'_>) -> String {
             setup::SELF_TEST_SKILL,
             setup::ARCH_SKILL
         )),
-        Some(w) => lines.extend(
-            w.iter()
-                .map(|f| format!("{}: {}", f.path, json_word(&f.action))),
-        ),
+        Some(w) => {
+            lines.extend(
+                w.iter()
+                    .map(|f| format!("{}: {}", f.path, json_word(&f.action))),
+            );
+            let new_guide =
+                |f: &&Written| f.path == STRUCTURE_FILE && json_word(&f.action) == "created";
+            if w.iter().any(|f| new_guide(&f)) {
+                lines.push(format!(
+                    "Commit {STRUCTURE_FILE} to the target branch: the merge gate and the workers \
+                     read it there."
+                ));
+            }
+        }
     }
     lines.join("\n")
 }

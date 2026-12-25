@@ -149,10 +149,17 @@ fn structure_step(
     sha: &str,
 ) -> Result<Option<structure::Red>> {
     let t = Instant::now();
-    if structure::load_at(git, cx.t0)?.is_none() {
+    let Some(guide) = structure::load_at(git, cx.t0)? else {
         return Ok(None);
-    }
-    let red = structure::gate(git, cx.t0, sha)?;
+    };
+    // An invalid guide checks nothing (the landing's note says why), so the step says so.
+    let (red, detail) = match guide {
+        Ok(guide) => (
+            structure::gate(git, &guide, cx.t0, sha)?,
+            json!({ "sha": sha }),
+        ),
+        Err(_) => (None, json!({ "sha": sha, "skipped": "invalid guide" })),
+    };
     cx.svc.tx(|tx| {
         super::record_gate_step(
             tx,
@@ -162,7 +169,7 @@ fn structure_step(
                 ok: red.is_none(),
                 ms: ms_since(t),
                 cached: false,
-                detail: json!({ "sha": sha }),
+                detail,
             },
         )
     })?;

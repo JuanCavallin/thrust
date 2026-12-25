@@ -331,10 +331,22 @@ fn a_batch_lands_the_tasks_before_the_violation() {
     assert_eq!(item(&svc, &ids[0]).state, ItemState::Landed);
     assert_eq!(item(&svc, &ids[1]).state, ItemState::Landed);
     assert_red(&svc, &ids[2], "c-fix-1");
+    // They did go through a batch.
+    let batched: i64 = f
+        .store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT count(*) FROM gate_steps WHERE item_id = ?1 AND step = 'batch'",
+                [&item(&svc, &ids[0]).id],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(batched, 1);
 }
 
 /// Lands one task that writes `lines` lines to `src/foo.rs` under `guide`.
-fn land_one(guide: Option<&str>, lines: usize) -> (MergeItem, Vec<bool>) {
+fn land_one(guide: Option<&str>, lines: usize) -> (MergeItem, Vec<bool>, String) {
     let repo = repo_with(guide, &[("src/foo.rs", 700)]);
     let f = setup();
     let svc = f.svc();
@@ -346,12 +358,23 @@ fn land_one(guide: Option<&str>, lines: usize) -> (MergeItem, Vec<bool>) {
     let i = item(&svc, &a);
     assert_eq!(i.state, ItemState::Landed, "{i:?}");
     let s = steps(&f, &i.id);
-    (i, s)
+    let detail = f
+        .store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT coalesce(max(detail), '') FROM gate_steps
+                 WHERE item_id = ?1 AND step = 'structure'",
+                [&i.id],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    (i, s, detail)
 }
 
 #[test]
 fn warn_mode_lands_with_a_note() {
-    let (i, steps) = land_one(Some(&BLOCK.replace("block", "warn")), 900);
+    let (i, steps, _) = land_one(Some(&BLOCK.replace("block", "warn")), 900);
     let note = i.reason.unwrap();
     assert!(
         note.contains("structure [FILE_TOO_LARGE]: src/foo.rs has 900 lines, limit 800"),
@@ -362,18 +385,19 @@ fn warn_mode_lands_with_a_note() {
 
 #[test]
 fn an_invalid_guide_lands_with_a_note() {
-    let (i, steps) = land_one(Some("{"), 900);
+    let (i, steps, detail) = land_one(Some("{"), 900);
     let note = i.reason.unwrap();
     assert!(
         note.contains("structure check skipped: .thrust/structure.json"),
         "{note}"
     );
     assert_eq!(steps, [true]);
+    assert!(detail.contains("skipped"), "{detail}");
 }
 
 #[test]
 fn no_guide_means_no_step_and_no_note() {
-    let (i, steps) = land_one(None, 900);
+    let (i, steps, _) = land_one(None, 900);
     let note = i.reason.unwrap_or_default();
     assert!(!note.contains("structure"), "{note}");
     assert!(steps.is_empty());

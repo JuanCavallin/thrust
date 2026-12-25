@@ -5,7 +5,7 @@ use std::path::Path;
 
 use thrust_core::archmap::ArchMap;
 use thrust_core::scope::{Scope, overlaps};
-use thrust_core::structure::{Area, Guide, Rule, coupled, judged};
+use thrust_core::structure::{Area, Guide, Rule, STRUCTURE_FILE, coupled, entry_globs, judged};
 
 use crate::cli::output::{Cap, clean, untrusted};
 use crate::service::{Service, Task};
@@ -18,7 +18,7 @@ pub const SPLIT_TEST: &str = "Split by responsibility, not to reach a number. A 
 
 const MAX_PAIRS: usize = 5;
 /// Room for the line that counts what was cut.
-const NOTE_ROOM: usize = 40;
+const NOTE_ROOM: usize = 64;
 
 /// The planner's `## Structure` section: areas, placement rules, coupled pairs and the likely
 /// files near the limit, at most [`PLANNER_CAP`] characters.
@@ -50,7 +50,7 @@ pub fn planner_section(guide: &Guide, map: Option<&ArchMap>, likely: &[String]) 
                 .map(|p| format!("change together: {} and {}", p.a, p.b)),
         );
     }
-    items.extend(guide.areas.iter().map(area_item));
+    items.extend(guide.areas.iter().flat_map(area_items));
     section(&head(guide), &items, SPLIT_TEST, PLANNER_CAP)
 }
 
@@ -59,22 +59,28 @@ pub fn planner_section(guide: &Guide, map: Option<&ArchMap>, likely: &[String]) 
 pub fn worker_section(guide: &Guide, scope: &[String], target: Option<&str>) -> String {
     let scope = Scope::parse(scope, false).ok();
     let touched = |path: &str| {
-        let area = Scope::parse(&[path], false);
+        let area = Scope::parse(&entry_globs(path), false);
         matches!((&scope, area), (Some(s), Ok(a)) if overlaps(s, &a))
     };
     let items: Vec<String> = guide
         .areas
         .iter()
         .filter(|a| touched(&a.path))
-        .map(area_item)
+        .flat_map(area_items)
         .collect();
     let base = target
         .filter(|t| is_bare_word(t))
         .map(|t| format!(" --base {t}"))
         .unwrap_or_default();
-    let check = format!(
+    let mut check = format!(
         "Run `thrust structure check{base}` (`thrust` as named above) before `task done` and fix what it reports."
     );
+    if target.is_some_and(|t| !is_bare_word(t)) {
+        check.push_str(
+            " That check compares with the main branch; the merge gate compares with the board's \
+             target.",
+        );
+    }
     section(&head(guide), &items, &check, WORKER_CAP)
 }
 
@@ -131,15 +137,28 @@ fn head(guide: &Guide) -> String {
     }
 }
 
-fn area_item(area: &Area) -> String {
-    let mut item = format!("area {}", area.path);
-    if let Some(owns) = &area.owns {
-        item = format!("{item}: {owns}");
+/// The forbidden imports come first and are split over items, so the per-item cut drops only
+/// `owns` text.
+fn area_items(area: &Area) -> Vec<String> {
+    let path = &area.path;
+    let fits = |item: &str| clean(item, usize::MAX).chars().count() <= Cap::ALL.item;
+    let mut items: Vec<String> = Vec::new();
+    for glob in &area.may_not_import {
+        let longer = items.last().map(|item| format!("{item}, {glob}"));
+        match longer.filter(|item| fits(item)) {
+            Some(item) => *items.last_mut().expect("a longer item has a last") = item,
+            None => items.push(format!("area {path} may not import {glob}")),
+        }
     }
-    if !area.may_not_import.is_empty() {
-        item = format!("{item}; may not import {}", area.may_not_import.join(", "));
+    match (&area.owns, items.last_mut()) {
+        (Some(owns), Some(last)) if fits(&format!("{last}; owns: {owns}")) => {
+            *last = format!("{last}; owns: {owns}");
+        }
+        (Some(owns), _) => items.push(format!("area {path}: {owns}")),
+        (None, None) => items.push(format!("area {path}")),
+        (None, Some(_)) => {}
     }
-    item
+    items
 }
 
 /// `head`, the leading `items` that fit in one untrusted block, how many did not, then `tail`,
@@ -163,7 +182,8 @@ fn section(head: &str, items: &[String], tail: &str, cap: usize) -> String {
         parts.push(untrusted(&items[..fitting], Cap::ALL));
     }
     if fitting < items.len() {
-        parts.push(format!("{} more items left out.", items.len() - fitting));
+        let left = items.len() - fitting;
+        parts.push(format!("{left} more items left out; see {STRUCTURE_FILE}."));
     }
     parts.push(tail.to_owned());
     parts.join("\n")
@@ -377,6 +397,68 @@ mod tests {
         ] {
             let s = worker_section(&g, &[], Some(target));
             assert!(!s.contains("--base") && !s.contains(target), "{s}");
+        }
+    }
+
+    #[test]
+    fn an_area_named_without_a_wildcard_is_touched_by_a_file_under_it() {
+        let g = guide(r#"{"version":1,"areas":[{"path":"src/db","owns":"the tables"}]}"#);
+        let s = worker_section(&g, &["src/db/a.rs".into()], None);
+        assert!(inside(&s).contains("the tables"), "{s}");
+        let s = worker_section(&g, &["src/dbx/a.rs".into()], None);
+        assert!(!s.contains("the tables"), "{s}");
+    }
+
+    #[test]
+    fn a_dropped_base_is_said_outside_the_block_without_the_branch_name() {
+        let g = guide(r#"{"version":1}"#);
+        let s = worker_section(&g, &[], Some("a;rm"));
+        assert!(s.contains("compares with the main branch"), "{s}");
+        assert!(s.contains("the board's target"), "{s}");
+        assert!(!s.contains("a;rm"), "{s}");
+        for target in [None, Some("main")] {
+            let s = worker_section(&g, &[], target);
+            assert!(!s.contains("the board's target"), "{s}");
+        }
+    }
+
+    #[test]
+    fn long_area_text_does_not_cut_off_the_forbidden_imports() {
+        let owns = "o".repeat(600);
+        let globs: Vec<String> = (0..40).map(|i| format!("\"src/banned{i}/**\"")).collect();
+        let g = guide(&format!(
+            r#"{{"version":1,"areas":[{{"path":"src/a/**","owns":"{owns}",
+            "mayNotImport":[{}]}}]}}"#,
+            globs.join(",")
+        ));
+        let worker = worker_section(&g, &["src/a/x.rs".into()], None);
+        assert!(worker.chars().count() <= WORKER_CAP, "{worker}");
+        for i in 0..40 {
+            assert!(
+                inside(&worker).contains(&format!("src/banned{i}/**")),
+                "{i}: {worker}"
+            );
+        }
+    }
+
+    #[test]
+    fn long_items_are_cut_within_the_cap_and_the_file_is_named() {
+        let areas: Vec<String> = (0..20)
+            .map(|i| {
+                let owns = "<".repeat(600);
+                format!(r#"{{"path":"src/a{i}/**","owns":"{owns}"}}"#)
+            })
+            .collect();
+        let g = guide(&format!(r#"{{"version":1,"areas":[{}]}}"#, areas.join(",")));
+        let planner = planner_section(&g, None, &[]);
+        let worker = worker_section(&g, &["src/**".into()], Some("a;rm"));
+        for (s, cap) in [(planner, PLANNER_CAP), (worker, WORKER_CAP)] {
+            assert!(s.chars().count() <= cap, "{}: {s}", s.chars().count());
+            inside(&s);
+            assert!(
+                s.contains("more items left out; see .thrust/structure.json."),
+                "{s}"
+            );
         }
     }
 }

@@ -433,6 +433,8 @@ fn write_creates_a_starter_structure_file() {
     let (code, out, err) = f.setup(&["--write", "--no-intake"]);
     assert_eq!(code, 0, "{out} {err}");
     assert!(out.contains(".thrust/structure.json: created"), "{out}");
+    let commit = "Commit .thrust/structure.json to the target branch";
+    assert!(out.contains(commit), "{out}");
     let starter = thrust_core::structure::starter();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), starter);
 
@@ -446,6 +448,9 @@ fn write_creates_a_starter_structure_file() {
         assert!(!out.contains(STRUCTURE), "{out}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), starter);
     }
+    let (code, out, err) = f.setup(&["--write", "--no-intake"]);
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(!out.contains(commit), "{out}");
 }
 
 #[test]
