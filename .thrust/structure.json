@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "mode": "block",
+  "limits": { "fileLines": 800, "headerLines": 10, "commentBlock": 5 },
+  "areas": [
+    { "path": "crates/thrust-core/src/**", "owns": "pure board logic, no I/O" },
+    { "path": "crates/thrust-store/src/**", "owns": "the SQLite store and its migrations" },
+    { "path": "crates/thrust-git/src/**", "owns": "git commands" },
+    { "path": "crates/thrust/src/cli/**", "owns": "commands: arguments and output" },
+    { "path": "crates/thrust/src/service/**", "owns": "board operations" },
+    { "path": "crates/thrust/src/gate/**", "owns": "the PreToolUse hook gate" },
+    { "path": "crates/thrust/src/hooks/**", "owns": "hook events" },
+    { "path": "crates/thrust/src/runner/**", "owns": "worker sessions" },
+    { "path": "crates/thrust/src/**", "owns": "the thrust binary" },
+    { "path": "crates/*/benches/**", "owns": "benchmarks" },
+    { "path": "xtask/src/**", "owns": "repo checks and evals" },
+    { "path": "tools/**", "owns": "benchmark and training scripts" },
+    { "path": "plugins/**", "owns": "Claude Code plugins: no binaries, no generated code" }
+  ],
+  "placement": [
+    "New command: crates/thrust/src/cli/<name>.rs, with its logic in crates/thrust/src/service/<name>.rs",
+    "Logic without I/O: crates/thrust-core/src/<name>.rs",
+    "A part of foo.rs: foo/<part>.rs, named after its responsibility"
+  ]
+}

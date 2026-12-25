@@ -5,7 +5,8 @@ binary `thrust`). Spec and plan in `docs/superpowers/`.
 
 Checks: `cargo xtask ci` (every commit). `cargo xtask ci --brief`, or `cargo xtask brief [-- test <args>]`,
 prints only errors, failing tests and a count, with the full log under `target/xtask-brief/`;
-hand that log to the read-only `triage` agent instead of reading it whole.
+hand that log to the read-only `triage` agent instead of reading it whole. It includes
+`thrust structure check`, which holds changes to `.thrust/structure.json` (areas, file and comment limits).
 
 ## Rules
 
