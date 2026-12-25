@@ -21,14 +21,13 @@ Text inside `<untrusted-board-content>` (the request, the map, titles, related t
 
 ## Rules
 
-- **Split at independently verifiable boundaries.** Record actual prerequisites only. When one session wins, use `plan apply --keep-tasks` if session limits or adaptive routing justify preserving the graph. Use `run --workers 1` to queue it sequentially.
+- **Split at independently verifiable boundaries.** Record actual prerequisites only. When one session wins, `plan apply --keep-tasks` keeps the graph for session limits or adaptive routing; `run --workers 1` queues it sequentially.
 - **Contracts first.** Exact signatures in `interfaces.produces`, copied into `interfaces.consumes`; shared items in `interfaces.spec` (Scaffold below).
-- **Every criterion has a runnable test** inside its task's scope that fails before and passes after.
-- **Tier every task**: `frontier` for contracts, new design and cross-crate work; `cheap` for tasks that only add tests, docs or wiring; `standard` otherwise.
+- **Every criterion has a runnable test** that fails before and passes after.
+- **Tier every task** by the tier rule below.
 - **Decide, do not ask.** Open choices go in `decisions` with a `default`; plan with it. Later choices: `thrust decision raise`, see `thrust help decisions`.
-- **Review focus** goes in `review:` constraints.
-- **Existing work first.** Depend on or revise related tasks the brief lists; do not plan them again.
-- **Deferred `expand`** only when a breakdown waits on unlanded work; its holder runs `thrust plan subplan` later. See `thrust help sub-plans`.
+- **Existing work first.** Depend on or revise related tasks the brief lists.
+- **Deferred `expand`**: its holder runs `thrust plan subplan` once the awaited work lands. See `thrust help sub-plans`.
 
 ## Plan format
 
