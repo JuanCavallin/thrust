@@ -52,7 +52,7 @@ fn main() -> anyhow::Result<()> {
 /// The checks every commit must pass (CLAUDE.md), as one command a board can verify with:
 /// `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, a build of the tests
 /// (`cargo test --no-run`, so compile and test time are recorded apart) and the tests
-/// ([`test_steps`]); first, without a build, that no copy of the session card is stale
+/// ([`test_steps`]), with `thrust structure check` after clippy; first, without a build, that no copy of the session card is stale
 /// (`cards --check`). `brief` prints each cargo step through [`brief::run_cargo`] instead of
 /// cargo's whole output. `THRUST_NEXTEST=1` runs the tests with cargo-nextest.
 fn ci(root: &Path, brief: bool) -> anyhow::Result<()> {
@@ -79,7 +79,8 @@ fn ci(root: &Path, brief: bool) -> anyhow::Result<()> {
     cards?;
     eprintln!("xtask ci: docs");
     docs::run(root, &[])?;
-    let steps: [(&str, Vec<Vec<&str>>); 4] = [
+    let base = std::env::var("THRUST_STRUCTURE_BASE").unwrap_or_default();
+    let steps: [(&str, Vec<Vec<&str>>); 5] = [
         ("fmt", vec![vec!["fmt", "--all", "--check"]]),
         (
             "clippy",
@@ -92,6 +93,7 @@ fn ci(root: &Path, brief: bool) -> anyhow::Result<()> {
                 "warnings",
             ]],
         ),
+        ("structure", vec![structure_step(&base)]),
         ("build", vec![vec!["test", "--workspace", "--no-run"]]),
         ("test", test_steps(nextest)),
     ];
@@ -125,6 +127,16 @@ fn ci(root: &Path, brief: bool) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// The structure check, against `base` when it is not empty, else against the command's default.
+fn structure_step(base: &str) -> Vec<&str> {
+    let mut args = vec!["run", "-q", "-p", "thrust-board", "--bin", "thrust", "--"];
+    args.extend(["structure", "check"]);
+    if !base.is_empty() {
+        args.extend(["--base", base]);
+    }
+    args
 }
 
 /// The cargo commands of the test step. Every test binary runs, so one red binary does not hide
@@ -167,7 +179,7 @@ fn find_root(start: &Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{find_root, test_steps};
+    use super::{find_root, structure_step, test_steps};
 
     #[test]
     fn nextest_replaces_the_test_step_only_when_asked() {
@@ -182,6 +194,12 @@ mod tests {
                 vec!["test", "--workspace", "--doc"]
             ]
         );
+    }
+
+    #[test]
+    fn the_structure_step_passes_a_base_only_when_there_is_one() {
+        assert!(structure_step("").ends_with(&["structure", "check"]));
+        assert!(structure_step("abc").ends_with(&["structure", "check", "--base", "abc"]));
     }
 
     #[test]

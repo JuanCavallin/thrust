@@ -14,12 +14,19 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The structure check compares with the base commit.
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo run -q -p thrust-board --bin thrust -- structure check --base "$THRUST_STRUCTURE_BASE"
+        shell: bash
+        env:
+          THRUST_STRUCTURE_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
       - run: cargo test --workspace --no-fail-fast
       # Release binary under 6 MiB on every target (CLAUDE.md).
       - run: cargo xtask size
