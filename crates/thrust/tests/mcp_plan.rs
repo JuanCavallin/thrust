@@ -635,3 +635,35 @@ fn an_invalid_structure_file_fails_the_plan_lint_tool() {
     assert!(text(&r).contains("limits.fileLines"), "{r}");
     assert!(!db.exists(), "plan lint never creates the DB");
 }
+
+#[test]
+fn the_plan_lint_tool_reads_the_structure_guide_against_the_map() {
+    let (d, db) = repo();
+    let huge = "pub fn a() {}\n".repeat(20_000);
+    std::fs::create_dir_all(d.path().join("tools")).unwrap();
+    std::fs::write(d.path().join("tools/big.rs"), huge).unwrap();
+    git(d.path(), &["add", "tools"]);
+    git(d.path(), &["commit", "-q", "-m", "big"]);
+    std::fs::create_dir_all(d.path().join(".thrust")).unwrap();
+    std::fs::write(
+        d.path().join(".thrust/structure.json"),
+        r#"{"version":1,"mode":"block","limits":{"fileLines":10},"areas":[{"path":"src/**"}]}"#,
+    )
+    .unwrap();
+    thrust(d.path(), &db, &["map", "arch", "--json"]);
+    let mut t = task("a", "tools/big.rs");
+    t["writeScope"] = json!(["tools/big.rs", "tools/new.rs"]);
+    let r = tool(d.path(), &db, None, "plan_lint", json!({"plan": [t]}));
+    let v = payload(&r);
+    let of = |code: &str| {
+        let lints = v["lints"].as_array().unwrap().iter();
+        lints
+            .filter(|l| l["code"] == code)
+            .map(|l| l["message"].to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(of("FILE_TOO_LARGE").len(), 1, "{r}");
+    let misplaced = of("MISPLACED_FILE");
+    assert_eq!(misplaced.len(), 1, "{r}");
+    assert!(misplaced[0].contains("tools/new.rs"), "{r}");
+}

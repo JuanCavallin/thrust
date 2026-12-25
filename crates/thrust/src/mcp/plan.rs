@@ -283,6 +283,7 @@ impl<'a> Cx<'a> {
         let priors = svc.calibrate_priors(&repo.key)?;
         let mut facts = RepoFacts::from_map(map.as_ref());
         facts.structure = structure;
+        crate::service::structure::add_unmapped(&repo.toplevel, &mut facts)?;
         Ok((facts, priors))
     }
 

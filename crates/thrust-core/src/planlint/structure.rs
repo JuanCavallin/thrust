@@ -14,6 +14,11 @@ pub(super) fn lint_structure(a: &Analysis<'_>, ctx: &LintContext<'_>, out: &mut 
         .files
         .filter(|f| !f.is_empty())
         .map(|f| f.iter().map(String::as_str).collect());
+    // The map leaves some files out; `tracked` has them.
+    let is_new = |p: &str| {
+        known.as_ref().is_some_and(|k| !k.contains(p))
+            && !ctx.tracked.is_some_and(|t| t.contains(p))
+    };
     for (i, t) in a.tasks.iter().enumerate() {
         let paths: BTreeSet<String> = t
             .write_scope
@@ -54,7 +59,7 @@ pub(super) fn lint_structure(a: &Analysis<'_>, ctx: &LintContext<'_>, out: &mut 
                     );
                 }
             }
-            if known.as_ref().is_some_and(|k| !k.contains(p.as_str()))
+            if is_new(&p)
                 && !guide.areas.is_empty()
                 && guide.area_for(&p).is_none()
                 && !guide.allows(&p, Rule::MisplacedFile)
@@ -78,7 +83,7 @@ pub(super) fn lint_structure(a: &Analysis<'_>, ctx: &LintContext<'_>, out: &mut 
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use crate::plan::{PlanFile, parse_plan_file};
     use crate::planlint::{Lint, LintCode, LintContext, Severity, lint_plan};
@@ -201,6 +206,20 @@ mod tests {
             };
             assert_eq!(found(&structure_lints(&["src/new.rs"], &ctx)), []);
         }
+    }
+
+    #[test]
+    fn a_tracked_file_missing_from_the_map_is_not_new() {
+        let g = guide("block", AREAS);
+        let files = ["lib/a.rs".to_owned()];
+        let tracked = BTreeSet::from(["src/big.rs".to_owned()]);
+        let ctx = LintContext {
+            structure: Some(&g),
+            files: Some(&files),
+            tracked: Some(&tracked),
+            ..LintContext::default()
+        };
+        assert_eq!(found(&structure_lints(&["src/big.rs"], &ctx)), []);
     }
 
     #[test]

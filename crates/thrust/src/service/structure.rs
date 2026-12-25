@@ -11,7 +11,8 @@ use thrust_core::structure::{
 };
 use thrust_git::{Git, GitError, snapshot::snapshot, validate_rev};
 
-use super::archmap::{BINARY_SNIFF_BYTES, build_map, extract_in, git_err, run_git};
+use super::archmap::{BINARY_SNIFF_BYTES, MAX_FILE_BYTES, build_map, extract_in, git_err, run_git};
+use super::calibrate::RepoFacts;
 use super::{BoardError, Code, Result};
 
 /// A larger source file is only counted by its newlines.
@@ -27,6 +28,54 @@ pub fn load(root: &Path) -> std::result::Result<Option<Guide>, String> {
     Guide::parse(&text)
         .map(Some)
         .map_err(|e| format!("{STRUCTURE_FILE}: {e}"))
+}
+
+/// What the structure lint needs beyond the map: every tracked path, and the line counts of the
+/// source files too large for the map. Nothing without both a guide and a map.
+pub fn add_unmapped(root: &Path, facts: &mut RepoFacts) -> Result<()> {
+    if facts.structure.is_none() || !facts.map {
+        return Ok(());
+    }
+    let listed = run_git(&Git::new(root), &["ls-files", "-z"])?;
+    let tracked: BTreeSet<String> = listed
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|p| !p.is_empty())
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .collect();
+    for path in &tracked {
+        let file = root.join(path);
+        // As the map reads: a link is not followed.
+        let over =
+            std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file() && m.len() > MAX_FILE_BYTES);
+        if !over {
+            continue;
+        }
+        // Lang and test-ness go by the path alone.
+        let named = [(path.clone(), String::new())];
+        let source = extract_in(&named, BTreeSet::new(), &[])
+            .iter()
+            .any(|f| !f.is_test && f.lang != Lang::Other);
+        if !source {
+            continue;
+        }
+        let bytes = std::fs::read(&file)
+            .map_err(|e| BoardError::new(Code::Unavailable, format!("{path}: {e}")))?;
+        if !is_binary(&bytes) {
+            facts.locs.insert(path.clone(), newlines(&bytes));
+        }
+    }
+    facts.tracked = Some(tracked);
+    Ok(())
+}
+
+fn is_binary(bytes: &[u8]) -> bool {
+    bytes[..bytes.len().min(BINARY_SNIFF_BYTES)].contains(&0)
+}
+
+fn newlines(bytes: &[u8]) -> u32 {
+    let n = bytes.iter().filter(|b| **b == b'\n').count();
+    u32::try_from(n).unwrap_or(u32::MAX)
 }
 
 /// The guide committed at `rev`. The outer error is git's, the inner one an invalid file.
@@ -359,13 +408,11 @@ struct Texts {
 impl Texts {
     /// Takes a text file; a binary one is left out.
     fn push(&mut self, path: &str, bytes: &[u8]) {
-        if bytes[..bytes.len().min(BINARY_SNIFF_BYTES)].contains(&0) {
+        if is_binary(bytes) {
             return;
         }
         let text = if bytes.len() > MAX_READ_BYTES {
-            let newlines = bytes.iter().filter(|b| **b == b'\n').count();
-            let newlines = u32::try_from(newlines).unwrap_or(u32::MAX);
-            self.large.insert(path.to_owned(), newlines);
+            self.large.insert(path.to_owned(), newlines(bytes));
             String::new()
         } else {
             String::from_utf8_lossy(bytes).into_owned()

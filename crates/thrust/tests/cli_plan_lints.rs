@@ -354,3 +354,36 @@ fn the_structure_guide_warns_about_full_and_misplaced_files() {
     assert!(lints_of(&v, "MISPLACED_FILE").is_empty(), "{v}");
     assert!(!absent.exists());
 }
+
+/// The map leaves out files over 256 KB; they exist all the same, and count.
+#[test]
+fn files_the_map_leaves_out_are_neither_new_nor_unsized() {
+    let huge = "pub fn a() {}\n".repeat(20_000);
+    let guide = r#"{"version":1,"mode":"block","limits":{"fileLines":10},
+        "areas":[{"path":"src/**"}]}"#;
+    let (d, db) = mapped_repo(&[
+        ("src/lib.rs", "pub mod big;\n"),
+        ("src/big.rs", &huge),
+        ("tools/old gén.rs", &huge),
+        (".thrust/structure.json", guide),
+    ]);
+    let r = d.path();
+    let plan = write_plan(
+        r,
+        "p.json",
+        "edit",
+        vec![task(
+            "a",
+            // `src/lib.rs` too: SCOPE_MISS reads the map alone and takes `big.rs` for new.
+            &["src/lib.rs", "src/big.rs", "tools/old gén.rs"],
+            &[],
+            "cargo test",
+            json!({}),
+        )],
+    );
+    let v = json_of(r, &db, &["plan", "lint", &plan], 0);
+    assert!(lints_of(&v, "MISPLACED_FILE").is_empty(), "{v}");
+    let large = lints_of(&v, "FILE_TOO_LARGE");
+    assert_eq!(large.len(), 2, "{v}");
+    assert!(v.to_string().contains("has 20000 lines"), "{v}");
+}

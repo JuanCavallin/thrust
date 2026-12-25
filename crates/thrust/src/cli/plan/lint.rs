@@ -102,6 +102,7 @@ impl Cx {
         let mut facts = RepoFacts::from_map(map.as_ref());
         facts.learned = Some(svc.learned_pairs(&repo)?);
         facts.structure = structure;
+        crate::service::structure::add_unmapped(&repo.toplevel, &mut facts)?;
         Ok((facts, priors))
     }
 

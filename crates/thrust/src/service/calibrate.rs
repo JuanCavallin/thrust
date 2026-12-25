@@ -697,6 +697,8 @@ pub struct RepoFacts {
     pub structure: Option<thrust_core::structure::Guide>,
     /// Non-blank lines of the map's non-test files (`LintContext::locs`).
     pub locs: BTreeMap<String, u32>,
+    /// Every tracked path, filled beside a structure guide (`LintContext::tracked`).
+    pub tracked: Option<BTreeSet<String>>,
 }
 
 impl RepoFacts {
@@ -741,6 +743,7 @@ impl RepoFacts {
             tests_for: m.tests_for.clone(),
             learned: None,
             structure: None,
+            tracked: None,
             locs: m
                 .files
                 .iter()
@@ -783,6 +786,7 @@ pub fn lint_out(plan: &PlanFile, repo: &RepoFacts, priors: &Priors) -> LintOut {
         learned: repo.learned.as_ref(),
         structure: repo.structure.as_ref(),
         locs: repo.map.then_some(&repo.locs),
+        tracked: repo.tracked.as_ref(),
     };
     let lints = planlint::lint_plan(plan, &ctx);
     let errors = lints

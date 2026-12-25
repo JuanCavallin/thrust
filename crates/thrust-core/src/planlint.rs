@@ -139,6 +139,8 @@ pub struct LintContext<'a> {
     pub structure: Option<&'a crate::structure::Guide>,
     /// Non-blank lines of the map's non-test files.
     pub locs: Option<&'a BTreeMap<String, u32>>,
+    /// Every tracked path, for the files `files` (the map's) leaves out.
+    pub tracked: Option<&'a BTreeSet<String>>,
 }
 
 /// `max_tasks` when the context leaves it 0.
