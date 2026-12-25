@@ -133,6 +133,7 @@ effective value and where it comes from.
 | `run.mode` | absent | `default`, `overnight`, `thrifty` or `turbo`. `thrust run`'s execution mode when `--mode` is not given ([operations.md](operations.md#execution-modes)). Not written by `thrust setup`; `--write` keeps it. Absent means `default`. |
 | `autonomy` | absent | `manual` or `bounded`: the autonomy a new board starts with ([autonomy.md](autonomy.md)). Absent means `manual`. Not written by `thrust setup`; `--write` keeps it. |
 | `learn` | absent | `on` or `off`. `off`: sessions here record no failed commands, checks, edits or commits, and are shown no lessons ([PRIVACY.md](PRIVACY.md)). Absent means `on`. |
+| `loop.protected`, `loop.todo` | absent | More paths whose changes the loop holds for you, and the TODO file it reads (`TODO.md` when absent); see `thrust help loop`. |
 | `experiments.verifier`, `experiments.judge` | absent | `off` or `shadow`. `THRUST_VERIFIER` and `THRUST_JUDGE` win. |
 | `experiments.adaptiveRoute` | absent | `off`, `shadow` or `on`. `--adaptive-route` wins. |
 | `experiments.subagentHint` | absent | `off` or `on`. `THRUST_SUBAGENT_HINT` wins. |

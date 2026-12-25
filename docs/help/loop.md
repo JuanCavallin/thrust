@@ -42,8 +42,37 @@ or one of its scripts changes. `thrust study ls` and `thrust study show <name>` 
 A run whose state was lost, or whose study is gone, is named in `loop status`: look at the job, then
 `thrust loop resume` asks again and `thrust study close <run-key>` ends the run without a result.
 
+A hypothesis may list `variants`, at most 8 full commit ids. Each runs as its own job, side by side
+within the job and GPU limits. The approved scripts run as they are; `launch` gets the commit in
+`THRUST_RUN_COMMIT` and must make the job run that code. A commit that changes the study file or a script
+never runs. This needs `thrust loop allow --study <name> --code-variants`: agent-written code then runs
+on the cluster unattended. A hypothesis retires after two tries in which every variant missed.
+
+Goals say what should get better, in `.thrust/goals.json`:
+
+    {"schema_version": 1, "goals": [{"name": "gate", "want": "The gate answers faster",
+      "paths": ["src/gate/**"], "verify": ["cargo", "test"], "files": ["bench/gate.py"],
+      "score": {"command": ["python", "bench/gate.py"], "better": "lower", "timeout_minutes": 5}}]}
+
+The score's last line is a number; `files` is what it reads, put back before each measurement. Optional:
+`confirm` (a last check on other data), `land` (`hold`, or `auto` with a `confirm`), `variants` (3), `steps`
+(6), `tokens`, `combine`. Approve one with `thrust loop allow --goal <name>`, until it or its files change.
+
+- `thrust explore start <goal>`, in any mode: tries several ideas side by side, each in its own worktree,
+  and files the best one if it beats the start. It waits for you unless the goal says `auto`.
+- `thrust explore ls`, `show [<id>]`, `stop [<id>]`: the steps, scores and spend. Every attempt is kept at
+  `refs/thrust/attempts/<id>/<variant>`.
+- `full` measures approved goals after landings. A worse score gets one fix, then an exploration if the fix
+  misses. A flat one is explored when nothing else waits.
+- With nothing to fix, it may suggest up to 3 ideas for a goal. They never land without your yes.
+
+The loop also takes up items of `TODO.md` (or the file `{"loop": {"todo": "docs/TODO.md"}}` names), one `##`
+heading each: `thrust loop allow --todo "<title>"` approves that exact text. In `full` it builds the item
+and holds the landing for you; otherwise it files a proposal. An item that failed is tried again only after
+you change its text and approve it.
+
 Protected files are held for you even when the loop's checks pass: its own rules and limits, the
-gate, CI, settings and study files. Add your own in `.thrust/settings.json`:
+gate, CI, settings, study and goal files. Add your own in `.thrust/settings.json`:
 
     {"loop": {"protected": ["migrations/", "docs/adr/"]}}
 
