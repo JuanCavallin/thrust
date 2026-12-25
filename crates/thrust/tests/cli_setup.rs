@@ -9,6 +9,7 @@ use serde_json::Value;
 
 const SETTINGS: &str = ".thrust/settings.json";
 const ARCH: &str = ".thrust/architecture.md";
+const STRUCTURE: &str = ".thrust/structure.json";
 const WORKER_MCP: &str = ".thrust/worker/mcp.json";
 const WORKER_MD: &str = ".thrust/worker/CLAUDE.md";
 const WORKER_PLUGIN: &str = ".thrust/worker/plugin-dir.json";
@@ -242,6 +243,7 @@ fn write_refuses_edits() {
         serde_json::json!([
             {"path": SETTINGS, "action": "created"},
             {"path": ARCH, "action": "created"},
+            {"path": STRUCTURE, "action": "created"},
             {"path": WORKER_MCP, "action": "created"},
             {"path": WORKER_MD, "action": "created"},
             {"path": WORKER_PLUGIN, "action": "created"}
@@ -422,4 +424,66 @@ fn map_arch_write_records_the_lock_so_setup_does_not_refuse() {
     let (code, out, err) = f.setup(&["--write", "--no-intake", "--json"]);
     assert_eq!(code, 0, "{out} {err}");
     assert_eq!(json(&out)["written"][1]["action"], "updated");
+}
+
+#[test]
+fn write_creates_a_starter_structure_file() {
+    let f = fixture();
+    let path = f.path().join(STRUCTURE);
+    let (code, out, err) = f.setup(&["--write", "--no-intake"]);
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(out.contains(".thrust/structure.json: created"), "{out}");
+    let starter = thrust_core::structure::starter();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), starter);
+
+    // A re-run over the untouched starter neither lists nor refuses it, forced or not.
+    for args in [
+        &["--write", "--json"][..],
+        &["--write", "--force", "--json"],
+    ] {
+        let (code, out, err) = f.setup(args);
+        assert_eq!(code, 0, "{out} {err}");
+        assert!(!out.contains(STRUCTURE), "{out}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), starter);
+    }
+}
+
+#[test]
+fn write_never_touches_an_existing_structure_file() {
+    // Setup's own starter, edited; then a file setup never wrote and cannot parse.
+    for written_by_setup in [true, false] {
+        let f = fixture();
+        if written_by_setup {
+            let (code, out, err) = f.setup(&["--write"]);
+            assert_eq!(code, 0, "{out} {err}");
+        }
+        let mine = "{ not json\n";
+        put(f.path(), STRUCTURE, mine);
+        for args in [&["--write"][..], &["--write", "--force"]] {
+            let (code, out, err) = f.setup(args);
+            assert_eq!(code, 0, "{out} {err}");
+            assert!(!out.contains(STRUCTURE), "{out}");
+            let text = std::fs::read_to_string(f.path().join(STRUCTURE)).unwrap();
+            assert_eq!(text, mine);
+        }
+    }
+}
+
+#[test]
+fn write_leaves_a_dangling_structure_link() {
+    let f = fixture();
+    let link = f.path().join(STRUCTURE);
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink("missing.json", &link);
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_file("missing.json", &link);
+    // Windows without developer mode cannot create links.
+    if made.is_err() {
+        return;
+    }
+    let (code, out, err) = f.setup(&["--write", "--force"]);
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+    assert!(!link.exists());
 }

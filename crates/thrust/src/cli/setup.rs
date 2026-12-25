@@ -1,8 +1,8 @@
 //! `thrust setup`: report the repo's stack, verify command, Claude assets, tool versions and
 //! architecture summary with plugin recommendations (`--json` writes nothing); `--write` writes
 //! `.thrust/settings.json`, `.thrust/architecture.md` and the worker profile under
-//! `.thrust/worker` (`--force` over edited files,
-//! `--skills` also `.claude/skills/self-test/SKILL.md` and
+//! `.thrust/worker` (`--force` over edited files, a starter `.thrust/structure.json` only where
+//! there is none, `--skills` also `.claude/skills/self-test/SKILL.md` and
 //! `.claude/skills/repo-architecture/SKILL.md`). Never opens or creates the board DB; no
 //! network. The work is in [`crate::service::setup`].
 
@@ -11,6 +11,7 @@ use thrust_core::setup::{
     Approval, IntakeAnswers, IntakeQuestion, Mode, Recommendation, Settings, SetupReport,
     WorkerProfile, intake_questions, worker,
 };
+use thrust_core::structure::{self, STRUCTURE_FILE};
 
 use crate::cli::*;
 use crate::service::setup::{self, Written, workers_ok};
@@ -109,6 +110,13 @@ impl Cx {
             if args.skills {
                 // Rendered and linted before anything is written.
                 files.extend(setup::render_skills(&g)?);
+            }
+            // The structure guide is the person's once it exists (even unreadable or a dangling
+            // link): only a missing one is handed to the writer, so no run replaces it.
+            if std::fs::symlink_metadata(g.root.join(STRUCTURE_FILE))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                files.push((STRUCTURE_FILE, structure::starter()));
             }
             // The worker profile last: an edited profile file is kept, never refused.
             files.extend(g.worker_files.iter().cloned());
@@ -274,10 +282,11 @@ fn setup_text(o: &SetupOut<'_>) -> String {
     }
     match o.written {
         None => lines.push(format!(
-            "nothing written; --write writes {}, {} and the worker profile ({}, {}, {}) (--skills \
-             also {} and {})",
+            "nothing written; --write writes {}, {}, {} (only if there is none) and the worker \
+             profile ({}, {}, {}) (--skills also {} and {})",
             setup::SETTINGS_FILE,
             setup::ARCH_FILE,
+            STRUCTURE_FILE,
             worker::WORKER_MCP,
             worker::WORKER_CLAUDE_MD,
             worker::WORKER_PLUGIN,
