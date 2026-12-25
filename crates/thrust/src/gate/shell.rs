@@ -3969,7 +3969,7 @@ pub struct Own<'a> {
 }
 
 /// Whether `words` call this very binary (the same file: a script a worker wrote and named
-/// `thrust` is not) on the session's own task: `task done|show <id>`, `task note|block <id>
+/// `thrust` is not) on the session's own task: `task done|show|join <id>`, `task note|block <id>
 /// <text>`, `task scope-request <id>`, `task propose ...` (`--update` only its own id) or `task related ...`, with only the
 /// flags each takes and no expansion or glob. They write only the board DB: the runner tells a
 /// worker to run `task done`; the others read its task, record a note, block it, or propose
@@ -4005,7 +4005,7 @@ fn board_call(t: &[&str], own: &Own<'_>, tiered: bool) -> bool {
     // Value flags besides `--session`; how many own task ids lead the operands; whether free
     // text follows them.
     let (flags, ids, text): (&[&str], usize, bool) = match (*group, *sub) {
-        ("task", "done" | "show") => (&[], 1, false),
+        ("task", "done" | "show" | "join") => (&[], 1, false),
         ("task", "note") => (&[], 1, true),
         ("task", "block") => (&["until"], 1, true),
         ("task", "verify") if tiered => (&["timeout"], 1, false),
@@ -5015,6 +5015,7 @@ mod tests {
         for ok in [
             format!("\"{p}\" task done t_1 --session s-1"),
             format!("\"{p}\" task done t_1"),
+            format!("\"{p}\" task join t_1 --session s-1"),
             format!("\"{p}\" task show t_1 --session s-1 --json"),
             format!("\"{p}\" task show t_1 --session s-1 2>&1 | head -80"),
             format!("\"{p}\" task note t_1 \"red: 3 asserts > scope\" --session s"),
@@ -5052,6 +5053,7 @@ mod tests {
         for bad in [
             // Another task, a substituted or globbed id, unknown flags or subcommands.
             format!("\"{p}\" task done t_2"),
+            format!("\"{p}\" task join t_2"),
             format!("\"{p}\" task note t_2 hi"),
             format!("\"{p}\" task show t_1 t_2"),
             format!("\"{p}\" task done $(id)"),

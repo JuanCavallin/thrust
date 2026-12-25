@@ -15,6 +15,7 @@ pub mod check;
 pub mod decision;
 pub mod explore;
 pub mod failures;
+pub mod fold;
 pub mod goalwatch;
 pub mod grant;
 pub mod integration;

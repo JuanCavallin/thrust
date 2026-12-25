@@ -291,6 +291,192 @@ fn a_claimed_fix_is_not_joined() {
     assert_eq!(keys(&svc, &b), ["b-fix-1", "c-fix-1"], "{}", wt.display());
 }
 
+/// `b`'s fix runs in session `s-fix` when `c` conflicts at `c_line`: the fix, its worktree, `c`.
+fn running_fix(
+    svc: &Service<'_>,
+    f: &Fixture,
+    repo: &Repo,
+    b: &str,
+    c_line: usize,
+) -> (Task, PathBuf, Task) {
+    done(svc, repo, b, "a", |wt| {
+        write(wt, BIG, &big(&[(5, "a five"), (30, "a thirty")]));
+    });
+    done(svc, repo, b, "b", |wt| write(wt, BIG, &big(&[(5, "b")])));
+    run(svc, f);
+    let fix = task_by_key(svc, b, "b-fix-1");
+    let (_, wt) = svc.start_task(&fix.id, "s-fix", None, &repo.root).unwrap();
+    let tc = conflicting(svc, repo, b, "c", c_line);
+    run(svc, f);
+    (task_by_key(svc, b, "b-fix-1"), wt.path, tc)
+}
+
+/// `key` edits `line` of the shared file as it was before `a` landed.
+fn conflicting(svc: &Service<'_>, repo: &Repo, b: &str, key: &str, line: usize) -> Task {
+    done(svc, repo, b, key, |wt| {
+        git(wt, &["reset", "-q", "--hard", "main~1"]);
+        write(wt, BIG, &big(&[(line, key)]));
+        write(wt, &format!("src/{key}/new.txt"), "new\n");
+    })
+    .0
+}
+
+fn refusal<T: std::fmt::Debug>(r: thrust_board::service::Result<T>) -> String {
+    r.unwrap_err().to_string()
+}
+
+#[test]
+fn a_running_fix_is_handed_a_second_conflict_and_both_land() {
+    let repo = repo_with(r#""joinRunning": true"#);
+    let f = setup();
+    let svc = f.svc();
+    let b = wboard(&svc, &repo);
+    let (fix, wt, tc) = running_fix(&svc, &f, &repo, &b, 30);
+    assert_eq!(keys(&svc, &b), ["b-fix-1"]);
+    let it = item(&svc, &tc);
+    assert_eq!(
+        it.reason.as_deref(),
+        Some("merge_conflict → b-fix-1 (joined)")
+    );
+    // The worker keeps the task; the runner left its worktree alone.
+    assert_eq!(fix.status, TaskStatus::Running);
+    assert_eq!(fix.claimed_by.as_deref(), Some("s-fix"));
+    assert_eq!(fix.write_scope, ["src/b/**", "src/c/**"]);
+    assert!(fix.acceptance.contains("Also, for c: "));
+    let command = format!("thrust task join {}", fix.id);
+    assert!(fix.note.as_deref().unwrap().contains(&command));
+    assert_eq!(read(&wt, BIG).matches("<<<<<<< ").count(), 1);
+    assert_eq!(git(&wt, &["status", "--porcelain"]), "");
+    let told = svc.inbox("s-fix", &b).unwrap();
+    assert!(told.iter().any(|m| m.body.contains(&command)), "{told:?}");
+
+    write(&wt, BIG, &big(&[(5, "both five"), (30, "a thirty")]));
+    let join = || merge::join_owed(&svc, &fix.id, "s-fix", Some(&info(&wt)));
+    assert!(refusal(join()).contains("commit your work first"));
+    commit_all(&wt, "resolve b");
+    let e = refusal(svc.mark_review(&fix.id, "s-fix", Some(&info(&wt))));
+    assert!(e.contains(&command), "{e}");
+    let other = merge::join_owed(&svc, &fix.id, "s-other", Some(&info(&wt)));
+    assert!(refusal(other).contains("not held"));
+    let main = merge::join_owed(&svc, &fix.id, "s-fix", Some(&info(&repo.root)));
+    assert!(refusal(main).contains("own worktree"));
+
+    let j = join().unwrap();
+    assert_eq!(j.joined.as_deref(), Some("c"));
+    assert_eq!(j.conflicts, [BIG]);
+    assert_eq!(git(&wt, &["status", "--porcelain"]), "");
+    assert_eq!(read(&wt, BIG).matches("<<<<<<< ").count(), 1);
+    assert_eq!(join().unwrap().joined, None, "nothing is owed any more");
+
+    write(&wt, BIG, &big(&[(5, "both five"), (30, "both thirty")]));
+    commit_all(&wt, "resolve c");
+    svc.mark_review(&fix.id, "s-fix", Some(&info(&wt))).unwrap();
+    let r = run(&svc, &f);
+    for key in ["b", "c"] {
+        let t = task_by_key(&svc, &b, key);
+        assert_eq!(t.status, TaskStatus::Done, "{key} {r:?}");
+        assert_eq!(t.reason.as_deref(), Some("landed via b-fix-1"));
+    }
+    assert_eq!(git(&repo.root, &["show", "main:src/c/new.txt"]), "new");
+    assert!(git(&repo.root, &["show", "main:src/big.txt"]).contains("both thirty"));
+}
+
+#[test]
+fn a_running_fix_owes_one_branch_at_a_time() {
+    let repo = repo_with(r#""joinRunning": true"#);
+    let f = setup();
+    let svc = f.svc();
+    let b = board(
+        &svc,
+        &repo,
+        BoardMode::Worktree,
+        Some("main"),
+        &[
+            ("a", "src/a/**"),
+            ("b", "src/b/**"),
+            ("c", "src/c/**"),
+            ("d", "src/d/**"),
+        ],
+        Some(&["check"]),
+    );
+    let (fix, _, _) = running_fix(&svc, &f, &repo, &b, 30);
+    conflicting(&svc, &repo, &b, "d", 30);
+    run(&svc, &f);
+    assert_eq!(keys(&svc, &b), ["b-fix-1", "d-fix-1"]);
+    assert_eq!(
+        task_by_key(&svc, &b, "b-fix-1").write_scope,
+        fix.write_scope
+    );
+}
+
+#[test]
+fn an_owed_branch_outlives_the_worker_and_a_stopped_join() {
+    let repo = repo_with(r#""joinRunning": true"#);
+    let f = setup();
+    let svc = f.svc();
+    let b = wboard(&svc, &repo);
+    let (fix, wt, _) = running_fix(&svc, &f, &repo, &b, 5);
+    let meta = |sql: &str| {
+        rusqlite::Connection::open(f.path())
+            .unwrap()
+            .query_row(sql, [], |r| r.get::<_, String>(0))
+            .unwrap()
+    };
+    let owed = meta("SELECT value FROM meta WHERE key LIKE 'fix.owed:%'");
+    svc.release(&fix.id, "s-fix").unwrap();
+    let (_, again) = svc.start_task(&fix.id, "s-2", None, &repo.root).unwrap();
+    assert_eq!(again.path, wt);
+    let join = || merge::join_owed(&svc, &fix.id, "s-2", Some(&info(&wt)));
+
+    // Both branches conflict at the same line: the first conflict must be resolved first.
+    let head = git(&wt, &["rev-parse", "HEAD"]);
+    assert!(refusal(join()).contains("still has conflict markers"));
+    assert_eq!(git(&wt, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&wt, &["status", "--porcelain"]), "");
+    write(&wt, BIG, &big(&[(5, "both five"), (30, "a thirty")]));
+    commit_all(&wt, "resolve b");
+    assert_eq!(join().unwrap().conflicts, [BIG]);
+
+    // It died between the commit and the record: the next run only records it.
+    let head = git(&wt, &["rev-parse", "HEAD"]);
+    rusqlite::Connection::open(f.path())
+        .unwrap()
+        .execute(
+            "INSERT INTO meta(key, value) VALUES('fix.owed:' || ?1, ?2)",
+            [&fix.id, &owed],
+        )
+        .unwrap();
+    assert_eq!(join().unwrap().joined.as_deref(), Some("c"));
+    assert_eq!(git(&wt, &["rev-parse", "HEAD"]), head);
+    assert_eq!(join().unwrap().joined, None);
+}
+
+#[test]
+fn a_file_the_other_branch_deleted_is_left_for_the_worker_to_decide() {
+    let repo = repo_with(r#""joinRunning": true"#);
+    let f = setup();
+    let svc = f.svc();
+    let b = wboard(&svc, &repo);
+    done(&svc, &repo, &b, "a", |wt| {
+        write(wt, BIG, &big(&[(5, "a five")]));
+    });
+    done(&svc, &repo, &b, "b", |wt| write(wt, BIG, &big(&[(5, "b")])));
+    run(&svc, &f);
+    let fix = task_by_key(&svc, &b, "b-fix-1");
+    let (_, wt) = svc.start_task(&fix.id, "s-fix", None, &repo.root).unwrap();
+    done(&svc, &repo, &b, "c", |wt| {
+        git(wt, &["reset", "-q", "--hard", "main~1"]);
+        std::fs::remove_file(wt.join(BIG)).unwrap();
+    });
+    run(&svc, &f);
+    write(&wt.path, BIG, &big(&[(5, "both five")]));
+    commit_all(&wt.path, "resolve b");
+    let j = merge::join_owed(&svc, &fix.id, "s-fix", Some(&info(&wt.path))).unwrap();
+    assert_eq!(j.undecided, [BIG]);
+    assert!(j.conflicts.is_empty());
+    assert!(read(&wt.path, BIG).contains("both five"));
+}
+
 #[test]
 fn the_same_red_waits_for_the_first_fix() {
     let repo = repo_with(r#""waitForFix": true, "batch": 1"#);

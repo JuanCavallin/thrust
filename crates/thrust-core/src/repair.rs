@@ -23,7 +23,7 @@ pub struct Fix {
 /// The `workflowId` an empty one becomes.
 pub const DEFAULT_WORKFLOW: &str = "default";
 /// The schema's cap on `dependsOnKeys`; ordering a conflict never goes past it.
-const MAX_DEPS: usize = 32;
+pub(crate) const MAX_DEPS: usize = 32;
 
 /// Mechanical fixes only: trim fields; kebab-case keys and rewrite references; drop self and
 /// unknown dependencies; dedupe keys with a numeric suffix; normalize scope globs (`\` to `/`,
@@ -229,90 +229,7 @@ fn fold(plan: &mut PlanFile, t: usize, d: usize, what: &str, code: &str, fixes: 
     let tests = plan.tasks.remove(t);
     let d = if d > t { d - 1 } else { d };
     let into = plan.tasks[d].key.clone();
-    let dst = &mut plan.tasks[d];
-    for g in &tests.write_scope {
-        if !dst.write_scope.contains(g) {
-            dst.write_scope.push(g.clone());
-        }
-    }
-    for k in &tests.depends_on_keys {
-        if *k != into && *k != tests.key && !dst.depends_on_keys.contains(k) {
-            dst.depends_on_keys.push(k.clone());
-        }
-    }
-    if let Some(crit) = tests.criteria.clone() {
-        let have = dst.criteria.get_or_insert_with(Vec::new);
-        for mut c in crit {
-            let mut id = c.id.clone();
-            if have.iter().any(|h| h.id == id) {
-                id = format!("{}-{}", tests.key, c.id);
-                let base = id.clone();
-                let mut n = 2;
-                while have.iter().any(|h| h.id == id) {
-                    id = format!("{base}-{n}");
-                    n += 1;
-                }
-            }
-            c.id = id;
-            have.push(c);
-        }
-    }
-    if !tests.acceptance.is_empty() && tests.acceptance != dst.acceptance {
-        dst.acceptance = if dst.acceptance.is_empty() {
-            tests.acceptance.clone()
-        } else {
-            format!("{} {}", dst.acceptance, tests.acceptance)
-        };
-    }
-    let covers = dedup_strs(dst.covers().into_iter().chain(tests.covers()));
-    if !covers.is_empty() {
-        dst.extra.insert("covers".into(), Value::from(covers));
-    }
-    if dst.extra.contains_key("interfaces") || tests.extra.contains_key("interfaces") {
-        let ((c1, p1), (c2, p2)) = (dst.interfaces(), tests.interfaces());
-        let produces = dedup_strs(p1.into_iter().chain(p2));
-        let consumes: Vec<String> = dedup_strs(c1.into_iter().chain(c2))
-            .into_iter()
-            .filter(|c| !produces.contains(c))
-            .collect();
-        let part = |t: &PlannedTask, k: &str| {
-            t.extra
-                .get("interfaces")
-                .and_then(|i| i.get(k))
-                .cloned()
-                .unwrap_or(Value::Null)
-        };
-        let mut merged = serde_json::Map::new();
-        merged.insert("consumes".into(), Value::from(consumes.clone()));
-        merged.insert("produces".into(), Value::from(produces));
-        let spec: Vec<Value> = [part(dst, "spec"), part(&tests, "spec")]
-            .into_iter()
-            .filter_map(|v| match v {
-                Value::Array(a) => Some(a),
-                _ => None,
-            })
-            .flatten()
-            .collect();
-        if !spec.is_empty() {
-            merged.insert("spec".into(), Value::Array(spec));
-        }
-        let mut needs = serde_json::Map::new();
-        for v in [part(&tests, "needs"), part(dst, "needs")] {
-            if let Value::Object(o) = v {
-                needs.extend(o.into_iter().filter(|(k, _)| consumes.contains(k)));
-            }
-        }
-        if !needs.is_empty() {
-            merged.insert("needs".into(), Value::Object(needs));
-        }
-        dst.extra.insert("interfaces".into(), Value::Object(merged));
-    }
-    if let (Some(a), Some(b)) = (dst.estimate(), tests.estimate()) {
-        dst.extra.insert(
-            "estimate".into(),
-            serde_json::json!({"low": a.low + b.low, "mode": a.mode + b.mode, "high": a.high + b.high}),
-        );
-    }
+    absorb(&mut plan.tasks[d], &tests);
     for o in &mut plan.tasks {
         let own = o.key.clone();
         let deps = std::mem::take(&mut o.depends_on_keys);
@@ -350,6 +267,94 @@ fn fold(plan: &mut PlanFile, t: usize, d: usize, what: &str, code: &str, fixes: 
         &into,
         format!("folded {what} {} into {into} ({code})", tests.key),
     );
+}
+
+/// Adds the scope, dependencies, criteria (a clashing id gets `other`'s key as a prefix),
+/// acceptance, covers, interfaces and estimate of `other` to `dst`.
+pub(crate) fn absorb(dst: &mut PlannedTask, other: &PlannedTask) {
+    for g in &other.write_scope {
+        if !dst.write_scope.contains(g) {
+            dst.write_scope.push(g.clone());
+        }
+    }
+    for k in &other.depends_on_keys {
+        if *k != dst.key && *k != other.key && !dst.depends_on_keys.contains(k) {
+            dst.depends_on_keys.push(k.clone());
+        }
+    }
+    if let Some(crit) = other.criteria.clone() {
+        let have = dst.criteria.get_or_insert_with(Vec::new);
+        for mut c in crit {
+            let mut id = c.id.clone();
+            if have.iter().any(|h| h.id == id) {
+                id = format!("{}-{}", other.key, c.id);
+                let base = id.clone();
+                let mut n = 2;
+                while have.iter().any(|h| h.id == id) {
+                    id = format!("{base}-{n}");
+                    n += 1;
+                }
+            }
+            c.id = id;
+            have.push(c);
+        }
+    }
+    if !other.acceptance.is_empty() && other.acceptance != dst.acceptance {
+        dst.acceptance = if dst.acceptance.is_empty() {
+            other.acceptance.clone()
+        } else {
+            format!("{} {}", dst.acceptance, other.acceptance)
+        };
+    }
+    let covers = dedup_strs(dst.covers().into_iter().chain(other.covers()));
+    if !covers.is_empty() {
+        dst.extra.insert("covers".into(), Value::from(covers));
+    }
+    if dst.extra.contains_key("interfaces") || other.extra.contains_key("interfaces") {
+        let ((c1, p1), (c2, p2)) = (dst.interfaces(), other.interfaces());
+        let produces = dedup_strs(p1.into_iter().chain(p2));
+        let consumes: Vec<String> = dedup_strs(c1.into_iter().chain(c2))
+            .into_iter()
+            .filter(|c| !produces.contains(c))
+            .collect();
+        let part = |t: &PlannedTask, k: &str| {
+            t.extra
+                .get("interfaces")
+                .and_then(|i| i.get(k))
+                .cloned()
+                .unwrap_or(Value::Null)
+        };
+        let mut merged = serde_json::Map::new();
+        merged.insert("consumes".into(), Value::from(consumes.clone()));
+        merged.insert("produces".into(), Value::from(produces));
+        let spec: Vec<Value> = [part(dst, "spec"), part(other, "spec")]
+            .into_iter()
+            .filter_map(|v| match v {
+                Value::Array(a) => Some(a),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        if !spec.is_empty() {
+            merged.insert("spec".into(), Value::Array(spec));
+        }
+        let mut needs = serde_json::Map::new();
+        for v in [part(other, "needs"), part(dst, "needs")] {
+            if let Value::Object(o) = v {
+                needs.extend(o.into_iter().filter(|(k, _)| consumes.contains(k)));
+            }
+        }
+        if !needs.is_empty() {
+            merged.insert("needs".into(), Value::Object(needs));
+        }
+        dst.extra.insert("interfaces".into(), Value::Object(merged));
+    }
+    if let (Some(a), Some(b)) = (dst.estimate(), other.estimate()) {
+        dst.extra.insert(
+            "estimate".into(),
+            serde_json::json!({"low": a.low + b.low, "mode": a.mode + b.mode, "high": a.high + b.high}),
+        );
+    }
 }
 
 fn dedup_strs(it: impl IntoIterator<Item = String>) -> Vec<String> {

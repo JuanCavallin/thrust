@@ -13,6 +13,7 @@ pub mod execmode;
 pub mod executor;
 pub mod explore;
 pub mod failures;
+pub mod fold;
 pub mod glob;
 pub mod goals;
 pub mod handoff;

@@ -85,6 +85,7 @@ fn usage_lists_check_gate_review_rules_and_scope_request() {
         "gate rules [rm <id>]",
         "task scope-request <id> --path <path> --kind mechanical|additive|modifying|breaking --why <t>",
         "task sibling-diff <id> [--path <path>]",
+        "task join <id>",
     ] {
         assert!(text.contains(want), "{want}: {text}");
     }
@@ -166,6 +167,7 @@ fn check_gate_and_scope_request_dispatch_to_their_commands() {
             "w",
         ],
         &["task", "sibling-diff", &id, "--session", "w"],
+        &["task", "join", &id, "--session", "w"],
     ] {
         let o = thrust(cwd, &db, args);
         assert_ne!(o.status.code(), Some(2), "{args:?}: {}", stderr(&o));
@@ -183,6 +185,7 @@ fn check_gate_and_scope_request_dispatch_to_their_commands() {
     for args in [
         &["check", "test", "--task", &other, "--session", "w"][..],
         &["task", "sibling-diff", &other, "--session", "w"],
+        &["task", "join", &other, "--session", "w"],
     ] {
         let o = thrust(cwd, &db, args);
         assert_eq!(o.status.code(), Some(1), "{args:?}");

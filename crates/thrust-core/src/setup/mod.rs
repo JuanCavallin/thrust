@@ -357,6 +357,12 @@ pub struct MergeSettings {
     /// A branch that conflicts where an unclaimed fix already works is merged into that fix.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub group_conflicts: bool,
+    /// A branch that conflicts where a running fix works is handed to that fix's worker.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub join_running: bool,
+    /// Two ready tasks that would edit mostly the same files become one before they start.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fold_ready: bool,
     /// Check the target branch as a whole every this many landings and at the end of a run, and
     /// add follow-up tasks for what turns up. `0` is off.
     #[serde(skip_serializing_if = "is_zero")]
@@ -380,6 +386,8 @@ impl Default for MergeSettings {
             fix_scope: false,
             wait_for_fix: false,
             group_conflicts: false,
+            join_running: false,
+            fold_ready: false,
             checkup_every: 0,
             checkup_review: false,
         }

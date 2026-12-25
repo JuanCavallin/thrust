@@ -51,7 +51,8 @@ SCAFFOLD = ("\n\nIn the `interfaces.spec` of the task that writes it (a list at 
             "tasks that only call them need not wait for each other.")
 TELL = {"gaps": GAPS, "commands": COMMANDS, "routing": ROUTING, "scaffold": SCAFFOLD}
 TIERS = {"cheap": "claude-haiku-5-5", "standard": "claude-sonnet-5-6", "frontier": "claude-opus-5-6"}
-MERGE = {"fix-scope": "fixScope", "wait-for-fix": "waitForFix", "group-conflicts": "groupConflicts"}
+MERGE = {"fix-scope": "fixScope", "wait-for-fix": "waitForFix", "group-conflicts": "groupConflicts",
+         "join-running": "joinRunning", "fold-ready": "foldReady"}
 # Look at main as a whole after this many landings.
 CHECKUP = 6
 SWITCHES = (*TELL, *MERGE, "checkup")

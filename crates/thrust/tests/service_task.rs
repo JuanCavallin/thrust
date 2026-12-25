@@ -1281,6 +1281,15 @@ fn workers_may_amend_only_their_own_task() {
 }
 
 #[test]
+fn workers_may_join_only_their_own_task() {
+    expect_err(
+        authorize(&worker(&["t1"]), BoardAction::TaskJoin, Some("t2")),
+        Code::Forbidden,
+    );
+    authorize(&worker(&["t1"]), BoardAction::TaskJoin, Some("t1")).unwrap();
+}
+
+#[test]
 fn worker_memory_roles() {
     authorize(&worker(&["t1"]), BoardAction::MemoryPropose, Some("t1")).unwrap();
     let e = expect_err(
@@ -1333,7 +1342,7 @@ fn planner_command_roles() {
 
 #[test]
 fn board_actions_round_trip() {
-    assert_eq!(BoardAction::ALL.len(), 64);
+    assert_eq!(BoardAction::ALL.len(), 65);
     for a in BoardAction::ALL {
         assert_eq!(a.as_str().parse::<BoardAction>().unwrap(), *a);
     }

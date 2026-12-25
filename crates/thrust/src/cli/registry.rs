@@ -356,6 +356,10 @@ const COMMANDS: &[Cmd] = &[
         ..Cmd::NONE
     },
     Cmd {
+        usage: &["task join <id>   (merge the other conflicting branch a running fix was given)"],
+        ..Cmd::NONE
+    },
+    Cmd {
         usage: &[
             "task sibling-diff <id> [--path <path>]   (what the task owning a path has changed so far)",
         ],

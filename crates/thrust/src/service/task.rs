@@ -263,7 +263,6 @@ impl<'s> Service<'s> {
         })
     }
 
-    /// Running tasks on the other open boards of `board`'s repo.
     /// Refuses with CONFLICT, naming the task, when the `added` globs of `task`'s widened scope
     /// overlap the scope of another running task in the repo (any open board, this one too).
     /// The same overlap rule as a claim.
@@ -293,6 +292,7 @@ impl<'s> Service<'s> {
         Ok(())
     }
 
+    /// Running tasks on the other open boards of `board`'s repo.
     fn other_running(&self, c: &Conn, board: &Board) -> Result<Vec<Task>> {
         let mut out = Vec::new();
         for other in list_boards(c, Some(&board.repo_root), true)? {
@@ -635,6 +635,15 @@ impl<'s> Service<'s> {
                         );
                     }
                     _ => {}
+                }
+                if let Some(o) = merge::runner::fixes::running::owed(tx, &t.id)? {
+                    return err(
+                        Code::Conflict,
+                        format!(
+                            "task done refused: this fix also covers {}, whose branch is not merged in yet; commit your work, run `thrust task join {}`, resolve what it lists and commit, then run task done again",
+                            o.key, t.id
+                        ),
+                    );
                 }
                 if untouched && merge::checkup::dismissed(tx, &t, session)? {
                     return Self::dismiss(tx, &t, session);

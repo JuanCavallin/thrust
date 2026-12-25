@@ -976,6 +976,13 @@ impl Run<'_, '_, '_> {
                 {
                     return Ok(End::Joined(i, key));
                 }
+                if cfg.join_running
+                    && let Some((i, key)) = fixes::running::hand_over(
+                        self.svc, self.board, it, task, &paths, &old_head, &t0, &beside,
+                    )?
+                {
+                    return Ok(End::Joined(i, key));
+                }
                 if cfg.wait_for_fix
                     && let Some(key) = fixes::wait_on_conflict(self.svc, it, task, &paths)?
                 {
@@ -1021,7 +1028,7 @@ impl Run<'_, '_, '_> {
                         &beside.note,
                     ),
                     tail: None,
-                    paths: if cfg.group_conflicts || cfg.wait_for_fix {
+                    paths: if cfg.group_conflicts || cfg.join_running || cfg.wait_for_fix {
                         paths
                     } else {
                         Vec::new()

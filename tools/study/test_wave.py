@@ -272,6 +272,7 @@ class CapTest(unittest.TestCase):
         wave.switch_on(self.out, ["routing", "scaffold", "fix-scope"])
         found = json.loads(wave.git(self.out / "repo", "show", "main:.thrust/settings.json"))
         self.assertEqual(found, {"merge": {"waitForFix": True, "groupConflicts": True,
+                                           "joinRunning": True, "foldReady": True,
                                            "checkupEvery": wave.CHECKUP, "checkupReview": True}})
         wave.switch_on(self.out, ["checkup"])
         found = json.loads(wave.git(self.out / "repo", "show", "main:.thrust/settings.json"))

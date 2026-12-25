@@ -898,6 +898,7 @@ impl Cx {
             A::TaskCheck => self.check(&e),
             A::TaskCheckOutput => self.check_output(&e),
             A::TaskScopeRequest => self.task_scope_request(&e),
+            A::TaskJoin => self.task_join(&e),
             A::TaskSiblingDiff => self.task_sibling_diff(&e),
         }
     }
@@ -1587,19 +1588,57 @@ impl Cx {
         let sid = self.session()?;
         let id = self.a.need(2, "task id")?.to_owned();
         let svc = self.svc()?;
+        let wt = self.task_worktree(&svc, &id, "done")?;
+        let t = svc.mark_review(&id, &sid, wt.as_ref())?;
+        e.ok(&t, || task_line(&t))
+    }
+
+    fn task_join(&self, e: &Emit) -> Out {
+        let sid = self.session()?;
+        let id = self.a.need(2, "task id")?.to_owned();
+        let svc = self.svc()?;
+        let wt = self.task_worktree(&svc, &id, "join")?;
+        let j = crate::service::merge::join_owed(&svc, &id, &sid, wt.as_ref())?;
+        e.ok(&j, || {
+            let Some(key) = &j.joined else {
+                return "nothing to join: this task owes no other branch".to_owned();
+            };
+            let mut text = format!("merged the branch of {key} into this one");
+            for (head, paths) in [
+                ("resolve the conflict markers in:", &j.conflicts),
+                (
+                    "one side deleted these or they are binary; decide which version to keep:",
+                    &j.undecided,
+                ),
+            ] {
+                if !paths.is_empty() {
+                    text = format!("{text}\n{head}\n{}", untrusted(paths, Cap::ALL));
+                }
+            }
+            text
+        })
+    }
+
+    /// The worktree the command runs in, for `task <what>` of task `id`.
+    fn task_worktree(
+        &self,
+        svc: &Service<'_>,
+        id: &str,
+        what: &str,
+    ) -> Result<Option<WorktreeInfo>, CliError> {
         // Recorded so verify runs in this worktree, wherever the verifier stands. A checkout of
         // another repository would make verify run, and pass, on unrelated code.
         let here = self.repo()?.cloned();
-        if let Some(t) = svc.get_task(&id)?
+        if let Some(t) = svc.get_task(id)?
             && let Some(b) = svc.get_board(&t.board_id)?
             && here.as_ref().map(|h| h.key.as_str()) != Some(b.repo_root.as_str())
         {
             return Err(board_err(
                 Code::Conflict,
-                "run task done inside a worktree of this board's repository",
+                format!("run task {what} inside a worktree of this board's repository"),
             ));
         }
-        let wt = here.map(|h| {
+        Ok(here.map(|h| {
             let git = Git::new(&h.toplevel);
             let out = |args: &[&str]| {
                 git.run(args)
@@ -1613,9 +1652,7 @@ impl Cx {
                 branch: out(&["rev-parse", "--abbrev-ref", "HEAD"]),
                 head: out(&["rev-parse", "HEAD"]),
             }
-        });
-        let t = svc.mark_review(&id, &sid, wt.as_ref())?;
-        e.ok(&t, || task_line(&t))
+        }))
     }
 
     fn task_start(&self, e: &Emit) -> Out {

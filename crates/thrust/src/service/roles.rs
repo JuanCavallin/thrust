@@ -133,6 +133,7 @@ actions! {
     TaskCheckOutput => "task.check_output" [any],
     TaskScopeRequest => "task.scope_request" [own],
     TaskSiblingDiff => "task.sibling_diff" [own],
+    TaskJoin => "task.join" [own],
     // The plan scaffold (ADR 0002): lands a commit on the target, so planners only.
     PlanScaffold => "plan.scaffold",
     PlanBacktest => "plan.backtest",
@@ -376,6 +377,7 @@ mod tests {
             (BoardAction::TaskCheck, "task.check"),
             (BoardAction::TaskScopeRequest, "task.scope_request"),
             (BoardAction::TaskSiblingDiff, "task.sibling_diff"),
+            (BoardAction::TaskJoin, "task.join"),
         ] {
             assert_eq!(name.parse::<BoardAction>().unwrap(), a);
             assert!(authorize(&worker, a, Some("t_1")).is_ok());

@@ -280,13 +280,22 @@ tasks. This pilot uses the Rust source scanner and Git already shipped with Thru
 
 ## Fewer conflict and red-gate tasks
 
-Three `merge` settings, all off by default, for boards whose tasks edit the same files:
+Five `merge` settings, all off by default, for boards whose tasks edit the same files:
 
 - `"fixScope": true` lets a conflict's fix task also edit the files that the other side's landed
   tasks changed (at most 20, never a protected one) and names those tasks in its note.
 - `"groupConflicts": true` puts a branch that conflicts on the same paths as an unclaimed fix
   into that fix, so one session resolves both. The joined task shows `merge_conflict -> <fix>
   (joined)` and lands with the fix.
+- `"joinRunning": true` does the same for a fix someone is already working on. The runner leaves
+  the worktree alone: it widens the fix and messages its worker, who commits, runs
+  `thrust task join <id>` to merge the second branch, and resolves what it lists. `task done` is
+  refused until then. A fix owes one such branch at a time.
+- `"foldReady": true` turns two ready tasks into one before either starts, when more than half of
+  their write scopes is the same, they need the same worker (tier, agent, executor), and together
+  they hold at most 4 criteria and 40 estimated minutes. The folded task ends as cancelled with the
+  reason `folded into <key>`. A task takes in one other, and a board folds at most 5. The setting
+  is read when a run starts.
 - `"waitForFix": true` holds a branch back, once, while a fix for the same conflict paths or the
   same red signature is under way. An approved item never waits.
 

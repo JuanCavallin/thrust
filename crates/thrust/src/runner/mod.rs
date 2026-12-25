@@ -763,6 +763,8 @@ struct Runner<'s> {
     merge: Option<JoinHandle<Option<String>>>,
     /// Why the last merge thread failed: the same failure is logged once.
     merge_error: Option<String>,
+    /// `merge.foldReady`, off after a fold failed.
+    fold_ready: bool,
     checkup: Option<JoinHandle<Vec<String>>>,
     checkup_asked: Option<Instant>,
     report: RunReport,
@@ -1007,6 +1009,7 @@ pub fn run(
         mem: None,
         mem_at: None,
         merge_error: None,
+        fold_ready: Service::folds_ready(&board),
         last_wait: None,
         disk_held: false,
         workers: start_workers,
@@ -1116,6 +1119,7 @@ impl Runner<'_> {
             }
 
             self.poll_prompt(log);
+            self.fold_ready(log);
             self.admit(log)?;
             self.awake.set(!self.active.is_empty());
 
@@ -1494,6 +1498,23 @@ impl Runner<'_> {
                     false
                 }
             });
+    }
+
+    /// Folds ready tasks that would edit the same files. A failure ends it for this run.
+    fn fold_ready(&mut self, log: &mut dyn FnMut(&str)) {
+        while self.fold_ready && !self.stop_claiming {
+            match self.svc.fold_ready(&self.board_id) {
+                Ok(None) => return,
+                Ok(Some(f)) => log(&format!(
+                    "{} is folded into {}: both would edit the same files",
+                    f.folded, f.into
+                )),
+                Err(e) => {
+                    log(&format!("could not fold ready tasks; not tried again: {e}"));
+                    self.fold_ready = false;
+                }
+            }
+        }
     }
 
     /// The regulation tick (docs/autonomy.md): stall triggers and, on a Bounded board, its

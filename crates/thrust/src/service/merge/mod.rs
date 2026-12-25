@@ -27,6 +27,7 @@ use thrust_git::{Git, GitError, worktree};
 use thrust_store::rusqlite;
 
 pub use queue::{ItemState, MergeItem};
+pub use runner::fixes::running::{Joined, join_owed};
 
 use super::{BoardError, Code, Result, Service, WorktreeInfo};
 

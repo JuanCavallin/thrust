@@ -1,14 +1,18 @@
-//! How the merge runner keeps related failures from each costing a fix of their own. Three
+//! How the merge runner keeps related failures from each costing a fix of their own. Four
 //! settings of `.thrust/settings.json`, each off unless set:
 //!
 //! - `merge.fixScope`: a conflict fix may also edit the files the landed changes it conflicts
 //!   with had touched, and is told what those changes were for.
 //! - `merge.groupConflicts`: a branch that conflicts where an unclaimed conflict fix already
 //!   works is merged into that fix, when their conflicts do not overlap.
+//! - `merge.joinRunning`: a branch that conflicts where a running conflict fix works is handed
+//!   to that fix's worker, who merges it with `thrust task join` ([`running`]).
 //! - `merge.waitForFix`: a first failure that an open fix of another task probably settles waits
 //!   for that fix, once, and is then gated again.
 //!
 //! A fix task's own item never waits or joins, so two chains cannot wait for each other.
+
+pub(crate) mod running;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -38,7 +42,7 @@ const WAITING: &str = "waiting for fix ";
 const JOINED: &str = " (joined)";
 
 /// The `merge` settings of the repo `git` is in; the defaults when they cannot be read.
-pub(super) fn settings(git: &Git) -> MergeSettings {
+pub(crate) fn settings(git: &Git) -> MergeSettings {
     main_worktree(git)
         .ok()
         .and_then(|root| crate::service::settings::read_text(&root))
@@ -335,6 +339,18 @@ fn size(git: &Git, from: &str, to: &str) -> Option<(u64, u64)> {
     Some((lines, files))
 }
 
+/// Whether the changes of `a` and `b` since they left `t0` are together small enough for one fix.
+fn fits(git: &Git, t0: &str, a: &str, b: &str) -> bool {
+    let since = |h: &str| {
+        let out = git.run(&["merge-base", t0, h]).ok()?;
+        size(git, out.text().trim(), h)
+    };
+    let (Some(a), Some(b)) = (since(a), since(b)) else {
+        return false;
+    };
+    a.0 + b.0 <= MAX_JOINED_LINES && a.1 + b.1 <= MAX_JOINED_FILES
+}
+
 /// Merges `head` into the fix's worktree and commits it, conflicts with their markers included.
 /// `None` when the two conflicts overlap or a side deleted a file: the caller resets the worktree.
 fn merge_into(wt: &Path, head: &str, key: &str, fix: &str) -> Option<String> {
@@ -429,14 +445,7 @@ pub(super) fn join(
         {
             continue;
         }
-        let base = |h: &str| {
-            repo.run(&["merge-base", t0, h])
-                .ok()
-                .map(|o| o.text().trim().to_owned())
-        };
-        let both = [fix_head.as_str(), head].map(|h| base(h).and_then(|b| size(&repo, &b, h)));
-        let [Some(a), Some(b)] = both else { continue };
-        if a.0 + b.0 > MAX_JOINED_LINES || a.1 + b.1 > MAX_JOINED_FILES {
+        if !fits(&repo, t0, &fix_head, head) {
             continue;
         }
         if !take(svc, &fix.id)? {
@@ -532,13 +541,6 @@ fn joined(
     paths: &[String],
     beside: &Beside,
 ) -> Result<MergeItem> {
-    let mut scope = fix.write_scope.clone();
-    for g in &task.write_scope {
-        if !scope.contains(g) {
-            scope.push(g.clone());
-        }
-    }
-    let scope = widen_scope(&scope, &beside.files, svc.fold_case);
     let more = format!(
         "\n{} is merged into this branch too; resolve its conflicts as well:\n- {}",
         task.key,
@@ -548,26 +550,61 @@ fn joined(
         tx,
         &fix.id,
         TaskPatch {
-            write_scope: Some(scope),
-            acceptance: Some(format!(
-                "{}\n\nAlso, for {}: {}",
-                fix.acceptance, task.key, task.acceptance
-            )),
-            note: Some(Some(with_more(fix.note.clone().unwrap_or_default(), &more))),
             review_head: Some(Some(head.to_owned())),
-            ..Default::default()
+            ..taken_over(svc, fix, task, beside, &more)
         },
     )?;
+    let evidence =
+        json!({ "item": it.id, "fixTask": fix.key, "conflictPaths": paths, "joined": true });
+    settle_joined(
+        tx,
+        board,
+        it,
+        task,
+        fix,
+        &evidence,
+        "it was merged into fix task",
+    )
+}
+
+/// What a fix gets when it takes over `task`: its goal, its scope, and `more` in the note.
+fn taken_over(
+    svc: &Service<'_>,
+    fix: &Task,
+    task: &Task,
+    beside: &Beside,
+    more: &str,
+) -> TaskPatch {
+    let mut scope = fix.write_scope.clone();
+    for g in &task.write_scope {
+        if !scope.contains(g) {
+            scope.push(g.clone());
+        }
+    }
+    TaskPatch {
+        write_scope: Some(widen_scope(&scope, &beside.files, svc.fold_case)),
+        acceptance: Some(format!(
+            "{}\n\nAlso, for {}: {}",
+            fix.acceptance, task.key, task.acceptance
+        )),
+        note: Some(Some(with_more(fix.note.clone().unwrap_or_default(), more))),
+        ..Default::default()
+    }
+}
+
+/// Ends the item of `task`: its fix is `fix`, and it is done when that lands.
+fn settle_joined(
+    tx: &Tx,
+    board: &Board,
+    it: &MergeItem,
+    task: &Task,
+    fix: &Task,
+    evidence: &Value,
+    what: &str,
+) -> Result<MergeItem> {
     let why = format!("{}{JOINED}", fix_reason("merge_conflict", &fix.key));
     let i = queue::set_state_in(tx, &it.id, ItemState::Conflict, Some(&why))?;
-    Service::write_evidence(
-        tx,
-        &task.id,
-        RUNNER_SESSION,
-        "merge",
-        false,
-        &json!({ "item": it.id, "fixTask": fix.key, "conflictPaths": paths, "joined": true }),
-    )?;
+    Service::write_evidence(tx, &task.id, RUNNER_SESSION, "merge", false, evidence)?;
     let t = must_task(tx, &task.id)?;
     if t.status == TaskStatus::Review {
         Service::set_status(
@@ -587,7 +624,7 @@ fn joined(
         &board.id,
         board.created_by_session.as_deref(),
         &format!(
-            "merge of {} conflicted (merge_conflict); it was merged into fix task {}",
+            "merge of {} conflicted (merge_conflict); {what} {}",
             task.key, fix.key
         ),
     )?;

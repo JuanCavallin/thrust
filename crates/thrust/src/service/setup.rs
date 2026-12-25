@@ -927,7 +927,7 @@ mod tests {
         std::fs::create_dir_all(d.path().join(".thrust")).unwrap();
         std::fs::write(
             d.path().join(SETTINGS_FILE),
-            r#"{"mode":"shared","merge":{"batch":1,"qualityWarnings":true,"fixScope":true,"waitForFix":true,"groupConflicts":true},"verifier":{"mode":"shadow","model":"opus"},"run":{"mode":"overnight"}}"#,
+            r#"{"mode":"shared","merge":{"batch":1,"qualityWarnings":true,"fixScope":true,"waitForFix":true,"groupConflicts":true,"joinRunning":true,"foldReady":true},"verifier":{"mode":"shadow","model":"opus"},"run":{"mode":"overnight"}}"#,
         )
         .unwrap();
         let s = settings(d.path(), &SetupReport::default(), &IntakeAnswers::default());
@@ -939,6 +939,8 @@ mod tests {
             "fixScope",
             "waitForFix",
             "groupConflicts",
+            "joinRunning",
+            "foldReady",
         ] {
             assert_eq!(v["merge"][key], true, "{key}");
         }
