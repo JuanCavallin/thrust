@@ -693,6 +693,13 @@ pub struct RepoFacts {
     pub tests_for: BTreeMap<String, Vec<String>>,
     /// The repo's learned needed pairs (`LintContext::learned`).
     pub learned: Option<thrust_core::learned::Learned>,
+    /// The repo's structure guide (`LintContext::structure`).
+    pub structure: Option<thrust_core::structure::Guide>,
+    /// Non-blank lines of the map's non-test files, and the newlines of the files too large for
+    /// the map (`LintContext::locs`).
+    pub locs: BTreeMap<String, u32>,
+    /// Every tracked path, filled beside a structure guide (`LintContext::tracked`).
+    pub tracked: Option<BTreeSet<String>>,
 }
 
 impl RepoFacts {
@@ -736,6 +743,14 @@ impl RepoFacts {
             },
             tests_for: m.tests_for.clone(),
             learned: None,
+            structure: None,
+            tracked: None,
+            locs: m
+                .files
+                .iter()
+                .filter(|f| !f.is_test)
+                .map(|f| (f.path.clone(), f.loc))
+                .collect(),
         }
     }
 }
@@ -770,6 +785,9 @@ pub fn lint_out(plan: &PlanFile, repo: &RepoFacts, priors: &Priors) -> LintOut {
         files: repo.map.then_some(&repo.files[..]),
         tests_for: repo.map.then_some(&repo.tests_for),
         learned: repo.learned.as_ref(),
+        structure: repo.structure.as_ref(),
+        locs: repo.map.then_some(&repo.locs),
+        tracked: repo.tracked.as_ref(),
     };
     let lints = planlint::lint_plan(plan, &ctx);
     let errors = lints

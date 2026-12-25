@@ -1446,8 +1446,8 @@ const MARKER_ROOM: usize = 120;
 /// and the fixed instructions) is never cut; past this many characters no session starts.
 pub const REQUIRED_BUDGET: usize = 40_000;
 /// The variable naming optional sections to leave out, comma-separated: `archmap`, `ppr`,
-/// `interfaces`, `observations`, `memory`, `history`. For paired ablation runs; recorded in each
-/// session's context manifest and in the task's config fingerprint.
+/// `interfaces`, `observations`, `memory`, `history`, `structure`. For paired ablation runs;
+/// recorded in each session's context manifest and in the task's config fingerprint.
 pub const CTX_OFF_ENV: &str = "THRUST_CTX_OFF";
 /// The variable naming opt-in parts of the history section, comma-separated: `history`,
 /// `history-tool`. Unset means neither; `history` in [`CTX_OFF_ENV`] wins over both. Recorded in
@@ -1476,6 +1476,8 @@ pub enum Section {
     Scaffold,
     /// Finished tasks that strongly match this one: opt-in ([`CTX_ON_ENV`]).
     History,
+    /// The structure guide's areas and limits for the task's scope, and the check to run.
+    Structure,
 }
 
 /// The scaffold section's cap.
@@ -1493,6 +1495,7 @@ impl Section {
             Section::Ppr => "ppr",
             Section::Scaffold => "scaffold",
             Section::History => "history",
+            Section::Structure => "structure",
         }
     }
 }
@@ -1541,18 +1544,20 @@ pub fn ctx_on() -> (Vec<OptIn>, Vec<String>) {
 }
 
 /// The sections [`CTX_OFF_ENV`] can switch off.
-pub const SWITCHABLE: [Section; 6] = [
+pub const SWITCHABLE: [Section; 7] = [
     Section::ArchmapSlice,
     Section::Ppr,
     Section::Interfaces,
     Section::Observations,
     Section::Memory,
     Section::History,
+    Section::Structure,
 ];
 
 /// The order sections are dropped in when the context is over budget: the opt-in history, then
-/// the graph neighbours and the map slice (the worker can read the files), the observations last.
-pub const DROP_ORDER: [Section; 7] = [
+/// the graph neighbours and the map slice (the worker can read the files), the structure guide last
+/// (it is short and keeps the merge gate green).
+pub const DROP_ORDER: [Section; 8] = [
     Section::History,
     Section::Ppr,
     Section::ArchmapSlice,
@@ -1560,6 +1565,7 @@ pub const DROP_ORDER: [Section; 7] = [
     Section::Memory,
     Section::Dependencies,
     Section::Observations,
+    Section::Structure,
 ];
 
 /// The switched-off sections a [`CTX_OFF_ENV`] value names (sorted, once each), and the names
@@ -2236,8 +2242,8 @@ pub fn scaffold_section(
 
 /// The worker context's optional sections for `task` in `worktree`: repo memory, its
 /// dependencies' notes and changed paths, the interfaces they merged, the archmap slice for its
-/// scope and the board's observations. A section in `off` is not built; one that cannot be read
-/// is empty.
+/// scope, the board's observations and the structure guide. A section in `off` is not built; one
+/// that cannot be read is empty.
 pub fn worker_sections(
     svc: &Service<'_>,
     task: &Task,
@@ -2324,6 +2330,11 @@ pub fn worker_sections_with(
     } else {
         String::new()
     };
+    let structure = if on(Section::Structure) {
+        crate::service::structure::prompt::for_worker(svc, task, worktree)
+    } else {
+        String::new()
+    };
     vec![
         (Section::Scaffold, scaffold_section(&mine, &consumed)),
         (Section::Memory, memory),
@@ -2333,6 +2344,7 @@ pub fn worker_sections_with(
         (Section::Ppr, ppr),
         (Section::History, history),
         (Section::Observations, observations),
+        (Section::Structure, structure),
     ]
 }
 

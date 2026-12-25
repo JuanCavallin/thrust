@@ -18,6 +18,7 @@ use thrust_core::preflight::{ContextInputs, LintPolicy, Verdict, context_finding
 use thrust_core::reeval::autonomy::{AutoLimits, AutoTask, Autonomy, plan_auto};
 use thrust_core::reeval::path::{Path as Way, PathFacts, decide_path};
 use thrust_core::state::TaskStatus;
+use thrust_core::structure::Guide;
 
 fn dir(sub: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -105,7 +106,18 @@ fn every_lint_code_with_a_canary_catches_it() {
         let learned: Option<Learned> = ctx
             .get("learned")
             .map(|l| serde_json::from_value(l.clone()).unwrap_or_else(|e| panic!("{code}: {e}")));
+        let structure = ctx
+            .get("structure")
+            .map(|g| Guide::parse(&g.to_string()).unwrap_or_else(|e| panic!("{code}: {e}")));
+        let files = strings(&ctx["files"]);
+        let locs: BTreeMap<String, u32> = ctx
+            .get("locs")
+            .map(|l| serde_json::from_value(l.clone()).unwrap_or_else(|e| panic!("{code}: {e}")))
+            .unwrap_or_default();
         let lc = LintContext {
+            structure: structure.as_ref(),
+            files: ctx.get("files").map(|_| &files[..]),
+            locs: Some(&locs),
             learned: learned.as_ref(),
             hot_files: &hot,
             contracts: &contracts,

@@ -62,7 +62,11 @@ pub enum GateOutcome {
     /// Verify passed at `sha`; `flaky` when only the rerun did.
     Green { sha: String, flaky: bool },
     /// The task's own failure: red twice here and green at the target, or a structure violation.
-    OwnedRed { tail: String, split: Vec<String> },
+    OwnedRed {
+        tail: String,
+        split: Vec<String>,
+        structure: bool,
+    },
     /// Red at the target too: nobody can merge until the base is fixed.
     BaseRed,
     /// The check could not run (timeout, missing program, signal).
@@ -145,10 +149,17 @@ fn structure_step(
     sha: &str,
 ) -> Result<Option<structure::Red>> {
     let t = Instant::now();
-    if structure::load_at(git, cx.t0)?.is_none() {
+    let Some(guide) = structure::load_at(git, cx.t0)? else {
         return Ok(None);
-    }
-    let red = structure::gate(git, cx.t0, sha)?;
+    };
+    // An invalid guide checks nothing (the landing's note says why), so the step says so.
+    let (red, detail) = match guide {
+        Ok(guide) => (
+            structure::gate(git, &guide, cx.t0, sha)?,
+            json!({ "sha": sha }),
+        ),
+        Err(_) => (None, json!({ "sha": sha, "skipped": "invalid guide" })),
+    };
     cx.svc.tx(|tx| {
         super::record_gate_step(
             tx,
@@ -158,7 +169,7 @@ fn structure_step(
                 ok: red.is_none(),
                 ms: ms_since(t),
                 cached: false,
-                detail: json!({ "sha": sha }),
+                detail,
             },
         )
     })?;
@@ -177,6 +188,7 @@ pub fn run(cx: &mut GateCx<'_, '_>, item: &MergeItem) -> Result<GateOutcome> {
         return Ok(GateOutcome::OwnedRed {
             tail: red.report,
             split: red.split,
+            structure: true,
         });
     }
     let key = worktree_key(&wt_git, cx.worktree, cx.argv);
@@ -277,6 +289,7 @@ pub fn run(cx: &mut GateCx<'_, '_>, item: &MergeItem) -> Result<GateOutcome> {
         Ok(GateOutcome::OwnedRed {
             tail: tail_chars(&red_tail, VERIFY_OUTPUT_TAIL).to_owned(),
             split: Vec::new(),
+            structure: false,
         })
     } else {
         Ok(GateOutcome::BaseRed)
@@ -686,6 +699,7 @@ fn repo_commands(
         Base::Verdict(true) => Some(GateOutcome::OwnedRed {
             tail: tail_chars(&r.output_tail, VERIFY_OUTPUT_TAIL).to_owned(),
             split: Vec::new(),
+            structure: false,
         }),
         Base::Verdict(false) => Some(GateOutcome::BaseRed),
         Base::Env(exit) => Some(GateOutcome::Env { exit }),

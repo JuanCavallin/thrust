@@ -11,6 +11,7 @@
 use thrust_core::planlint::Severity;
 use thrust_core::sim::estimate::Priors;
 
+use crate::cli::structure::{quoted, quoted_error};
 use crate::cli::*;
 use thrust_core::router::TierAdvice;
 
@@ -74,9 +75,13 @@ impl Cx {
         let Some(repo) = self.repo()?.cloned() else {
             return Ok((RepoFacts::default(), Priors::default()));
         };
+        let json = self.a.has("json");
+        let structure = crate::service::structure::load(&repo.toplevel)
+            .map_err(|msg| board_err(Code::Invalid, quoted(msg, json)))?;
         if !build && !db_path().exists() {
-            // No history, but the committed learned pairs still count.
+            // No history, but the committed learned pairs and structure guide still count.
             let facts = RepoFacts {
+                structure,
                 learned: crate::service::learned::load(&repo.toplevel),
                 ..RepoFacts::default()
             };
@@ -91,6 +96,9 @@ impl Cx {
         let priors = svc.calibrate_priors(&repo.key)?;
         let mut facts = RepoFacts::from_map(map.as_ref());
         facts.learned = Some(svc.learned_pairs(&repo)?);
+        facts.structure = structure;
+        crate::service::structure::add_unmapped(&repo.toplevel, &mut facts)
+            .map_err(|e| quoted_error(e, json))?;
         Ok((facts, priors))
     }
 

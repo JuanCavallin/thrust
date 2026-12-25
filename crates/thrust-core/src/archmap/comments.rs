@@ -24,6 +24,7 @@ pub fn comments(path: &str, text: &str) -> Comments {
     if lang_of(path) != Lang::Rust {
         return Comments::default();
     }
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let skip = rust::scan(path, text, &BTreeSet::new()).skip;
     let lines: Vec<&str> = text.lines().collect();
     let comment: Vec<bool> = rust::lex_lines(text)
@@ -57,14 +58,19 @@ pub fn comments(path: &str, text: &str) -> Comments {
     found
 }
 
-/// The number of lines of a leading `//` license run, which ends where `//!` starts.
+/// The number of lines of a leading `//` license run, which ends where a doc comment starts.
+/// Its marker is in its first two lines.
 fn license_end(lines: &[&str], comment: &[bool]) -> usize {
     let len = lines
         .iter()
         .zip(comment)
-        .take_while(|(l, c)| **c && !l.trim_start().starts_with("//!"))
+        .take_while(|(l, c)| {
+            let l = l.trim_start();
+            let outer = l.starts_with("///") && !l.starts_with("////");
+            **c && !outer && !l.starts_with("//!")
+        })
         .count();
-    let license = lines[..len].iter().any(|l| {
+    let license = lines[..len.min(2)].iter().any(|l| {
         ["SPDX", "Copyright", "License"]
             .iter()
             .any(|w| l.contains(w))
@@ -137,5 +143,24 @@ mod tests {
     #[test]
     fn other_languages_have_none() {
         assert_eq!(comments("web/a.ts", "// a\n"), Comments::default());
+    }
+
+    #[test]
+    fn a_license_marker_must_be_in_the_first_two_lines() {
+        let text = "// a\n// SPDX-License-Identifier: MIT\n\nfn f() {}\n";
+        assert_eq!(of(text), parts(None, &[]));
+        let text = "// a\n// b\n// License handling\n";
+        assert_eq!(of(text), parts(Some(run(1, 3)), &[]));
+    }
+
+    #[test]
+    fn a_doc_comment_is_never_a_license() {
+        let text = "/// License keys.\n/// b\nfn f() {}\n";
+        assert_eq!(of(text), parts(Some(run(1, 2)), &[]));
+    }
+
+    #[test]
+    fn a_byte_order_mark_does_not_hide_the_first_comment() {
+        assert_eq!(of("\u{feff}// a\n// b\n"), parts(Some(run(1, 2)), &[]));
     }
 }

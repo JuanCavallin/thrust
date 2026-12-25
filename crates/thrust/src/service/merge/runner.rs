@@ -1080,7 +1080,11 @@ impl Run<'_, '_, '_> {
             };
             let (gate, flaky) = match outcome {
                 GateOutcome::Green { sha, flaky } => (sha, flaky),
-                GateOutcome::OwnedRed { tail, split } => {
+                GateOutcome::OwnedRed {
+                    tail,
+                    split,
+                    structure,
+                } => {
                     // Formatting first: the formatter runs on the changed files and its commit
                     // is gated again, so a format-only red never costs a fix task.
                     if !formatted && !format_diff_files(&tail).is_empty() {
@@ -1105,7 +1109,11 @@ impl Run<'_, '_, '_> {
                     }
                     return Ok(End::Fix {
                         kind: "gate_red",
-                        note: red_note(&target, &t0, &it.branch, &tail, hint.as_deref()),
+                        note: if structure {
+                            crate::service::structure::red_note(&target, &t0, &it.branch, &tail)
+                        } else {
+                            red_note(&target, &t0, &it.branch, &tail, hint.as_deref())
+                        },
                         tail: Some(tail),
                         paths: Vec::new(),
                         files: split,

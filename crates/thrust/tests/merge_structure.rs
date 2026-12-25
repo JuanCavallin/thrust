@@ -142,6 +142,61 @@ fn a_violation_is_an_owned_red_and_verify_does_not_run() {
     for part in ["FILE_TOO_LARGE", "src/foo.rs", "900 lines", "limit 800"] {
         assert!(note.contains(part), "{part} not in {note}");
     }
+    let lead = format!(
+        "Merge gate red on {}: the structure check failed against main at {}; verify did not run.\n\
+         Structure check against .thrust/structure.json of the target: 1 violations.",
+        item(&svc, &a).branch,
+        &repo.sha("main")[..12],
+    );
+    assert!(note.starts_with(&lead), "{note}");
+}
+
+#[test]
+fn a_long_report_keeps_its_header_and_first_findings_in_the_fix_note() {
+    let repo = repo_with(Some(&BLOCK.replace("800", "10")), &[]);
+    let f = setup();
+    let svc = f.svc();
+    let b = wboard(&svc, &repo, &[("a", "src/**")]);
+    let path = |i: usize| format!("src/a_rather_long_module_name/part_number_{i:02}.rs");
+    done(&svc, &repo, &b, "a", |wt| {
+        for i in 0..30 {
+            write(wt, &path(i), &code("A", 20));
+        }
+    });
+    drain(&svc, &f, 1);
+    let note = task_by_key(&svc, &b, "a-fix-1").note.unwrap();
+    assert!(note.chars().count() <= 2000, "{note}");
+    assert!(note.starts_with("Merge gate red on "), "{note}");
+    assert!(note.contains(": 30 violations."), "{note}");
+    assert!(note.contains(&path(0)), "{note}");
+    let lines: Vec<&str> = note.lines().skip(2).collect();
+    let (more, findings) = lines.split_last().unwrap();
+    for l in findings {
+        assert!(l.starts_with("- FILE_TOO_LARGE: "), "cut line: {l}");
+        assert!(l.ends_with("/**"), "cut line: {l}");
+    }
+    assert_eq!(*more, format!("and {} more", 30 - findings.len()));
+}
+
+/// The chain guard reads the report: a fix that leaves the same file too large ends the chain.
+#[test]
+fn a_fix_that_fails_the_same_way_gets_no_successor() {
+    let repo = repo_with(Some(BLOCK), &[("src/foo.rs", 700)]);
+    let f = setup();
+    let svc = f.svc();
+    let b = wboard(&svc, &repo, &[("a", "src/foo.rs")]);
+    done(&svc, &repo, &b, "a", |wt| {
+        write(wt, "src/foo.rs", &code("A", 900));
+    });
+    drain(&svc, &f, 1);
+    let (fix, _) = done(&svc, &repo, &b, "a-fix-1", |wt| {
+        write(wt, "src/foo.rs", &code("A", 880));
+    });
+    drain(&svc, &f, 1);
+    let i = item(&svc, &fix);
+    assert_eq!(i.state, ItemState::Held, "{i:?}");
+    let why = i.reason.unwrap();
+    assert!(why.contains("failed the same way as a"), "{why}");
 }
 
 #[test]
@@ -192,8 +247,15 @@ fn a_verify_red_keeps_its_scope() {
         ..DrainOptions::new(true)
     };
     drain_with(&svc, &lock, o).unwrap();
-    let scope = task_by_key(&svc, &b, "a-fix-1").write_scope;
-    assert_eq!(scope, ["src/foo.rs"]);
+    let fix = task_by_key(&svc, &b, "a-fix-1");
+    assert_eq!(fix.write_scope, ["src/foo.rs"]);
+    let a = task_by_key(&svc, &b, "a").id;
+    let note = format!(
+        "Merge gate red on {} (twice), green on main at {}.\nFailure tail:\nboom",
+        item(&svc, &a).branch,
+        &repo.sha("main")[..12],
+    );
+    assert_eq!(fix.note.as_deref(), Some(note.as_str()));
 }
 
 #[test]
@@ -269,10 +331,22 @@ fn a_batch_lands_the_tasks_before_the_violation() {
     assert_eq!(item(&svc, &ids[0]).state, ItemState::Landed);
     assert_eq!(item(&svc, &ids[1]).state, ItemState::Landed);
     assert_red(&svc, &ids[2], "c-fix-1");
+    // They did go through a batch.
+    let batched: i64 = f
+        .store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT count(*) FROM gate_steps WHERE item_id = ?1 AND step = 'batch'",
+                [&item(&svc, &ids[0]).id],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(batched, 1);
 }
 
 /// Lands one task that writes `lines` lines to `src/foo.rs` under `guide`.
-fn land_one(guide: Option<&str>, lines: usize) -> (MergeItem, Vec<bool>) {
+fn land_one(guide: Option<&str>, lines: usize) -> (MergeItem, Vec<bool>, String) {
     let repo = repo_with(guide, &[("src/foo.rs", 700)]);
     let f = setup();
     let svc = f.svc();
@@ -284,12 +358,23 @@ fn land_one(guide: Option<&str>, lines: usize) -> (MergeItem, Vec<bool>) {
     let i = item(&svc, &a);
     assert_eq!(i.state, ItemState::Landed, "{i:?}");
     let s = steps(&f, &i.id);
-    (i, s)
+    let detail = f
+        .store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT coalesce(max(detail), '') FROM gate_steps
+                 WHERE item_id = ?1 AND step = 'structure'",
+                [&i.id],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    (i, s, detail)
 }
 
 #[test]
 fn warn_mode_lands_with_a_note() {
-    let (i, steps) = land_one(Some(&BLOCK.replace("block", "warn")), 900);
+    let (i, steps, _) = land_one(Some(&BLOCK.replace("block", "warn")), 900);
     let note = i.reason.unwrap();
     assert!(
         note.contains("structure [FILE_TOO_LARGE]: src/foo.rs has 900 lines, limit 800"),
@@ -300,18 +385,19 @@ fn warn_mode_lands_with_a_note() {
 
 #[test]
 fn an_invalid_guide_lands_with_a_note() {
-    let (i, steps) = land_one(Some("{"), 900);
+    let (i, steps, detail) = land_one(Some("{"), 900);
     let note = i.reason.unwrap();
     assert!(
         note.contains("structure check skipped: .thrust/structure.json"),
         "{note}"
     );
     assert_eq!(steps, [true]);
+    assert!(detail.contains("skipped"), "{detail}");
 }
 
 #[test]
 fn no_guide_means_no_step_and_no_note() {
-    let (i, steps) = land_one(None, 900);
+    let (i, steps, _) = land_one(None, 900);
     let note = i.reason.unwrap_or_default();
     assert!(!note.contains("structure"), "{note}");
     assert!(steps.is_empty());

@@ -638,7 +638,7 @@ const COMMANDS: &[Cmd] = &[
     Cmd {
         usage: &[
             "structure check [--base <rev>] [--all] [--json]   (.thrust/structure.json; exit 1 on a",
-            "                new violation in block mode, never with --all)",
+            "                new violation in block mode, never with --all; on an invalid file always)",
         ],
         values: &["base"],
         ..Cmd::NONE

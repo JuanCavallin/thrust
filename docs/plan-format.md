@@ -161,6 +161,8 @@ on an error. `plan check` reports `SCOPE_CONFLICT` and schema problems first.
 | `LEARNED_PAIR` | warn: a scope has a path that past scope misses or git co-change paired with another (`.thrust/learned.json`, refreshed by `plan lint --write`), and lacks that one. |
 | `WORKER_PROTECTED` | warn: a scope names a file Claude Code refuses to let a background worker edit (`SKILL.md`, `.claude/`, `.vscode/`, `.cargo/`, `.mcp.json`, `.npmrc` and the like). Leave it out of the task and make that edit in an interactive session. |
 | `HOT_FILE`, `COUPLED_SCOPES` | Concurrent tasks touch a hotspot, or files that change together. |
+| `FILE_NEAR_LIMIT`, `FILE_TOO_LARGE` | warn: a scope names a file at 80% or more of `fileLines` in `.thrust/structure.json` (or over it) but not its sibling directory (`foo/**` for `foo.rs`). Needs the architecture map. |
+| `MISPLACED_FILE` | A new file in no area of `.thrust/structure.json`: an error in `block` mode, else a warn. Needs the architecture map. |
 | `SCOPE_MISS` | A new Rust file whose declaring module file (`mod.rs`, `lib.rs`, `main.rs` or `<dir>.rs`) no task writes. |
 | `UNREACHABLE_FILE` | A new Rust file no declared module reaches. |
 | `UNOWNED_TESTS` | An in-scope source file's linked tests are in no task's scope. |

@@ -2,8 +2,9 @@
 
 `thrust setup` looks at a repo and reports what a board needs: the stack, the verify command,
 the Claude Code agents, skills and MCP servers already there, tool versions and a summary of the
-architecture map. With `--write` it writes `.thrust/settings.json`, `.thrust/architecture.md`
-and the [worker profile](#the-worker-profile) under `.thrust/worker/`.
+architecture map. With `--write` it writes `.thrust/settings.json`, `.thrust/architecture.md`,
+the [worker profile](#the-worker-profile) under `.thrust/worker/` and, where the repo has none, a
+starter [`.thrust/structure.json`](#thruststructurejson).
 The `/thrust-board:setup` skill drives it: a short intake, the report, plugin installs the person
 confirms one by one, then `thrust setup --write`.
 
@@ -14,9 +15,10 @@ thrust skill lint <path>...
 ```
 
 - `--json`: the report as one JSON line. Without `--write` setup writes no file.
-- `--write`: write `.thrust/settings.json`, `.thrust/architecture.md` and the worker profile. A
-  file someone edited since setup last wrote it is refused unless `--force` is given; an edited
-  worker profile file is kept instead (see [Writing and edits](#writing-and-edits)).
+- `--write`: write `.thrust/settings.json`, `.thrust/architecture.md`, the worker profile and a
+  missing `.thrust/structure.json`. A file someone edited since setup last wrote it is refused
+  unless `--force` is given; an edited worker profile file is kept instead, and an existing
+  structure file is never touched (see [Writing and edits](#writing-and-edits)).
 - `--skills` (with `--write`): also write the generated repo skills (see
   [Generated skills](#generated-skills-d4)).
 - `--no-intake`: leave the intake questions out of the report. Workers and headless runs pass
@@ -141,8 +143,12 @@ effective value and where it comes from.
 
 ## `.thrust/structure.json`
 
-A repo states its structure here. A person writes it; `.thrust` is protected, so workers cannot.
-Without the file nothing is checked.
+A repo states its structure here. A person owns it; `.thrust` is protected, so workers cannot
+write it. Without the file nothing is checked.
+
+`thrust setup --write` creates a starter one (`warn` mode, limits only) when the path holds
+nothing. From then on the file is the person's: no setup run replaces, refuses or deletes it,
+with or without `--force`, even if it cannot be parsed or is a dangling link.
 
 ```json
 {
@@ -163,6 +169,10 @@ Without the file nothing is checked.
 - `mode` is `warn` (the default) or `block`.
 - `path` and `mayNotImport` are globs with the syntax of a task's `writeScope`. If several areas
   match a file, the one with the longest literal prefix wins.
+- A `path` or `mayNotImport` entry whose last segment has no `*` or `?` also covers everything
+  under it (`src/db` is `src/db` and `src/db/**`); a trailing slash is an error.
+- The gate reads the file at the target branch and a worker reads its worktree's, so commit it to
+  the target branch.
 - An unknown key, unknown version or bad glob is an error that names it.
 - `allow` needs a reason.
 
@@ -174,9 +184,9 @@ Without the file nothing is checked.
 | `FORBIDDEN_IMPORT` | a file imports a path in its area's `mayNotImport` |
 | `MISPLACED_FILE` | a new source file is in no area (only when `areas` is set) |
 
-`THIN_FILE` (a new file under 30 lines with one importer) and `CHANGES_TOGETHER` (two files the
-history couples, only with `--all`) are warnings in either mode. Test files are exempt from all
-rules.
+`THIN_FILE` (a new file under 30 non-blank lines with one importer; module roots and binaries are
+exempt) and `CHANGES_TOGETHER` (two files the history couples, only with `--all`) are warnings in
+either mode. Test files are exempt from all rules.
 
 ### `thrust structure check`
 
@@ -191,8 +201,10 @@ fails only if it adds a violation or worsens one. The base is `git merge-base HE
 
 - Exit 1: a new violation in `block` mode, an invalid file, or no usable base.
 - `--all` lists every current violation. It is a report, so it exits 0 when the file is valid.
+  It compares with no base, so `--all` with `--base` is refused.
 - Without the file it says so and exits 0.
-- It reads only, and never opens the board DB.
+- It leaves `HEAD`, the index and your files alone, but stores a snapshot of the tree in git's
+  object database. It never opens the board DB.
 
 `--json` prints `{ "v": 1, "mode", "base", "ok", "findings" }`. `mode` is the file's, and `base`
 is the commit compared with (`null` with `--all`; both are `null` without the file). A finding has
@@ -313,8 +325,11 @@ replaced as long as nobody edited it; only an edit since setup's last write, or 
 never wrote, needs `--force`. The lock is rewritten only when a hash changes. A file or a link
 where one of setup's directories should be (`.thrust`, `.claude/skills/<name>`) is refused with
 INVALID before anything is written. `--json` lists each file's `path` and `action` in
-`written`: settings, architecture, the skills with `--skills`, then the three worker profile
-files.
+`written`: settings, architecture, the skills with `--skills`, the structure file when this run
+creates it, then the three worker profile files.
+
+The [structure file](#thruststructurejson) is outside this rule: an existing one is not read,
+compared or listed.
 
 `thrust map arch --write` writes `.thrust/architecture.md` through the same writer and records
 its hash in the lock, so the next `thrust setup --write` replaces it as setup's own output.

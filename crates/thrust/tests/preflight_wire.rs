@@ -222,3 +222,19 @@ fn board_start_runs_preflight_first() {
     assert_eq!(v["board"]["status"], "running");
     assert!(events(&repo, &other, "board.override").is_empty());
 }
+
+#[test]
+fn board_start_fails_on_an_invalid_structure_file() {
+    let repo = Repo::new();
+    let plan = plan_file(&repo);
+    let v = json_of(&repo, &["board", "create", &plan]);
+    let board = v["board"]["id"].as_str().unwrap().to_owned();
+    write(
+        &repo.root,
+        ".thrust/structure.json",
+        r#"{"version":1,"limits":{"fileLines":0}}"#,
+    );
+    let (code, _, err) = run(&repo, &["board", "start", "--board", &board]);
+    assert_ne!(code, 0);
+    assert!(err.contains("limits.fileLines"), "{err}");
+}

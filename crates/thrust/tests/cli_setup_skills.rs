@@ -162,6 +162,7 @@ fn generated_skills_pass_skill_lint() {
             {"path": ".thrust/architecture.md", "action": "created"},
             {"path": SELF_TEST, "action": "created"},
             {"path": ARCH_SKILL, "action": "created"},
+            {"path": ".thrust/structure.json", "action": "created"},
             {"path": ".thrust/worker/mcp.json", "action": "created"},
             {"path": ".thrust/worker/CLAUDE.md", "action": "created"},
             {"path": ".thrust/worker/plugin-dir.json", "action": "created"}

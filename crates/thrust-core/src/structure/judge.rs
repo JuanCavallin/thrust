@@ -1,5 +1,7 @@
 //! Judges files against the guide: changes against their base, or every file for a report.
 
+use std::collections::BTreeSet;
+
 use serde::Serialize;
 
 use super::{Guide, Mode, Rule, STRUCTURE_FILE, matches, sibling_glob};
@@ -48,9 +50,11 @@ pub struct Finding {
 /// because an unchanged file cannot import a new one.
 pub fn judge(guide: &Guide, changes: &[Change<'_>]) -> Vec<Finding> {
     let mut out = Vec::new();
-    for change in changes.iter().filter(|c| judged(c.head)) {
-        file(guide, change.head, change.base, &mut out);
-        if change.base.is_none() {
+    for change in changes.iter().filter(|c| has_rules(c.head)) {
+        // A file entering the judged set has no base.
+        let base = change.base.filter(|b| has_rules(b));
+        file(guide, change.head, base, &mut out);
+        if base.is_none() {
             thin(guide, change.head, changes, &mut out);
         }
     }
@@ -60,20 +64,11 @@ pub fn judge(guide: &Guide, changes: &[Change<'_>]) -> Vec<Finding> {
 /// Every current violation of `files`, and the pairs of them that change together.
 pub fn survey(guide: &Guide, files: &[Shape], coupling: &[Coupling]) -> Vec<Finding> {
     let mut out = Vec::new();
-    for shape in files.iter().filter(|s| judged(s)) {
+    for shape in files.iter().filter(|s| has_rules(s)) {
         file(guide, shape, None, &mut out);
     }
-    let known = |path: &str| files.iter().any(|s| s.facts.path == path && judged(s));
-    for pair in coupling {
+    for pair in coupled(guide, files.iter().map(|s| &s.facts), coupling) {
         let Coupling { a, b, degree, .. } = pair;
-        if *degree < MIN_COCHANGE_DEGREE
-            || !known(a)
-            || !known(b)
-            || guide.allows(a, Rule::ChangesTogether)
-            || guide.allows(b, Rule::ChangesTogether)
-        {
-            continue;
-        }
         out.push(Finding {
             rule: Rule::ChangesTogether,
             level: Level::Warn,
@@ -90,9 +85,31 @@ pub fn survey(guide: &Guide, files: &[Shape], coupling: &[Coupling]) -> Vec<Find
     out
 }
 
+/// The pairs of source files among `files` that change together often enough to report.
+pub fn coupled<'a, 'f>(
+    guide: &Guide,
+    files: impl IntoIterator<Item = &'f FileFacts>,
+    coupling: &'a [Coupling],
+) -> Vec<&'a Coupling> {
+    let known: BTreeSet<&str> = files
+        .into_iter()
+        .filter(|f| judged(f.is_test, f.lang))
+        .map(|f| f.path.as_str())
+        .collect();
+    let reported = |path: &str| known.contains(path) && !guide.allows(path, Rule::ChangesTogether);
+    coupling
+        .iter()
+        .filter(|p| p.degree >= MIN_COCHANGE_DEGREE && reported(&p.a) && reported(&p.b))
+        .collect()
+}
+
 /// Tests are exempt, and only source files have rules.
-fn judged(shape: &Shape) -> bool {
-    !shape.facts.is_test && shape.facts.lang != Lang::Other
+pub fn judged(is_test: bool, lang: Lang) -> bool {
+    !is_test && lang != Lang::Other
+}
+
+fn has_rules(shape: &Shape) -> bool {
+    judged(shape.facts.is_test, shape.facts.lang)
 }
 
 /// The rules that compare a file with its base.
@@ -486,5 +503,15 @@ mod tests {
         assert_eq!(json["rule"], "FILE_TOO_LARGE");
         assert_eq!(json["level"], "fail");
         assert_eq!(json["actual"], 801);
+    }
+
+    #[test]
+    fn a_file_that_stops_being_a_test_has_no_base() {
+        let mut old = shape("tests/a.rs", 900);
+        old.facts.is_test = true;
+        let new = shape("src/a.rs", 900);
+        let found = one(&block(), &new, Some(&old));
+        assert_eq!(rules(&found), [Rule::FileTooLarge]);
+        assert_eq!(found[0].base, None);
     }
 }

@@ -19,6 +19,8 @@ use crate::plan::{
 };
 use crate::scope::{RepoPath, Scope, overlaps, to_repo_path};
 
+mod structure;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum LintCode {
@@ -82,6 +84,13 @@ pub enum LintCode {
     LearnedPair,
     /// A scope entry for a file Claude Code refuses to let a background worker edit.
     WorkerProtected,
+    /// A scope with a file at 80% or more of the guide's `fileLines`, without its sibling
+    /// directory.
+    FileNearLimit,
+    /// The same for a file already over it.
+    FileTooLarge,
+    /// A new file in no area of the structure guide.
+    MisplacedFile,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -126,6 +135,13 @@ pub struct LintContext<'a> {
     pub tests_for: Option<&'a BTreeMap<String, Vec<String>>>,
     /// The repo's learned needed pairs (`.thrust/learned.json`), for `LearnedPair`.
     pub learned: Option<&'a crate::learned::Learned>,
+    /// The repo's structure guide, for the three structure lints.
+    pub structure: Option<&'a crate::structure::Guide>,
+    /// Non-blank lines of the map's non-test files; a file too large for the map counts its
+    /// newlines.
+    pub locs: Option<&'a BTreeMap<String, u32>>,
+    /// Every tracked path, for the files `files` (the map's) leaves out.
+    pub tracked: Option<&'a BTreeSet<String>>,
 }
 
 /// `max_tasks` when the context leaves it 0.
@@ -171,6 +187,7 @@ pub(crate) fn lint_analysis(
         lint_tier(i, t, &mut out);
     }
     lint_scope_miss(a, ctx, &mut out);
+    structure::lint_structure(a, ctx, &mut out);
     lint_criterion_tests(a, ctx, &mut out);
     lint_unowned_tests(a, ctx, &mut out);
     lint_standalone_tests(plan, &mut out);

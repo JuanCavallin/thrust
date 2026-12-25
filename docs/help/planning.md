@@ -20,6 +20,11 @@ choices go in `decisions` with a default; review focus goes in `review:` constra
 related work instead of planning it again. Lint codes and the tier rule in full:
 docs/plan-format.md.
 
+Structure: with `.thrust/structure.json`, the brief's Structure section lists the areas,
+placement rules, limits and likely files near their limit. Scope tasks by those areas; when a
+change would take a file past its limit, plan the split by responsibility. Workers see the areas
+their scope touches and run `thrust structure check` before `task done`.
+
 Repo tooling: `thrust setup --json` reports the repo's agents, skills and MCP servers, and in
 `workerProfile` which MCP servers headless workers get (`.thrust/worker/mcp.json`, approved by
 the catalog's `[[mcp]]` list). Name an agent or skills on a task with `agent` and `skills`.

@@ -291,3 +291,143 @@ fn tier_missing_warns_without_failing_the_lint() {
     assert_eq!(tier[0]["severity"], "warn");
     assert!(!db.exists());
 }
+
+/// Holds `path` so that reading it fails, as another program's lock would.
+#[cfg(windows)]
+fn lock(path: &Path) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true).share_mode(0).open(path).unwrap()
+}
+
+/// Windows only: elsewhere `chmod` changes the ctime, git calls the file modified, and the lint
+/// skips the map.
+#[cfg(windows)]
+#[test]
+fn a_large_file_that_cannot_be_read_is_named_inside_the_untrusted_block() {
+    let big = "fn a() {}\n".repeat(30_000);
+    let (d, db) = mapped_repo(&[("src/lib.rs", "pub fn a() {}\n"), ("src/held.rs", &big)]);
+    let r = d.path();
+    std::fs::create_dir_all(r.join(".thrust")).unwrap();
+    std::fs::write(r.join(".thrust/structure.json"), r#"{"version":1}"#).unwrap();
+    let plan = write_plan(
+        r,
+        "p.json",
+        "edit a",
+        vec![task("a", &["src/lib.rs"], &[], "cargo test", json!({}))],
+    );
+    // An old stamp lets `git status` call the file clean without reading it.
+    let hour = std::time::Duration::from_secs(3600);
+    let file = std::fs::File::options()
+        .write(true)
+        .open(r.join("src/held.rs"))
+        .unwrap();
+    file.set_modified(std::time::SystemTime::now() - hour)
+        .unwrap();
+    drop(file);
+    git(r, &["update-index", "--refresh"]);
+    let _held = lock(&r.join("src/held.rs"));
+    let (code, out, err) = thrust(r, &db, &["plan", "lint", &plan]);
+    let all = format!("{out}{err}");
+    assert_ne!(code, 0, "{all}");
+    assert!(
+        all.contains("<untrusted-board-content>\n- src/held.rs: "),
+        "{all}"
+    );
+}
+
+#[test]
+fn an_invalid_structure_file_fails_plan_lint() {
+    let bad = r#"{"version":1,"limits":{"fileLines":0}}"#;
+    let (d, db) = mapped_repo(&[("src/lib.rs", "pub fn a() {}\n")]);
+    let r = d.path();
+    std::fs::create_dir_all(r.join(".thrust")).unwrap();
+    std::fs::write(r.join(".thrust/structure.json"), bad).unwrap();
+    let plan = write_plan(
+        r,
+        "p.json",
+        "edit a",
+        vec![task("a", &["src/lib.rs"], &[], "cargo test", json!({}))],
+    );
+    // With a DB and without one, which lint still does not create.
+    let absent = r.join("none").join("board.sqlite");
+    for db in [&db, &absent] {
+        let (code, out, err) = thrust(r, db, &["plan", "lint", &plan]);
+        assert_ne!(code, 0, "{out}{err}");
+        let all = format!("{out}{err}");
+        assert!(all.contains("limits.fileLines"), "{all}");
+        assert!(all.contains("<untrusted-board-content>"), "{all}");
+    }
+    assert!(!absent.exists());
+}
+
+#[test]
+fn the_structure_guide_warns_about_full_and_misplaced_files() {
+    let full = "pub fn a() {}\n".repeat(11);
+    let guide = r#"{"version":1,"mode":"block","limits":{"fileLines":10},
+        "areas":[{"path":"src/**"}]}"#;
+    let (d, db) = mapped_repo(&[
+        ("src/lib.rs", "pub mod big;\n"),
+        ("src/big.rs", &full),
+        (".thrust/structure.json", guide),
+    ]);
+    let r = d.path();
+    let plan = write_plan(
+        r,
+        "p.json",
+        "edit",
+        vec![task(
+            "a",
+            &["src/big.rs", "tools/new.rs"],
+            &[],
+            "cargo test",
+            json!({}),
+        )],
+    );
+    let v = json_of(r, &db, &["plan", "lint", &plan], 1);
+    let large = lints_of(&v, "FILE_TOO_LARGE");
+    assert_eq!(large.len(), 1, "{v}");
+    assert_eq!(large[0]["severity"], "warn");
+    let misplaced = lints_of(&v, "MISPLACED_FILE");
+    assert_eq!(misplaced.len(), 1, "{v}");
+    assert_eq!(misplaced[0]["severity"], "error");
+
+    // Without a map the repo's files are unknown, so nothing is called new.
+    let absent = r.join("none").join("board.sqlite");
+    let v = json_of(r, &absent, &["plan", "lint", &plan], 0);
+    assert!(lints_of(&v, "MISPLACED_FILE").is_empty(), "{v}");
+    assert!(!absent.exists());
+}
+
+/// The map leaves out files over 256 KB; they exist all the same, and count.
+#[test]
+fn files_the_map_leaves_out_are_neither_new_nor_unsized() {
+    let huge = "pub fn a() {}\n".repeat(20_000);
+    let guide = r#"{"version":1,"mode":"block","limits":{"fileLines":10},
+        "areas":[{"path":"src/**"}]}"#;
+    let (d, db) = mapped_repo(&[
+        ("src/lib.rs", "pub mod big;\n"),
+        ("src/big.rs", &huge),
+        ("tools/old gén.rs", &huge),
+        (".thrust/structure.json", guide),
+    ]);
+    let r = d.path();
+    let plan = write_plan(
+        r,
+        "p.json",
+        "edit",
+        vec![task(
+            "a",
+            // `src/lib.rs` too: SCOPE_MISS reads the map alone and takes `big.rs` for new.
+            &["src/lib.rs", "src/big.rs", "tools/old gén.rs"],
+            &[],
+            "cargo test",
+            json!({}),
+        )],
+    );
+    let v = json_of(r, &db, &["plan", "lint", &plan], 0);
+    assert!(lints_of(&v, "MISPLACED_FILE").is_empty(), "{v}");
+    let large = lints_of(&v, "FILE_TOO_LARGE");
+    assert_eq!(large.len(), 2, "{v}");
+    assert!(v.to_string().contains("has 20000 lines"), "{v}");
+}

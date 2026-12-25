@@ -1,0 +1,48 @@
+{
+  "why": "a new file in no area of the structure guide",
+  "ctx": {
+    "structure": {
+      "version": 1,
+      "mode": "block",
+      "areas": [
+        {
+          "path": "lib/**"
+        }
+      ]
+    },
+    "files": [
+      "lib/a.rs"
+    ]
+  },
+  "plan": {
+    "verify": [
+      "cargo",
+      "test"
+    ],
+    "tasks": [
+      {
+        "key": "a",
+        "title": "Task a",
+        "acceptance": "do a",
+        "writeScope": [
+          "src/a.rs"
+        ],
+        "dependsOnKeys": [],
+        "workflowId": "default",
+        "tier": "cheap",
+        "criteria": [
+          {
+            "id": "c1",
+            "text": "works",
+            "test": "cargo test a"
+          }
+        ],
+        "estimate": {
+          "low": 10,
+          "mode": 20,
+          "high": 30
+        }
+      }
+    ]
+  }
+}

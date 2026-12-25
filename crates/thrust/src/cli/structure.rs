@@ -1,5 +1,6 @@
 //! `thrust structure check [--base <rev>] [--all] [--json]`: judges the working tree against
-//! `.thrust/structure.json`. It reads only and never opens the board DB.
+//! `.thrust/structure.json`. It leaves `HEAD`, the index and the files alone, stores a snapshot
+//! of the tree in the object database, and never opens the board DB.
 //!
 //! JSON: `{ "v": 1, "mode", "base", "ok", "findings" }`. A finding's `actual` and `base` are
 //! line counts for size rules, but violation counts for `COMMENT_TOO_LONG` and
@@ -18,15 +19,9 @@ impl Cx {
             return Err(usage("--all takes no --base"));
         }
         let root = &self.need_repo()?.toplevel;
-        let guide = structure::load(root).map_err(|msg| {
-            // The message quotes keys of the file.
-            let msg = if e.json {
-                msg
-            } else {
-                untrusted(&[msg], Cap::ALL)
-            };
-            board_err(Code::Invalid, msg)
-        })?;
+        // The messages quote keys and paths of the repo.
+        let guide =
+            structure::load(root).map_err(|msg| board_err(Code::Invalid, quoted(msg, e.json)))?;
         let Some(guide) = guide else {
             let value = json!({
                 "v": 1, "mode": null, "base": null, "ok": true, "findings": [],
@@ -35,7 +30,8 @@ impl Cx {
         };
         let git = Git::new(root);
         let (base, findings) = if all {
-            (None, structure::survey_worktree(&git, &guide)?)
+            let found = structure::survey_worktree(&git, &guide);
+            (None, found.map_err(|x| quoted_error(x, e.json))?)
         } else {
             let base = structure::base_of(&git, base)?;
             let head = structure::head_with_changes(&git)?;
@@ -77,4 +73,18 @@ fn findings_text(findings: &[Finding], base: Option<&str>) -> String {
         findings.len(),
         untrusted(&items, Cap::ALL)
     )
+}
+
+/// Repo text for human output: inside the untrusted block, unless JSON carries it.
+pub(in crate::cli) fn quoted(msg: String, json: bool) -> String {
+    if json {
+        msg
+    } else {
+        untrusted(&[msg], Cap::ALL)
+    }
+}
+
+pub(in crate::cli) fn quoted_error(mut error: BoardError, json: bool) -> BoardError {
+    error.message = quoted(error.message, json);
+    error
 }

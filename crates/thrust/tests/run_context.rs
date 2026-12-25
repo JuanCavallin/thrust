@@ -310,7 +310,8 @@ fn sections_drop_in_a_fixed_order_over_budget() {
             Section::Interfaces,
             Section::Memory,
             Section::Dependencies,
-            Section::Observations
+            Section::Observations,
+            Section::Structure
         ]
     );
     let all = fit_sections(&sections, 10_000);
@@ -882,4 +883,61 @@ fn a_run_stores_the_prompt_prefix_hash_the_report_groups_by() {
         .map(|g| g["group"].as_str().unwrap())
         .collect();
     assert_eq!(groups, [want.as_str()], "{v}");
+}
+
+#[test]
+fn a_worker_sees_the_guide_of_its_worktree() {
+    let env = Env::new();
+    let task = env.task("main");
+    let section = |off: &[Section]| {
+        let all = spawn::worker_sections_with(&env.svc(), &task, &env.repo.root, off, &[]);
+        let (last, text) = all.into_iter().next_back().unwrap();
+        assert_eq!(last, Section::Structure);
+        text
+    };
+
+    // Without a guide there is nothing, in the prompt or in its manifest.
+    assert_eq!(section(&[]), "");
+    let all = spawn::worker_sections_with(&env.svc(), &task, &env.repo.root, &[], &[]);
+    let built = spawn::build_prompt(
+        &task,
+        Path::new("/w"),
+        "s1",
+        Path::new("/bin/thrust"),
+        "",
+        &all,
+        &[],
+    )
+    .unwrap();
+    assert!(!built.text.contains("## Structure"), "{}", built.text);
+    assert!(
+        built
+            .manifest
+            .sections
+            .iter()
+            .all(|e| e.name != "structure")
+    );
+
+    write(
+        &env.repo.root,
+        ".thrust/structure.json",
+        r#"{"version":1,"limits":{"fileLines":800},"areas":[
+        {"path":"src/main/**","owns":"the app"},{"path":"src/dep/**","owns":"the helpers"}]}"#,
+    );
+    let text = section(&[]);
+    assert!(
+        text.contains("the app") && !text.contains("the helpers"),
+        "{text}"
+    );
+    assert!(
+        text.contains("`thrust structure check --base main`"),
+        "{text}"
+    );
+    assert!(env.context("main").1.ends_with(&text), "{text}");
+
+    assert_eq!(parse_ctx_off("structure").0, [Section::Structure]);
+    assert_eq!(section(&[Section::Structure]), "");
+
+    write(&env.repo.root, ".thrust/structure.json", r#"{"version":9}"#);
+    assert_eq!(section(&[]), "");
 }
