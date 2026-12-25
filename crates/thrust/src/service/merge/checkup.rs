@@ -17,6 +17,7 @@ use thrust_core::plan::PlannedTask;
 use thrust_core::protected::loop_protected;
 use thrust_core::setup::{MergeSettings, Settings};
 use thrust_git::Git;
+use thrust_store::{EventType, Tx};
 
 use super::gate::{Slot, at_commit};
 use super::queue::{self, ItemState};
@@ -24,11 +25,12 @@ use super::runner::real_verify_until;
 use super::{commit_of, main_worktree, quality};
 use crate::service::judge::{Judge, answer_object, result_cost};
 use crate::service::settings::{self, read_text};
-use crate::service::{Board, BoardError, Code, Result, Service, list_tasks};
+use crate::service::{Board, BoardError, Code, Result, Service, Task, list_tasks};
 
 /// Follow-up tasks have keys that start with this; their landings do not count toward the next
 /// checkup, or fixing what one found would call for another.
 const PREFIX: &str = "checkup-";
+const COPIES: &str = "copies";
 const MODEL: &str = "haiku";
 pub const REVIEW_TIMEOUT: Duration = Duration::from_secs(300);
 const TOOL_TIMEOUT: Duration = Duration::from_secs(300);
@@ -466,6 +468,25 @@ fn plain(path: &str) -> bool {
         && !loop_protected(path, &[])
 }
 
+/// Whether `key` is a checkup's task about code that exists twice (`checkup-3-copies`). Those
+/// findings only compare text, so the worker who reads the code may close one without a change.
+pub(crate) fn is_copies(key: &str) -> bool {
+    key.strip_prefix(PREFIX)
+        .and_then(|k| k.split_once('-'))
+        .is_some_and(|(n, kind)| n.parse::<usize>().is_ok() && kind == COPIES)
+}
+
+/// Whether `session` noted on `t` why nothing needs to change, and none of its work was ever
+/// offered to the merge queue.
+pub(crate) fn dismissed(tx: &Tx, t: &Task, session: &str) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM events WHERE task_id = ?1 AND session_id = ?2 AND type = ?3)
+            AND NOT EXISTS (SELECT 1 FROM merge_items WHERE task_id = ?1)",
+        thrust_store::rusqlite::params![t.id, session, EventType::TaskNote.as_str()],
+        |r| r.get(0),
+    )?)
+}
+
 fn follow_up(n: usize, kind: &str, title: &str, points: &[Point]) -> PlannedTask {
     let scope: BTreeSet<&String> = points
         .iter()
@@ -473,6 +494,11 @@ fn follow_up(n: usize, kind: &str, title: &str, points: &[Point]) -> PlannedTask
         .filter(|p| plain(p))
         .collect();
     let list: Vec<String> = points.iter().map(|p| format!("- {}", p.text)).collect();
+    let dismiss = if kind == COPIES {
+        " When no point needs a change, write that note and run task done without a commit."
+    } else {
+        ""
+    };
     PlannedTask {
         key: format!("{PREFIX}{n}-{kind}"),
         title: format!("{title} (checkup {n})"),
@@ -480,7 +506,7 @@ fn follow_up(n: usize, kind: &str, title: &str, points: &[Point]) -> PlannedTask
             "Each point below is fixed, or a note on this task says why it is not a problem. \
              They come from an automatic check of the target branch and can be wrong or already \
              fixed: look at the code first. Behavior stays the same otherwise and the existing \
-             tests pass.\n{}",
+             tests pass.{dismiss}\n{}",
             list.join("\n")
         ),
         write_scope: scope.into_iter().cloned().collect(),
@@ -497,6 +523,20 @@ mod tests {
 
     fn set(paths: &[&str]) -> BTreeSet<String> {
         paths.iter().map(|p| (*p).to_owned()).collect()
+    }
+
+    #[test]
+    fn only_a_checkups_copies_task_is_one() {
+        assert!(is_copies("checkup-12-copies"));
+        for k in [
+            "checkup-1-tools",
+            "checkup-1-copies-fix-1",
+            "checkup-x-copies",
+            "checkup-copies",
+            "copies",
+        ] {
+            assert!(!is_copies(k), "{k}");
+        }
     }
 
     #[test]

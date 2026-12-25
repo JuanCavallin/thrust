@@ -299,9 +299,11 @@ twice in Rust or Go source are listed. With `"checkupReview": true` a Haiku sess
 tools, also reads the diff for defects; its cost is in the run's log. `0`, the default, is off.
 
 Each kind of finding becomes one follow-up task, `checkup-<n>-tools`, `-copies` or `-review`,
-scoped to the files it names. A checkup holds no merge lock and never blocks a landing. A
-finished board takes no tasks: what its last checkup finds stays in the database's `meta` row
-`checkup:<board>` under `left`.
+scoped to the files it names. Copies are found by comparing text and can be wrong: the worker
+holding a `-copies` task may write a `task note` saying why nothing needs to change and run
+`task done` without a commit, which closes it with nothing to merge. A checkup holds no
+merge lock and never blocks a landing. A finished board takes no tasks: what its last checkup finds
+stays in the database's `meta` row `checkup:<board>` under `left`.
 
 ## Fresh read-only verifier (shadow)
 

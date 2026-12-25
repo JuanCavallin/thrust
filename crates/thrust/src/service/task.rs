@@ -498,7 +498,8 @@ impl<'s> Service<'s> {
     /// without one the columns are cleared rather than left pointing at an earlier review.
     /// On a worktree-mode board the review also enqueues a merge item, in the same transaction,
     /// and is refused when the branch changes nothing against the target or the session's last
-    /// recorded test run failed.
+    /// recorded test run failed. A checkup's finding of copied code is the exception: with no
+    /// change and a note by the session saying why, it is done and nothing is merged.
     pub fn mark_review(
         &self,
         task_id: &str,
@@ -570,6 +571,8 @@ impl<'s> Service<'s> {
             _ => None,
         };
         let resubmit = self.unchanged_fix_resubmit(task_id, target.as_deref(), wt)?;
+        let copies = merge::checkup::is_copies(&key);
+        let untouched = copies && matches!(changed, Some(Ok(false)));
         let done = self.tx(|tx| {
             let t = must_task(tx, task_id)?;
             if t.status != TaskStatus::Running || t.claimed_by.as_deref() != Some(session) {
@@ -633,15 +636,26 @@ impl<'s> Service<'s> {
                     }
                     _ => {}
                 }
+                if untouched && merge::checkup::dismissed(tx, &t, session)? {
+                    return Self::dismiss(tx, &t, session);
+                }
                 merge::queue::enqueue(tx, &t, wt, target)?;
                 let short = target.strip_prefix("refs/heads/").unwrap_or(target);
                 match changed {
                     Some(Ok(true)) => {}
                     Some(Ok(false)) => {
+                        let or = if copies {
+                            format!(
+                                ", or say why no point needs a change with `thrust task note {} <why>` and run task done again",
+                                t.id
+                            )
+                        } else {
+                            String::new()
+                        };
                         return err(
                             Code::Conflict,
                             format!(
-                                "task done refused: the branch has no change against {short}; commit the task's work in its worktree first"
+                                "task done refused: the branch has no change against {short}; commit the task's work in its worktree first{or}"
                             ),
                         );
                     }
@@ -698,9 +712,37 @@ impl<'s> Service<'s> {
         })?;
         // Opt-in (`publish.remote`): the branch and any leftovers go to the remote. A failed
         // push is noted on the task, never a failed `task done`.
-        if let (Some(w), Some(target)) = (wt, target.as_deref()) {
+        if let (Some(w), Some(target)) = (wt, target.as_deref())
+            && done.status == TaskStatus::Review
+        {
             super::publish::after_done(self, &done, w, Some(target), session);
         }
+        Ok(done)
+    }
+
+    /// running -> review -> done for a finding its holder judged wrong: there is nothing to merge.
+    fn dismiss(tx: &Tx, t: &Task, session: &str) -> Result<Task> {
+        let review = Self::set_status(
+            tx,
+            t,
+            TaskStatus::Review,
+            StatusOpts {
+                session: Some(session),
+                ..Default::default()
+            },
+        )?;
+        let done = Self::set_status(
+            tx,
+            &review,
+            TaskStatus::Done,
+            StatusOpts {
+                session: Some(session),
+                reason: Some("dismissed without a change; its note says why"),
+                clear_claim: true,
+                ..Default::default()
+            },
+        )?;
+        Self::settle(tx, &t.board_id)?;
         Ok(done)
     }
 

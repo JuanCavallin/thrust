@@ -17,6 +17,7 @@ use thrust_board::proc::{DiskGuard, RunResult};
 use thrust_board::service::judge::Judge;
 use thrust_board::service::merge::checkup;
 use thrust_board::service::merge::lock::{Acquire, MergeLock};
+use thrust_board::service::merge::queue;
 use thrust_board::service::merge::runner::{DrainOptions, drain_with};
 use thrust_board::service::{BoardMode, Service};
 use thrust_core::state::{BoardStatus, TaskStatus};
@@ -169,6 +170,80 @@ fn copied_code_becomes_a_task_on_both_files() {
         &[("b/y.rs", "// uses one\n")],
     );
     assert_eq!(due(&svc, &repo, &b, true), None);
+}
+
+/// A board whose first checkup filed a copies task, with task `c` still open.
+fn with_copies(f: &Fixture, repo: &Repo) -> String {
+    let svc = f.svc();
+    let b = wboard(&svc, repo, &["a", "b", "c"]);
+    due(&svc, repo, &b, false);
+    land(f, repo, &b, "a", &[("a/x.rs", &long("one"))]);
+    land(f, repo, &b, "b", &[("b/y.rs", &long("two"))]);
+    check(&svc, repo, &b, None);
+    b
+}
+
+#[test]
+fn a_wrong_copies_finding_is_closed_with_a_reason_and_no_merge() {
+    let repo = repo_with(r#""checkupEvery": 2"#);
+    let f = setup();
+    let svc = f.svc();
+    let b = with_copies(&f, &repo);
+    let t = task_by_key(&svc, &b, "checkup-1-copies");
+    assert!(t.acceptance.contains("task done"), "{}", t.acceptance);
+    let (_, wt) = svc.start_task(&t.id, "s", None, &repo.root).unwrap();
+    let done = || svc.mark_review(&t.id, "s", Some(&info(&wt.path)));
+
+    let e = done().unwrap_err().to_string();
+    assert!(e.contains("no change against main"), "{e}");
+    assert!(e.contains("task note"), "it says how to dismiss: {e}");
+
+    svc.note(&t.id, "someone-else", "looks fine to me").unwrap();
+    assert!(done().is_err(), "only the holder's own reason counts");
+
+    svc.note(&t.id, "s", "two tables that only look alike")
+        .unwrap();
+    let before = repo.sha("main");
+    let t = done().unwrap();
+    assert_eq!(t.status, TaskStatus::Done);
+    assert_eq!(t.claimed_by, None);
+    assert!(t.note.unwrap().contains("only look alike"));
+    let items = queue::list(&svc, Some(&b)).unwrap();
+    assert!(items.iter().all(|i| i.task_id != t.id), "nothing to merge");
+    assert_eq!(repo.sha("main"), before);
+}
+
+#[test]
+fn a_copies_task_with_work_goes_to_the_queue_whatever_its_note_says() {
+    let repo = repo_with(r#""checkupEvery": 2"#);
+    let f = setup();
+    let svc = f.svc();
+    let b = with_copies(&f, &repo);
+    let t = task_by_key(&svc, &b, "checkup-1-copies");
+    let (_, wt) = svc.start_task(&t.id, "s", None, &repo.root).unwrap();
+    svc.note(&t.id, "s", "one of the two was real").unwrap();
+    write(&wt.path, "b/y.rs", "// uses one\n");
+    let t = svc.mark_review(&t.id, "s", Some(&info(&wt.path))).unwrap();
+    assert_eq!(t.status, TaskStatus::Review);
+    let items = queue::list(&svc, Some(&b)).unwrap();
+    assert!(items.iter().any(|i| i.task_id == t.id));
+}
+
+#[test]
+fn other_tasks_still_need_a_change() {
+    let repo = repo_with(r#""checkupEvery": 2"#);
+    let f = setup();
+    let svc = f.svc();
+    let b = with_copies(&f, &repo);
+    let t = task_by_key(&svc, &b, "c");
+    let (_, wt) = svc.start_task(&t.id, "s", None, &repo.root).unwrap();
+    svc.note(&t.id, "s", "not needed").unwrap();
+    let e = svc
+        .mark_review(&t.id, "s", Some(&info(&wt.path)))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("no change against main"), "{e}");
+    assert!(!e.contains("task note"), "{e}");
 }
 
 #[test]
