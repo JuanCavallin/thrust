@@ -419,7 +419,7 @@ fn a_timeout_with_progress_continues_once_then_blocks() {
     // Both attempts saved, neither reset away (the continuation keeps its worktree).
     let rows = env.checkpoints(&a.id);
     assert_eq!(rows.len(), 2, "{log}");
-    let wt = env.repo.root.join(".thrust").join("worktrees").join("a");
+    let wt = task_folder(&env.repo.root, &env.board, "a");
     assert!(wt.join("src/a/wip.json").exists());
 }
 

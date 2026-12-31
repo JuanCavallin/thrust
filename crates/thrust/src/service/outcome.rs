@@ -561,6 +561,7 @@ mod tests {
             attempt: 2,
             fix_of: None,
             reason: None,
+            hold_kind: None,
             runner_pid: None,
             started_at: None,
             updated_at: "x".into(),

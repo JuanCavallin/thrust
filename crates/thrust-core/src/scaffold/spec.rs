@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use super::gosig::{is_name, parse_go_sig};
-use super::sig::{is_ident, is_keyword};
+use super::sig::{is_ident, is_keyword, parse_sig};
 use crate::plan::{PlanFile, SpecKind};
 
 /// One thing wrong with the plan's `interfaces.spec`.
@@ -91,6 +91,18 @@ pub fn check_spec(plan: &PlanFile) -> Vec<SpecProblem> {
                         .entry(snake(&s.name))
                         .or_default()
                         .push((s.name.clone(), task.key.clone()));
+                }
+                if !go
+                    && !s.fields.is_empty()
+                    && s.sig
+                        .as_deref()
+                        .and_then(|g| parse_sig(g).ok())
+                        .is_some_and(|g| g.has_body)
+                {
+                    problem(
+                        "sig",
+                        format!("`{}`: give `fields` or a body in `sig`, not both", s.name),
+                    );
                 }
                 if let Some(at) = &s.at {
                     if let Some(why) = at_problem(at) {

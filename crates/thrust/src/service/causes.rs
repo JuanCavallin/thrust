@@ -15,6 +15,7 @@ use thrust_core::failures::{UNCLASSIFIED, clip};
 use thrust_store::Conn;
 use thrust_store::rusqlite::params;
 
+use super::unattended::import;
 use super::{Result, Service, log, sessionlog, tune};
 use crate::clock;
 
@@ -61,6 +62,7 @@ pub fn collect(svc: &Service<'_>, repo_root: &str) -> Result<Vec<Cause>> {
     out.extend(landings(svc, repo_root, &recent)?);
     out.extend(missed(svc, repo_root)?);
     out.extend(super::studies::causes(svc, repo_root)?);
+    out.extend(imported(svc, repo_root, &recent)?);
     for param in regressed(svc, repo_root)? {
         out.push(Cause {
             key: cause_key(CauseKind::Tuned, &param),
@@ -301,6 +303,98 @@ fn infra(svc: &Service<'_>, repo_root: &str, since: &str) -> Result<Vec<Cause>> 
             })
             .collect())
     })
+}
+
+/// What an imported failure says about thrust, and where in thrust it is decided.
+fn lesson(kind: &str, signature: &str) -> (String, &'static str) {
+    const PLANNER: &str = "crates/thrust/src/service/unattended/planner.rs";
+    match (kind, signature) {
+        (import::BLOCK, "widen") => (
+            "tasks were planned without files they needed".into(),
+            PLANNER,
+        ),
+        (import::BLOCK, "after" | "waited") => (
+            "tasks were planned without the work they had to wait for".into(),
+            PLANNER,
+        ),
+        (import::BLOCK, "replace") => ("tasks could not be done as planned".into(), PLANNER),
+        (import::BLOCK, "drop") => ("tasks were planned that were not needed".into(), PLANNER),
+        (import::BLOCK, _) => (
+            "blocked tasks got no answer".into(),
+            "crates/thrust/src/runner/controller.rs",
+        ),
+        (import::START, s) => (
+            format!("tasks could not be started: {s}"),
+            "crates/thrust/src/service/integration.rs",
+        ),
+        (import::SCAFFOLD, s) => (
+            format!("the scaffold failed at {s}"),
+            "crates/thrust-core/src/scaffold/**",
+        ),
+        (import::INFRA, s) => (
+            format!("merges failed on infrastructure: {s}"),
+            "crates/thrust/src/service/merge/**",
+        ),
+        (import::FINDING, s) => (
+            format!("a finding was declined: {s}"),
+            "crates/thrust/src/service/unattended/findings.rs",
+        ),
+        (_, s) => (format!("reviews failed on {s}"), PLANNER),
+    }
+}
+
+/// Failures of finished study boards ([`import`]): each cause counts the tasks it hit. They are
+/// thrust's to fix, whatever project the board was for.
+fn imported(svc: &Service<'_>, repo_root: &str, since: &str) -> Result<Vec<Cause>> {
+    type Row = (i64, String, String, String, f64);
+    let rows: Vec<Row> = svc.read(|c| {
+        let mut st = c.prepare_cached(
+            "SELECT id, kind, signature, board_id || '/' || task_key,
+                    COALESCE(json_extract(detail, '$.minutes'), 0.0) FROM imported_failures
+             WHERE repo_root = ?1 AND at > ?2 ORDER BY id",
+        )?;
+        let rows = st
+            .query_map(params![repo_root, since], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(rows)
+    })?;
+    type Hits = (Vec<i64>, BTreeSet<String>, f64);
+    let mut by: BTreeMap<(String, String), Hits> = BTreeMap::new();
+    for (id, kind, signature, task, minutes) in rows {
+        let e = by.entry((kind, signature)).or_default();
+        e.0.push(id);
+        e.1.insert(task);
+        e.2 += minutes;
+    }
+    // Elsewhere thrust's files are not there to change; the cause waits for its own checkout.
+    let here = !by.is_empty() && log::is_thrust_checkout(repo_root);
+    Ok(by
+        .into_iter()
+        .map(|((what, signature), (ids, tasks, minutes))| {
+            let kind = if import::mechanical(&what) {
+                CauseKind::Mechanical
+            } else {
+                CauseKind::Board
+            };
+            let (summary, path) = lesson(&what, &signature);
+            Cause {
+                key: cause_key(kind, &format!("{what}:{signature}")),
+                kind,
+                subject: Subject::Thrust,
+                count: tasks.len() as u32,
+                minutes,
+                summary: clip(&format!("on a study board, {summary}"), 300),
+                evidence: ids
+                    .iter()
+                    .take(MAX_EVIDENCE)
+                    .map(|id| format!("imported_failures:{id}"))
+                    .collect(),
+                paths: if here { vec![path.into()] } else { vec![] },
+            }
+        })
+        .collect())
 }
 
 /// A landing that was reverted, or fixed soon after.

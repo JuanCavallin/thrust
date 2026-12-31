@@ -43,6 +43,47 @@ fn parses_other_items() {
 }
 
 #[test]
+fn parses_struct_and_enum_bodies() {
+    for good in [
+        "pub struct P { pub x: f32, pub cb: fn(u8) -> u8 }",
+        "pub struct Q<T> where T: Copy { pub x: [T; 4], pub m: Vec<(u8, T)> }",
+        "pub struct Unit {}",
+        "pub enum E { A, B { n: u8 }, C(u8, Vec<u8>) }",
+        "pub struct T(pub u8, pub [u8; 2]);",
+    ] {
+        let s = parse_sig(good).unwrap_or_else(|e| panic!("{good}: {e}"));
+        assert!(s.has_body, "{good}");
+    }
+    assert!(!parse_sig("pub struct S").unwrap().has_body);
+    assert!(!parse_sig("pub fn f(a: u8)").unwrap().has_body);
+    for bad in [
+        "pub fn f() { 1 }",
+        "pub trait T { fn a(); }",
+        "pub struct S { x: u8 } fn g() {}",
+        "pub struct S { x: u8 } pub struct R { y: u8 }",
+        "pub struct S { x: u8; }",
+        "pub struct S { x: { u8 } }",
+        "pub enum E { A { n: { u8 } } }",
+        "pub struct S { x: u8",
+    ] {
+        assert!(parse_sig(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn reports_fields_given_twice() {
+    let p = plan(json!([task(
+        "a",
+        json!([{"kind": "type", "name": "S", "at": "src/a.rs", "sig": "pub struct S { pub x: u8 }",
+                "fields": [{"name": "x", "ty": "u8"}]}])
+    )]));
+    let ps = check_spec(&p);
+    assert_eq!(ps.len(), 1, "{ps:?}");
+    assert_eq!(ps[0].path, "tasks[a].interfaces.spec[0].sig");
+    assert!(ps[0].message.contains("not both"), "{ps:?}");
+}
+
+#[test]
 fn rejects_bad_sigs() {
     for bad in [
         "pub fn f() { }",

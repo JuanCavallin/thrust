@@ -47,11 +47,13 @@ pub fn run(args: &[String]) -> i32 {
     let session = std::env::var("THRUST_SESSION")
         .ok()
         .filter(|s| !s.trim().is_empty());
+    let headless = std::env::var("THRUST_HEADLESS").is_ok_and(|v| v == "1");
     let server = Server {
         cwd,
+        findings: headless && session.as_deref().is_some_and(on_unattended_board),
         session,
         max_line: MAX_LINE,
-        headless: std::env::var("THRUST_HEADLESS").is_ok_and(|v| v == "1"),
+        headless,
     };
     server.serve(std::io::stdin().lock(), std::io::stdout().lock());
     0
@@ -65,7 +67,23 @@ pub struct Server {
     /// A headless worker's server (`THRUST_HEADLESS=1`): `tools/list` names only
     /// [`WORKER_TOOLS`], as every listed tool costs prompt tokens on every turn.
     pub headless: bool,
+    /// The worker's board is unattended: it also gets [`FINDING_TOOLS`].
+    pub findings: bool,
 }
+
+/// Whether the session works on an unattended board. Without an answer it does not: the tools
+/// are left out, and the same commands still work in its shell.
+fn on_unattended_board(session: &str) -> bool {
+    let env = crate::hooks::HookEnv::from_process();
+    let Ok(Some(store)) = crate::hooks::open_store(&env.db) else {
+        return false;
+    };
+    let svc = crate::service::Service::new(&store, cfg!(windows));
+    svc.on_unattended_board(session).unwrap_or(false)
+}
+
+/// What a worker of an unattended board reports and answers findings with.
+pub const FINDING_TOOLS: &[&str] = &["finding_add", "finding_take", "finding_decline"];
 
 /// The board tools a headless worker is shown: finish, note, ask for more scope, record a
 /// memory, message the planner. Its task is already claimed and its prompt holds the task, so
@@ -78,6 +96,31 @@ pub const WORKER_TOOLS: &[&str] = &[
     "msg_send",
     "msg_inbox",
 ];
+
+/// A file in the temp folder, removed on drop.
+struct TempFile(PathBuf);
+
+impl TempFile {
+    fn write(text: &str) -> std::io::Result<TempFile> {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!("thrust-finding-{}-{n}.patch", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        let out = TempFile(path);
+        file.write_all(text.as_bytes())?;
+        Ok(out)
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
 
 /// No tool takes more than a few KB of arguments; a client that sends more is broken or
 /// hostile, and buffering it all would let it take the machine's memory.
@@ -220,12 +263,7 @@ impl Server {
             "tools/list" => {
                 let tools: Vec<Value> = tools::list()
                     .into_iter()
-                    .filter(|t| {
-                        !self.headless
-                            || t["name"]
-                                .as_str()
-                                .is_some_and(|n| WORKER_TOOLS.contains(&n))
-                    })
+                    .filter(|t| t["name"].as_str().is_some_and(|n| self.offers(n)))
                     .collect();
                 let mut tools = tools;
                 if self.headless
@@ -246,6 +284,13 @@ impl Server {
         })
     }
 
+    fn offers(&self, tool: &str) -> bool {
+        if FINDING_TOOLS.contains(&tool) {
+            return self.findings;
+        }
+        !self.headless || WORKER_TOOLS.contains(&tool)
+    }
+
     /// One tool call. `Err` is a protocol error (unknown tool, bad arguments); a command that
     /// fails is a result with `isError`, so the model sees why.
     fn call(&self, params: &Value) -> Result<Value, String> {
@@ -259,7 +304,7 @@ impl Server {
             Some(Value::Object(m)) => m,
             Some(_) => return Err("arguments must be an object".to_owned()),
         };
-        if self.headless && !WORKER_TOOLS.contains(&name) {
+        if self.headless && !self.offers(name) {
             return Ok(tools::refusal(
                 name,
                 "FORBIDDEN: worker tool unavailable",
@@ -274,6 +319,16 @@ impl Server {
             args.remove("commitPaths")
         } else {
             None
+        };
+        // The command reads a patch from a file, which goes when this call ends.
+        let _patch = match (name, args.get("patch").and_then(Value::as_str)) {
+            ("finding_add", Some(text)) if !text.is_empty() => {
+                let file = TempFile::write(text)
+                    .map_err(|e| format!("the patch could not be written: {e}"))?;
+                args.insert("patch".into(), json!(file.0.to_string_lossy()));
+                Some(file)
+            }
+            _ => None,
         };
         let mut argv = match tools::argv(name, &args) {
             Ok(Some(a)) => a,
@@ -432,6 +487,7 @@ mod tests {
             session: None,
             max_line: MAX_LINE,
             headless: false,
+            findings: false,
         }
     }
 
@@ -469,6 +525,17 @@ mod tests {
                 .iter()
                 .all(|n| crate::gate::headless_board_tool(n))
         );
+        assert!(!all.iter().any(|n| FINDING_TOOLS.contains(&n.as_str())));
+        let unattended = listed(&Server {
+            headless: true,
+            findings: true,
+            ..server()
+        });
+        assert_eq!(unattended.len(), headless.len() + FINDING_TOOLS.len());
+        for n in FINDING_TOOLS {
+            assert!(unattended.iter().any(|x| x == n), "{n}");
+            assert!(crate::gate::headless_board_tool(n), "{n}");
+        }
     }
 
     #[test]

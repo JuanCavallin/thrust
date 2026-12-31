@@ -213,10 +213,7 @@ fn start_creates_worktree_on_target() {
     assert_eq!(t.status, TaskStatus::Running);
     assert_eq!(t.claimed_by.as_deref(), Some("s1"));
     assert!(wt.created);
-    assert_eq!(
-        dunce(&wt.path),
-        repo.root.join(".thrust").join("worktrees").join("a")
-    );
+    assert_eq!(dunce(&wt.path), task_folder(&repo.root, &b, "a"));
     assert_eq!(wt.branch, format!("thrust/{}/a", merge::board_short(&b)));
     assert_eq!(merge::board_short(&b).len(), 8);
     assert_eq!(git(&wt.path, &["rev-parse", "HEAD"]), tip);
@@ -262,6 +259,57 @@ fn start_creates_worktree_on_target() {
             .count(),
         1
     );
+}
+
+/// Two boards of one repository may use the same task key: an ended board's folder, left behind,
+/// does not stop the next board's task from starting.
+#[test]
+fn two_boards_with_the_same_task_key_both_start() {
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let start = |session: &str| {
+        let b = board(
+            &svc,
+            &repo,
+            BoardMode::Worktree,
+            Some("main"),
+            &[("a", "src/a/**")],
+            None,
+        );
+        let a = task_by_key(&svc, &b, "a");
+        let (_, wt) = svc.start_task(&a.id, session, None, &repo.root).unwrap();
+        assert!(wt.created);
+        svc.release(&a.id, session).unwrap();
+        wt.path
+    };
+    let (one, two) = (start("s1"), start("s2"));
+    assert_ne!(dunce(&one), dunce(&two));
+    assert!(one.is_dir() && two.is_dir());
+}
+
+/// A task started before the folder carried the board's name keeps its old folder.
+#[test]
+fn a_recorded_folder_with_the_old_name_is_reused() {
+    let repo = Repo::new();
+    let f = setup();
+    let svc = f.svc();
+    let b = board(
+        &svc,
+        &repo,
+        BoardMode::Worktree,
+        Some("main"),
+        &[("a", "src/a/**")],
+        None,
+    );
+    let a = task_by_key(&svc, &b, "a");
+    let old = repo.root.join(".thrust").join("worktrees").join("a");
+    let branch = merge::task_branch(&b, "a");
+    let git = thrust_git::Git::new(&repo.root);
+    thrust_git::worktree::add(&git, &old, &branch, "main").unwrap();
+    let (_, wt) = svc.start_task(&a.id, "s1", None, &repo.root).unwrap();
+    assert!(!wt.created);
+    assert_eq!(dunce(&wt.path), dunce(&old));
 }
 
 /// A task worktree starts from the target's tip as it is now, not from the base an earlier start

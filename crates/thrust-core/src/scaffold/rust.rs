@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::locate::declaring_parent;
 use super::ops::{last_mod_line, mod_line};
-use super::sig::{SigKind, is_ident, is_keyword, parse_sig};
+use super::sig::{SigError, SigKind, is_ident, is_keyword, parse_sig};
 use super::{FileOp, OpKind, RepoView, Role, ScaffoldError, ScaffoldPlan};
 use crate::plan::{InterfaceSpec, PlanFile, SpecKind};
 
@@ -221,6 +221,17 @@ fn render(
                     quote(key)
                 ),
             )));
+        }
+        SigKind::Struct | SigKind::Enum if parsed.has_body => {
+            if !spec.fields.is_empty() {
+                return Err(ScaffoldError::Sig(SigError(format!(
+                    "`{}`: give `fields` or a body in `sig`, not both",
+                    spec.name
+                ))));
+            }
+            // A tuple struct ends in `;`, a braced body does not.
+            let end = if sig.ends_with('}') { "" } else { ";" };
+            format!("{sig}{end}")
         }
         SigKind::Struct => format!("{sig}{}", fields_body(spec)),
         SigKind::Enum | SigKind::Trait => format!("{sig} {{}}"),

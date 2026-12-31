@@ -8,6 +8,10 @@ use crate::cli::output::{Cap, INTRO, untrusted};
 
 use super::schema;
 
+mod guard;
+pub(super) use guard::{cli_error, command_result, guard_command, refusal, structured};
+pub use guard::{error_result, guard, result};
+
 #[derive(Clone, Copy)]
 enum Kind {
     Str,
@@ -473,6 +477,89 @@ const TOOLS: &[Tool] = &[
             arg: Arg::Pos,
             description: "The memory item id.",
         }],
+    },
+    Tool {
+        name: "finding_add",
+        description: "Report a problem in files outside your task. It goes to whoever owns them.",
+        cmd: &["finding", "add"],
+        params: &[
+            Param {
+                name: "problem",
+                kind: Kind::Str,
+                required: true,
+                arg: Arg::Flag("problem"),
+                description: "What is wrong, in a sentence.",
+            },
+            Param {
+                name: "paths",
+                kind: Kind::List,
+                required: true,
+                arg: Arg::Flag("paths"),
+                description: "The files it concerns.",
+            },
+            Param {
+                name: "evidence",
+                kind: Kind::Str,
+                required: true,
+                arg: Arg::Flag("evidence"),
+                description: "How you know.",
+            },
+            Param {
+                name: "patch",
+                kind: Kind::Str,
+                required: false,
+                arg: Arg::Flag("patch"),
+                description: "A fix, as the text of a `git diff`.",
+            },
+            Param {
+                name: "blocking",
+                kind: Kind::Bool,
+                required: false,
+                arg: Arg::Flag("blocking"),
+                description: "Your task cannot go on without it. Commit first: your session ends here.",
+            },
+            Param {
+                name: "against-request",
+                kind: Kind::Bool,
+                required: false,
+                arg: Arg::Flag("against-request"),
+                description: "It conflicts with what was asked for.",
+            },
+            BOARD,
+        ],
+    },
+    Tool {
+        name: "finding_take",
+        description: "Fix a finding as part of your task.",
+        cmd: &["finding", "take"],
+        params: &[Param {
+            name: "id",
+            kind: Kind::Int,
+            required: true,
+            arg: Arg::Pos,
+            description: "The finding's number.",
+        }],
+    },
+    Tool {
+        name: "finding_decline",
+        description: "Say why a finding sent to your task needs no change.",
+        cmd: &["finding", "decline"],
+        params: &[
+            Param {
+                name: "id",
+                kind: Kind::Int,
+                required: true,
+                arg: Arg::Pos,
+                description: "The finding's number.",
+            },
+            Param {
+                name: "reason",
+                kind: Kind::Str,
+                required: true,
+                arg: Arg::Flag("reason"),
+                description: "Why.",
+            },
+        ],
     },
     Tool {
         name: "msg_send",
@@ -1041,253 +1128,6 @@ pub fn argv(name: &str, args: &Map<String, Value>) -> Result<Option<Vec<String>>
     argv.extend(flags);
     argv.push("--json".to_owned());
     Ok(Some(argv))
-}
-
-/// Fields whose strings Thrust itself writes: generated ids, enum values, timestamps, shas and
-/// the repository path. Every other string is treated as written by another session (titles,
-/// notes, scopes, keys, claimant ids, message bodies, labels, branch names, plan JSON) and is
-/// wrapped in `<untrusted-board-content>`, since the result reaches a model. A string inside an
-/// array is judged by the key that holds the array.
-const TRUSTED_KEYS: &[&str] = &[
-    "id",
-    "boardId",
-    "taskId",
-    "board",
-    "status",
-    "state",
-    "mode",
-    "strength",
-    "kind",
-    "result",
-    "originBoardId",
-    "originTaskId",
-    "promotedAt",
-    "staleAt",
-    "mergeApproval",
-    "at",
-    "createdAt",
-    "updatedAt",
-    "leaseExpiresAt",
-    "startedAt",
-    "endedAt",
-    "dependsOn",
-    "reviewHead",
-    "shas",
-    "repoRoot",
-    // `board report` and `board wait`: an enum value, task ids and a sha.
-    "outcome",
-    "fixOf",
-    "gateSha",
-    "moving",
-];
-
-/// Per-item cap of an error's untrusted block (one error, a few plan problems).
-const ERROR_CAP: Cap = Cap {
-    item: 2000,
-    max_items: 20,
-};
-
-/// Wraps every string not under a trusted key and escapes `<` everywhere (object keys
-/// included), so no tag survives. Returns whether anything was wrapped.
-pub fn guard(v: &mut Value) -> bool {
-    let mut wrapped = false;
-    guard_in(v, false, &mut wrapped);
-    wrapped
-}
-
-fn guard_in(v: &mut Value, trusted: bool, wrapped: &mut bool) {
-    match v {
-        Value::Object(m) => {
-            let old = std::mem::take(m);
-            for (k, mut x) in old {
-                let trusted = TRUSTED_KEYS.contains(&k.as_str());
-                guard_in(&mut x, trusted, wrapped);
-                m.insert(k.replace('<', "&lt;"), x);
-            }
-        }
-        Value::Array(a) => a.iter_mut().for_each(|x| guard_in(x, trusted, wrapped)),
-        Value::String(s) if trusted => {
-            if s.contains('<') {
-                *s = s.replace('<', "&lt;");
-            }
-        }
-        Value::String(s) => {
-            *s = format!(
-                "<untrusted-board-content>{}</untrusted-board-content>",
-                s.replace('<', "&lt;")
-            );
-            *wrapped = true;
-        }
-        _ => {}
-    }
-}
-
-/// A `tools/call` result: the command's JSON with untrusted strings wrapped, preceded by the
-/// usual intro line when anything was wrapped.
-pub fn result(json_text: &str, is_error: bool) -> Value {
-    let mut content = Vec::new();
-    let text = match serde_json::from_str::<Value>(json_text.trim()) {
-        Ok(mut v) => {
-            if guard(&mut v) {
-                content.push(json!({"type": "text", "text": INTRO}));
-            }
-            v.to_string()
-        }
-        // Not JSON (it always is with --json): treat the whole text as untrusted.
-        Err(_) => {
-            content.push(json!({"type": "text", "text": INTRO}));
-            format!(
-                "<untrusted-board-content>{}</untrusted-board-content>",
-                json_text.replace('<', "&lt;")
-            )
-        }
-    };
-    content.push(json!({"type": "text", "text": text}));
-    json!({"content": content, "isError": is_error})
-}
-
-pub(super) fn structured(value: Value, is_error: bool) -> Value {
-    debug_assert!(value.is_object());
-    // Board prose is already marked by the caller. MCP's content array carries no duplicate.
-    json!({"content": [], "structuredContent": value, "isError": is_error})
-}
-
-pub(super) fn command_result(name: &str, text: &str, is_error: bool) -> Value {
-    if !schema::STRUCTURED.contains(&name) {
-        return result(text, is_error);
-    }
-    let Ok(mut value) = serde_json::from_str::<Value>(text) else {
-        return refusal(name, "UNAVAILABLE: the command did not return JSON", &[]);
-    };
-    if name == "task_claim" && value.is_null() {
-        return refusal(name, "NO_READY_TASK: nothing to claim", &[]);
-    }
-    if !value.is_object() {
-        return refusal(
-            name,
-            "UNAVAILABLE: the command did not return a JSON object",
-            &[],
-        );
-    }
-    guard_command(name, &mut value);
-    structured(value, is_error)
-}
-
-pub(super) fn guard_command(name: &str, value: &mut Value) {
-    // Preserve typed fields that are generated by the relevant command. In particular, a
-    // check handle must be reusable verbatim as the next tool's input.
-    let trusted: &[&str] = match name {
-        "run_check" | "check_output" => &["handle", "task"],
-        "plan_apply" => &["target", "route", "parentTaskId"],
-        "task_show" | "task_claim" => &["boardMode"],
-        "board_context" => &["allowedModes", "held"],
-        _ => &[],
-    };
-    let fields: Vec<_> = trusted
-        .iter()
-        .filter_map(|key| value.as_object_mut()?.remove(*key).map(|v| (*key, v)))
-        .collect();
-    let role = if name == "board_context" {
-        value["session"]
-            .as_object_mut()
-            .and_then(|session| session.remove("role"))
-    } else {
-        None
-    };
-    let diagnostic_path = match name {
-        "plan_lint" => Some("/lints"),
-        "plan_repair" => Some("/check/problems"),
-        _ => None,
-    };
-    let diagnostics = diagnostic_path
-        .and_then(|path| value.pointer_mut(path))
-        .map(Value::take);
-    guard(value);
-    for (key, field) in fields {
-        value[key] = field;
-    }
-    if let Some(role) = role {
-        value["session"]["role"] = role;
-    }
-    if let Some((path, mut diagnostics)) = diagnostic_path.zip(diagnostics) {
-        guard_diagnostics(&mut diagnostics);
-        *value
-            .pointer_mut(path)
-            .expect("diagnostics field was retained") = diagnostics;
-    }
-}
-
-fn guard_diagnostics(value: &mut Value) {
-    let Some(items) = value.as_array_mut() else {
-        return;
-    };
-    for item in items {
-        // Diagnostic codes and severities are enums from Thrust. Their messages and keys
-        // can quote board content and retain the same guard as other tool fields.
-        let code = item["code"].take();
-        let severity = item
-            .as_object_mut()
-            .and_then(|fields| fields.remove("severity"));
-        guard(item);
-        item["code"] = code;
-        if let Some(severity) = severity {
-            item["severity"] = severity;
-        }
-    }
-}
-
-pub(super) fn refusal(name: &str, headline: &str, details: &[String]) -> Value {
-    if !schema::STRUCTURED.contains(&name) {
-        return error_result(headline, details);
-    }
-    let (code, message) = headline.split_once(": ").unwrap_or(("INVALID", headline));
-    let mut details = json!(
-        details
-            .iter()
-            .take(ERROR_CAP.max_items)
-            .map(|detail| detail.chars().take(ERROR_CAP.item).collect::<String>())
-            .collect::<Vec<_>>()
-    );
-    guard(&mut details);
-    structured(
-        json!({"error": {"code": code, "message": message, "details": details}}),
-        true,
-    )
-}
-
-pub(super) fn cli_error(name: &str, error: CliError) -> Value {
-    match error {
-        CliError::Usage(message) => refusal(
-            name,
-            "INVALID: the command was refused as malformed",
-            &[message],
-        ),
-        CliError::Board(error) => {
-            let mut details = vec![error.message];
-            let headline = format!("{}: the board refused this call", error.code.as_str());
-            if !schema::STRUCTURED.contains(&name) {
-                details.extend(error.problems.into_iter().map(|problem| problem.message));
-                return error_result(&headline, &details);
-            }
-            let mut value = refusal(name, &headline, &details);
-            let mut problems = json!(error.problems);
-            guard_diagnostics(&mut problems);
-            value["structuredContent"]["error"]["problems"] = problems;
-            value
-        }
-    }
-}
-
-/// A failed call: `headline` is Thrust's own text (`FORBIDDEN: the board refused this call`);
-/// `details`, the error's message and problems, can quote board text, so they go in the
-/// standard untrusted block, capped.
-pub fn error_result(headline: &str, details: &[String]) -> Value {
-    let mut content = vec![json!({"type": "text", "text": headline})];
-    let block = untrusted(details, ERROR_CAP);
-    if !block.is_empty() {
-        content.push(json!({"type": "text", "text": block}));
-    }
-    json!({"content": content, "isError": true})
 }
 
 #[cfg(test)]

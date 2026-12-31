@@ -399,6 +399,14 @@ const COMMANDS: &[Cmd] = &[
         ..Cmd::NONE
     },
     Cmd {
+        usage: &[
+            "finding add --problem <t> --paths <a,b> --evidence <t> [--patch <file>] [--blocking] [--against-request] | take <id> | decline <id> --reason <why> | ls | show <id>",
+        ],
+        values: &["problem", "paths", "evidence", "patch", "reason"],
+        bools: &["blocking", "against-request"],
+        ..Cmd::NONE
+    },
+    Cmd {
         usage: &["msg send [--to <sessionId>] <text> | inbox"],
         values: &["to"],
         ..Cmd::NONE
@@ -416,6 +424,7 @@ const COMMANDS: &[Cmd] = &[
             "run --board <id> [--workers N|auto|auto:N|unlimited] [--reserve <size>] [--session-mem <size>]",
             "    [--adaptive-route off|shadow|on] [--route-token-budget <tokens>]",
             "    [--turn-cap N] [--timeout 30m] [--mode default|overnight|thrifty|turbo] [--on-usage-limit ask|switch|wait]",
+            "    [--unattended --request <file> [--minutes N] [--at-least N]]",
             "    [--json]   (headless Claude Code and Codex sessions; a mode presets workers and",
             "                continuation, flags and settings win; docs/operations.md)",
         ],
@@ -425,6 +434,9 @@ const COMMANDS: &[Cmd] = &[
             "on-usage-limit",
             "adaptive-route",
             "route-token-budget",
+            "unattended",
+            "minutes",
+            "at-least",
         ],
         ..Cmd::NONE
     },
@@ -605,6 +617,7 @@ const COMMANDS: &[Cmd] = &[
         usage: &[
             "loop [--once] [--interval <minutes>]   (learn from what landed and failed, and act on it)",
             "  loop status | stop | resume          (use against limits; `help loop` explains the modes)",
+            "  loop import <board.sqlite>           (learn from the failures of a finished study run)",
             "  loop allow [--tokens-per-day <n>] [--gpu-hours <n>] [--study-jobs <n>] [--boards-per-day <n>]",
             "             [--max-failures <n>] [--verify <command>] [--study <names>] [--ssh-host <host>] [--off]",
             "             [--push <remote>/<branch>] [--goal <names>] [--todo <heading>] [--code-variants]",

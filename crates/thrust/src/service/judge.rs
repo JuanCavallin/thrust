@@ -11,6 +11,7 @@
 
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -66,10 +67,15 @@ impl Judge {
             .ok()
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "claude".into());
+        Judge::program(&name, timeout)
+    }
+
+    /// The judge that runs the CLI `name`, a path or a name on PATH; `None` when not found.
+    pub fn program(name: &str, timeout: Duration) -> Option<Judge> {
         let path = proc::fresh_path()
             .or_else(|| std::env::var_os("PATH"))
             .unwrap_or_default();
-        let found = proc::resolve_binary(&name, &path)?;
+        let found = proc::resolve_binary(name, &path)?;
         let script = found
             .extension()
             .and_then(|e| e.to_str())
@@ -118,12 +124,38 @@ impl Judge {
         cwd: PathBuf,
         prompt: &str,
     ) -> std::result::Result<String, String> {
+        self.ask_until(flags, cwd, prompt, OUTPUT_CAP, &AtomicBool::new(false))
+    }
+
+    /// [`Judge::ask`] that keeps the last `output_cap` bytes of output and ends, killing the
+    /// session, once `stop` is set.
+    pub(crate) fn ask_until(
+        &self,
+        flags: &[&str],
+        cwd: PathBuf,
+        prompt: &str,
+        output_cap: usize,
+        stop: &AtomicBool,
+    ) -> std::result::Result<String, String> {
+        let (out, error) = self.run_until(flags, cwd, prompt, output_cap, stop);
+        error.map_or(Ok(out), Err)
+    }
+
+    /// [`Judge::ask_until`] that gives the output of a failed run too: it can say what that cost.
+    pub(crate) fn run_until(
+        &self,
+        flags: &[&str],
+        cwd: PathBuf,
+        prompt: &str,
+        output_cap: usize,
+        stop: &AtomicBool,
+    ) -> (String, Option<String>) {
         let mut argv = vec![self.program.clone().into_os_string()];
         argv.extend(self.pre_args.iter().cloned());
         for a in ["-p", "--output-format", "json"].iter().chain(flags) {
             argv.push((*a).into());
         }
-        let r = proc::run_bounded(RunSpec {
+        let spec = RunSpec {
             argv,
             cwd,
             env: EnvPolicy::StripBilling.with_overrides(
@@ -132,15 +164,20 @@ impl Judge {
             ),
             stdin: Some(prompt.as_bytes().to_vec()),
             timeout: self.timeout,
-            output_cap: OUTPUT_CAP,
-        });
-        if r.timed_out {
-            return Err(format!("timeout after {}s", self.timeout.as_secs()));
-        }
-        if r.exit != 0 {
-            return Err(format!("exit {}", r.exit));
-        }
-        Ok(r.output_tail)
+            output_cap,
+        };
+        let r = proc::run_bounded_until(spec, stop);
+        let error = if r.exit == proc::EXIT_CANCELLED {
+            Some("stopped".into())
+        } else if r.timed_out {
+            Some(format!("timeout after {}s", self.timeout.as_secs()))
+        } else if r.exit != 0 {
+            let said = refusal(&r.output_tail).map(|t| format!(": {t}"));
+            Some(format!("exit {}{}", r.exit, said.unwrap_or_default()))
+        } else {
+            None
+        };
+        (r.output_tail, error)
     }
 }
 
@@ -150,6 +187,13 @@ fn last_result(out: &str) -> Option<Value> {
         .rev()
         .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
         .find(|v| v["type"] == "result")
+}
+
+/// What the CLI itself said when it reported an error, such as a usage limit; at most 300 chars.
+fn refusal(out: &str) -> Option<String> {
+    let result = last_result(out).filter(|r| r["is_error"] == true)?;
+    let text = result["result"].as_str()?.trim();
+    (!text.is_empty()).then(|| text.chars().take(300).collect())
 }
 
 /// What the output's result object says the run cost, in USD.
@@ -178,7 +222,11 @@ pub(crate) fn result_tokens(out: &str) -> u64 {
 pub(crate) fn answer_object(out: &str) -> std::result::Result<Map<String, Value>, String> {
     let result = last_result(out).ok_or("no result in the output")?;
     if result["is_error"] == true {
-        return Err("the CLI reported an error".into());
+        let said = refusal(out).map(|t| format!(": {t}"));
+        return Err(format!(
+            "the CLI reported an error{}",
+            said.unwrap_or_default()
+        ));
     }
     let answer = match &result["structured_output"] {
         Value::Object(_) => result["structured_output"].clone(),

@@ -115,6 +115,16 @@ pub(crate) fn main_worktree(repo_root: &str) -> Option<PathBuf> {
     Some(PathBuf::from(root))
 }
 
+/// Whether the stored condition `cond` waits for something no work on the board brings about: a
+/// decision, another board, a time or memory.
+pub(crate) fn waits_outside(cond: &str) -> bool {
+    Unblock::parse(cond, 0).is_ok_and(|u| {
+        !u.conds()
+            .iter()
+            .all(|c| matches!(c, Cond::Needs(_) | Cond::File(_)))
+    })
+}
+
 impl Service<'_> {
     /// Unix seconds by the store's clock.
     fn unix_now(&self) -> Result<i64> {
@@ -230,13 +240,8 @@ impl Service<'_> {
             let cond: Option<String> = c.query_row(UNBLOCK_WHEN_SQL, [task_id], |r| r.get(0))?;
             Ok((t, b, cond))
         })?;
-        let waits = cond.as_deref().is_some_and(|c| {
-            Unblock::parse(c, 0).is_ok_and(|u| {
-                !u.conds()
-                    .iter()
-                    .all(|c| matches!(c, Cond::Needs(_) | Cond::File(_)))
-            })
-        });
+        let waits = cond.as_deref().is_some_and(waits_outside)
+            || super::unattended::findings::waits_for_planner(task.reason.as_deref());
         if task.status != TaskStatus::Blocked
             || !board.status.is_open()
             || waits

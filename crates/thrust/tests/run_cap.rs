@@ -203,7 +203,7 @@ fn sessions_get_a_build_jobs_share_a_warm_slot_target_and_a_fixed_session_mem() 
         dunce(&env.repo.root.join(".git"))
     );
     let mark = std::fs::read_to_string(target.join(".thrust-worktree")).unwrap();
-    assert!(mark.replace('\\', "/").ends_with("/b"), "{mark}");
+    assert!(mark.ends_with("-b"), "{mark}");
 }
 
 #[test]

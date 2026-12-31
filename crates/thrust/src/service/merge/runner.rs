@@ -36,11 +36,11 @@ use super::classify::{
     Infra, Verdict, classify, failing_test_files, format_diff_files, format_only, signature,
 };
 use super::gate::{GateCx, GateOutcome, RUNNER_SESSION, tail_chars};
-use super::holds::{self, HOLD_OK};
+use super::holds::{self, Cleared, HOLD_OK, Hold};
 use super::lock::{self, LockState, MergeLock};
 use super::pool;
 use super::prefetch;
-use super::queue::{self, fix_reason};
+use super::queue::{self, HOLD_BASE_RED, HOLD_FIX_LIMIT, HOLD_MECHANICAL, REVIEW_FIX, fix_reason};
 use super::recover::{Recovered, recover_running};
 use super::{
     APPROVED, ItemState, MergeItem, WORKTREES_DIR, branch_sha, commit_of, conflict, current_branch,
@@ -63,7 +63,11 @@ mod batch;
 pub(crate) mod fixes;
 pub mod merged;
 mod priority;
+mod status;
+mod text;
 pub(crate) use batch::configured as configured_batch;
+pub use status::status;
+use text::{cap_note, conflict_note, holds_list, landed_note, red_note};
 
 /// CAS (and branch-moved) retries after the first try.
 pub const CAS_RETRIES: u32 = 2;
@@ -338,8 +342,14 @@ pub fn drain_with(
             continue;
         }
         let repo = Git::new(&board.repo_root);
+        let mut it = it;
         if let Some(p) = svc.read(|c| paused_at(c, &board.id))? {
-            if target_still_at(&board, &p)? {
+            if !target_still_at(&board, &p)? {
+                // The target moved: someone may have fixed the base.
+                svc.tx(|tx| set_paused(tx, &board.id, None))?;
+            } else if let Some(repair) = svc.queued_repair(&board.id)? {
+                it = repair;
+            } else {
                 rep.paused.push(Paused {
                     board_id: board.id.clone(),
                     target_sha: p,
@@ -347,16 +357,15 @@ pub fn drain_with(
                 skip.push(board.id.clone());
                 continue;
             }
-            // The target moved: someone may have fixed the base.
-            svc.tx(|tx| set_paused(tx, &board.id, None))?;
         }
+        let repairing = svc.repairs_target(&svc.read(|c| must_task(c, &it.task_id))?)?;
         // A full disk fails links and leaves hung compilers behind: no gate starts until space
         // is freed. Nothing is recorded for the item, which stays queued.
         if let Some(low) = o.disk.low(&build_volume(Path::new(&board.repo_root))) {
             rep.stopped = Some(format!("waiting: {low}"));
             break;
         }
-        let mut group = if batching {
+        let mut group = if batching && !repairing {
             batch::group(svc, &board, &repo, &it, o.batch)?
         } else {
             vec![it.clone()]
@@ -375,6 +384,7 @@ pub fn drain_with(
         // A batch is verified as one: nothing to prefetch behind it.
         // Neither does a related check: the item's command depends on what lands before it.
         if o.prefetch
+            && !repairing
             && group.len() == 1
             && svc.read(|c| super::related_check(c, &board.id))?.is_none()
         {
@@ -502,7 +512,10 @@ enum End {
     /// The landed note, and the target's tip before the landing.
     Landed(Vec<String>, String),
     Stale(String),
+    /// A step around the change failed.
     Held(String),
+    /// The change itself needs a look.
+    Blocked(Hold),
     Fix {
         kind: &'static str,
         note: String,
@@ -514,12 +527,13 @@ enum End {
         files: Vec<String>,
     },
     /// The conflicting branch was merged into the open fix with this key.
-    Joined(MergeItem, String),
+    Joined(Box<MergeItem>, String),
     /// The open fix with this key probably settles the failure: gated again once it is over.
     Wait(String),
     Awaiting(Vec<String>),
     Requeued(String),
-    Paused(String),
+    /// The target's tip that fails the verify, and the failure's tail.
+    Paused(String, String),
     /// The drain was stopped during the infra retry: nothing is recorded, the item stays
     /// running and the next drain recovers it.
     Abandoned,
@@ -681,7 +695,7 @@ impl Run<'_, '_, '_> {
                     .rev()
                     .find(|(c, _)| c == wt)
                     .and_then(|(c, r)| infra_of(&r.output_tail, c)),
-                GateOutcome::BaseRed => {
+                GateOutcome::BaseRed { .. } => {
                     let v = runs
                         .iter()
                         .rev()
@@ -974,14 +988,14 @@ impl Run<'_, '_, '_> {
                         self.svc, self.board, it, task, &paths, &old_head, &t0, &beside,
                     )?
                 {
-                    return Ok(End::Joined(i, key));
+                    return Ok(End::Joined(Box::new(i), key));
                 }
                 if cfg.join_running
                     && let Some((i, key)) = fixes::running::hand_over(
                         self.svc, self.board, it, task, &paths, &old_head, &t0, &beside,
                     )?
                 {
-                    return Ok(End::Joined(i, key));
+                    return Ok(End::Joined(Box::new(i), key));
                 }
                 if cfg.wait_for_fix
                     && let Some(key) = fixes::wait_on_conflict(self.svc, it, task, &paths)?
@@ -1041,25 +1055,35 @@ impl Run<'_, '_, '_> {
                 .tx(|tx| queue::set_sha(tx, &it.id, "head_sha", &head))?;
 
             // Holds: weakened tests, an oversized diff, a new lock source. A person approved
-            // past a hold, or the item already passed it (approved after its green).
+            // past a hold, the item already passed it (approved after its green), or the reviewer of
+            // an unattended run cleared some kinds for exactly this change.
+            let cleared = if approved || hold_ok {
+                Cleared::All
+            } else {
+                let kinds = self.svc.cleared_holds(task, &wg, &t0)?;
+                kinds.map_or(Cleared::None, Cleared::Kinds)
+            };
             let found = holds::check(
                 &wg,
                 &t0,
                 task,
                 base.as_deref(),
                 self.svc.fold_case,
-                approved || hold_ok,
+                &cleared,
             )?;
             let held = match found.hold {
-                Some(why) => Some(why),
-                None if approved || hold_ok => None,
+                Some(hold) => Some(hold),
+                None if cleared == Cleared::All => None,
                 None => holds::loop_paths(self.svc, &wg, &t0, &task.board_id, &task.title)?,
             };
-            if let Some(why) = held {
-                return Ok(End::Held(format!(
-                    "{why}; review the branch, then thrust merge approve {}",
-                    task.id
-                )));
+            if let Some(hold) = held {
+                return Ok(End::Blocked(Hold {
+                    why: format!(
+                        "{}; review the branch, then thrust merge approve {}",
+                        hold.why, task.id
+                    ),
+                    ..hold
+                }));
             }
             for w in found.warn {
                 if !notes.contains(&w) {
@@ -1126,7 +1150,24 @@ impl Run<'_, '_, '_> {
                         files: split,
                     });
                 }
-                GateOutcome::BaseRed => return Ok(End::Paused(t0)),
+                // The repair of a red target answers for what is still red.
+                GateOutcome::BaseRed { tail } if self.svc.repairs_target(task)? => {
+                    return Ok(End::Fix {
+                        kind: "gate_red",
+                        note: cap_note(
+                            format!(
+                                "The merge gate is still red on {}: the target {target} at {} is not repaired yet.\nFailure tail:\n",
+                                it.branch,
+                                short(&t0)
+                            ),
+                            &tail,
+                        ),
+                        tail: Some(tail),
+                        paths: Vec::new(),
+                        files: Vec::new(),
+                    });
+                }
+                GateOutcome::BaseRed { tail } => return Ok(End::Paused(t0, tail)),
                 GateOutcome::Env { exit } => {
                     return Ok(End::Held(env_hold(exit, &task.id)));
                 }
@@ -1316,6 +1357,7 @@ impl Run<'_, '_, '_> {
                 self.hold(
                     it,
                     key,
+                    HOLD_MECHANICAL,
                     "merge failed: the item was prepared but never gated",
                     None,
                     None,
@@ -1327,6 +1369,11 @@ impl Run<'_, '_, '_> {
                 let note = (!note.is_empty()).then(|| note.join("; "));
                 let after = record_landed(self.svc, it, note)?;
                 promote_landed(self.svc, &Git::new(&self.board.repo_root), &after);
+                if self.svc.repairs_target(task)? {
+                    // Also when the repair changed nothing and the target stayed where it was.
+                    self.base_cache.remove(&t0);
+                    self.svc.tx(|tx| set_paused(tx, &self.board.id, None))?;
+                }
                 // Outside the landing's transaction, and never changing it: an error is a
                 // `reeval.error` event.
                 self.svc.reeval_after(
@@ -1340,12 +1387,14 @@ impl Run<'_, '_, '_> {
                     // A notice that cannot be written is dropped: the landing stands.
                     let _ = super::notices::after_landing(self.svc, self.board, key, &t0, new);
                     super::satisfied::after_landing(self.svc, self.board, &t0, new);
-                    crate::service::integration::after_landing(
-                        self.svc,
-                        &crate::service::grant::default_dir(),
-                        &self.board.repo_root,
-                        new,
-                    );
+                    if !self.svc.keeps_local(&self.board.id) {
+                        crate::service::integration::after_landing(
+                            self.svc,
+                            &crate::service::grant::default_dir(),
+                            &self.board.repo_root,
+                            new,
+                        );
+                    }
                 }
                 (Step::Next, after)
             }
@@ -1366,8 +1415,15 @@ impl Run<'_, '_, '_> {
                 })?;
                 (Step::Next, it2)
             }
-            End::Held(why) => (Step::Next, self.hold(it, key, &why, None, None)?),
-            End::Paused(t0) => {
+            End::Held(why) => (
+                Step::Next,
+                self.hold(it, key, HOLD_MECHANICAL, &why, None, None)?,
+            ),
+            End::Blocked(h) => (
+                Step::Next,
+                self.hold(it, key, h.kind.as_str(), &h.why, None, None)?,
+            ),
+            End::Paused(t0, tail) => {
                 let why = format!(
                     "base red: verify is red on the target at {} as well; merges of this board are paused until the target moves (or thrust merge approve {})",
                     short(&t0),
@@ -1375,7 +1431,14 @@ impl Run<'_, '_, '_> {
                 );
                 (
                     Step::Paused(t0.clone()),
-                    self.hold(it, key, &why, Some(&t0), None)?,
+                    self.hold(
+                        it,
+                        key,
+                        HOLD_BASE_RED,
+                        &why,
+                        Some((t0.as_str(), tail.as_str())),
+                        None,
+                    )?,
                 )
             }
             End::Awaiting(notes) => {
@@ -1418,7 +1481,7 @@ impl Run<'_, '_, '_> {
             }
             End::Joined(i, fk) => {
                 fix_task = Some(fk);
-                (Step::Next, i)
+                (Step::Next, *i)
             }
             End::Wait(fk) => (Step::Next, fixes::wait(self.svc, it, &fk)?),
             End::Fix {
@@ -1429,7 +1492,11 @@ impl Run<'_, '_, '_> {
                 files,
             } => {
                 let first = match tail.as_deref() {
-                    Some(t) if fixes::settings(&self.repo).wait_for_fix => {
+                    // The repair of a red target waits for nobody: every other fix waits for it.
+                    Some(t)
+                        if fixes::settings(&self.repo).wait_for_fix
+                            && !self.svc.repairs_target(task)? =>
+                    {
                         fixes::wait_on_red(self.svc, it, task, t)?
                     }
                     _ => None,
@@ -1438,13 +1505,23 @@ impl Run<'_, '_, '_> {
                     let i = fixes::wait(self.svc, it, &fk)?;
                     return Ok((report(&i, task, None), Step::Next));
                 }
-                match self.fix(it, task, kind, &note, tail.as_deref(), &paths, files)? {
+                let new = NewFix {
+                    kind,
+                    note: &note,
+                    tail: tail.as_deref(),
+                    paths: &paths,
+                    files,
+                };
+                match make_fix(self.svc, self.board, it, task, new)? {
                     Ok((i, fk)) => {
                         fix_task = Some(fk);
                         (Step::Next, i)
                     }
                     // No fix task can be made: the item fails for good unless a person steps in.
-                    Err(why) => (Step::Next, self.hold(it, key, &why, None, Some(task))?),
+                    Err(why) => (
+                        Step::Next,
+                        self.hold(it, key, HOLD_FIX_LIMIT, &why, None, Some(task))?,
+                    ),
                 }
             }
         };
@@ -1455,20 +1532,23 @@ impl Run<'_, '_, '_> {
 
     /// Holds the item for a person. With `failed`, the item cannot land without one, so the
     /// task's failed outcome is recorded in the same transaction (an approval that later lands
-    /// it replaces the outcome).
+    /// it replaces the outcome). `pause` is a red target's tip and its failure's tail: merges wait
+    /// until it moves, and an unattended board gets a task that repairs it.
     fn hold(
         &self,
         it: &MergeItem,
         key: &str,
+        kind: &str,
         why: &str,
-        pause: Option<&str>,
+        pause: Option<(&str, &str)>,
         failed: Option<&Task>,
     ) -> Result<MergeItem> {
         let planner = self.board.created_by_session.clone();
         self.svc.tx(|tx| {
-            let i = queue::set_state_in(tx, &it.id, ItemState::Held, Some(why))?;
-            if let Some(t0) = pause {
+            let i = queue::hold_in(tx, &it.id, kind, why)?;
+            if let Some((t0, tail)) = pause {
                 set_paused(tx, &self.board.id, Some(t0))?;
+                self.svc.repair_target(tx, self.board, t0, tail)?;
             }
             if let Some(task) = failed {
                 outcome::record(tx, &i, task, Outcome::Failed, Some(why))?;
@@ -1480,184 +1560,6 @@ impl Run<'_, '_, '_> {
                 &format!("merge of {key} held: {why}"),
             )?;
             Ok(i)
-        })
-    }
-
-    /// A fix task for a conflict or an owned red, or the reason none can be made (`Err`). For an
-    /// owned red (`tail`), a fix that failed with its predecessor's signature gets no successor,
-    /// and a new fix gets the failing test files in its scope. Every fix also gets the stub and
-    /// placeholder test files the board's scaffold gave the task. A fix keeps its task's plan
-    /// `tier`; for an owned red it gets the one above the first task's, whose model fell short.
-    #[allow(clippy::too_many_arguments)]
-    fn fix(
-        &self,
-        it: &MergeItem,
-        task: &Task,
-        kind: &'static str,
-        note: &str,
-        tail: Option<&str>,
-        paths: &[String],
-        files: Vec<String>,
-    ) -> Result<std::result::Result<(MergeItem, String), String>> {
-        let planner = self.board.created_by_session.clone();
-        let wt_head = task
-            .review_worktree
-            .as_deref()
-            .and_then(|w| commit_of(&Git::new(w), "HEAD").ok());
-        let sig = tail.map(signature).filter(|s| !s.is_empty());
-        let mut tests = match (tail, task.review_worktree.as_deref()) {
-            (Some(t), Some(wt)) => failing_test_files(t, Path::new(wt)),
-            _ => Vec::new(),
-        };
-        // The stub and placeholder test files the board's scaffold gave the task: the fix
-        // finishes them.
-        let root = crate::service::scaffold::root_key(&task.key);
-        for op in self.svc.scaffold_ops(&task.board_id)? {
-            if op.owner.as_deref() == Some(root)
-                && matches!(op.role, "source" | "test")
-                && !tests.contains(&op.path)
-            {
-                tests.push(op.path);
-            }
-        }
-        let more = [tests.as_slice(), &files].concat();
-        let write_scope = widen_scope(&task.write_scope, &more, self.svc.fold_case);
-        self.svc.tx(|tx| {
-            if let (Some(sig), Some(_)) = (&sig, &it.fix_of)
-                && let Some((prev_key, prev)) = predecessor_signature(tx, &task.board_id, &task.key)?
-                && prev == *sig
-            {
-                return Ok(Err(format!(
-                    "{kind}: {} failed the same way as {prev_key}, so no further fix task; a person has to look",
-                    task.key
-                )));
-            }
-            let root = match &it.fix_of {
-                Some(id) => must_task(tx, id)?,
-                None => task.clone(),
-            };
-            let generation = match &it.fix_of {
-                None => 0,
-                Some(_) => task
-                    .key
-                    .strip_prefix(&format!("{}-fix-", root.key))
-                    .and_then(|n| n.parse::<u32>().ok())
-                    .unwrap_or(u32::MAX),
-            };
-            let limit = fix_limit(tx, &self.board.id);
-            if generation >= limit {
-                return Ok(Err(format!(
-                    "{kind} after {limit} fix generations; a person has to look"
-                )));
-            }
-            let fix_key = format!("{}-fix-{}", root.key, generation + 1);
-            if list_tasks(tx, &task.board_id)?.iter().any(|t| t.key == fix_key) {
-                return Ok(Err(format!("{kind}, and fix task {fix_key} already exists")));
-            }
-            let fix_id = crate::service::board::new_task_id();
-            let ids: HashMap<String, String> = [
-                (fix_key.clone(), fix_id.clone()),
-                (task.key.clone(), task.id.clone()),
-            ]
-            .into_iter()
-            .collect();
-            let tier_of = |t: &Task| {
-                let tier = t.plan.as_ref()?.extra.get("tier")?.as_str()?;
-                Some(tier.to_owned())
-            };
-            let tier = match tail {
-                Some(_) => tier_of(&root).map(|t| tier_up(&t).to_owned()),
-                None => tier_of(task),
-            };
-            let planned = PlannedTask {
-                key: fix_key.clone(),
-                title: format!("Fix {} of {}", kind.replace('_', " "), task.key),
-                acceptance: task.acceptance.clone(),
-                write_scope,
-                // The fix stands in for the failed task: same dependencies, never the failed
-                // task itself (that would never be done until the fix lands).
-                depends_on_keys: task.depends_on.clone(),
-                workflow_id: "default".into(),
-                criteria: None,
-                extra: tier
-                    .into_iter()
-                    .map(|t| ("tier".to_owned(), json!(t)))
-                    .collect(),
-            };
-            self.svc.insert_planned(tx, &task.board_id, &planned, &ids, &tx.now())?;
-            let pending = must_task(tx, &fix_id)?;
-            Service::set_status(
-                tx,
-                &pending,
-                TaskStatus::Ready,
-                StatusOpts {
-                    patch: TaskPatch {
-                        note: Some(Some(note.to_owned())),
-                        review_worktree: Some(task.review_worktree.clone()),
-                        review_branch: Some(Some(it.branch.clone())),
-                        review_head: Some(wt_head.clone()),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                },
-            )?;
-            Service::event(
-                tx,
-                &task.board_id,
-                EventType::BoardEdited,
-                json!({ "added": [fix_key], "removed": [], "updated": [] }),
-                None,
-                Some(RUNNER_SESSION),
-            )?;
-            if let Some(sig) = &sig {
-                // What the fix is compared against when it fails in turn.
-                Service::write_evidence(
-                    tx,
-                    &task.id,
-                    RUNNER_SESSION,
-                    "merge",
-                    false,
-                    &json!({ "item": it.id, "redSignature": sig, "fixTask": fix_key, "testFiles": tests }),
-                )?;
-            }
-            if !paths.is_empty() {
-                Service::write_evidence(
-                    tx,
-                    &task.id,
-                    RUNNER_SESSION,
-                    "merge",
-                    false,
-                    &json!({ "item": it.id, "fixTask": fix_key, "conflictPaths": paths }),
-                )?;
-            }
-            let why = fix_reason(kind, &fix_key);
-            let state = if kind == "merge_conflict" {
-                ItemState::Conflict
-            } else {
-                ItemState::Red
-            };
-            let i = queue::set_state_in(tx, &it.id, state, Some(&why))?;
-            let t = must_task(tx, &task.id)?;
-            if t.status == TaskStatus::Review {
-                Service::set_status(
-                    tx,
-                    &t,
-                    TaskStatus::Failed,
-                    StatusOpts {
-                        reason: Some(&why),
-                        clear_claim: true,
-                        session: Some(RUNNER_SESSION),
-                        ..Default::default()
-                    },
-                )?;
-            }
-            message(
-                tx,
-                &task.board_id,
-                planner.as_deref(),
-                &format!("merge of {} failed ({kind}); fix task {fix_key} ({fix_id}) is ready on the same worktree", task.key),
-            )?;
-            Ok(Ok((i, fix_key)))
         })
     }
 
@@ -1700,6 +1602,204 @@ impl Run<'_, '_, '_> {
         let _ = worktree::remove(&self.repo, &wt, false);
         None
     }
+}
+
+/// What a fix task is made from.
+pub(crate) struct NewFix<'a> {
+    /// `merge_conflict`, `gate_red` or [`REVIEW_FIX`].
+    pub kind: &'static str,
+    pub note: &'a str,
+    /// An owned red's failure tail.
+    pub tail: Option<&'a str>,
+    /// The conflicted paths, when a later conflict is compared with them.
+    pub paths: &'a [String],
+    /// More files or globs the fix may edit.
+    pub files: Vec<String>,
+}
+
+/// A fix task for a conflict, an owned red or a held change's review ([`REVIEW_FIX`]), or why none
+/// can be made (`Err`). An owned red (`tail`) that repeats its predecessor's signature gets none;
+/// a new fix gets the failing test files, and every fix the test files the scaffold gave the task.
+/// A fix keeps its task's plan `tier`; for an owned red it gets the one above the first task's,
+/// whose model fell short.
+pub(crate) fn make_fix(
+    svc: &Service<'_>,
+    board: &Board,
+    it: &MergeItem,
+    task: &Task,
+    f: NewFix<'_>,
+) -> Result<std::result::Result<(MergeItem, String), String>> {
+    let NewFix {
+        kind,
+        note,
+        tail,
+        paths,
+        files,
+    } = f;
+    let planner = board.created_by_session.clone();
+    let wt_head = task
+        .review_worktree
+        .as_deref()
+        .and_then(|w| commit_of(&Git::new(w), "HEAD").ok());
+    let sig = tail.map(signature).filter(|s| !s.is_empty());
+    let mut tests = match (tail, task.review_worktree.as_deref()) {
+        (Some(t), Some(wt)) => failing_test_files(t, Path::new(wt)),
+        _ => Vec::new(),
+    };
+    // The stub and placeholder test files the board's scaffold gave the task: the fix
+    // finishes them.
+    let root = crate::service::scaffold::root_key(&task.key);
+    for op in svc.scaffold_ops(&task.board_id)? {
+        if op.owner.as_deref() == Some(root)
+            && matches!(op.role, "source" | "test")
+            && !tests.contains(&op.path)
+        {
+            tests.push(op.path);
+        }
+    }
+    let more = [tests.as_slice(), &files].concat();
+    let write_scope = widen_scope(&task.write_scope, &more, svc.fold_case);
+    svc.tx(|tx| {
+        if let (Some(sig), Some(_)) = (&sig, &it.fix_of)
+            && let Some((prev_key, prev)) = predecessor_signature(tx, &task.board_id, &task.key)?
+            && prev == *sig
+        {
+            return Ok(Err(format!(
+                "{kind}: {} failed the same way as {prev_key}, so no further fix task; a person has to look",
+                task.key
+            )));
+        }
+        let root = match &it.fix_of {
+            Some(id) => must_task(tx, id)?,
+            None => task.clone(),
+        };
+        let generation = match &it.fix_of {
+            None => 0,
+            Some(_) => task
+                .key
+                .strip_prefix(&format!("{}-fix-", root.key))
+                .and_then(|n| n.parse::<u32>().ok())
+                .unwrap_or(u32::MAX),
+        };
+        let limit = fix_limit(tx, &board.id);
+        if generation >= limit {
+            return Ok(Err(format!(
+                "{kind} after {limit} fix generations; a person has to look"
+            )));
+        }
+        let fix_key = format!("{}-fix-{}", root.key, generation + 1);
+        if list_tasks(tx, &task.board_id)?.iter().any(|t| t.key == fix_key) {
+            return Ok(Err(format!("{kind}, and fix task {fix_key} already exists")));
+        }
+        let fix_id = crate::service::board::new_task_id();
+        let ids: HashMap<String, String> = [
+            (fix_key.clone(), fix_id.clone()),
+            (task.key.clone(), task.id.clone()),
+        ]
+        .into_iter()
+        .collect();
+        let tier_of = |t: &Task| {
+            let tier = t.plan.as_ref()?.extra.get("tier")?.as_str()?;
+            Some(tier.to_owned())
+        };
+        let tier = match tail {
+            Some(_) => tier_of(&root).map(|t| tier_up(&t).to_owned()),
+            None => tier_of(task),
+        };
+        let planned = PlannedTask {
+            key: fix_key.clone(),
+            title: if kind == REVIEW_FIX {
+                format!("Fix the review findings of {}", task.key)
+            } else {
+                format!("Fix {} of {}", kind.replace('_', " "), task.key)
+            },
+            acceptance: task.acceptance.clone(),
+            write_scope,
+            // The fix stands in for the failed task: same dependencies, never the failed
+            // task itself (that would never be done until the fix lands).
+            depends_on_keys: task.depends_on.clone(),
+            workflow_id: "default".into(),
+            criteria: None,
+            extra: tier
+                .into_iter()
+                .map(|t| ("tier".to_owned(), json!(t)))
+                .collect(),
+        };
+        svc.insert_planned(tx, &task.board_id, &planned, &ids, &tx.now())?;
+        let pending = must_task(tx, &fix_id)?;
+        Service::set_status(
+            tx,
+            &pending,
+            TaskStatus::Ready,
+            StatusOpts {
+                patch: TaskPatch {
+                    note: Some(Some(note.to_owned())),
+                    review_worktree: Some(task.review_worktree.clone()),
+                    review_branch: Some(Some(it.branch.clone())),
+                    review_head: Some(wt_head.clone()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )?;
+        Service::event(
+            tx,
+            &task.board_id,
+            EventType::BoardEdited,
+            json!({ "added": [fix_key], "removed": [], "updated": [] }),
+            None,
+            Some(RUNNER_SESSION),
+        )?;
+        if let Some(sig) = &sig {
+            // What the fix is compared against when it fails in turn.
+            Service::write_evidence(
+                tx,
+                &task.id,
+                RUNNER_SESSION,
+                "merge",
+                false,
+                &json!({ "item": it.id, "redSignature": sig, "fixTask": fix_key, "testFiles": tests }),
+            )?;
+        }
+        if !paths.is_empty() {
+            Service::write_evidence(
+                tx,
+                &task.id,
+                RUNNER_SESSION,
+                "merge",
+                false,
+                &json!({ "item": it.id, "fixTask": fix_key, "conflictPaths": paths }),
+            )?;
+        }
+        let why = fix_reason(kind, &fix_key);
+        let state = if kind == "merge_conflict" {
+            ItemState::Conflict
+        } else {
+            ItemState::Red
+        };
+        let i = queue::set_state_in(tx, &it.id, state, Some(&why))?;
+        let t = must_task(tx, &task.id)?;
+        if t.status == TaskStatus::Review {
+            Service::set_status(
+                tx,
+                &t,
+                TaskStatus::Failed,
+                StatusOpts {
+                    reason: Some(&why),
+                    clear_claim: true,
+                    session: Some(RUNNER_SESSION),
+                    ..Default::default()
+                },
+            )?;
+        }
+        message(
+            tx,
+            &task.board_id,
+            planner.as_deref(),
+            &format!("merge of {} failed ({kind}); fix task {fix_key} ({fix_id}) is ready on the same worktree", task.key),
+        )?;
+        Ok(Ok((i, fix_key)))
+    })
 }
 
 /// Fix generations a failed merge may spawn on this board: the person's `ui.fix_limit:<board>`
@@ -2009,70 +2109,6 @@ fn close_chain(tx: &Tx, board: &str, root: &str, fix_key: &str) -> Result<()> {
     Ok(())
 }
 
-fn landed_note(adv: &Advanced, tip: &str, gate: &str, branch: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    if let Advanced::FastForwarded(w) = adv {
-        parts.push(format!("fast-forwarded in {}", w.display()));
-    }
-    if tip != gate {
-        parts.push(format!(
-            "{branch} has commits after the gated {} that did not land",
-            short(gate)
-        ));
-    }
-    parts
-}
-
-/// Caps `s` at `FIX_NOTE_CAP` characters, keeping its end.
-fn cap_note(head: String, tail: &str) -> String {
-    let room = FIX_NOTE_CAP.saturating_sub(head.chars().count());
-    format!("{head}{}", tail_chars(tail, room))
-}
-
-fn conflict_note(target: &str, t0: &str, branch: &str, wt: &Path, paths: &[String]) -> String {
-    let head = format!(
-        "Merge conflict with {target} at {}. The conflict is committed with its markers on {branch} in {}; resolve them, commit, then task done.\nConflicted paths:\n",
-        short(t0),
-        wt.display()
-    );
-    let list: Vec<String> = paths.iter().map(|p| format!("- {p}")).collect();
-    let mut out = head;
-    for l in list {
-        if out.chars().count() + l.chars().count() + 1 > FIX_NOTE_CAP {
-            break;
-        }
-        out.push_str(&l);
-        out.push('\n');
-    }
-    out.trim_end().to_owned()
-}
-
-fn red_note(target: &str, t0: &str, branch: &str, tail: &str, hint: Option<&str>) -> String {
-    let hint = hint.map(|h| format!("{h}\n")).unwrap_or_default();
-    cap_note(
-        format!(
-            "Merge gate red on {branch} (twice), green on {target} at {}.\n{hint}Failure tail:\n",
-            short(t0)
-        ),
-        tail,
-    )
-}
-
-/// Paths for a note, at most a few, `<` escaped (they come from a diff).
-fn holds_list(paths: &[String]) -> String {
-    let shown: Vec<String> = paths
-        .iter()
-        .take(5)
-        .map(|p| p.replace('<', "&lt;"))
-        .collect();
-    let more = paths.len().saturating_sub(5);
-    if more > 0 {
-        format!("{} and {more} more", shown.join(", "))
-    } else {
-        shown.join(", ")
-    }
-}
-
 /// Directories (relative, `/`-separated) under `root` that hold a `CACHEDIR.TAG`; a few levels
 /// deep, never inside `.git`.
 fn cachedir_dirs(root: &Path) -> Vec<String> {
@@ -2103,74 +2139,4 @@ fn cachedir_dirs(root: &Path) -> Vec<String> {
     walk(root, root, 3, &mut out);
     out.sort();
     out
-}
-
-/// The status rows `thrust merge status` prints: every item of `board` (or all), oldest first.
-/// A running item whose runner died or stalled says so in its reason (the row is not changed),
-/// and a waiting item whose branch is not finished work (its task is not done, or its tip is a
-/// WIP commit) starts its reason with `incomplete:`.
-pub fn status(svc: &Service<'_>, board: Option<&str>) -> Result<Vec<MergeItem>> {
-    let mut items = queue::list(svc, board)?;
-    for it in items.iter_mut().filter(|i| {
-        matches!(
-            i.state,
-            ItemState::Queued | ItemState::AwaitingApproval | ItemState::Held
-        )
-    }) {
-        let task = svc.read(|c| must_task(c, &it.task_id))?;
-        let wt = task.review_worktree.as_deref().map(Path::new);
-        if let Some(why) = super::incomplete_reason(task.status, wt) {
-            it.reason = Some(match it.reason.take() {
-                Some(r) => format!("incomplete: {why}; {r}"),
-                None => format!("incomplete: {why}"),
-            });
-        }
-    }
-    if items.iter().any(|i| i.state == ItemState::Running) {
-        let state = lock::inspect(svc.store().path(), jiff::Timestamp::now());
-        for it in items.iter_mut().filter(|i| i.state == ItemState::Running) {
-            if let Some(why) = stall(it, &state) {
-                it.reason = Some(match it.reason.take() {
-                    Some(r) => format!("stalled: {why}; {r}"),
-                    None => format!("stalled: {why}"),
-                });
-            }
-        }
-    }
-    Ok(items)
-}
-
-/// Why a running item makes no progress, if it does not.
-fn stall(it: &MergeItem, lock: &LockState) -> Option<String> {
-    let pid = it.runner_pid.and_then(|p| u32::try_from(p).ok());
-    let runner = pid.map_or_else(|| "its runner".to_owned(), |p| format!("runner pid {p}"));
-    match lock {
-        LockState::Free => Some(format!(
-            "{runner} is gone; the next trigger (or thrust merge run) recovers the item"
-        )),
-        LockState::Dead(h) => Some(format!(
-            "the merge lock is held, but its recorded holder pid {} is gone",
-            h.pid
-        )),
-        LockState::Stalled { holder, since } => Some(format!(
-            "runner pid {} made no progress since {}; {}",
-            holder.pid,
-            crate::clock::iso(*since),
-            if holder.detached {
-                "the next trigger replaces it"
-            } else {
-                "stop it, then run thrust merge run"
-            }
-        )),
-        // Another runner holds the lock: this item's runner died, and the next drain recovers it.
-        LockState::Alive(Some(h))
-            if pid.is_some_and(|p| p != h.pid && !crate::proc::pid_alive(p)) =>
-        {
-            Some(format!(
-                "{runner} is gone; recovered once runner pid {} finishes",
-                h.pid
-            ))
-        }
-        LockState::Alive(_) => None,
-    }
 }

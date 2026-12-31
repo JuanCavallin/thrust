@@ -16,7 +16,7 @@ Merge queue:
   or `thrust merge reject <taskId> <reason>`.
 - A red gate sends the task back to its worker as running: fix, commit, `task done` again.
 
-Unattended runs: `thrust run --board <id> [--workers N|auto|auto:N|unlimited] [--reserve 2G]` starts
+Headless runs: `thrust run --board <id> [--workers N|auto|auto:N|unlimited] [--reserve 2G]` starts
 headless sessions on the user's own plan, through the provider's subscription (worktree boards
 only, up to eight workers by default). Ask the user first. `--workers auto` (or `auto:<max>`, default max 4) sizes
 concurrency from free memory, CPUs and ready tasks, and shares the machine with other boards'
@@ -29,6 +29,9 @@ continuation decisions. Default uses auto:8. Overnight and thrifty use one worke
 overnight enables continuation. Turbo uses ready tasks and available memory to size its batch
 with no worker-count cap. `--workers` and a `workers` setting override the preset worker
 policy. See docs/operations.md.
+
+`--unattended --request <file>` (a person's option, never a setting) keeps one board going until
+the request's goals are met: the run plans, reviews held merges and answers decisions itself.
 
 To free memory, `thrust board pause` (running sessions finish, no new ones start) or fewer
 workers. Never kill `thrust run` or its sessions; an interrupted run recovers its tasks on

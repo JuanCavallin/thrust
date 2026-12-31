@@ -41,6 +41,7 @@ pub mod scope;
 pub mod scoperoute;
 pub mod sessionlog;
 pub mod setup;
+pub mod sha256;
 pub mod sim;
 pub mod state;
 pub mod structure;

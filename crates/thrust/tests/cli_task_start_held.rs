@@ -49,7 +49,7 @@ fn a_holder_may_task_start_its_own_task() {
     assert_eq!(t.claimed_by.as_deref(), Some("w1"));
     let recorded = t.review_worktree.expect("task start records the worktree");
     let wt = dunce(std::path::Path::new(&recorded));
-    assert_eq!(wt, repo.root.join(".thrust").join("worktrees").join("a"));
+    assert_eq!(wt, task_folder(&repo.root, &b, "a"));
     assert!(wt.is_dir(), "{}", wt.display());
     let text = String::from_utf8_lossy(&start.stdout);
     assert!(text.contains("worktree: "), "{text}");

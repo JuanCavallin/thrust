@@ -3,6 +3,7 @@
 
 use rusqlite::OptionalExtension;
 use serde::Serialize;
+use thrust_core::state::TaskStatus;
 use thrust_store::{Conn, Tx, rusqlite};
 
 use crate::service::{BoardError, Code, Result, Service, Task, WorktreeInfo, err};
@@ -81,13 +82,28 @@ pub struct MergeItem {
     /// The first task of a fix chain (the task whose merge failed first), for a fix task's item.
     pub fix_of: Option<String>,
     pub reason: Option<String>,
+    /// What a held item is held for: a [`super::holds::HoldKind`], or one of the `HOLD_*`
+    /// constants here. `None` in every other state, and for items held before it was recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hold_kind: Option<String>,
     pub runner_pid: Option<i64>,
     pub started_at: Option<String>,
     pub updated_at: String,
 }
 
 const COLS: &str = "id, board_id, task_id, claim_token, branch, head_sha, gate_sha, state, \
-     attempt, fix_of, reason, runner_pid, started_at, updated_at";
+     attempt, fix_of, reason, runner_pid, started_at, updated_at, hold_kind";
+
+/// Held because a step around the change failed, not for what the change contains.
+pub(crate) const HOLD_MECHANICAL: &str = "mechanical";
+/// Held because its fix chain is used up.
+pub(crate) const HOLD_FIX_LIMIT: &str = "fix_limit";
+/// Held because the target itself fails the verify.
+pub(crate) const HOLD_BASE_RED: &str = "base_red";
+/// Every reason a failed merge gets a fix task for.
+pub(crate) const FIX_KINDS: [&str; 3] = ["merge_conflict", "gate_red", REVIEW_FIX];
+/// The review of an unattended run's held change asked for more work.
+pub(crate) const REVIEW_FIX: &str = "review_fix";
 
 fn item_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<MergeItem> {
     let state: String = r.get(7)?;
@@ -112,6 +128,7 @@ fn item_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<MergeItem> {
         runner_pid: r.get(11)?,
         started_at: r.get(12)?,
         updated_at: r.get(13)?,
+        hold_kind: r.get(14)?,
     })
 }
 
@@ -120,20 +137,30 @@ pub(crate) fn fix_reason(kind: &str, fix_key: &str) -> String {
     format!("{kind} → {fix_key}")
 }
 
+/// The task of `tasks` that took over the failed merge of `t` ([`fix_reason`]).
+pub(crate) fn fix_for<'t>(tasks: &'t [Task], t: &Task) -> Option<&'t Task> {
+    if t.status != TaskStatus::Failed {
+        return None;
+    }
+    let (kind, key) = t.reason.as_deref()?.split_once(" → ")?;
+    let key = key.split_once(' ').map_or(key, |(k, _)| k);
+    let found = FIX_KINDS
+        .contains(&kind)
+        .then(|| tasks.iter().find(|x| x.key == key));
+    found.flatten()
+}
+
 /// The failed item a fix task stands in for: the newest `conflict` or `red` item whose reason
 /// names the task's key. `None` for a task that is not a fix.
 pub(crate) fn fix_parent(c: &Conn, t: &Task) -> Result<Option<MergeItem>> {
+    let [conflict, red, review] = FIX_KINDS.map(|k| fix_reason(k, &t.key));
     Ok(c.query_row(
         &format!(
             "SELECT {COLS} FROM merge_items
-             WHERE board_id = ?1 AND state IN ('conflict', 'red') AND (reason = ?2 OR reason = ?3)
+             WHERE board_id = ?1 AND state IN ('conflict', 'red') AND reason IN (?2, ?3, ?4)
              ORDER BY rowid DESC LIMIT 1"
         ),
-        rusqlite::params![
-            t.board_id,
-            fix_reason("merge_conflict", &t.key),
-            fix_reason("gate_red", &t.key)
-        ],
+        rusqlite::params![t.board_id, conflict, red, review],
         item_from,
     )
     .optional()?)
@@ -188,23 +215,10 @@ pub(crate) fn enqueue(
         .claim_token
         .ok_or_else(|| BoardError::new(Code::Conflict, "task has no claim token"))?;
     // A fix task's item links to the start of its chain: the failed item whose reason names it.
-    let parent: Option<(String, Option<String>)> = tx
-        .query_row(
-            "SELECT task_id, fix_of FROM merge_items
-             WHERE board_id = ?1 AND state IN ('conflict', 'red') AND (reason = ?2 OR reason = ?3)
-             ORDER BY rowid DESC LIMIT 1",
-            rusqlite::params![
-                t.board_id,
-                fix_reason("merge_conflict", &t.key),
-                fix_reason("gate_red", &t.key)
-            ],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let fix_of = parent.map(|(task, root)| root.unwrap_or(task));
+    let fix_of = fix_parent(tx, t)?.map(|i| i.fix_of.unwrap_or(i.task_id));
     // A new review replaces whatever of this task still waits: only the newest work may land.
     tx.execute(
-        "UPDATE merge_items SET state = 'stale', runner_pid = NULL, updated_at = ?2,
+        "UPDATE merge_items SET state = 'stale', runner_pid = NULL, hold_kind = NULL, updated_at = ?2,
            reason = 'superseded by a newer review of the task'
          WHERE task_id = ?1 AND state IN ('queued', 'awaiting_approval', 'held')",
         rusqlite::params![t.id, tx.now()],
@@ -270,7 +284,7 @@ pub(crate) fn next_skipping(
         .find(|i| !skip.contains(&i.board_id)))
 }
 
-/// Sets an item's state and reason (`None` clears it).
+/// Sets an item's state and reason (`None` clears it). An item is held through [`hold_in`].
 pub fn set_state(
     svc: &Service<'_>,
     id: &str,
@@ -287,7 +301,7 @@ pub(crate) fn set_state_in(
     reason: Option<&str>,
 ) -> Result<MergeItem> {
     let n = tx.execute(
-        "UPDATE merge_items SET state = ?1, reason = ?2, updated_at = ?3,
+        "UPDATE merge_items SET state = ?1, reason = ?2, hold_kind = NULL, updated_at = ?3,
            runner_pid = CASE WHEN ?1 = 'running' THEN runner_pid END
          WHERE id = ?4",
         rusqlite::params![state.as_str(), reason, tx.now(), id],
@@ -297,6 +311,17 @@ pub(crate) fn set_state_in(
     }
     must(tx, id)
 }
+
+/// Holds an item for `why`; `kind` is what it is held for ([`MergeItem::hold_kind`]).
+pub(crate) fn hold_in(tx: &Tx, id: &str, kind: &str, why: &str) -> Result<MergeItem> {
+    set_state_in(tx, id, ItemState::Held, Some(why))?;
+    tx.execute(
+        "UPDATE merge_items SET hold_kind = ?1 WHERE id = ?2",
+        rusqlite::params![kind, id],
+    )?;
+    must(tx, id)
+}
+
 /// The newest item of a task.
 pub(crate) fn latest_for_task(c: &Conn, task_id: &str) -> Result<Option<MergeItem>> {
     Ok(c.query_row(
@@ -331,7 +356,7 @@ pub(crate) fn mark_running(tx: &Tx, id: &str, pid: u32) -> Result<bool> {
 /// Back to queued (no runner), with `reason`; `bump` counts another attempt.
 pub(crate) fn requeue(tx: &Tx, id: &str, reason: Option<&str>, bump: bool) -> Result<MergeItem> {
     tx.execute(
-        "UPDATE merge_items SET state = 'queued', runner_pid = NULL, reason = ?1,
+        "UPDATE merge_items SET state = 'queued', runner_pid = NULL, hold_kind = NULL, reason = ?1,
            attempt = attempt + ?2, updated_at = ?3 WHERE id = ?4",
         rusqlite::params![reason, bump as i64, tx.now(), id],
     )?;

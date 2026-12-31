@@ -209,6 +209,7 @@ impl<'s> Service<'s> {
 
             let (mut status, mut duplicate_of, mut possible) =
                 (ProposalStatus::Proposed, None, None);
+            let mut similar = Vec::new();
             if p.op == ProposalOp::Add {
                 let hits = Self::related_in_with(
                     tx,
@@ -230,6 +231,7 @@ impl<'s> Service<'s> {
                     },
                     open_add_proposals(tx, board_id)?,
                 )?;
+                similar.extend(hits.iter().map(|h| h.task_id.clone()));
                 if let Some(top) = hits.first() {
                     if top.strength == Strength::Strong {
                         status = ProposalStatus::Duplicate;
@@ -278,7 +280,8 @@ impl<'s> Service<'s> {
                 Some(session),
             )?;
             if status == ProposalStatus::Proposed
-                && self.auto_accepts(tx, &board, session, from_task, p)?
+                && (self.auto_accepts(tx, &board, session, from_task, p)?
+                    || self.leaf_accepts(tx, &board, p, &similar)?)
             {
                 self.accept_proposal(&id, Some(SYSTEM), None)?;
             }
@@ -326,6 +329,36 @@ impl<'s> Service<'s> {
             return Ok(false);
         }
         Ok(self.widen_conflict(tx, board, &t, &added).is_ok())
+    }
+
+    /// Whether an unattended board takes the new task `p` without asking its planner: it names
+    /// its files, no unfinished task it does not wait for writes any of them, and the board has
+    /// room. The caller has ruled out a similar task.
+    fn leaf_accepts(
+        &self,
+        tx: &Tx,
+        board: &super::Board,
+        p: &NewProposal,
+        similar: &[String],
+    ) -> Result<bool> {
+        use super::unattended::stuck::{unfinished, waits_for};
+        let scope = p.write_scope.as_deref().unwrap_or_default();
+        if p.op != ProposalOp::Add
+            || scope.is_empty()
+            || super::unattended::load(tx, &board.id)?.is_none()
+        {
+            return Ok(false);
+        }
+        let tasks = list_tasks(tx, &board.id)?;
+        let waits = |id: &str| {
+            let mut on = tasks.iter().filter(|t| p.depends_on_keys.contains(&t.key));
+            on.any(|t| waits_for(&tasks, &t.id, id))
+        };
+        let mut open = tasks.iter().filter(|t| unfinished(t));
+        Ok(open.clone().count() < super::unattended::MAX_UNFINISHED
+            // A task shares files with the one it follows, which makes the two look alike.
+            && similar.iter().all(|id| waits(id))
+            && open.all(|t| waits(&t.id) || !self.scopes_overlap(&t.write_scope, scope)))
     }
 
     /// A board's proposals, oldest first; of one status when given.

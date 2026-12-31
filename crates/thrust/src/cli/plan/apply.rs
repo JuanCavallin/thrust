@@ -61,6 +61,9 @@ use crate::service::preflight::{
 };
 use crate::service::scaffold::{self, LandCx, ScaffoldOut};
 
+mod steps;
+use steps::{command_line, run_step, stopped};
+
 /// The most tasks a plan file (and so a replan file) holds.
 const MAX_PLAN_TASKS: usize = 32;
 /// One task's limits (the plan schema's).
@@ -576,7 +579,10 @@ impl Cx {
             let view = svc.show(&id)?;
             // Named on purpose, so a board that cannot take the plan is refused, never swapped
             // for another.
-            if let Some(why) = unfit(&view, &git) {
+            // An unattended board goes on after its last task, and is planned from its target, not
+            // from the branch that is checked out here.
+            let goes_on = view.board.status.is_open() && svc.unattended(&id)?.is_some();
+            if let Some(why) = unfit(&view, &git).filter(|_| !goes_on) {
                 return Err(board_err(
                     Code::Conflict,
                     format!(
@@ -1084,45 +1090,6 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<String, CliError> {
         )
     })?;
     Ok(path.display().to_string())
-}
-
-fn command_line(argv: &[String]) -> String {
-    let words: Vec<String> = argv.iter().map(|a| quote(a)).collect();
-    format!("thrust {}", words.join(" "))
-}
-
-/// Runs one command through the command table, as typed, with `--json`.
-fn run_step(cwd: &Path, argv: &[String]) -> Result<Value, CliError> {
-    let mut full = argv.to_vec();
-    full.push("--json".to_owned());
-    let (text, code) = Cx::new(cwd.to_path_buf()).dispatch(&full)?;
-    if code != 0 {
-        return Err(board_err(
-            Code::Invalid,
-            format!("exit {code}: {}", output::clean(&text, 600)),
-        ));
-    }
-    Ok(serde_json::from_str(&text).unwrap_or(Value::Null))
-}
-
-/// The error of the step that failed, naming it and the steps that already ran.
-fn stopped(err: CliError, argv: &[String], ran: &[&str]) -> CliError {
-    let done = if ran.is_empty() {
-        "nothing ran before it".to_owned()
-    } else {
-        format!("already ran: {}", ran.join("; "))
-    };
-    let at = command_line(argv);
-    match err {
-        CliError::Usage(m) => board_err(
-            Code::Invalid,
-            format!("plan apply stopped at `{at}`: {m}; {done}"),
-        ),
-        CliError::Board(mut b) => {
-            b.message = format!("plan apply stopped at `{at}`: {}; {done}", b.message);
-            CliError::Board(b)
-        }
-    }
 }
 
 /// A serialized enum's string (`block` for `Verdict::Block`).

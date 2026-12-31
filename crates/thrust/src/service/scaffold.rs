@@ -5,7 +5,7 @@
 //!
 //! Landing builds the ops in a temporary detached worktree at the target's tip, refuses files no
 //! `mod` chain reaches (`SCAFFOLD_ORPHAN`), runs the board's check (else `cargo check
-//! --all-targets`) and clippy `-D warnings` on the affected crates, commits `chore(scaffold):
+//! --all-targets`) and clippy on the lines it added, commits `chore(scaffold):
 //! <board>` with a `Thrust-Scaffold: <board> <plan-hash>` trailer and moves the target by
 //! compare-and-swap. Any failure, or a target that moved, removes the worktree, records
 //! `scaffold.failed` with the stage and the output tail, and leaves the target as it was: the
@@ -16,7 +16,6 @@
 //! the main worktree's `.thrust/settings.json` turns it on.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -37,7 +36,8 @@ use super::merge::advance::{AdvanceError, advance};
 use super::merge::{WORKTREES_DIR, ensure_excluded, git_err, main_worktree};
 use super::{BoardError, Code, DEFAULT_VERIFY_TIMEOUT, Result, Service, VERIFY_OUTPUT_TAIL};
 use crate::clock;
-use crate::proc::{EnvPolicy, RunSpec, run_bounded};
+
+mod stage;
 
 /// The trailer that marks a scaffold commit.
 pub const TRAILER: &str = "Thrust-Scaffold";
@@ -337,40 +337,6 @@ fn fail(stage: &'static str, tail: impl Into<String>) -> Fail {
 /// The last [`VERIFY_OUTPUT_TAIL`] characters of `s`.
 fn tail(s: &str) -> String {
     super::merge::gate::tail_chars(s, VERIFY_OUTPUT_TAIL).to_owned()
-}
-
-/// Runs `argv` in `dir`; a non-zero exit is the stage's failure with the output tail.
-/// With no `CARGO_TARGET_DIR` set, the check builds in the main worktree's `target/` when it
-/// exists, so a scaffold of a big workspace reuses its dependencies' build.
-fn run_stage(
-    stage: &'static str,
-    argv: &[String],
-    dir: &Path,
-    main: &Path,
-    timeout: Duration,
-) -> std::result::Result<(), Fail> {
-    let mut env = EnvPolicy::StripBilling;
-    let shared = main.join("target");
-    if std::env::var_os("CARGO_TARGET_DIR").is_none() && shared.is_dir() {
-        env = env.with_overrides(
-            vec![(OsString::from("CARGO_TARGET_DIR"), shared.into_os_string())],
-            Vec::new(),
-        );
-    }
-    let r = run_bounded(RunSpec {
-        argv: argv.iter().map(OsString::from).collect(),
-        cwd: dir.to_path_buf(),
-        env,
-        stdin: None,
-        timeout,
-        output_cap: crate::proc::DEFAULT_OUTPUT_CAP,
-    });
-    if r.exit == 0 {
-        Ok(())
-    } else {
-        let head = format!("`{}` exited {}", argv.join(" "), r.exit);
-        Err(fail(stage, format!("{head}\n{}", tail(&r.output_tail))))
-    }
 }
 
 /// The commit on `target` whose message carries this plan hash's trailer, if any.
@@ -750,7 +716,11 @@ fn build_and_commit(
             .map_err(|e| fail("write", format!("{rel}: {e}")))?;
     }
     let words = |w: &[&str]| w.iter().map(|w| (*w).to_owned()).collect::<Vec<String>>();
-    let stage = |name, argv: &[String], at: &Path| run_stage(name, argv, at, main, cx.timeout);
+    let stages = stage::Stages {
+        main,
+        timeout: cx.timeout,
+    };
+    let stage = |name, argv: &[String], at: &Path| stages.run(name, argv, at);
     match &cx.check {
         Some(check) => stage("check", check, dir)?,
         None => {
@@ -763,12 +733,9 @@ fn build_and_commit(
         }
     }
     if checks.rust {
-        let mut clippy = words(&["cargo", "clippy", "--all-targets"]);
-        for p in checks.packages.as_deref().unwrap_or_default() {
-            clippy.extend(["-p".to_owned(), p.clone()]);
-        }
-        clippy.extend(words(&["--", "-D", "warnings"]));
-        stage("clippy", &clippy, dir)?;
+        let files: Vec<&str> = after.keys().map(String::as_str).collect();
+        let packages = checks.packages.as_deref().unwrap_or_default();
+        stages.lint(packages, dir, &files, &out.frozen)?;
     }
     for m in &checks.go_modules {
         stage("vet", &words(&["go", "vet", "./..."]), &dir.join(m))?;

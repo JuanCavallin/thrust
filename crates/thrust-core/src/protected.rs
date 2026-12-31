@@ -52,6 +52,7 @@ pub const LOOP_PROTECTED: &[&str] = &[
     "crates/thrust/src/gate/",
     "crates/thrust/src/hooks/",
     "crates/thrust/src/service/merge/",
+    "crates/thrust/src/service/unattended/",
     "crates/thrust/src/service/roles.rs",
     "crates/thrust/src/service/board.rs",
     "crates/thrust/src/service/decision.rs",

@@ -169,6 +169,30 @@ Unset means neither. `THRUST_CTX_OFF=history` wins over both. Unknown names are 
 warning. The opt-ins in effect are recorded as `on` in each session's context manifest, and the
 latest manifest's list as `ctxOn` in the task's config fingerprint (left out when empty).
 
+## Unattended runs
+
+`thrust run --board <id> --unattended --request <file> [--minutes N] [--at-least N]` keeps one
+worktree board going from the request in the file until its goals are met or the time ends, with
+nobody to ask. Only a person can start one: the option is refused in a worker session, and
+`autonomy: unattended` is refused in `.thrust/settings.json`.
+
+- It never publishes. It refuses to start with `publish.remote` set or on a pushed board, and
+  stays local if the setting is turned on later.
+- It needs automatic merge approval and a board that is not a child of another. Child boards do
+  not inherit it.
+- Start it again with the same request to continue after a stop. Another request, or a run without
+  `--unattended`, is refused on that board.
+- `--minutes` ends the run and `--at-least` keeps it looking for gaps after every goal is met.
+  Neither is stored, logged or shown to a session.
+- At a usage limit it waits, unless `--on-usage-limit switch` is given. The time in which the limit
+  leaves no session at work does not count toward `--minutes` or `--at-least`.
+- Without `--board` it starts a board of its own for the request.
+- A worker that finds a problem outside its task reports it with `thrust finding add`. It goes to
+  the task that owns the files, whose worker takes or declines it before `task done`; to a new task
+  if nobody does; or to the planner if several tasks own them. `thrust finding ls` lists them all.
+- `thrust loop import <board.sqlite>` copies the problems that kept coming back on such a board into
+  this repository's lessons, for the improvement loop to look at.
+
 ## Execution modes
 
 `thrust run --mode default|overnight|thrifty|turbo`, or `run.mode` in `.thrust/settings.json`, is a preset over

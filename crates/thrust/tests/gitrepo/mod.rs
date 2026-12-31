@@ -107,6 +107,14 @@ pub fn dunce(p: &Path) -> PathBuf {
     }
 }
 
+/// Where `task start` puts the worktree of `key` on `board`.
+pub fn task_folder(root: &Path, board: &str, key: &str) -> PathBuf {
+    let short = thrust_board::service::merge::board_short(board);
+    root.join(".thrust")
+        .join("worktrees")
+        .join(format!("{short}-{key}"))
+}
+
 pub fn write(dir: &Path, rel: &str, text: &str) {
     let p = dir.join(rel);
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();

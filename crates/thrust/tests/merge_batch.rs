@@ -13,13 +13,16 @@ use std::time::Duration;
 use common::*;
 use gitrepo::*;
 use thrust_board::proc::{DiskGuard, RunResult};
+use thrust_board::service::merge::holds::HoldKind;
 use thrust_board::service::merge::lock::{Acquire, MergeLock};
 use thrust_board::service::merge::runner::{
     DrainOptions, DrainReport, EnvVerifyFn, VerifyFn, drain_with,
 };
 use thrust_board::service::merge::{self, ItemState, MergeItem};
+use thrust_board::service::unattended::holds::diff_identity;
 use thrust_board::service::{BoardMode, Service};
 use thrust_core::state::TaskStatus;
+use thrust_git::Git;
 
 /// Every verify the gate ran: its argv and cwd.
 type Calls = Rc<RefCell<Vec<(Vec<String>, PathBuf)>>>;
@@ -928,4 +931,35 @@ fn the_board_verify_of_a_cargo_test_runs_every_binary() {
         calls.borrow()[0].0,
         ["cargo", "test", "--workspace", "--no-fail-fast"]
     );
+}
+
+#[test]
+fn a_reviewers_clearance_also_counts_in_a_batch() {
+    let repo = Repo::new();
+    git(&repo.root, &["checkout", "-q", "--detach"]);
+    let f = setup();
+    let svc = f.svc();
+    let b = wboard(&svc, &repo, &[("a", "src/a/**"), ("b", "src/b/**")]);
+    svc.start_unattended(&b, "build it").unwrap();
+    let (big, wt) = done(&svc, &repo, &b, "a", |wt| {
+        write(wt, "src/a/big.txt", &"x\n".repeat(5001));
+        commit_all(wt, "big");
+    });
+    let calls: Calls = Default::default();
+    let batch = || opts(red_verify(&calls), Some(2));
+    run(&svc, &f, batch());
+    let it = item(&svc, &big);
+    assert_eq!(it.hold_kind.as_deref(), Some("size"), "{:?}", it.reason);
+
+    let change = diff_identity(&Git::new(&wt), "main", "HEAD").unwrap();
+    svc.clear_hold(&big, HoldKind::Size, &change, "generated text")
+        .unwrap();
+    merge::queue::set_state(&svc, &it.id, ItemState::Queued, None).unwrap();
+    let (small, _) = add(&svc, &repo, &b, "b", false);
+    run(&svc, &f, batch());
+    for t in [&big, &small] {
+        let it = item(&svc, t);
+        assert_eq!(it.state, ItemState::Landed, "{:?}", it.reason);
+    }
+    assert!(calls.borrow().iter().any(|(_, cwd)| is_batch_dir(cwd)));
 }

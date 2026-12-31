@@ -28,6 +28,86 @@ const LIST_MAX: usize = 5;
 /// Characters kept of one named item.
 const ITEM_CAP: usize = 120;
 
+/// What a hold is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HoldKind {
+    Wip,
+    Reverts,
+    Size,
+    LockSource,
+    Unreadable,
+    WeakTests,
+    LoopPolicy,
+}
+
+impl HoldKind {
+    pub const ALL: [HoldKind; 7] = [
+        HoldKind::Wip,
+        HoldKind::Reverts,
+        HoldKind::Size,
+        HoldKind::LockSource,
+        HoldKind::Unreadable,
+        HoldKind::WeakTests,
+        HoldKind::LoopPolicy,
+    ];
+
+    /// As stored in `merge_items.hold_kind` and `hold_reviews.kind`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HoldKind::Wip => "wip",
+            HoldKind::Reverts => "reverts",
+            HoldKind::Size => "size",
+            HoldKind::LockSource => "lock_source",
+            HoldKind::Unreadable => "unreadable",
+            HoldKind::WeakTests => "weak_tests",
+            HoldKind::LoopPolicy => "loop_policy",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<HoldKind> {
+        HoldKind::ALL.into_iter().find(|k| k.as_str() == s)
+    }
+}
+
+/// Why an item is held.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hold {
+    pub kind: HoldKind,
+    pub why: String,
+}
+
+impl Hold {
+    /// A hold whose reason is `why` behind [`HOLD_MARK`].
+    fn new(kind: HoldKind, why: impl std::fmt::Display) -> Hold {
+        Hold {
+            kind,
+            why: format!("{HOLD_MARK}{why}"),
+        }
+    }
+}
+
+/// The holds that are not raised for an item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cleared {
+    /// A person approved the item.
+    All,
+    /// Nobody cleared anything: a person looks at every hold.
+    None,
+    /// The board is unattended, and a reviewer cleared these kinds for exactly this change. The
+    /// plan is a model's too, so what it names clears nothing.
+    Kinds(Vec<HoldKind>),
+}
+
+impl Cleared {
+    pub fn has(&self, kind: HoldKind) -> bool {
+        match self {
+            Cleared::All => true,
+            Cleared::None => false,
+            Cleared::Kinds(k) => k.contains(&kind),
+        }
+    }
+}
+
 /// Work of the loop that changes how the loop is judged or limited waits for a person, whatever
 /// the board's approval says.
 pub fn loop_paths(
@@ -36,9 +116,10 @@ pub fn loop_paths(
     t0: &str,
     board_id: &str,
     title: &str,
-) -> Result<Option<String>> {
+) -> Result<Option<Hold>> {
+    let hold = |why: String| Some(Hold::new(HoldKind::LoopPolicy, why));
     if let Some(why) = crate::service::loopwork::held(svc, board_id, title)? {
-        return Ok(Some(format!("{HOLD_MARK}{why}")));
+        return Ok(hold(why.to_owned()));
     }
     if !crate::service::looprun::is_loop_board(svc, board_id) {
         return Ok(None);
@@ -47,7 +128,7 @@ pub fn loop_paths(
         .and_then(|s| s.loop_protected())
     {
         Ok(more) => more.unwrap_or_default(),
-        Err(why) => return Ok(Some(format!("{HOLD_MARK}{why}"))),
+        Err(why) => return Ok(hold(why)),
     };
     // Without rename detection a file moved away is listed under its old name too.
     let out = git
@@ -67,47 +148,54 @@ pub fn loop_paths(
         .filter(|p| !p.is_empty() && thrust_core::protected::loop_protected(p, &more))
         .map(str::to_owned)
         .collect();
-    Ok((!paths.is_empty()).then(|| {
-        format!(
-            "{HOLD_MARK}the loop changed protected files ({})",
-            list(&paths)
-        )
-    }))
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    Ok(hold(format!(
+        "the loop changed protected files ({})",
+        list(&paths)
+    )))
 }
 
 /// What the pre-verify read of a branch found.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Found {
     /// Why the item is held, or `None` to go on.
-    pub hold: Option<String>,
+    pub hold: Option<Hold>,
     /// Warnings for the landed note (fewer assertions).
     pub warn: Vec<String>,
 }
 
 /// Reads the diff of `HEAD` (already rebased on `t0`) against `t0` for `task`, whose branch
-/// forked from the target at `base` (when known: [`super::recorded_base`]). With `approved` a
-/// person already looked: nothing is held again, but the warnings stay.
+/// forked from the target at `base` (when known: [`super::recorded_base`]). What `cleared` names is
+/// not held again, but the warnings stay.
 pub fn check(
     git: &Git,
     t0: &str,
     task: &Task,
     base: Option<&str>,
     fold_case: bool,
-    approved: bool,
+    cleared: &Cleared,
 ) -> Result<Found> {
     let mut found = Found::default();
-    if !approved && let Some(sha) = super::wip_tip(git, "HEAD") {
-        found.hold = Some(format!(
-            "{HOLD_MARK}the branch tip {sha} is a WIP commit, so the work looks unfinished"
+    if !cleared.has(HoldKind::Wip)
+        && let Some(sha) = super::wip_tip(git, "HEAD")
+    {
+        found.hold = Some(Hold::new(
+            HoldKind::Wip,
+            format!("the branch tip {sha} is a WIP commit, so the work looks unfinished"),
         ));
         return Ok(found);
     }
     if let Some(base) = base {
         match reverted_outside_scope(git, t0, base, task, fold_case) {
-            Ok(files) if !files.is_empty() && !approved => {
-                found.hold = Some(format!(
-                    "{HOLD_MARK}the diff removes lines from files outside the task's scope that the target changed since the task started: {} (landed work may be reverted: a squash on a stale base)",
-                    list(&files)
+            Ok(files) if !files.is_empty() && !cleared.has(HoldKind::Reverts) => {
+                found.hold = Some(Hold::new(
+                    HoldKind::Reverts,
+                    format!(
+                        "the diff removes lines from files outside the task's scope that the target changed since the task started: {} (landed work may be reverted: a squash on a stale base)",
+                        list(&files)
+                    ),
                 ));
                 return Ok(found);
             }
@@ -121,30 +209,30 @@ pub fn check(
         .run(&["diff", "--numstat", "-M", "--no-color", t0, "HEAD", "--"])
         .map_err(git_err)?;
     let (files, lines, has_lock) = totals(&stat.text());
-    if !approved && (lines > MAX_LINES || files > MAX_FILES) {
-        found.hold = Some(format!(
-            "{HOLD_MARK}the diff is too large to merge unseen: {lines} changed lines in {files} files (limit {MAX_LINES} lines or {MAX_FILES} files)"
+    if !cleared.has(HoldKind::Size) && (lines > MAX_LINES || files > MAX_FILES) {
+        found.hold = Some(Hold::new(
+            HoldKind::Size,
+            format!(
+                "the diff is too large to merge unseen: {lines} changed lines in {files} files (limit {MAX_LINES} lines or {MAX_FILES} files)"
+            ),
         ));
         return Ok(found);
     }
-    if has_lock && !approved && !names_manifest(task) {
-        let out = git
-            .run(&[
-                "diff",
-                "-U0",
-                "--no-color",
-                "--no-ext-diff",
-                t0,
-                "HEAD",
-                "--",
-                "*Cargo.lock",
-            ])
-            .map_err(git_err)?;
-        let gained = gained_sources(&String::from_utf8_lossy(&out.stdout));
+    let planned = names_manifest(task) && !matches!(cleared, Cleared::Kinds(_));
+    if has_lock && !cleared.has(HoldKind::LockSource) && !planned {
+        let gained = new_lock_sources(git, t0, "HEAD")?;
         if !gained.is_empty() {
-            found.hold = Some(format!(
-                "{HOLD_MARK}Cargo.lock gains a dependency source ({}) and the plan names no Cargo.toml for this task",
-                list(&gained)
+            found.hold = Some(Hold::new(
+                HoldKind::LockSource,
+                format!(
+                    "Cargo.lock gains a dependency source ({}){}",
+                    list(&gained),
+                    if names_manifest(task) {
+                        ""
+                    } else {
+                        " and the plan names no Cargo.toml for this task"
+                    }
+                ),
             ));
             return Ok(found);
         }
@@ -163,13 +251,11 @@ pub fn check(
         .map_err(git_err)?;
     let w = match weaken::scan(&String::from_utf8_lossy(&out.stdout)) {
         Ok(w) => w,
-        Err(e) if approved => {
-            let _ = e;
-            Weakening::default()
-        }
+        Err(_) if cleared.has(HoldKind::Unreadable) => Weakening::default(),
         Err(e) => {
-            found.hold = Some(format!(
-                "{HOLD_MARK}the diff could not be read for weakened tests: {e}"
+            found.hold = Some(Hold::new(
+                HoldKind::Unreadable,
+                format!("the diff could not be read for weakened tests: {e}"),
             ));
             return Ok(found);
         }
@@ -180,10 +266,27 @@ pub fn check(
             list(&w.fewer_asserts)
         ));
     }
-    if !approved {
+    if !cleared.has(HoldKind::WeakTests) {
         found.hold = weakened(&w, removes_tests(&task.acceptance));
     }
     Ok(found)
+}
+
+/// The dependency sources `head`'s lockfiles gain over `t0`, as their `source = "..."` lines.
+pub(crate) fn new_lock_sources(git: &Git, t0: &str, head: &str) -> Result<Vec<String>> {
+    let out = git
+        .run(&[
+            "diff",
+            "-U0",
+            "--no-color",
+            "--no-ext-diff",
+            t0,
+            head,
+            "--",
+            "*Cargo.lock",
+        ])
+        .map_err(git_err)?;
+    Ok(gained_sources(&String::from_utf8_lossy(&out.stdout)))
 }
 
 /// Files the branch (`HEAD`, rebased on `t0`) removes lines from (or deletes) outside `task`'s
@@ -250,7 +353,7 @@ fn removing_paths(numstat: &[u8]) -> Vec<String> {
 
 /// The hold for `w`; an acceptance that removes tests excuses lost tests and deleted files, never
 /// an added ignore.
-fn weakened(w: &Weakening, removes: bool) -> Option<String> {
+fn weakened(w: &Weakening, removes: bool) -> Option<Hold> {
     let mut parts = Vec::new();
     if !w.ignored_added.is_empty() {
         parts.push(format!("ignore added to {}", list(&w.ignored_added)));
@@ -261,7 +364,12 @@ fn weakened(w: &Weakening, removes: bool) -> Option<String> {
     if !removes && !w.files_deleted.is_empty() {
         parts.push(format!("test files deleted: {}", list(&w.files_deleted)));
     }
-    (!parts.is_empty()).then(|| format!("{HOLD_MARK}the diff weakens tests ({})", parts.join("; ")))
+    (!parts.is_empty()).then(|| {
+        Hold::new(
+            HoldKind::WeakTests,
+            format!("the diff weakens tests ({})", parts.join("; ")),
+        )
+    })
 }
 
 /// Files, changed lines and whether a lockfile is among them, from `git diff --numstat`.

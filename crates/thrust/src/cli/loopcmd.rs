@@ -56,6 +56,17 @@ impl Cx {
                 })
             }
             Some("allow") => self.loop_allow(e),
+            Some("import") => {
+                let Some(from) = self.a.pos.get(2) else {
+                    return Err(usage("loop import needs the study's board.sqlite"));
+                };
+                let repo = self.need_repo()?.key.clone();
+                let study = Store::open(std::path::Path::new(from), OpenMode::ReadOnly)?;
+                let n = self.svc()?.import_failures(&study, &repo)?;
+                e.ok(&n, || {
+                    format!("{} failures, {} of them new.", n.found, n.added)
+                })
+            }
             Some(other) => Err(usage(format!("unknown loop command {other}"))),
         }
     }

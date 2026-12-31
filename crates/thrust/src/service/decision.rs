@@ -171,7 +171,7 @@ fn get_decision(c: &Conn, id: &str) -> Result<Option<Decision>> {
     .optional()?)
 }
 
-fn must_decision(c: &Conn, id: &str) -> Result<Decision> {
+pub(crate) fn must_decision(c: &Conn, id: &str) -> Result<Decision> {
     get_decision(c, id)?.ok_or_else(|| BoardError::new(Code::NotFound, format!("no decision {id}")))
 }
 
@@ -335,7 +335,7 @@ fn keep_tail(s: &str, cap: usize) -> &str {
 impl Service<'_> {
     /// Appends `line` to the task's note (dropping its oldest text past [`NOTE_CAP`]) and
     /// records `task.note`.
-    fn append_note(tx: &Tx, t: &Task, session: &str, line: &str) -> Result<Task> {
+    pub(crate) fn append_note(tx: &Tx, t: &Task, session: &str, line: &str) -> Result<Task> {
         let note = match t.note.as_deref().filter(|n| !n.is_empty()) {
             Some(n) => format!("{n}\n{line}"),
             None => line.to_owned(),
@@ -574,6 +574,45 @@ impl Service<'_> {
         })
     }
 
+    /// Opens a question about `t` that the board's planner must answer; the task keeps its state.
+    pub(crate) fn open_decision(
+        tx: &Tx,
+        t: &Task,
+        by: &str,
+        question: &str,
+        options: &[&str],
+    ) -> Result<()> {
+        let id = format!("d_{}", uuid::Uuid::new_v4());
+        let question: String = question.chars().take(MAX_QUESTION_CHARS / 2).collect();
+        let verdict = verdict_str(Verdict::Flag);
+        tx.execute(
+            &format!(
+                "INSERT INTO decisions ({DECISION_COLS})
+                 VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, 0, 'open', NULL, NULL, ?7, NULL)"
+            ),
+            rusqlite::params![
+                id,
+                t.board_id,
+                t.id,
+                question,
+                serde_json::to_string(options).expect("strings serialize"),
+                verdict,
+                tx.now(),
+            ],
+        )?;
+        let data =
+            json!({ "decisionId": id, "verdict": verdict, "oneWay": false, "blocked": false });
+        Self::event(
+            tx,
+            &t.board_id,
+            EventType::DecisionRaised,
+            data,
+            Some(&t.id),
+            Some(by),
+        )?;
+        Ok(())
+    }
+
     /// Whether the decision is on a board the loop made.
     pub fn decision_of_loop(&self, id: &str) -> Result<bool> {
         let board = self.read(|c| Ok(must_decision(c, id)?.board_id))?;
@@ -613,6 +652,28 @@ impl Service<'_> {
                 "workers may not answer decisions; ask the planner (msg send)",
             );
         }
+        self.record_answer(session, id, &choice, why.as_deref(), "person")
+    }
+
+    /// Stores an answer whose giver (`by`) the caller has checked.
+    pub(crate) fn record_answer(
+        &self,
+        session: &str,
+        id: &str,
+        choice: &str,
+        why: Option<&str>,
+        by: &str,
+    ) -> Result<Decision> {
+        let choice = bounded(choice, "choice", MAX_OPTION_CHARS)?.to_owned();
+        let why = match why.map(str::trim).filter(|w| !w.is_empty()) {
+            Some(w) => Some(bounded(w, "why", MAX_WHY_CHARS)?.to_owned()),
+            None => None,
+        };
+        let (dec, raiser) = self.read(|c| {
+            let d = must_decision(c, id)?;
+            let (raiser, _) = raiser_of(c, &d.board_id, &d.id)?;
+            Ok((d, raiser))
+        })?;
         let (choice, other) = recorded_choice(&dec.id, &dec.options, &choice)?;
         let answered = self.tx(|tx| {
             let dec = must_decision(tx, &dec.id)?;
@@ -636,7 +697,7 @@ impl Service<'_> {
                 tx,
                 &dec.board_id,
                 EventType::DecisionAnswered,
-                json!({ "decisionId": dec.id, "choice": choice, "other": other }),
+                json!({ "decisionId": dec.id, "choice": choice, "other": other, "by": by }),
                 dec.task_id.as_deref(),
                 Some(session),
             )?;

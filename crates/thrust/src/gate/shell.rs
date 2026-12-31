@@ -28,6 +28,9 @@
 //! disposable worktree, see `gate::tiers` and `hooks::audit`); otherwise an interactive session
 //! falls back to the normal permission flow and a headless worker is denied.
 
+mod filters;
+use filters::{after_declared, filter_args, tier_profile};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dialect {
     Bash,
@@ -3962,9 +3965,10 @@ fn py_in_target(t: &[Py], k: usize) -> bool {
     false
 }
 
-/// This binary and the running tasks the session holds.
+/// This binary, the session, and the running tasks it holds.
 pub struct Own<'a> {
     pub exe: &'a std::path::Path,
+    pub session: &'a str,
     pub tasks: &'a [&'a str],
 }
 
@@ -4021,6 +4025,10 @@ fn board_call(t: &[&str], own: &Own<'_>, tiered: bool) -> bool {
         ("board", "show") => (&[], 0, false),
         ("gate", "refusals") => (&["since"], 0, false),
         ("memory", "propose") => (&["kind", "title", "body", "paths"], 1, false),
+        ("finding", "add") => (&["problem", "paths", "evidence", "patch"], 0, false),
+        ("finding", "take" | "show") => (&[], 1, false),
+        ("finding", "decline") => (&["reason"], 1, false),
+        ("finding", "ls") => (&[], 0, false),
         _ => return false,
     };
     let mut pos: Vec<&str> = Vec::new();
@@ -4028,6 +4036,7 @@ fn board_call(t: &[&str], own: &Own<'_>, tiered: bool) -> bool {
     while let Some(a) = it.next() {
         match a.strip_prefix("--") {
             Some("json") => {}
+            Some("blocking" | "against-request") if (*group, *sub) == ("finding", "add") => {}
             // The CLI takes the next word as the value, whatever it looks like.
             Some(f) if f == "session" || flags.contains(&f) => {
                 let Some(v) = it.next() else {
@@ -4035,6 +4044,10 @@ fn board_call(t: &[&str], own: &Own<'_>, tiered: bool) -> bool {
                 };
                 // A proposal may change only the session's own task.
                 if f == "update" && !own.tasks.contains(v) {
+                    return false;
+                }
+                // The board knows who reports or answers a finding only by the session.
+                if f == "session" && *group == "finding" && *v != own.session {
                     return false;
                 }
             }
@@ -4047,7 +4060,12 @@ fn board_call(t: &[&str], own: &Own<'_>, tiered: bool) -> bool {
     } else {
         pos.len() == ids
     };
-    count_ok && pos[..ids].iter().all(|id| own.tasks.contains(id)) && same(prog)
+    // A finding's number: the board checks that its task is this session's.
+    let known = |id: &&str| match *group {
+        "finding" => !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()),
+        _ => own.tasks.contains(id),
+    };
+    count_ok && pos[..ids].iter().all(known) && same(prog)
 }
 
 /// A Git Bash path (`/c/Users/x`) as Windows spells it (`C:/Users/x`); `None` elsewhere.
@@ -4211,180 +4229,6 @@ pub fn programs(cmd: &str, dialect: Dialect) -> Vec<String> {
         .collect()
 }
 
-/// Flags a declared command may take besides its declared argv: they only filter, repeat or
-/// quiet what it runs. None names a file, a directory, a config or another project.
-const FILTER_FLAGS: &[&str] = &[
-    "-q",
-    "-v",
-    "-vv",
-    "-x",
-    "-s",
-    "--quiet",
-    "--verbose",
-    "--nocapture",
-    "--no-capture",
-    "--no-fail-fast",
-    "--exact",
-    "--ignored",
-    "--include-ignored",
-    "--show-output",
-    "--lib",
-    "--bins",
-    "--tests",
-    "--all-targets",
-    "--workspace",
-    "--release",
-    "--locked",
-    "--frozen",
-    "--offline",
-    "-failfast",
-    "-short",
-    "-race",
-    "--lf",
-    "--ff",
-    "--last-failed",
-    "--failed-first",
-    "--exitfirst",
-    "--no-header",
-    "--bail",
-    "--passWithNoTests",
-    "--silent",
-    "--ci",
-    "--runInBand",
-    "--test-only",
-];
-
-/// Filter flags that take a value (`--test gate`, `-k "not slow"`, `--skip=x`): a test, package
-/// or feature name, a pattern or a number.
-const FILTER_VALUE_FLAGS: &[&str] = &[
-    "--test",
-    "--bin",
-    "--example",
-    "--bench",
-    "-p",
-    "--package",
-    "--features",
-    "-F",
-    "-k",
-    "-m",
-    "-t",
-    "--skip",
-    "--test-threads",
-    "-run",
-    "--run",
-    "-count",
-    "--count",
-    "--grep",
-    "--testNamePattern",
-    "--test-name-pattern",
-    "--test-skip-pattern",
-    "--tb",
-    "--maxfail",
-    "--timeout",
-    "-timeout",
-    "-j",
-    "--jobs",
-];
-
-/// A positional filter: a test name, a module path or a file. Not an option, not `K=v` (make
-/// and dotnet read those as settings).
-fn filter_word(s: &str) -> bool {
-    !s.is_empty()
-        && !s.starts_with('-')
-        && s.chars().all(|c| {
-            c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '.' | '-' | '/' | '\\' | ',' | '+')
-        })
-}
-
-/// The extra arguments after a declared argv, when each only filters what it runs: the paths
-/// among them, which must stay inside the worktree. `None` when one is anything else.
-fn filter_args(extra: &[&str]) -> Option<Vec<String>> {
-    let mut paths = Vec::new();
-    let mut it = extra.iter();
-    while let Some(&a) = it.next() {
-        if a == "--" || FILTER_FLAGS.contains(&a) {
-            continue;
-        }
-        if FILTER_VALUE_FLAGS.contains(&a) {
-            it.next()?;
-            continue;
-        }
-        if let Some((flag, _)) = a.split_once('=')
-            && flag.starts_with('-')
-        {
-            if !FILTER_VALUE_FLAGS.contains(&flag) {
-                return None;
-            }
-            continue;
-        }
-        if !filter_word(a) {
-            return None;
-        }
-        // A file or directory (`tests/test_x.py::test_y`, `./pkg/...`): kept inside.
-        let path = a.split("::").next().unwrap_or(a);
-        if path.contains(['/', '\\']) || path.starts_with('.') {
-            paths.push(path.trim_end_matches("...").to_owned());
-        }
-    }
-    Some(paths)
-}
-
-/// The words after `declared` when `t` starts with it. A declared `{name}` word (commands.json's
-/// `testRelated`) stands for one filter word.
-fn after_declared<'a, 'b>(t: &'b [&'a str], declared: &[String]) -> Option<&'b [&'a str]> {
-    if declared.is_empty() || t.len() < declared.len() {
-        return None;
-    }
-    let ok = declared.iter().zip(t).all(|(d, w)| {
-        let hole = d.len() > 2 && d.starts_with('{') && d.ends_with('}');
-        if hole { filter_word(w) } else { d == w }
-    });
-    ok.then(|| &t[declared.len()..])
-}
-
-/// Runner profiles the tiered gate adds to [`runner`]: `node --test` and `npm|pnpm|yarn test`
-/// with filter arguments. Their writes go only to scratch dirs. The paths they must keep
-/// inside the worktree.
-fn tier_profile(t: &[&str]) -> Option<Vec<String>> {
-    match t {
-        ["node", "--test", rest @ ..] => {
-            let mut paths = Vec::new();
-            let mut it = rest.iter();
-            while let Some(&a) = it.next() {
-                match a {
-                    "--test-only" | "--no-warnings" => {}
-                    "--test-name-pattern"
-                    | "--test-skip-pattern"
-                    | "--test-concurrency"
-                    | "--test-timeout" => {
-                        it.next()?;
-                    }
-                    _ if a.starts_with("--test-reporter=") => {
-                        let v = &a["--test-reporter=".len()..];
-                        if !matches!(v, "spec" | "tap" | "dot") {
-                            return None;
-                        }
-                    }
-                    _ if [
-                        "--test-name-pattern=",
-                        "--test-skip-pattern=",
-                        "--test-concurrency=",
-                        "--test-timeout=",
-                    ]
-                    .iter()
-                    .any(|p| a.starts_with(p)) => {}
-                    _ if filter_word(a) => paths.push(a.to_owned()),
-                    _ => return None,
-                }
-            }
-            Some(paths)
-        }
-        ["npm" | "pnpm" | "yarn", "test" | "t", rest @ ..]
-        | ["npm" | "pnpm" | "yarn", "run", "test", rest @ ..] => filter_args(rest),
-        _ => None,
-    }
-}
-
 /// T1, for a command the classifier leaves unknown: `Some(paths)` when the tiered gate resolves
 /// it, with the paths that must stay inside the worktree (its own directory, `.`, first). A
 /// board command on the bound task needs none.
@@ -4411,6 +4255,7 @@ fn tier_one(
         let bound = [tier.task];
         let o = Own {
             exe: o.exe,
+            session: o.session,
             tasks: &bound,
         };
         if board_call(&t, &o, true) {
@@ -4854,6 +4699,7 @@ mod tests {
         let p = exe.to_string_lossy().replace('\\', "/");
         let own = Own {
             exe: &exe,
+            session: "w1",
             tasks: &["t_1", "t_2"],
         };
         let declared = vec![
@@ -5008,6 +4854,7 @@ mod tests {
         let p = exe.to_string_lossy().replace('\\', "/");
         let own = Own {
             exe: &exe,
+            session: "w1",
             tasks: &["t_1"],
         };
         let v = |c: &str, d| write_targets_on(c, d, cfg!(windows), Some(&own));

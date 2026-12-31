@@ -12,11 +12,14 @@ use std::rc::Rc;
 use common::*;
 use gitrepo::*;
 use thrust_board::proc::RunResult;
+use thrust_board::service::merge::holds::HoldKind;
 use thrust_board::service::merge::lock::{Acquire, MergeLock};
 use thrust_board::service::merge::runner::{DrainOptions, DrainReport, VerifyFn, drain_with};
 use thrust_board::service::merge::{self, ItemState, MergeItem};
+use thrust_board::service::unattended::holds::diff_identity;
 use thrust_board::service::{BoardMode, Code, Service};
 use thrust_core::plan::{PlanFile, PlannedTask};
+use thrust_git::Git;
 
 type Calls = Rc<RefCell<Vec<PathBuf>>>;
 
@@ -656,4 +659,123 @@ fn a_repository_adds_protected_paths_and_a_broken_list_holds() {
     assert!(loop_lands(Some(more), ".github/x.yml", true).is_some());
     let broken = r#"{"loop": {"protected": "migrations/"}}"#;
     assert!(loop_lands(Some(broken), "src/a/new.txt", true).is_some());
+}
+
+/// The name of what the worktree changes over main.
+fn identity(wt: &Path) -> String {
+    diff_identity(&Git::new(wt), "main", "HEAD").unwrap()
+}
+
+/// Queues the task's held item again, without anyone's approval.
+fn queue_again(svc: &Service<'_>, task: &str) {
+    merge::queue::set_state(svc, &item(svc, task).id, ItemState::Queued, None).unwrap();
+}
+
+fn assert_held(svc: &Service<'_>, task: &str, kind: HoldKind) {
+    let it = item(svc, task);
+    assert_eq!(it.state, ItemState::Held, "{}", reason(&it));
+    assert_eq!(it.hold_kind.as_deref(), Some(kind.as_str()));
+}
+
+#[test]
+fn a_cleared_size_still_holds_weakened_tests() {
+    let repo = repo_with_tests();
+    let f = setup();
+    let svc = f.svc();
+    let b = wboard(&svc, &repo, vec![planned("a", "do a", &["src/a/**"])]);
+    svc.start_unattended(&b, "build it").unwrap();
+    let (a, wt) = done(&svc, &repo, &b, "a", |wt| {
+        write(wt, "src/a/big.txt", &"x\n".repeat(5001));
+        commit(
+            wt,
+            "src/a/t.rs",
+            "#[test]\nfn keeps() {}\n\n#[test]\n#[ignore]\nfn slow() {}\n",
+        );
+    });
+    let calls: Calls = Default::default();
+    run(&svc, &f, green(&calls));
+    assert_held(&svc, &a, HoldKind::Size);
+
+    svc.clear_hold(&a, HoldKind::Size, &identity(&wt), "generated text")
+        .unwrap();
+    queue_again(&svc, &a);
+    run(&svc, &f, green(&calls));
+    assert_held(&svc, &a, HoldKind::WeakTests);
+
+    svc.clear_hold(&a, HoldKind::WeakTests, &identity(&wt), "slow needs a GPU")
+        .unwrap();
+    queue_again(&svc, &a);
+    run(&svc, &f, green(&calls));
+    let it = item(&svc, &a);
+    assert_eq!(it.state, ItemState::Landed, "{}", reason(&it));
+    assert_eq!(it.hold_kind, None);
+}
+
+#[test]
+fn a_clearance_survives_a_clean_rebase_and_no_edit() {
+    let lines = "// line\n".repeat(20);
+    let body = format!("{lines}#[test]\nfn slow() {{}}\n");
+    let ignored = format!("{lines}#[test]\n#[ignore]\nfn slow() {{}}\n");
+    let repo = Repo::new();
+    write(&repo.root, "src/a/t.rs", &body);
+    commit_all(&repo.root, "tests");
+    git(&repo.root, &["checkout", "-q", "--detach"]);
+    let f = setup();
+    let svc = f.svc();
+    let b = wboard(
+        &svc,
+        &repo,
+        vec![
+            planned("rebased", "do it", &["src/a/**"]),
+            planned("edited", "do it", &["src/a/**"]),
+            planned("top", "do it", &["src/a/**"]),
+        ],
+    );
+    svc.start_unattended(&b, "build it").unwrap();
+    let ignore = |wt: &Path| commit(wt, "src/a/t.rs", &ignored);
+    let (rebased, rebased_wt) = done(&svc, &repo, &b, "rebased", ignore);
+    let (edited, edited_wt) = done(&svc, &repo, &b, "edited", ignore);
+    let calls: Calls = Default::default();
+    run(&svc, &f, green(&calls));
+    for (t, wt) in [(&rebased, &rebased_wt), (&edited, &edited_wt)] {
+        assert_held(&svc, t, HoldKind::WeakTests);
+        svc.clear_hold(t, HoldKind::WeakTests, &identity(wt), "slow needs a GPU")
+            .unwrap();
+    }
+
+    // One more changed line: a space at the end.
+    write(
+        &edited_wt,
+        "src/a/t.rs",
+        &ignored.replace("fn slow() {}", "fn slow() {} "),
+    );
+    queue_again(&svc, &edited);
+    run(&svc, &f, green(&calls));
+    assert_held(&svc, &edited, HoldKind::WeakTests);
+
+    // The target moves: the same change now sits lower in a file with another blob.
+    let (top, _) = done(&svc, &repo, &b, "top", |wt| {
+        commit(wt, "src/a/t.rs", &format!("// new\n// new\n{body}"));
+    });
+    run(&svc, &f, green(&calls));
+    assert_eq!(item(&svc, &top).state, ItemState::Landed);
+    queue_again(&svc, &rebased);
+    run(&svc, &f, green(&calls));
+    let it = item(&svc, &rebased);
+    assert_eq!(it.state, ItemState::Landed, "{}", reason(&it));
+}
+
+#[test]
+fn only_an_unattended_board_clears_holds_and_never_the_loops_own() {
+    let repo = repo_with_tests();
+    let f = setup();
+    let svc = f.svc();
+    let b = wboard(&svc, &repo, vec![planned("a", "do a", &["src/a/**"])]);
+    let a = task_by_key(&svc, &b, "a").id;
+    let clear = |kind, why| svc.clear_hold(&a, kind, "x", why).map_err(|e| e.code);
+    assert_eq!(clear(HoldKind::Size, "fine"), Err(Code::Forbidden));
+    svc.start_unattended(&b, "build it").unwrap();
+    assert_eq!(clear(HoldKind::LoopPolicy, "fine"), Err(Code::Forbidden));
+    assert_eq!(clear(HoldKind::Size, " "), Err(Code::Invalid));
+    assert_eq!(clear(HoldKind::Size, "fine"), Ok(()));
 }

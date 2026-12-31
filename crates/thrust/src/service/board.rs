@@ -93,7 +93,7 @@ pub struct Replan {
     pub board: Option<BoardView>,
 }
 
-fn is_settled(s: TaskStatus) -> bool {
+pub(crate) fn is_settled(s: TaskStatus) -> bool {
     matches!(s, TaskStatus::Done | TaskStatus::Cancelled)
 }
 
@@ -326,7 +326,8 @@ impl<'s> Service<'s> {
     }
 
     /// Readies pending tasks whose dependencies are done, then completes the board when every
-    /// task is done or cancelled. Only on a running board (TS `settle`).
+    /// task is done or cancelled. Only on a running board (TS `settle`). An unattended board stays
+    /// open: its goals decide when it is done.
     pub fn settle(tx: &Tx, board_id: &str) -> Result<()> {
         let board = must_board(tx, board_id)?;
         if board.status != BoardStatus::Running {
@@ -345,7 +346,10 @@ impl<'s> Service<'s> {
                 Self::set_status(tx, t, TaskStatus::Ready, StatusOpts::default())?;
             }
         }
-        if !tasks.is_empty() && tasks.iter().all(|t| is_settled(t.status)) {
+        if !tasks.is_empty()
+            && tasks.iter().all(|t| is_settled(t.status))
+            && super::unattended::goals::closes_itself(tx, board_id)?
+        {
             Self::set_board_status(tx, &board, BoardStatus::Done)?;
         }
         Ok(())
@@ -558,6 +562,12 @@ impl<'s> Service<'s> {
 
     /// `explicit` if given (it must exist); else the first open board; else the newest board;
     /// else NOT_FOUND. Reads board rows only: hooks call this often.
+    /// The repository's open board, if it has one ([`Service::resolve_board`] also finds closed
+    /// ones).
+    pub(crate) fn open_board(&self, repo: &str) -> Result<Option<Board>> {
+        self.read(|c| Ok(ranked_open_boards(c, repo)?.into_iter().next()))
+    }
+
     pub fn resolve_board(&self, repo: &str, explicit: Option<&str>) -> Result<Board> {
         self.read(|c| {
             if let Some(id) = explicit {

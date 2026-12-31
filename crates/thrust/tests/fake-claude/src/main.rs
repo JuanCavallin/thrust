@@ -46,6 +46,8 @@
 //!
 //! - `when <key> <step>`: run `step` only in a session whose prompt names task `key` (a
 //!   `Task <key>:` line), so one script scripts each task of a board differently.
+//! - `has <word> <step>`: run `step` only in a session whose prompt contains `word`.
+//! - `prompts <dir>`: write the prompt to `<dir>/<pid>.txt` (many sessions of one script).
 //! - `stamp <label>`: append `<unix ms> <label> <prompt bytes>` to the file `FAKE_CLAUDE_STAMPS`
 //!   names, if set (the timeline `cargo xtask bench orch` reads).
 //! - `edit <path> <text>`: write `text` to `path` under the cwd and commit it (two tasks editing
@@ -639,6 +641,37 @@ impl Fake {
                     return self.step(step.trim());
                 }
             }
+            "has" => {
+                let (word, step) = rest.split_once(' ').unwrap_or((rest, ""));
+                if self.prompt.contains(word) {
+                    return self.step(step.trim());
+                }
+            }
+            "next" => {
+                // `next <dir>`: runs the steps in the directory's first `*.txt`, which no later
+                // session runs again, and ends. None left: ends as a failed session.
+                let mut files: Vec<PathBuf> = std::fs::read_dir(rest)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|e| Some(e.ok()?.path()))
+                    .filter(|p| p.extension().is_some_and(|x| x == "txt"))
+                    .collect();
+                files.sort();
+                let Some(file) = files.first() else {
+                    eprintln!("fake-claude: nothing left in {rest}");
+                    return Some(ExitCode::from(4));
+                };
+                let used = file.with_extension("used");
+                let _ = std::fs::rename(file, &used);
+                let steps = std::fs::read_to_string(&used).unwrap_or_default();
+                for step in steps.lines().filter(|l| !l.trim().is_empty()) {
+                    if let Some(code) = self.step(step) {
+                        return Some(code);
+                    }
+                }
+                return Some(ExitCode::SUCCESS);
+            }
+            "prompts" => write(&format!("{rest}/{}.txt", std::process::id()), &self.prompt),
             "stamp" => {
                 let ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)

@@ -117,6 +117,18 @@ fn board_verify(b: &Board) -> Option<String> {
         .map(|v| serde_json::to_string(v).expect("JSON serializes"))
 }
 
+/// An unattended board keeps all its work on itself: its controller sees no other board.
+fn stays_on_one_board(tx: &Tx, board: &Board) -> Result<()> {
+    if super::unattended::load(tx, &board.id)?.is_some() {
+        return err(
+            Code::Conflict,
+            "an unattended board has no child boards; propose the parts as tasks on this board \
+             (`thrust task propose`)",
+        );
+    }
+    Ok(())
+}
+
 impl Service<'_> {
     /// `board create <plan> --parent <taskId>`: the parent task must be running and held by
     /// `session` (or `session` is the parent board's planner) and `check_child_board` must pass;
@@ -136,6 +148,7 @@ impl Service<'_> {
             let parent = must_task(tx, parent_task_id)?;
             let parent_board = must_board(tx, &parent.board_id)?;
             Self::nest_preconditions(repo, &parent, &parent_board)?;
+            stays_on_one_board(tx, &parent_board)?;
             let holder = parent.status == TaskStatus::Running
                 && parent.claimed_by.as_deref() == Some(session);
             let planner = parent_board.created_by_session.as_deref() == Some(session);
@@ -176,6 +189,7 @@ impl Service<'_> {
             let task = must_task(tx, task_id)?;
             let board = must_board(tx, &task.board_id)?;
             Self::nest_preconditions(repo, &task, &board)?;
+            stays_on_one_board(tx, &board)?;
             if task.status != TaskStatus::Running || task.claimed_by.as_deref() != Some(session) {
                 return err(
                     Code::Forbidden,

@@ -168,6 +168,11 @@ impl RepoSettings {
                 "{SETTINGS_FILE} autonomy: full cannot be set in this file; use manual or bounded"
             ));
         }
+        if self.get("autonomy")?.and_then(Value::as_str) == Some("unattended") {
+            return Err(format!(
+                "{SETTINGS_FILE} autonomy: unattended is an option of thrust run, not a setting"
+            ));
+        }
         self.value("autonomy", "manual or bounded", |v| match v.as_str()? {
             "manual" => Some(Autonomy::Manual),
             "bounded" => Some(Autonomy::Bounded),

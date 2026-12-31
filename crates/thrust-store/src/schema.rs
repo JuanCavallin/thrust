@@ -422,6 +422,46 @@ pub const MIGRATIONS: &[&str] = &[
      PRIMARY KEY(repo_root, goal, goal_hash, commit_sha));
    -- The code variant a study run ran; empty for the approved code.
    ALTER TABLE study_runs ADD COLUMN commit_sha TEXT NOT NULL DEFAULT '';"#,
+    // v25: unattended boards. `request_goals`: what the person's request asks for, never deleted
+    // or reworded. `hold_reviews`: a verdict counts for one task, one kind of hold and one exact
+    // change (`identity`). `controller_calls` is written as `started` before the model is asked,
+    // so a killed run repeats a call once. `imported_failures`: failures of finished study boards
+    // in other databases; the UNIQUE makes a second import add nothing.
+    r#"CREATE TABLE request_goals (
+     board_id TEXT NOT NULL REFERENCES boards(id) ON DELETE CASCADE, goal TEXT NOT NULL,
+     parent TEXT, quote TEXT NOT NULL, title TEXT NOT NULL, check_json TEXT NOT NULL,
+     status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','partly','met','parked')),
+     missing TEXT, waiting_for TEXT, commit_sha TEXT, attempts INTEGER NOT NULL DEFAULT 0,
+     created_at TEXT NOT NULL, updated_at TEXT NOT NULL, reviewed_at TEXT,
+     PRIMARY KEY(board_id, goal));
+   CREATE TABLE findings (
+     id INTEGER PRIMARY KEY, board_id TEXT NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+     problem TEXT NOT NULL, paths_json TEXT NOT NULL, evidence TEXT NOT NULL, patch TEXT,
+     blocking INTEGER NOT NULL DEFAULT 0, reporters_json TEXT NOT NULL,
+     state TEXT NOT NULL CHECK(state IN
+       ('open','planner','attached','leaf','taken','declined','deferred')),
+     owner_task TEXT, leaf_task TEXT, reason TEXT, created_at TEXT NOT NULL,
+     updated_at TEXT NOT NULL);
+   CREATE INDEX findings_board ON findings(board_id, state);
+   CREATE INDEX findings_owner ON findings(owner_task);
+   CREATE TABLE hold_reviews (
+     id INTEGER PRIMARY KEY, board_id TEXT NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+     task_id TEXT NOT NULL, kind TEXT NOT NULL, identity TEXT NOT NULL,
+     verdict TEXT NOT NULL CHECK(verdict IN ('merge','fix','planner')), reason TEXT NOT NULL,
+     cost_usd REAL, at TEXT NOT NULL);
+   CREATE INDEX hold_reviews_change ON hold_reviews(task_id, kind, identity);
+   CREATE TABLE controller_calls (
+     id INTEGER PRIMARY KEY, board_id TEXT NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+     run_id TEXT NOT NULL, kind TEXT NOT NULL, input_json TEXT NOT NULL,
+     state TEXT NOT NULL CHECK(state IN ('started','answered','applied','failed')),
+     attempt INTEGER NOT NULL DEFAULT 1, reply_json TEXT, error TEXT, cost_usd REAL,
+     tokens INTEGER NOT NULL DEFAULT 0, started_at TEXT NOT NULL, ended_at TEXT);
+   CREATE INDEX controller_calls_board ON controller_calls(board_id, id);
+   CREATE TABLE imported_failures (
+     id INTEGER PRIMARY KEY, repo_root TEXT NOT NULL, board_id TEXT NOT NULL,
+     task_key TEXT NOT NULL, kind TEXT NOT NULL, signature TEXT NOT NULL, detail TEXT NOT NULL,
+     at TEXT NOT NULL, UNIQUE(repo_root, board_id, task_key, kind, signature));
+   ALTER TABLE merge_items ADD COLUMN hold_kind TEXT;"#,
 ];
 
 /// The schema version this binary writes.

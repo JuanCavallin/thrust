@@ -396,7 +396,11 @@ fn event_row_shape() {
 #[test]
 fn event_type_names_match_node() {
     let names: Vec<&str> = EventType::ALL.iter().map(|e| e.as_str()).collect();
-    assert_eq!(names.len(), 41);
+    assert_eq!(names.len(), 44);
+    assert_eq!(
+        &names[41..],
+        ["goal.added", "goal.status", "task.start_failed"]
+    );
     assert_eq!(names[0], "board.created");
     assert_eq!(names[20], "related.shown");
     assert_eq!(
@@ -431,7 +435,10 @@ fn event_type_names_match_node() {
             "session.restart",
             "tune.changed",
             "scaffold.landed",
-            "scaffold.failed"
+            "scaffold.failed",
+            "goal.added",
+            "goal.status",
+            "task.start_failed"
         ]
     );
     for e in EventType::ALL {
@@ -1445,6 +1452,50 @@ fn v19_db_keeps_its_resolutions_and_takes_landings() {
             tx.execute(add, (None::<&str>, Some("d")))?;
             assert!(tx.execute(add, (None::<&str>, Some("d"))).is_err());
             assert!(tx.execute(add, (None::<&str>, None::<&str>)).is_err());
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn v24_db_keeps_its_merges_and_takes_an_unattended_board() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("board.sqlite");
+    {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        for sql in &thrust_store::MIGRATIONS[..24] {
+            c.execute_batch(sql).unwrap();
+        }
+        c.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO meta (key, value) VALUES ('version', '24');
+             INSERT INTO merge_items (id, board_id, task_id, claim_token, branch, head_sha, state,
+               updated_at) VALUES ('5', 'b', 't', 1, 'thrust/x', 'h', 'queued', 'x');",
+        )
+        .unwrap();
+    }
+    let store = Store::open(&path, OpenMode::ReadWrite).unwrap();
+    assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+    store
+        .read(|c| {
+            let kept: String = c.query_row(
+                "SELECT id || task_id || branch || state || coalesce(hold_kind, '-')
+                   FROM merge_items",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(kept, "5tthrust/xqueued-");
+            for table in [
+                "request_goals",
+                "findings",
+                "hold_reviews",
+                "controller_calls",
+                "imported_failures",
+            ] {
+                let n: i64 =
+                    c.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?;
+                assert_eq!(n, 0, "{table}");
+            }
             Ok(())
         })
         .unwrap();

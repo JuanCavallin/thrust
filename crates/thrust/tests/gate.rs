@@ -1279,7 +1279,15 @@ fn started_worktree_is_the_gate_root() {
     let id = v["tasks"][0]["id"].as_str().unwrap().to_owned();
     thrust(&env, &["board", "start"]);
     thrust(&env, &["task", "start", &id, "--session", "w1"]);
-    let wt = repo.join(".thrust").join("worktrees").join("a");
+    let board = v["board"]["id"]
+        .as_str()
+        .or_else(|| v["id"].as_str())
+        .unwrap();
+    let short = thrust_board::service::merge::board_short(board);
+    let wt = repo
+        .join(".thrust")
+        .join("worktrees")
+        .join(format!("{short}-a"));
     assert!(wt.join("src/a.ts").is_file());
 
     let inside = wt.join("src/a.ts").display().to_string();

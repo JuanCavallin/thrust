@@ -22,7 +22,10 @@ use fs4::fs_std::FileExt;
 use thrust_core::setup::Settings;
 use thrust_git::{Git, validate_rev, worktree};
 
-use super::{StartedWorktree, WORKTREES_DIR, branch_sha, git_err, mid_rebase};
+use super::{
+    StartedWorktree, WORKTREES_DIR, WORKTREES_EXCLUDE, branch_sha, ensure_excluded, git_err,
+    mid_rebase,
+};
 use crate::service::{BoardError, Code, Result};
 
 /// The name prefix of a task slot: `pool-1`, `pool-2`, ...
@@ -31,12 +34,17 @@ pub const SLOT_PREFIX: &str = "pool-";
 pub const BASE_SLOT: &str = "pool-base";
 /// The batch verification slot's directory name.
 pub const BATCH_SLOT: &str = "pool-batch";
+/// The directory name of the checkout an unattended run checks its goals and reads the merged
+/// code in. It is there with the pool off too: the run makes it and removes it.
+pub const GOALS_SLOT: &str = "pool-goals";
 /// The lock every lease and release holds.
 const POOL_LOCK: &str = ".pool.lock";
 /// The lock the base check holds while it uses [`BASE_SLOT`].
 const BASE_LOCK: &str = ".pool-base.lock";
 /// The lock a batch holds while it uses [`BATCH_SLOT`].
 const BATCH_LOCK: &str = ".pool-batch.lock";
+/// The lock held while [`GOALS_SLOT`] is in use.
+const GOALS_LOCK: &str = ".pool-goals.lock";
 /// How long a lease or release waits for [`POOL_LOCK`].
 const LOCK_WAIT: Duration = Duration::from_secs(120);
 const POLL: Duration = Duration::from_millis(100);
@@ -50,15 +58,14 @@ pub fn enabled(main: &Path) -> bool {
 }
 
 /// Whether `path` is a pool slot of the repo whose main worktree is `main`: a task slot
-/// `.thrust/worktrees/pool-<n>`, the base slot `.thrust/worktrees/pool-base` or the batch slot
-/// `.thrust/worktrees/pool-batch`. Judged by the
-/// path alone (the slot need not exist), so callers such as the runner's per-worker
+/// `.thrust/worktrees/pool-<n>`, or the base, batch or goals slot there. Judged by the path
+/// alone (the slot need not exist), so callers such as the runner's per-worker
 /// `CARGO_TARGET_DIR` can leave a slot to build in its own persistent `target/`.
 pub fn is_slot(main: &Path, path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    let named = name == BASE_SLOT || name == BATCH_SLOT || slot_number(name).is_some();
+    let named = [BASE_SLOT, BATCH_SLOT, GOALS_SLOT].contains(&name) || slot_number(name).is_some();
     named
         && path
             .parent()
@@ -266,10 +273,34 @@ pub fn batch_slot(git: &Git, main: &Path, t0: &str) -> Option<BaseSlot> {
     fixed_slot(git, main, BATCH_SLOT, BATCH_LOCK, t0)
 }
 
+/// [`GOALS_SLOT`] detached at `rev` with untracked files cleaned. `None` when it is in use or a
+/// git step fails.
+pub fn goals_slot(git: &Git, main: &Path, rev: &str) -> Option<BaseSlot> {
+    fixed_slot(git, main, GOALS_SLOT, GOALS_LOCK, rev)
+}
+
+/// Removes [`GOALS_SLOT`], build output included, unless it is in use.
+pub(crate) fn drop_goals_slot(git: &Git, main: &Path) {
+    let dir = main.join(WORKTREES_DIR);
+    let slot = dir.join(GOALS_SLOT);
+    if !slot.exists() {
+        return;
+    }
+    let Ok(file) = open_lock(&dir.join(GOALS_LOCK)) else {
+        return;
+    };
+    if FileExt::try_lock_exclusive(&file).unwrap_or(false) {
+        let _lock = Held(file);
+        let _ = worktree::remove(git, &slot, true);
+    }
+}
+
 /// The persistent slot `name` (guarded by the lock file `lock_name`) detached at `rev`.
 fn fixed_slot(git: &Git, main: &Path, name: &str, lock_name: &str, rev: &str) -> Option<BaseSlot> {
     validate_rev(rev).ok()?;
     let dir = main.join(WORKTREES_DIR);
+    // The lock file must not make the checkout look changed.
+    ensure_excluded(git, &[WORKTREES_EXCLUDE.to_owned()]).ok()?;
     std::fs::create_dir_all(&dir).ok()?;
     let file = open_lock(&dir.join(lock_name)).ok()?;
     if !FileExt::try_lock_exclusive(&file).ok()? {
@@ -335,6 +366,7 @@ mod tests {
         assert!(is_slot(main, &wt.join("pool-3")));
         assert!(is_slot(main, &wt.join("pool-base")));
         assert!(is_slot(main, &wt.join("pool-batch")));
+        assert!(is_slot(main, &wt.join("pool-goals")));
         assert!(!is_slot(main, &wt.join("a")));
         assert!(!is_slot(main, &wt.join(".base-abc")));
         assert!(!is_slot(main, &main.join("pool-3")));

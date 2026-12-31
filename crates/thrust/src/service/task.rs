@@ -21,6 +21,8 @@ use super::{
 };
 use crate::clock;
 
+mod control;
+
 /// The longest note `amend` may leave, in UTF-16 units like the TS `string.length`.
 pub const NOTE_CAP: usize = 4000;
 
@@ -274,9 +276,13 @@ impl<'s> Service<'s> {
         added: &[String],
     ) -> Result<()> {
         for b in list_boards(c, Some(&board.repo_root), true)? {
-            for o in list_tasks(c, &b.id)?
-                .into_iter()
+            let tasks = list_tasks(c, &b.id)?;
+            let unattended = super::unattended::load(c, &b.id)?.is_some();
+            for o in tasks
+                .iter()
                 .filter(|o| o.status == TaskStatus::Running && o.id != task.id)
+                // The repair of a red target may write anywhere, and holds nobody up for it.
+                .filter(|o| !unattended || super::unattended::repairs(&tasks, o).is_none())
             {
                 if self.scopes_overlap(&o.write_scope, added) {
                     return err(
@@ -385,8 +391,9 @@ impl<'s> Service<'s> {
         Ok(ready)
     }
 
-    /// Claims a task on a worktree-mode board and gives it a worktree: `.thrust/worktrees/<key>`
-    /// on branch `thrust/<boardShort>/<key>` from the target's tip. A task that already has a
+    /// Claims a task on a worktree-mode board and gives it a worktree:
+    /// `.thrust/worktrees/<boardShort>-<key>` on branch `thrust/<boardShort>/<key>` from the
+    /// target's tip. A task that already has a
     /// recorded worktree (a fix task, staged on the failed task's branch) gets that one back.
     /// `cwd` is any checkout of the board's repo. A failure after the claim releases it.
     pub fn start_task(
@@ -442,11 +449,19 @@ impl<'s> Service<'s> {
             }),
             None => merge::make_task_worktree(
                 &git,
+                &board.id,
                 &task.key,
                 &merge::task_branch(&board.id, &task.key),
                 &base,
             ),
         };
+        // A task that stopped until something else landed goes on from there.
+        if let Ok(w) = &made
+            && !held
+            && self.read(|c| super::unattended::findings::waited(c, &task))?
+        {
+            merge::catch_up(&w.path, Some(&w.branch), &base);
+        }
         // A fresh claim starts from the target's current tip, whatever base the branch (or the
         // worktree it was released from) was first made at; the fork point is recorded for the
         // merge queue's revert check.
@@ -645,6 +660,26 @@ impl<'s> Service<'s> {
                         ),
                     );
                 }
+                let findings = super::unattended::findings::of_task(tx, &t)?;
+                let open: Vec<String> = findings
+                    .iter()
+                    .filter(|f| f.undecided())
+                    .map(|f| f.id.to_string())
+                    .collect();
+                if !open.is_empty() {
+                    return err(
+                        Code::Conflict,
+                        format!(
+                            "task done refused: findings for this task have no answer: {}. Read each with `thrust finding show <id>`, then `thrust finding take <id>` if this task fixes it, or `thrust finding decline <id> --reason <why>`",
+                            open.join(", ")
+                        ),
+                    );
+                }
+                if matches!(changed, Some(Ok(false)))
+                    && super::unattended::findings::all_declined(tx, &t)?
+                {
+                    return Self::dismiss(tx, &t, session);
+                }
                 if untouched && merge::checkup::dismissed(tx, &t, session)? {
                     return Self::dismiss(tx, &t, session);
                 }
@@ -777,7 +812,7 @@ impl<'s> Service<'s> {
         let gated_red = red
             .reason
             .as_deref()
-            .is_some_and(|r| r.starts_with("gate_red"));
+            .is_some_and(|r| r.starts_with("gate_red") || r.starts_with(merge::queue::REVIEW_FIX));
         if !gated_red || red.head_sha != head {
             return Ok(false);
         }
@@ -950,106 +985,6 @@ impl<'s> Service<'s> {
     }
 
     // ---- task control
-
-    /// failed, cancelled or blocked -> ready, or pending while its dependencies are not done or
-    /// the board is not running (a retry never skips the readiness rule).
-    pub fn retry(&self, task_id: &str) -> Result<Task> {
-        self.tx(|tx| {
-            let t = must_task(tx, task_id)?;
-            if !matches!(
-                t.status,
-                TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::Blocked
-            ) {
-                return err(Code::Conflict, format!("cannot retry a {} task", t.status));
-            }
-            let board = must_board(tx, &t.board_id)?;
-            if !board.status.is_open() {
-                return err(
-                    Code::Conflict,
-                    format!("board is {}; nothing can be retried", board.status),
-                );
-            }
-            let ready = Self::set_status(
-                tx,
-                &t,
-                TaskStatus::Ready,
-                StatusOpts {
-                    clear_claim: true,
-                    ..Default::default()
-                },
-            )?;
-            let done: Vec<String> = list_tasks(tx, &t.board_id)?
-                .into_iter()
-                .filter(|x| x.status == TaskStatus::Done)
-                .map(|x| x.id)
-                .collect();
-            if board.status != BoardStatus::Running
-                || !t.depends_on.iter().all(|d| done.contains(d))
-            {
-                return Self::set_status(tx, &ready, TaskStatus::Pending, StatusOpts::default());
-            }
-            Ok(ready)
-        })
-    }
-
-    /// Cancels a task. When its worktree is a worktree-pool slot, a clean slot goes back to the
-    /// pool (the branch is kept); a dirty one stays as it is and the task's note says so.
-    pub fn cancel_task(&self, task_id: &str) -> Result<Task> {
-        let t = self.cancel_status(task_id)?;
-        let Some(wt) = t.review_worktree.as_deref().map(Path::new) else {
-            return Ok(t);
-        };
-        let git = Git::new(wt);
-        let Ok(main) = merge::main_worktree(&git) else {
-            return Ok(t);
-        };
-        if !wt.is_dir() || !merge::pool::is_slot(&main, wt) {
-            return Ok(t);
-        }
-        let msg = match worktree::is_dirty(wt) {
-            Ok(false) => match merge::pool::release(&Git::new(&main), &main, wt, None) {
-                Ok(()) => return Ok(t),
-                Err(e) => format!("pool slot {} not released: {}", wt.display(), e.message),
-            },
-            Ok(true) => format!(
-                "pool slot {} kept on cancel: it has uncommitted changes",
-                wt.display()
-            ),
-            Err(e) => format!("pool slot {} kept on cancel: {e}", wt.display()),
-        };
-        self.note(&t.id, "thrust", &msg)
-    }
-
-    fn cancel_status(&self, task_id: &str) -> Result<Task> {
-        self.tx(|tx| {
-            let t = Self::set_status(
-                tx,
-                &must_task(tx, task_id)?,
-                TaskStatus::Cancelled,
-                StatusOpts {
-                    clear_claim: true,
-                    ..Default::default()
-                },
-            )?;
-            Self::settle(tx, &t.board_id)?;
-            Ok(t)
-        })
-    }
-
-    pub fn block(&self, task_id: &str, reason: &str) -> Result<Task> {
-        self.tx(|tx| {
-            Self::set_status(
-                tx,
-                &must_task(tx, task_id)?,
-                TaskStatus::Blocked,
-                StatusOpts {
-                    reason: Some(reason),
-                    clear_claim: true,
-                    ..Default::default()
-                },
-            )
-        })
-    }
 
     // ---- related work
 

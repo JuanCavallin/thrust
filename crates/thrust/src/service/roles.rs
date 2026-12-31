@@ -102,6 +102,12 @@ actions! {
     TaskProposals => "task.proposals" [any],
     TaskAccept => "task.accept",
     TaskDismiss => "task.dismiss",
+    // Who may answer one is settled by who holds its task (`service::unattended::findings`).
+    FindingAdd => "finding.add" [any],
+    FindingTake => "finding.take" [any],
+    FindingDecline => "finding.decline" [any],
+    FindingLs => "finding.ls" [any],
+    FindingShow => "finding.show" [any],
     MemoryPropose => "memory.propose" [own],
     MemoryLs => "memory.ls" [any],
     MemoryShow => "memory.show" [any],

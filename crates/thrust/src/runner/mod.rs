@@ -73,6 +73,7 @@ pub mod cap;
 pub mod cargo_env;
 pub mod claude;
 pub mod codex;
+pub mod controller;
 pub mod events;
 pub mod providers;
 use thrust_core::executor::{Executor, OnLimit, route};
@@ -102,8 +103,11 @@ use thrust_store::{EventType, OpenMode, Store};
 use crate::clock::{self, Clock, iso};
 use crate::proc::{DiskGuard, MemInfo, build_volume};
 use crate::service::merge::checkup;
+use crate::service::unattended::calls::INTERRUPTED;
+use crate::service::unattended::goals::{Goal, GoalStatus, ReplacedCheck};
 use crate::service::{BoardMode, Service, Task};
 use admit::{Decision, Inputs, SessionMem, Workers, human_size};
+use controller::Controller;
 use limits::{GENERIC_RATE_LIMIT_BACKOFF, PlanLimit, PlanWindow, SessionCaps};
 use spawn::{End, Session, SessionConfig};
 
@@ -246,6 +250,20 @@ pub struct RunOptions {
     pub adaptive_route: adaptive::Mode,
     /// Soft target for reported run tokens plus estimated remaining work.
     pub route_token_budget: Option<u64>,
+    /// `--unattended`: the run plans, reviews and decides by itself until the request is met.
+    pub unattended: Option<UnattendedOptions>,
+}
+
+/// What a person starts an unattended run with. The times are never stored, logged or shown to a
+/// session.
+#[derive(Debug, Clone, Default)]
+pub struct UnattendedOptions {
+    pub request: String,
+    /// When the run ends.
+    pub limit: Option<Duration>,
+    /// How long it keeps looking for more once every goal is met.
+    pub at_least: Option<Duration>,
+    pub pace: controller::Pace,
 }
 
 impl RunOptions {
@@ -269,6 +287,7 @@ impl RunOptions {
             on_limit: OnLimit::Ask,
             adaptive_route: adaptive::Mode::Off,
             route_token_budget: None,
+            unattended: None,
         }
     }
 }
@@ -288,6 +307,25 @@ pub struct RunReport {
     pub aborted: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub route_decisions: Vec<adaptive::Decision>,
+    /// The goals of an unattended board as the run left them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub goals: Vec<Goal>,
+    /// The checks of goals that a reviewer replaced, with its reasons.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub replaced_checks: Vec<ReplacedCheck>,
+    /// The work of an unattended board that is on a branch and did not land.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unmerged: Vec<UnmergedReport>,
+}
+
+/// A task whose branch did not land.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnmergedReport {
+    pub task_key: String,
+    pub branch: String,
+    pub status: TaskStatus,
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -474,7 +512,7 @@ enum Claim {
 
 /// Untrusted session text for a block reason: inside `<untrusted-board-content>`, `<` escaped,
 /// one line, at most 500 characters.
-fn quote_untrusted(text: &str) -> String {
+pub(crate) fn quote_untrusted(text: &str) -> String {
     format!(
         "<untrusted-board-content>{}</untrusted-board-content>",
         crate::cli::output::clean(text, crate::cli::output::Cap::DEFAULT.item)
@@ -805,6 +843,8 @@ struct Runner<'s> {
     /// Whether the person's pause of the board was logged (once per pause).
     pause_logged: bool,
     awake: KeepAwake,
+    /// Set on an unattended board.
+    controller: Option<Controller>,
 }
 
 /// Keeps an idle machine from sleeping while sessions are live: `SetThreadExecutionState` on the
@@ -917,6 +957,30 @@ pub fn run(
         )));
     }
     let _lock = RunnerLock::acquire(&opts.session.db, &board.id)?;
+    let invalid = |e: crate::service::BoardError| RunError::Invalid(e.to_string());
+    let mut controller = None;
+    match &opts.unattended {
+        Some(u) => {
+            svc.start_unattended(&board.id, &u.request)
+                .map_err(invalid)?;
+            let judge =
+                Controller::judge(&opts.session.claude, &opts.session.env).ok_or_else(|| {
+                    RunError::Invalid(
+                        "an unattended run needs the Claude CLI, which was not found".into(),
+                    )
+                })?;
+            svc.close_open_calls(&board.id, INTERRUPTED)
+                .map_err(invalid)?;
+            controller = Some(Controller::new(u, judge));
+        }
+        None if svc.unattended(&board.id).map_err(invalid)?.is_some() => {
+            return Err(RunError::Invalid(format!(
+                "board {} is unattended: start it again with --unattended and the same --request",
+                board.id
+            )));
+        }
+        None => {}
+    }
     for r in recover::on_start_with(&svc, &board.id, opts.continuation).map_err(RunError::Failed)? {
         log(&format!(
             "recovered session {}: {:?}",
@@ -1024,6 +1088,7 @@ pub fn run(
         prompt: None,
         pause_logged: false,
         awake: KeepAwake::default(),
+        controller,
     };
     let result = r.drive(log);
     // The merge thread watches this flag: set it on every exit (an Err from drive included)
@@ -1045,6 +1110,16 @@ pub fn run(
             let _ = h.join();
         } else {
             log("merge drain still busy; leaving it to the next drain");
+        }
+    }
+    if let Some(mut c) = r.controller.take() {
+        if c.join(Instant::now() + MERGE_JOIN_WAIT) {
+            let _ = r.svc.close_open_calls(&board.id, INTERRUPTED);
+        }
+        r.report_unattended(log);
+        let git = thrust_git::Git::new(&board.repo_root);
+        if let Ok(main) = crate::service::merge::main_worktree(&git) {
+            crate::service::merge::pool::drop_goals_slot(&git, &main);
         }
     }
     let _ = store.write(|tx| {
@@ -1102,6 +1177,7 @@ impl Runner<'_> {
             if last_unblock.is_none_or(|t| t.elapsed() >= self.opts.unblock_every) {
                 self.release_satisfied(log);
                 self.retry_blocked(log);
+                self.upkeep(log);
                 self.regulate(log);
                 last_unblock = Some(Instant::now());
             }
@@ -1148,7 +1224,13 @@ impl Runner<'_> {
             }
 
             self.checkup(false, log);
-            if self.active.is_empty() && merge_idle {
+            if self.controller.is_some() {
+                // Merges that wait for the target to move are nothing to wait for here.
+                let merging = !merge_idle || (in_flight && self.red_base()?.is_none());
+                if self.control(merging, paused_until.is_some(), log)? {
+                    return Ok(());
+                }
+            } else if self.active.is_empty() && merge_idle {
                 // What just landed may be what a blocked worker missed.
                 self.retry_blocked(log);
                 let status = self.board()?.status;
@@ -1157,6 +1239,9 @@ impl Runner<'_> {
                     && !self.stop_claiming
                     && !self.ready_tasks(false)?.is_empty();
                 if !waiting_reset && !claimable {
+                    if self.upkeep(log) {
+                        continue;
+                    }
                     if !in_flight {
                         // The last checkup can find work for a board that is still open.
                         if !self.checkup(true, log) {
@@ -1195,6 +1280,35 @@ impl Runner<'_> {
         }
     }
 
+    /// Puts the goals and what did not land in the report.
+    fn report_unattended(&mut self, log: &mut dyn FnMut(&str)) {
+        let read = self.svc.list_goals(&self.board_id).and_then(|goals| {
+            let tasks = self
+                .svc
+                .read(|c| crate::service::list_tasks(c, &self.board_id))?;
+            Ok((goals, tasks, self.svc.replaced_checks(&self.board_id)?))
+        });
+        match read {
+            Ok((goals, tasks, replaced)) => {
+                self.report.replaced_checks = replaced;
+                self.report.goals = goals;
+                self.report.unmerged = tasks
+                    .into_iter()
+                    .filter(|t| !matches!(t.status, TaskStatus::Done | TaskStatus::Cancelled))
+                    .filter_map(|t| {
+                        Some(UnmergedReport {
+                            branch: t.review_branch?,
+                            task_key: t.key,
+                            status: t.status,
+                            reason: t.reason,
+                        })
+                    })
+                    .collect();
+            }
+            Err(e) => log(&format!("the goals could not be read: {e}")),
+        }
+    }
+
     /// The target tip whose red base holds every queued merge of the board, when no gate is
     /// running and the target has not moved since: nothing an idle run does can change that, so
     /// it must not wait for those merges.
@@ -1215,6 +1329,15 @@ impl Runner<'_> {
         let Some(sha) = paused else {
             return Ok(None);
         };
+        // The gate takes the task that repairs the target while everything else waits.
+        if self
+            .svc
+            .queued_repair(&self.board_id)
+            .map_err(failed)?
+            .is_some()
+        {
+            return Ok(None);
+        }
         let still = !running && target_still_at(&self.board()?, &sha).map_err(failed)?;
         Ok(still.then_some(sha))
     }
@@ -1233,6 +1356,12 @@ impl Runner<'_> {
     fn ready_tasks(&self, available_only: bool) -> Result<Vec<String>, RunError> {
         let pauses = self.svc.pauses(&self.board_id).map_err(failed)?;
         let view = self.svc.show(&self.board_id).map_err(failed)?;
+        let mut repairs = Vec::new();
+        for t in &view.tasks {
+            if self.svc.repairs_target(t).map_err(failed)? {
+                repairs.push(t.id.clone());
+            }
+        }
         let chain: Vec<admit::ChainTask> = view
             .tasks
             .into_iter()
@@ -1248,7 +1377,11 @@ impl Runner<'_> {
                 depends_on: t.depends_on,
             })
             .collect();
-        Ok(admit::order_ready(&chain))
+        let mut order = admit::order_ready(&chain);
+        let urgent = self.svc.urgent_tasks(&self.board_id).map_err(failed)?;
+        // Nothing else can land before the target is repaired; then what a stopped task waits for.
+        order.sort_by_key(|id| (!repairs.contains(id), !urgent.contains(id)));
+        Ok(order)
     }
 
     fn pause_executor(
@@ -1470,6 +1603,24 @@ impl Runner<'_> {
         }
     }
 
+    /// Sends an unattended board's waiting merges on that need no judgement
+    /// ([`Service::upkeep`]); true when it sent any. A failure is logged, never fatal: the
+    /// merges keep waiting.
+    fn upkeep(&self, log: &mut dyn FnMut(&str)) -> bool {
+        match self.svc.upkeep(&self.board_id) {
+            Ok(done) => {
+                for line in &done {
+                    log(line);
+                }
+                !done.is_empty()
+            }
+            Err(e) => {
+                log(&format!("the held merges could not be looked at: {e}"));
+                false
+            }
+        }
+    }
+
     /// Gives the tasks this run's workers blocked themselves one more session on top of the
     /// target, once it has moved past their branch ([`Service::retry_on_target`]). A failure is
     /// logged, never fatal: the task stays blocked.
@@ -1609,7 +1760,8 @@ impl Runner<'_> {
             cpus: self.opts.machine.cpus,
             ready: ready.len(),
             active: self.active.len(),
-            others: load.others,
+            // A planner or reviewer session takes a place like a worker.
+            others: load.others + self.controller.as_ref().map_or(0, Controller::sessions),
             warming: load.warming,
         };
         let workers = self.workers(log);
@@ -1799,7 +1951,12 @@ impl Runner<'_> {
                     // One that is not ready any more was taken since the list was read, by a
                     // join of the merge queue or another session, and can become ready again.
                     let now = self.svc.get_task(task_id).map_err(failed)?;
-                    if now.is_some_and(|t| t.status == TaskStatus::Ready) {
+                    if now.is_some_and(|t| t.status == TaskStatus::Ready)
+                        && !self
+                            .svc
+                            .start_failed(task_id, &e.to_string())
+                            .map_err(failed)?
+                    {
                         self.skip.insert(task_id.to_owned());
                     }
                     return Ok(());
@@ -1864,9 +2021,16 @@ impl Runner<'_> {
                 )
             })
             .unwrap_or_default();
+        let findings = self.svc.findings_prompt(&task).map_err(failed)?;
+        let commands = match self.controller {
+            Some(_) => controller::UNATTENDED_COMMANDS,
+            None => "",
+        };
         let context = [
             spawn::verify_line(verify.as_deref()),
+            commands.to_owned(),
             files,
+            findings,
             retried,
             previous,
             clean_handoff,
@@ -2441,267 +2605,14 @@ const USAGE: &str = concat!(
     " [--session-mem <size>] [--turn-cap N] [--timeout 30m] [--mode default|overnight|thrifty|turbo]",
     " [--adaptive-route off|shadow|on] [--route-token-budget <tokens>]",
     " [--on-usage-limit ask|switch|wait] [--json]",
+    " [--unattended --request <file> [--minutes N] [--at-least N]]",
 );
 
 /// How long a session may run when neither `--timeout` nor `rails.timeout` says.
 pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
-/// The `thrust run` flags that beat a value in `.thrust/settings.json`; `None` was not given.
-struct RunFlags {
-    mode: Option<ExecMode>,
-    workers: Option<Workers>,
-    turn_cap: Option<u32>,
-    timeout: Option<Duration>,
-    adaptive_route: Option<adaptive::Mode>,
-}
-
-/// Fills `opts` from the flags, else the main worktree's `.thrust/settings.json`, else the
-/// execution mode's preset ([`ExecMode::Default`] when none is named) and the built-in values.
-/// Returns the log line naming what the mode decided. A setting the run would use but cannot
-/// read refuses it; one a flag replaces is not looked at.
-fn apply_settings(opts: &mut RunOptions, flags: &RunFlags) -> Result<String, String> {
-    use crate::service::settings::{ADAPTIVE_ROUTE, RepoSettings};
-    let s = RepoSettings::of_repo(&opts.cwd)?;
-    let mode = match flags.mode {
-        Some(m) => m,
-        None => s.run_mode()?.unwrap_or(ExecMode::Default),
-    };
-    let workers = match flags.workers {
-        Some(w) => Some((w, mode::Source::Flag)),
-        None => s.workers()?.map(|w| (w, mode::Source::Settings)),
-    };
-    opts.session.turn_cap = match flags.turn_cap {
-        Some(n) => Some(n),
-        None => s.turn_cap()?,
-    };
-    opts.session.timeout = match flags.timeout {
-        Some(d) => d,
-        None => s.timeout()?.unwrap_or(DEFAULT_TIMEOUT),
-    };
-    opts.adaptive_route = match flags.adaptive_route {
-        Some(m) => m,
-        None => s.experiment(ADAPTIVE_ROUTE)?.unwrap_or(adaptive::Mode::Off),
-    };
-    s.check_other_experiments(|k| std::env::var(k).ok())?;
-    let r = mode::resolve(
-        mode,
-        &mode::Explicit {
-            workers,
-            continuation: recover::continuation_env(),
-        },
-    );
-    opts.workers = r.workers;
-    opts.continuation = r.continuation;
-    Ok(r.to_string())
-}
-
-/// `usage.onLimit` in the repo's `.thrust/settings.json`; `ask` when the file, the key or valid
-/// JSON is missing.
-pub fn standing_policy(root: &Path) -> OnLimit {
-    crate::service::settings::read_text(root)
-        .and_then(|t| serde_json::from_str::<thrust_core::setup::Settings>(&t).ok())
-        .map_or(OnLimit::Ask, |s| s.usage.on_limit)
-}
-
-/// `thrust run ...`: exit 0 when the run ends, 1 when it is refused or aborted, 2 on usage.
-pub fn cli(argv: &[String]) -> i32 {
-    let mut board = None;
-    let mut workers = None;
-    let mut mode = None;
-    let mut reserve = None;
-    let mut session_mem = None;
-    let mut turn_cap = None;
-    let mut timeout = None;
-    let mut json = false;
-    let mut on_limit = None;
-    let mut adaptive_route = None;
-    let mut route_token_budget = None;
-    let usage = |m: &str| {
-        say_err!("thrust run: {m}\n{USAGE}");
-        2
-    };
-    let mut it = argv.iter();
-    while let Some(a) = it.next() {
-        match a.as_str() {
-            "--board" => board = it.next().cloned(),
-            "--workers" => match Workers::parse(it.next().map_or("", String::as_str)) {
-                Ok(w) => workers = Some(w),
-                Err(e) => return usage(&e),
-            },
-            "--mode" => match ExecMode::parse(it.next().map_or("", String::as_str)) {
-                Ok(m) => mode = Some(m),
-                Err(e) => return usage(&format!("--mode: {e}")),
-            },
-            "--reserve" => match admit::parse_size(it.next().map_or("", String::as_str)) {
-                Ok(n) => reserve = Some(n),
-                Err(e) => return usage(&e),
-            },
-            "--session-mem" => match admit::parse_size(it.next().map_or("", String::as_str)) {
-                Ok(n) => session_mem = Some(n),
-                Err(e) => return usage(&e),
-            },
-            "--turn-cap" => match it.next().and_then(|v| v.parse::<u32>().ok()) {
-                Some(n) if n > 0 => turn_cap = Some(n),
-                _ => return usage("--turn-cap needs a positive number"),
-            },
-            "--timeout" => match it.next().and_then(|v| parse_timeout(v)) {
-                Some(d) => timeout = Some(d),
-                None => return usage("--timeout needs a duration like 30m"),
-            },
-            "--on-usage-limit" => match it.next().and_then(|v| OnLimit::parse(v)) {
-                Some(p) => on_limit = Some(p),
-                None => return usage("--on-usage-limit must be ask, switch or wait"),
-            },
-            "--adaptive-route" => match it.next().and_then(|v| adaptive::Mode::parse(v)) {
-                Some(mode) => adaptive_route = Some(mode),
-                None => return usage("--adaptive-route needs off, shadow or on"),
-            },
-            "--route-token-budget" => match it.next().and_then(|v| v.parse::<u64>().ok()) {
-                Some(n) if n > 0 => route_token_budget = Some(n),
-                _ => return usage("--route-token-budget needs a positive integer"),
-            },
-            "--json" => json = true,
-            other => return usage(&format!("unknown argument {other}")),
-        }
-    }
-    let reserve = match reserve {
-        Some(n) => n,
-        None => match std::env::var(RESERVE_ENV) {
-            Ok(v) if !v.trim().is_empty() => match admit::parse_size(&v) {
-                Ok(n) => n,
-                Err(e) => return usage(&format!("{RESERVE_ENV}: {e}")),
-            },
-            _ => admit::DEFAULT_RESERVE,
-        },
-    };
-    let cwd = match std::env::current_dir() {
-        Ok(d) => d,
-        Err(e) => {
-            say_err!("thrust run: {e}");
-            return 1;
-        }
-    };
-    let db = crate::cli::db_path();
-    if !db.exists() {
-        say_err!("thrust run: no board database at {}", db.display());
-        return 1;
-    }
-    let mut store = match Store::open(&db, OpenMode::ReadWrite) {
-        Ok(s) => s,
-        Err(e) => {
-            say_err!("thrust run: {e}");
-            return 1;
-        }
-    };
-    clock::install(&mut store);
-    let repo = thrust_git::repo_key(&cwd).ok().flatten();
-    let fold_case = repo
-        .as_ref()
-        .map_or(cfg!(any(windows, target_os = "macos")), |r| r.fold_case);
-    let board = match board {
-        Some(b) => b,
-        None => {
-            let Some(r) = &repo else {
-                return usage("--board is required outside a repository");
-            };
-            match Service::new(&store, fold_case).resolve_board(&r.key, None) {
-                Ok(b) => b.id,
-                Err(e) => {
-                    say_err!("thrust run: {e}");
-                    return 1;
-                }
-            }
-        }
-    };
-    let claude: OsString = std::env::var_os("THRUST_CLAUDE_BIN")
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "claude".into());
-    let thrust = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("thrust"));
-    let mut opts = RunOptions::new(
-        board,
-        SessionConfig {
-            claude,
-            thrust,
-            db,
-            turn_cap: None,
-            timeout: DEFAULT_TIMEOUT,
-            env: Vec::new(),
-        },
-        cwd,
-    );
-    opts.reserve = reserve;
-    opts.session_mem = session_mem;
-    opts.route_token_budget = route_token_budget;
-    let flags = RunFlags {
-        mode,
-        workers,
-        turn_cap,
-        timeout,
-        adaptive_route,
-    };
-    match apply_settings(&mut opts, &flags) {
-        Ok(line) => say_err!("thrust run: {line}"),
-        Err(e) => {
-            say_err!("thrust run: {e}");
-            return 1;
-        }
-    }
-    if route_token_budget.is_some() && opts.adaptive_route == adaptive::Mode::Off {
-        return usage("--route-token-budget requires --adaptive-route shadow or on");
-    }
-    // A standing answer is the person's: a worker session may neither give nor inherit one.
-    let worker = ["THRUST_HEADLESS", "THRUST_SESSION"]
-        .iter()
-        .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()));
-    opts.on_limit = match on_limit {
-        Some(_) if worker => {
-            return usage("only a user can set --on-usage-limit");
-        }
-        Some(p) => p,
-        None if worker => OnLimit::Ask,
-        None => repo
-            .as_ref()
-            .map_or(OnLimit::Ask, |r| standing_policy(&r.toplevel)),
-    };
-    let mut log = |line: &str| say_err!("thrust run: {line}");
-    for h in install_stop_handlers() {
-        log(&format!(
-            "could not install the {h} handler; that signal ends the run uncleanly"
-        ));
-    }
-    match run(&store, fold_case, opts, &mut log) {
-        Ok(rep) => {
-            if json {
-                say_out!("{}", serde_json::to_string(&rep).unwrap_or_default());
-            } else {
-                say_out!(
-                    "run {}: {} session(s), {}{}{}",
-                    rep.run_id,
-                    rep.sessions.len(),
-                    rep.workers_max.map_or_else(
-                        || "unlimited workers".to_owned(),
-                        |n| format!("up to {n} at once")
-                    ),
-                    match rep.step_downs.len() {
-                        0 => String::new(),
-                        n => format!(", {n} low-memory step-down(s)"),
-                    },
-                    rep.aborted
-                        .as_deref()
-                        .map(|a| format!("; aborted: {a}"))
-                        .unwrap_or_default()
-                );
-            }
-            i32::from(rep.aborted.is_some())
-        }
-        // Refused (another runner, a board it cannot run, the wrong repository) is 1, like an
-        // abort; 2 is only for usage errors, reported above.
-        Err(e) => {
-            say_err!("thrust run: {e}");
-            1
-        }
-    }
-}
+mod cli;
+pub use cli::{cli, standing_policy};
 
 #[cfg(test)]
 mod tests {
@@ -2725,50 +2636,6 @@ mod tests {
         let pid = k.helper.as_ref().map(|c| c.id()).unwrap();
         drop(k);
         assert!(!crate::proc::pid_alive(pid));
-    }
-
-    #[test]
-    fn rails_reach_the_session_and_flags_beat_them() {
-        let dir = tempfile::tempdir().unwrap();
-        let ok = std::process::Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(dir.path())
-            .status()
-            .unwrap();
-        assert!(ok.success());
-        std::fs::create_dir_all(dir.path().join(".thrust")).unwrap();
-        std::fs::write(
-            dir.path().join(crate::service::setup::SETTINGS_FILE),
-            r#"{"rails":{"turnCap":40,"timeout":"1h"}}"#,
-        )
-        .unwrap();
-        let caps = |flags: RunFlags| {
-            let session = SessionConfig {
-                claude: "claude".into(),
-                thrust: PathBuf::from("thrust"),
-                db: PathBuf::from("board.sqlite"),
-                turn_cap: None,
-                timeout: DEFAULT_TIMEOUT,
-                env: Vec::new(),
-            };
-            let mut opts = RunOptions::new("b".into(), session, dir.path().to_path_buf());
-            apply_settings(&mut opts, &flags).unwrap();
-            (opts.session.turn_cap, opts.session.timeout)
-        };
-        let none = || RunFlags {
-            mode: None,
-            workers: None,
-            turn_cap: None,
-            timeout: None,
-            adaptive_route: None,
-        };
-        assert_eq!(caps(none()), (Some(40), Duration::from_secs(3600)));
-        let flags = RunFlags {
-            turn_cap: Some(7),
-            timeout: Some(Duration::from_secs(60)),
-            ..none()
-        };
-        assert_eq!(caps(flags), (Some(7), Duration::from_secs(60)));
     }
 
     #[test]

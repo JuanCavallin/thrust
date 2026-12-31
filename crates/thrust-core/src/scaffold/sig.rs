@@ -1,7 +1,8 @@
 //! Parsing of Rust signatures from a plan's `interfaces`. Pure.
 //!
 //! A small lexer, not a Rust parser: it accepts one `pub` item head (fn, struct, enum, trait or
-//! type) with balanced brackets and no body, and says why it refuses anything else.
+//! type) with balanced brackets, and says why it refuses anything else. Only a struct or an enum
+//! may carry its body: the fields or variants.
 
 /// What kind of item a signature declares.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -22,6 +23,8 @@ pub struct RustSig {
     pub params: Vec<(String, String)>,
     pub ret: Option<String>,
     pub is_pub: bool,
+    /// The struct's fields or the enum's variants are part of the signature.
+    pub has_body: bool,
 }
 
 /// Why a signature did not parse.
@@ -166,8 +169,33 @@ fn read_word(src: &str, pos: usize) -> (&str, usize) {
     (&src[pos..end], end)
 }
 
-/// Parses one `pub` fn, struct, enum, trait or type signature: no body, balanced brackets, at
-/// most 2000 characters.
+/// Where the braces of a struct's or enum's body open, or `None` when there is no body. The body
+/// must close the signature, and holds no statements and no braces but an enum variant's.
+fn body_open(lx: &Lexed, src: &str, kind: SigKind) -> Result<Option<usize>, SigError> {
+    let Some(&(open, _, depth)) = lx.iter().find(|e| e.1 == '{') else {
+        return Ok(None);
+    };
+    if !matches!(kind, SigKind::Struct | SigKind::Enum) || depth != 0 {
+        return err("signature has a body");
+    }
+    let close = lx
+        .iter()
+        .find(|&&(at, c, d)| at > open && c == '}' && d == 0);
+    if close.is_none_or(|e| e.0 + 1 != src.len()) {
+        return err("unexpected text after the body");
+    }
+    let nested = if kind == SigKind::Enum { 1 } else { 0 };
+    if lx
+        .iter()
+        .any(|&(at, c, d)| at > open && ((c == '{' && d > nested) || (c == ';' && d == 1)))
+    {
+        return err("the body may hold only fields or variants");
+    }
+    Ok(Some(open))
+}
+
+/// Parses one `pub` fn, struct, enum, trait or type signature: balanced brackets, at most 2000
+/// characters, and no body except a struct's fields or an enum's variants.
 pub fn parse_sig(src: &str) -> Result<RustSig, SigError> {
     if src.chars().count() > MAX_LEN {
         return err("signature is longer than 2000 characters");
@@ -180,10 +208,6 @@ pub fn parse_sig(src: &str) -> Result<RustSig, SigError> {
         return err("signature is empty");
     }
     let lx = lex(src)?;
-    if lx.iter().any(|&(_, c, _)| c == '{' || c == '}') {
-        return err("signature has a body");
-    }
-
     let (w, mut pos) = read_word(src, 0);
     if w != "pub" {
         return err("signature must start with `pub`");
@@ -202,6 +226,7 @@ pub fn parse_sig(src: &str) -> Result<RustSig, SigError> {
         "type" => SigKind::Type,
         _ => return err("expected one `pub` fn, struct, enum, trait or type"),
     };
+    let braced = body_open(&lx, src, kind)?;
     pos = skip_ws(src, end);
     let (name, end) = read_word(src, pos);
     if !is_ident(name) {
@@ -230,6 +255,8 @@ pub fn parse_sig(src: &str) -> Result<RustSig, SigError> {
         params: Vec::new(),
         ret: None,
         is_pub: true,
+        // `struct P(pub u8)` carries its fields too, without braces.
+        has_body: braced.is_some() || (kind == SigKind::Struct && src[pos..].starts_with('(')),
     };
     let mut rest_from = pos;
     if kind == SigKind::Fn {

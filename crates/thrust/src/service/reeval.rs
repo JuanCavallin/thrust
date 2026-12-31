@@ -19,7 +19,7 @@ use thrust_store::{Conn, EventType, Tx, rusqlite};
 
 pub mod regulate;
 
-use super::merge::queue::fix_reason;
+use super::merge::queue::{FIX_KINDS, fix_reason};
 use super::{
     Board, BoardError, Code, MAX_OPEN_PER_BOARD, NOTE_CAP, Result, Service, Task, TaskPatch,
     list_tasks, must_board, must_task,
@@ -27,6 +27,9 @@ use super::{
 
 /// Who files resplit proposals and, without a caller session, writes the loop's events.
 pub const REEVAL_SESSION: &str = "thrust-reeval";
+
+/// The answers to an escalation of an unattended board: its planner chooses, nobody else is there.
+const ESCALATED: [&str; 3] = ["continue it", "replace it", "drop it"];
 
 /// The most fix links followed up one chain (a corrupt chain cannot loop).
 const MAX_CHAIN: u32 = 64;
@@ -108,7 +111,7 @@ fn fix_depths(c: &Conn, board_id: &str, tasks: &[Task]) -> Result<BTreeMap<Strin
     let mut parent: BTreeMap<String, String> = BTreeMap::new();
     for row in rows {
         let (task, reason) = row?;
-        for kind in ["merge_conflict", "gate_red"] {
+        for kind in FIX_KINDS {
             if let Some(key) = reason.strip_prefix(&fix_reason(kind, "")) {
                 parent.insert(key.to_owned(), task.clone());
             }
@@ -390,6 +393,13 @@ impl Service<'_> {
             Action::Resplit { reason, .. } => Self::resplit_proposal(tx, &task, reason),
             Action::Escalate { reason, .. } => {
                 let board = must_board(tx, board_id)?;
+                if super::unattended::load(tx, board_id)?.is_some() {
+                    let question = format!(
+                        "Re-evaluation gave up on task {}: {reason}. What happens to it?",
+                        task.key
+                    );
+                    return Self::open_decision(tx, &task, actor, &question, &ESCALATED);
+                }
                 let to = board.created_by_session.as_deref();
                 let body = format!(
                     "re-evaluation escalates task {} ({}): {reason}; a person has to decide",

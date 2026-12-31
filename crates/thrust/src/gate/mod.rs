@@ -24,11 +24,15 @@
 //! the worktree around it (`hooks::audit`) and reverts what it wrote outside the scope.
 
 pub mod contain;
+mod discover;
 pub mod hot;
 pub mod owner;
 pub mod rules;
 pub mod shell;
 pub mod tiers;
+pub use discover::discover;
+#[cfg(test)]
+use discover::ignorecase;
 
 use std::path::{Path, PathBuf};
 
@@ -172,7 +176,14 @@ fn targets(input: &PreToolUse<'_>, ctx: &GateCtx, bound: Option<&str>) -> Result
                 Dialect::PowerShell
             };
             let exe = std::env::current_exe().ok();
-            let own = exe.as_deref().map(|exe| Own { exe, tasks: &ids });
+            let own = exe.as_deref().map(|exe| Own {
+                exe,
+                session: held
+                    .first()
+                    .and_then(|h| h.task.claimed_by.as_deref())
+                    .unwrap_or(""),
+                tasks: &ids,
+            });
             let verdict = match (bound, &own) {
                 (Some(task), _) => write_targets_tiered(
                     &cmd,
@@ -919,6 +930,9 @@ const BOARD_MCP_TOOLS: &[&str] = &[
     "memory_show",
     "msg_send",
     "msg_inbox",
+    "finding_add",
+    "finding_take",
+    "finding_decline",
     // A worker's checks and scope requests: they run the repo's declared commands in its own
     // worktree or write the board DB.
     "run_check",
@@ -967,80 +981,6 @@ fn same_dir(a: &Path, b: &Path) -> bool {
         if cfg!(windows) { s.to_lowercase() } else { s }
     };
     n(a) == n(b)
-}
-
-/// Where `cwd` sits in git, read from the files git would read, without spawning it: the
-/// nearest `.git` (a directory, or a file naming the worktree's gitdir), its common dir and
-/// `core.ignorecase`. `None` when there is no `.git` above, or when git's discovery could
-/// differ (`GIT_DIR` / `GIT_WORK_TREE` / `GIT_COMMON_DIR` set): the caller then asks git.
-pub fn discover(cwd: &Path) -> Option<(Worktree, bool)> {
-    if ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"]
-        .iter()
-        .any(|k| std::env::var_os(k).is_some())
-    {
-        return None;
-    }
-    let mut dir = Some(cwd);
-    while let Some(d) = dir {
-        let dot = d.join(".git");
-        if dot.is_dir() {
-            return finish(d, &dot);
-        }
-        if dot.is_file() {
-            let text = std::fs::read_to_string(&dot).ok()?;
-            let gitdir = text.trim().strip_prefix("gitdir:")?.trim();
-            let gitdir = d.join(gitdir);
-            let common = match std::fs::read_to_string(gitdir.join("commondir")) {
-                Ok(c) => gitdir.join(c.trim()),
-                Err(_) => gitdir,
-            };
-            return finish(d, &common);
-        }
-        dir = d.parent();
-    }
-    None
-}
-
-fn finish(top: &Path, common: &Path) -> Option<(Worktree, bool)> {
-    let common = contain::strip_verbatim(std::fs::canonicalize(common).ok()?);
-    let toplevel = contain::strip_verbatim(std::fs::canonicalize(top).ok()?);
-    let config = std::fs::read_to_string(common.join("config")).unwrap_or_default();
-    Some((
-        Worktree {
-            toplevel,
-            key: thrust_git::normalize_repo_path(&common.to_string_lossy(), cfg!(windows)),
-        },
-        ignorecase(&config),
-    ))
-}
-
-/// `core.ignorecase` from a git config file: the last value in a `[core]` section wins.
-fn ignorecase(config: &str) -> bool {
-    let mut in_core = false;
-    let mut value = false;
-    for line in config.lines() {
-        let l = line.trim();
-        if l.starts_with('[') {
-            in_core = l
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .trim()
-                .eq_ignore_ascii_case("core");
-            continue;
-        }
-        if !in_core {
-            continue;
-        }
-        if let Some((k, v)) = l.split_once('=')
-            && k.trim().eq_ignore_ascii_case("ignorecase")
-        {
-            let v = v.split(['#', ';']).next().unwrap_or("").trim();
-            value = matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1");
-        } else if l.eq_ignore_ascii_case("ignorecase") {
-            value = true;
-        }
-    }
-    value
 }
 
 #[cfg(test)]

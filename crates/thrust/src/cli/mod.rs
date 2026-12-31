@@ -9,6 +9,7 @@ mod decision;
 pub mod doctor;
 mod explore;
 mod failures;
+mod finding;
 mod gate;
 mod help;
 mod log;
@@ -880,6 +881,10 @@ impl Cx {
                     None => format!("approved {}", memory_line(&item)),
                 })
             }
+            A::FindingAdd => self.finding_add(&e),
+            A::FindingTake | A::FindingDecline => self.finding_answer(&e, action),
+            A::FindingLs => self.finding_ls(&e),
+            A::FindingShow => self.finding_show(&e),
             A::MsgSend => self.msg_send(&e),
             A::MsgInbox => self.msg_inbox(&e),
             A::MapArch => self.map_arch(&e),
@@ -1999,25 +2004,12 @@ impl Cx {
             Some(id) => self.task_board(&svc, id)?,
             None => self.board_id(&svc)?,
         };
-        let key = self.repo_key()?;
-        let role = svc.role_of(&sid, key.as_deref())?;
-        let from_task = if role.role == Role::Worker {
-            let mut own = None;
-            for id in &role.own_tasks {
-                if svc.get_task(id)?.is_some_and(|t| t.board_id == bid) {
-                    own = Some(id.clone());
-                    break;
-                }
-            }
-            Some(own.ok_or_else(|| {
-                BoardError::new(
-                    Code::Forbidden,
-                    "workers may only propose on the board of their own task",
-                )
-            })?)
-        } else {
-            None
-        };
+        let from_task = self.own_task(&svc, &bid, &sid)?.map_err(|()| {
+            BoardError::new(
+                Code::Forbidden,
+                "workers may only propose on the board of their own task",
+            )
+        })?;
         let p = svc.propose(&bid, &sid, from_task.as_deref(), &proposal)?;
         e.ok(&p, || {
             let head = if p.status == ProposalStatus::Accepted {

@@ -63,7 +63,17 @@ pub(super) fn group(
         return Ok(vec![first.clone()]);
     }
     let queued = svc.read(|c| super::fixes::gateable(c, Some(&board.id)))?;
-    let group: Vec<MergeItem> = queued.into_iter().take(max).collect();
+    let mut group: Vec<MergeItem> = Vec::new();
+    for it in queued {
+        // The repair of a red target is gated alone.
+        let task = svc.read(|c| must_task(c, &it.task_id))?;
+        if !svc.repairs_target(&task)? {
+            group.push(it);
+        }
+        if group.len() == max {
+            break;
+        }
+    }
     Ok(if group.first().is_some_and(|i| i.id == first.id) {
         group
     } else {
@@ -107,7 +117,7 @@ enum Prepared {
 #[derive(Debug)]
 enum Abort {
     /// The target is red too: nobody can merge.
-    BaseRed,
+    BaseRed(String),
     Env(i32),
     Infra(Infra, u32),
     /// The drain was stopped.
@@ -400,7 +410,7 @@ impl Run<'_, '_, '_> {
             match self.verify(it, p.argv, p.dir, p.t0, &mut p.retries)? {
                 Gate::Ran(GateOutcome::Green { flaky, .. }) => Probe::Green { flaky },
                 Gate::Ran(GateOutcome::OwnedRed { .. }) => Probe::Red,
-                Gate::Ran(GateOutcome::BaseRed) => Probe::Abort(Abort::BaseRed),
+                Gate::Ran(GateOutcome::BaseRed { tail }) => Probe::Abort(Abort::BaseRed(tail)),
                 Gate::Ran(GateOutcome::Env { exit }) => Probe::Abort(Abort::Env(exit)),
                 Gate::Infra(infra, used) => Probe::Abort(Abort::Infra(infra, used)),
                 Gate::Stopped => Probe::Abort(Abort::Stopped),
@@ -418,7 +428,7 @@ impl Run<'_, '_, '_> {
                 out.stop = Some("stopped".into());
                 return Ok(());
             }
-            Abort::BaseRed => End::Paused(t0.to_owned()),
+            Abort::BaseRed(tail) => End::Paused(t0.to_owned(), tail),
             Abort::Env(exit) => End::Held(env_hold(exit, &first.task.id)),
             Abort::Infra(infra, used) => End::Held(infra_hold(&infra, used, &first.task.id)),
         };

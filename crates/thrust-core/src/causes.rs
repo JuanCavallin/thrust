@@ -16,20 +16,24 @@ CauseKind {
     Study => "study",
     Goal => "goal",
     Todo => "todo",
+    Board => "board",
+    Mechanical => "mechanical",
 });
 
 impl CauseKind {
     /// Pieces of evidence that make a cause a candidate: different tasks for a failure,
-    /// occurrences in [`INFRA_DAYS`] for infrastructure, landings that touch one file.
+    /// occurrences in [`INFRA_DAYS`] for infrastructure, landings that touch one file, tasks of
+    /// imported boards. One mechanical failure of an imported board is enough.
     pub fn threshold(self) -> u32 {
         match self {
-            CauseKind::Failure | CauseKind::Landing => 2,
+            CauseKind::Failure | CauseKind::Landing | CauseKind::Board => 2,
             CauseKind::Infra => 3,
             CauseKind::Prediction
             | CauseKind::Tuned
             | CauseKind::Study
             | CauseKind::Goal
-            | CauseKind::Todo => 1,
+            | CauseKind::Todo
+            | CauseKind::Mechanical => 1,
         }
     }
 }

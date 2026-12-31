@@ -8,6 +8,7 @@ use gitrepo::{Repo, git, write};
 use thrust_board::service::{BoardMode, causes};
 use thrust_core::causes::{Cause, CauseKind, candidates, cause_key};
 use thrust_store::rusqlite::{ToSql, params_from_iter};
+use thrust_store::{OpenMode, Store};
 
 struct World {
     f: Fixture,
@@ -164,4 +165,139 @@ fn infra_needs_three_in_a_week_and_an_unknown_cause_has_no_count() {
     let c = candidates(w.all());
     assert_eq!((c.len(), c[0].count), (1, 3));
     assert_eq!(w.back(CauseKind::Tuned, "gate.x", ""), None);
+}
+
+/// A finished study in a database of its own, with a board of tasks `a`, `b` and `c`.
+fn study() -> (
+    World,
+    impl Fn(&World) -> thrust_board::service::Result<(usize, usize)>,
+) {
+    let study = World::new();
+    let path = study.f.store.path().to_path_buf();
+    let import = move |w: &World| {
+        let from = Store::open(&path, OpenMode::ReadOnly).unwrap();
+        w.f.svc()
+            .import_failures(&from, &w.key)
+            .map(|n| (n.found, n.added))
+    };
+    (study, import)
+}
+
+impl World {
+    fn event(&self, task: Option<&str>, ty: &str, data: &str) {
+        let id = task.map(|t| self.id(t));
+        self.sql(
+            "INSERT INTO events (board_id, seq, at, type, task_id, data_json)
+             SELECT ?1, COALESCE(MAX(seq), 0) + 1, ?2, ?3, NULLIF(?4, ''), ?5
+             FROM events WHERE board_id = ?1",
+            &[
+                &self.board,
+                &self.now(),
+                ty,
+                id.as_deref().unwrap_or(""),
+                data,
+            ],
+        );
+    }
+
+    fn blocked(&self, task: &str, reason: &str) {
+        let data = serde_json::json!({"from": "running", "to": "blocked", "reason": reason});
+        self.event(Some(task), "task.status", &data.to_string());
+    }
+
+    fn answered(&self, task: &str, how: &str) {
+        let data = serde_json::json!({"how": how, "why": "it needs src/lib.rs"});
+        self.event(Some(task), "task.unblocked", &data.to_string());
+    }
+
+    fn details(&self) -> Vec<serde_json::Value> {
+        self.f
+            .store
+            .read(|c| {
+                let mut st = c.prepare("SELECT detail FROM imported_failures ORDER BY task_key")?;
+                let rows = st
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok::<_, thrust_store::StoreError>(rows)
+            })
+            .unwrap()
+            .iter()
+            .map(|d| serde_json::from_str(d).unwrap())
+            .collect()
+    }
+}
+
+#[test]
+fn two_imported_tasks_with_one_cause_are_a_candidate_and_one_is_not() {
+    let (s, import) = study();
+    let w = World::new();
+    s.blocked("a", "src/lib.rs is not mine");
+    s.answered("a", "widen");
+    assert_eq!(import(&w).unwrap(), (1, 1));
+    assert_eq!(w.all().len(), 1, "kept as evidence");
+    assert!(candidates(w.all()).is_empty());
+
+    s.blocked("b", "cannot edit Cargo.toml");
+    s.answered("b", "widen");
+    assert_eq!(import(&w).unwrap(), (2, 1), "only the new one");
+    let c = candidates(w.all());
+    assert_eq!((c.len(), c[0].count, c[0].kind), (1, 2, CauseKind::Board));
+    assert!(c[0].summary.contains("without files"), "{}", c[0].summary);
+
+    assert_eq!(import(&w).unwrap(), (2, 0));
+    assert_eq!(
+        candidates(w.all())[0].count,
+        2,
+        "a second import adds nothing"
+    );
+    let d = &w.details()[0];
+    assert_eq!(d["reason"], "src/lib.rs is not mine");
+    assert_eq!(d["fixed"], "it needs src/lib.rs");
+}
+
+#[test]
+fn one_mechanical_failure_of_a_study_is_enough() {
+    let (s, import) = study();
+    let w = World::new();
+    s.red("a", "boom");
+    let failed = r#"{"stage":"generate","tail":"signature has a body"}"#;
+    s.event(None, "scaffold.failed", failed);
+    for at in ["C:\\x\\1", "C:\\x\\2"] {
+        let data = serde_json::json!({ "error": format!("worktree {at} is taken") });
+        s.event(Some("a"), "task.start_failed", &data.to_string());
+    }
+    import(&w).unwrap();
+    let c = candidates(w.all());
+    assert_eq!(c.len(), 2, "not the one red review: {c:?}");
+    assert!(c.iter().all(|c| c.kind == CauseKind::Mechanical));
+    assert!(c.iter().any(|c| c.summary.contains("signature has a body")));
+    assert!(c.iter().any(|c| c.summary.contains("worktree _ is taken")));
+    // Two tries of one task on two folders are one cause of one task.
+    assert!(c.iter().all(|c| c.count == 1));
+}
+
+#[test]
+fn a_running_study_and_another_schema_are_refused_and_the_study_is_only_read() {
+    let (s, import) = study();
+    let w = World::new();
+    s.blocked("a", "no");
+    let run = |pid: String| {
+        s.sql(
+            "INSERT OR REPLACE INTO runs (id, board_id, pid, started_at, workers)
+             VALUES ('r', ?1, CAST(?2 AS INTEGER), ?3, 1)",
+            &[&s.board, &pid, &s.now()],
+        );
+    };
+    run(std::process::id().to_string());
+    let e = import(&w).unwrap_err().to_string();
+    assert!(e.contains("still running"), "{e}");
+    assert!(w.details().is_empty());
+    // A run that died without a word is over.
+    run(i32::MAX.to_string());
+    assert_eq!(import(&w).unwrap(), (1, 1));
+    assert_eq!(w.details()[0]["fixed"], serde_json::Value::Null);
+    assert!(s.details().is_empty());
+
+    s.sql("UPDATE meta SET value = '3' WHERE key = 'version'", &[]);
+    assert!(Store::open(s.f.store.path(), OpenMode::ReadOnly).is_err());
 }

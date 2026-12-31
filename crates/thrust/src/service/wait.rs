@@ -240,10 +240,22 @@ impl Service<'_> {
                 |r| r.get(0),
             )?;
             let mut changes = changes_after(c, board_id, after)?;
-            let settled = v.board.status != BoardStatus::Running || moving.is_empty();
+            // An unattended board with nothing to do is waiting for its planner, not finished.
+            let planned = v.board.status == BoardStatus::Running
+                && !super::unattended::goals::closes_itself(c, board_id)?;
+            let run_open: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runs WHERE board_id = ?1 AND ended_at IS NULL)",
+                [board_id],
+                |r| r.get(0),
+            )?;
+            let settled = v.board.status != BoardStatus::Running
+                || (moving.is_empty() && !(planned && run_open));
             let mut outcome = changes.iter().filter_map(|ch| ch.outcome).max();
             if outcome.is_none() && settled {
-                outcome = Some(settled_outcome(v.board.status, &v.counts));
+                outcome = Some(match settled_outcome(v.board.status, &v.counts) {
+                    WaitOutcome::Done if planned => WaitOutcome::NeedsPerson,
+                    o => o,
+                });
             }
             // A usage handoff only the person can answer holds its CLI's tasks until they do.
             let handoffs: Vec<i64> = c

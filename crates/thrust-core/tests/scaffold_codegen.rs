@@ -110,6 +110,33 @@ fn binary_crate_stubs_allow_dead_code_and_private_mods() {
 }
 
 #[test]
+fn a_type_given_with_its_body_is_written_once_as_given() {
+    let p = plan(vec![task(
+        "t",
+        json!([
+            {"kind": "type", "name": "P", "at": "crates/demo/src/types.rs",
+             "sig": "pub struct P { pub x: f32 }"},
+            {"kind": "type", "name": "E", "at": "crates/demo/src/types.rs",
+             "sig": "pub enum E { A, B { n: u8 } }"},
+            {"kind": "type", "name": "T", "at": "crates/demo/src/types.rs",
+             "sig": "pub struct T(pub u8);"}
+        ]),
+        json!([]),
+    )]);
+    let t = demo_tree();
+    let after = apply(&t, &run(&p, &t).ops);
+    let text = &after["crates/demo/src/types.rs"];
+    for item in [
+        "pub struct P { pub x: f32 }\n",
+        "pub enum E { A, B { n: u8 } }\n",
+        "pub struct T(pub u8);\n",
+    ] {
+        assert_eq!(text.matches(item).count(), 1, "{item} in {text}");
+    }
+    assert!(!text.contains("} {"), "{text}");
+}
+
+#[test]
 fn criterion_test_is_one_ignored_placeholder() {
     let p = plan(vec![task(
         "router",

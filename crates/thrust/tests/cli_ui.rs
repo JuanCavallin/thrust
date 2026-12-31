@@ -516,7 +516,12 @@ fn wt_board() -> (tempfile::TempDir, PathBuf, String, PathBuf) {
     let id = snap["board"].as_str().unwrap().to_owned();
     let a = task_id(&snap, "a");
     ok(d.path(), &db, &["task", "start", &a, "--session", "w"]);
-    let wt = d.path().join(".thrust").join("worktrees").join("a");
+    let short = thrust_board::service::merge::board_short(&id);
+    let wt = d
+        .path()
+        .join(".thrust")
+        .join("worktrees")
+        .join(format!("{short}-a"));
     assert!(wt.is_dir(), "{wt:?}");
     (d, db, id, wt)
 }

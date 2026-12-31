@@ -51,6 +51,7 @@ pub mod studies;
 mod task;
 pub mod timings;
 pub mod tune;
+pub mod unattended;
 pub(crate) mod unblock;
 pub mod verifier;
 mod verify;
@@ -64,7 +65,7 @@ use rusqlite::types::Value as SqlValue;
 use serde::Serialize;
 use serde_json::Value;
 use thrust_core::edit::{EditError, TaskView};
-use thrust_core::plan::{EXTRA_FIELDS, PlannedTask, Problem, parse_planned_task};
+use thrust_core::plan::{EXTRA_FIELDS, PlannedTask, Problem};
 use thrust_core::scope::{Scope, overlaps};
 use thrust_core::state::{BoardStatus, TaskStatus, can_transition, needs_reason};
 use thrust_store::{Conn, EventType, Store, StoreError, Tx, rusqlite};
@@ -396,7 +397,7 @@ fn task_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
         note: r.get(12)?,
         plan: plan
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .and_then(|v| parse_planned_task(&v).ok()),
+            .and_then(unattended::upkeep::stored_plan),
         review_worktree: r.get(14)?,
         review_branch: r.get(15)?,
         review_head: r.get(16)?,

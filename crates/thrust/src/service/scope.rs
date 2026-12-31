@@ -86,7 +86,7 @@ pub(super) fn main_checkout(repo_root: &str) -> Option<PathBuf> {
     Some(PathBuf::from(root))
 }
 
-fn scope_matches(globs: &[String], path: &str, fold: bool) -> bool {
+pub(crate) fn scope_matches(globs: &[String], path: &str, fold: bool) -> bool {
     let (Ok(s), Ok(p)) = (Scope::parse(globs, fold), to_repo_path(path)) else {
         return false;
     };

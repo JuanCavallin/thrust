@@ -500,7 +500,7 @@ fn billing_env_never_reaches_child() {
 #[test]
 fn headless_gate_denies_outside_scope_e2e() {
     let env = Env::new(&[("a", "src/a/**")]);
-    let wt = slash(&env.repo.root.join(".thrust").join("worktrees").join("a"));
+    let wt = slash(&task_folder(&env.repo.root, &env.board, "a"));
     let log = env.path("hooks.log");
     let script = format!(
         "init\n\
@@ -1143,7 +1143,7 @@ fn stop_request_releases_sessions_and_ends_run() {
         &["cat-file", "-e", "refs/thrust/checkpoints/a/1:wip.txt"],
     );
     assert_eq!(git(&env.repo.root, &["stash", "list"]), "", "no stash");
-    let wt = env.repo.root.join(".thrust").join("worktrees").join("a");
+    let wt = task_folder(&env.repo.root, &env.board, "a");
     assert!(!wt.join("wip.txt").exists(), "worktree reset");
 }
 
@@ -1511,7 +1511,7 @@ fn step_down_requeues_the_newest_without_an_attempt() {
     assert_eq!(recover::plan_limit_requeues(&env.store, &b.id).unwrap(), 0);
     let t = env.task("b");
     assert_eq!((t.status, t.claimed_by), (TaskStatus::Ready, None));
-    let wt = env.repo.root.join(".thrust").join("worktrees").join("b");
+    let wt = task_folder(&env.repo.root, &env.board, "b");
     assert!(!wt.join("wip.txt").exists(), "worktree reset");
     let msg = git(
         &env.repo.root,
@@ -2141,7 +2141,7 @@ fn session_activity_and_spend_reach_the_board() {
     let env = Env::new(&[("a", "src/a/**"), ("b", "src/b/**")]);
     // A blocked task keeps the board open after `a` merges, so the snapshot still shows it.
     env.svc().block(&env.task("b").id, "held").unwrap();
-    let wt = slash(&env.repo.root.join(".thrust").join("worktrees").join("a"));
+    let wt = slash(&task_folder(&env.repo.root, &env.board, "a"));
     let go = env.p("go");
     let script = format!(
         "init\n\

@@ -76,8 +76,8 @@ checkpoint in a fresh session. Running work stays on its current CLI when the wi
   `thrust task verify <id>` runs the board's verify command where it was done; green is done.
 - **worktree** (`thrust board create plan.json --mode worktree [--target <branch>]
   [--approval auto|manual]`): each task gets its own worktree and a merge queue lands it.
-  - `thrust task start <id>` claims the task and creates its worktree (`.thrust/worktrees/<key>`, on
-    branch `thrust/<board>/<key>` from the target's tip). Work and commit there, then run
+  - `thrust task start <id>` claims the task and creates its worktree (`.thrust/worktrees/<board>-<key>`,
+    on branch `thrust/<board>/<key>` from the target's tip). Work and commit there, then run
     `thrust task done <id>` from inside it: that enqueues a merge item. `task done` in the main
     checkout is refused, since the queue commits, rebases and resets the recorded worktree.
   - `thrust merge run [--board <id>] [--once] [--force | --merged]` drains the queue: rebase onto the target,
@@ -92,12 +92,13 @@ checkpoint in a fresh session. Running work stays on its current CLI when the wi
   - `thrust merge status` lists items. With `--approval manual`, a green item waits for
     `thrust merge approve <taskId>` (or `thrust merge reject <taskId> <reason>`).
   - `task verify` does not apply: the merge queue's verify is the gate.
-- **`thrust run --board <id> [--workers N|auto|auto:N|unlimited] [--reserve <size>] [--turn-cap N] [--timeout 30m] [--mode default|overnight|thrifty|turbo] [--on-usage-limit ask|switch|wait]`** works a worktree-mode
+- **`thrust run --board <id> [--workers N|auto|auto:N|unlimited] [--reserve <size>] [--turn-cap N] [--timeout 30m] [--mode default|overnight|thrifty|turbo] [--on-usage-limit ask|switch|wait] [--unattended --request <file> [--minutes N] [--at-least N]]`** works a worktree-mode
   board unattended: it starts headless Claude Code or Codex CLI sessions (up to 8 by default, 30 minutes
   each), one task worktree per session, and drains the merge queue as tasks finish. It spends
   the assigned CLI’s subscription through its local login and never uses an API key: a session that
   reports API-key billing is killed and its task blocked. Exit 0 when the run ends, 1 when it
-  is refused or aborted, 2 on a usage error. The `default` mode uses `auto:8`, and `turbo` scales to ready tasks and available memory with no worker-count cap. See [execution modes](docs/operations.md#execution-modes).
+  is refused or aborted, 2 on a usage error. `--unattended` keeps one board going from a request until
+  its goals are met, with nobody to ask; see [unattended runs](docs/operations.md#unattended-runs). The `default` mode uses `auto:8`, and `turbo` scales to ready tasks and available memory with no worker-count cap. See [execution modes](docs/operations.md#execution-modes).
 - **`thrust gate refusals [--since 7d] [--json]`** lists what the scope gate denied or could not
   decide, grouped by program and reason with the latest example. Headless sessions are refused
   anything the gate does not explicitly allow (`cd src && ls`, for one), so this is where to

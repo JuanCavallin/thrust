@@ -169,6 +169,107 @@ fn write_lands_a_checked_commit_with_the_trailer_and_a_rerun_is_a_noop() {
     assert_eq!(repo.sha("main"), sha);
 }
 
+/// Lints of code that was there before are not the scaffold's doing; those of its own lines are.
+#[test]
+fn only_lints_of_added_lines_refuse_a_scaffold() {
+    let repo = crate_repo();
+    write(
+        &repo.root,
+        "src/util.rs",
+        "//! Util.\n\npub fn old(x: u32) -> u32 {\n    return x;\n}\n",
+    );
+    commit_all(&repo.root, "a lint");
+    let plan = plan_file(&repo, "src/route.rs", json!({}));
+    let v = json_of(&repo, &["plan", "scaffold", &plan, "--write"]);
+    assert_eq!(v["status"], "landed", "{v}");
+
+    let repo = crate_repo();
+    let plan = plan_file(&repo, "src/route.rs", json!({}));
+    let text = std::fs::read_to_string(&plan).unwrap();
+    let text = text
+        .replace("pub fn route(", "pub fn Route(")
+        .replace("\"name\":\"route\"", "\"name\":\"Route\"");
+    std::fs::write(&plan, text).unwrap();
+    let v = json_of(&repo, &["plan", "scaffold", &plan, "--write"]);
+    assert_eq!(
+        (&v["status"], &v["stage"]),
+        (&json!("failed"), &json!("clippy")),
+        "{v}"
+    );
+    assert!(v["tail"].as_str().unwrap().contains("snake case"), "{v}");
+}
+
+/// A plan with a type nobody reads yet, next to a stub or alone in its file.
+fn dead_type_plan(repo: &Repo, type_at: &str) -> String {
+    let many = "pub fn route(a: u8, b: u8, c: u8, d: u8, e: u8, f: u8, g: u8, h: u8) -> u8";
+    let plan = json!({"request": "route things", "tasks": [{
+        "key": "router", "title": "Router", "acceptance": "routes",
+        "writeScope": ["src/route.rs", "src/table.rs"], "dependsOnKeys": [],
+        "workflowId": "default",
+        "interfaces": {"spec": [
+            {"kind": "fn", "name": "route", "at": "src/route.rs", "sig": many,
+             "implementer": "router"},
+            {"kind": "type", "name": "Table", "at": type_at,
+             "sig": "pub struct Table { pub(crate) rows: std::vec::Vec<u32> }",
+             "implementer": "router"}
+        ]}
+    }]});
+    let path = repo.dir.path().join("plan.json");
+    std::fs::write(&path, plan.to_string()).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+fn clippy_is_clean(repo: &Repo) {
+    let out = Command::new("cargo")
+        .args(["clippy", "--all-targets", "--", "-D", "warnings"])
+        .current_dir(&repo.root)
+        .env("CARGO_TARGET_DIR", repo.dir.path().join("target"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// What a stub cannot avoid (code nobody uses yet, the plan's own signature) is allowed in
+/// place, so the target stays clean for the gates of the tasks that follow.
+#[test]
+fn lints_a_stub_cannot_avoid_are_allowed_in_place() {
+    let repo = crate_repo();
+    let plan = dead_type_plan(&repo, "src/route.rs");
+    let v = json_of(&repo, &["plan", "scaffold", &plan, "--write"]);
+    assert_eq!(v["status"], "landed", "{v}");
+    let text = read(&repo.root, "src/route.rs");
+    assert!(
+        text.contains("#[allow(clippy::too_many_arguments)]\npub fn route("),
+        "{text}"
+    );
+    assert!(
+        text.contains("#[allow(dead_code)] // thrust-scaffold\npub struct Table"),
+        "{text}"
+    );
+    clippy_is_clean(&repo);
+}
+
+/// No task may write a frozen file, so nothing in it may be left for one to remove.
+#[test]
+fn an_allow_in_a_frozen_file_carries_no_marker() {
+    let repo = crate_repo();
+    let plan = dead_type_plan(&repo, "src/table.rs");
+    let v = json_of(&repo, &["plan", "scaffold", &plan, "--write"]);
+    assert_eq!(v["status"], "landed", "{v}");
+    assert_eq!(v["frozen"], json!(["src/table.rs"]), "{v}");
+    let text = read(&repo.root, "src/table.rs");
+    assert!(
+        text.contains("#[allow(dead_code)]\npub struct Table"),
+        "{text}"
+    );
+    assert!(!text.contains("thrust-scaffold"), "{text}");
+    clippy_is_clean(&repo);
+}
+
 #[test]
 fn a_red_check_leaves_the_target_and_records_scaffold_failed() {
     let repo = crate_repo();

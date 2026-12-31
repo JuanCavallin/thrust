@@ -83,6 +83,11 @@ event_types! {
     // The plan scaffold (ADR 0002): landed on the target before start, or failed at a stage.
     ScaffoldLanded => "scaffold.landed",
     ScaffoldFailed => "scaffold.failed",
+    // What an unattended board's request asks for.
+    GoalAdded => "goal.added",
+    GoalStatus => "goal.status",
+    // A task the runner of an unattended board could not start.
+    TaskStartFailed => "task.start_failed",
 }
 
 impl fmt::Display for EventType {

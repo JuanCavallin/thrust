@@ -326,7 +326,7 @@ fn without_the_setting_tasks_get_their_own_worktree() {
     let b = wboard(&svc, &repo, &[("a", "src/a/**")]);
     let a = task_by_key(&svc, &b, "a");
     let (_, wt) = svc.start_task(&a.id, "s1", None, &repo.root).unwrap();
-    assert_eq!(dunce(&wt.path), dunce(&slot(&repo, "a")));
+    assert_eq!(dunce(&wt.path), task_folder(&repo.root, &b, "a"));
     assert!(!pool::is_slot(&repo.root, &wt.path));
     assert!(!pool::enabled(&repo.root));
 }

@@ -6,7 +6,8 @@
 //! touches the network. Only `thrust/` and `thrust-wip/` refs are ever pushed, never the
 //! board's target branch ([`thrust_git::push`]). A push is bounded ([`PUSH_TIMEOUT`]), never
 //! prompts, gets no billing key, and its failure never fails `task done` or the runner: it is
-//! logged and noted on the task.
+//! logged and noted on the task. A board of an unattended run never publishes, whatever the
+//! file says: a session could have turned it on.
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -90,7 +91,7 @@ pub fn after_done(
     target: Option<&str>,
     session: &str,
 ) {
-    if wt.main {
+    if wt.main || svc.keeps_local(&task.board_id) {
         return;
     }
     let git = Git::new(&wt.worktree);
@@ -129,6 +130,9 @@ pub fn after_done(
 /// Pushes checkpoint `sha` of `task` as its `thrust-wip/` ref when publishing is on. Best
 /// effort.
 pub fn checkpoint(svc: &Service<'_>, task: &Task, git: &Git, sha: &str, session: &str) {
+    if svc.keeps_local(&task.board_id) {
+        return;
+    }
     let Some(remote) = remote(git) else {
         return;
     };

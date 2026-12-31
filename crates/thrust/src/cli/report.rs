@@ -9,6 +9,7 @@ use crate::service::report::{
     CacheGroup, Comparison, ContextView, Counterfactuals, Drift, Lost, Segment, Spillover, Tokens,
     VerifierView,
 };
+use crate::service::unattended::goals::GoalStatus;
 
 fn pct(share: f64) -> String {
     format!("{:.1}%", share * 100.0)
@@ -164,6 +165,14 @@ fn report_text(r: &BoardReport) -> String {
         "gate rules: {} in force (shapes below)",
         r.gate_rules.len()
     ));
+    if !r.goals.is_empty() {
+        let met = r.goals.iter().filter(|g| g.status == GoalStatus::Met);
+        lines.push(format!(
+            "request goals: {} of {} met (names below)",
+            met.count(),
+            r.goals.len()
+        ));
+    }
     if let Some(c) = &r.comparison {
         lines.extend(comparison_lines(c));
     }
@@ -255,6 +264,16 @@ fn report_text(r: &BoardReport) -> String {
             "rule {} {} ({}, {} clean runs, {} tasks, {} strikes): {}",
             g.kind, g.verdict, g.source, g.clean_runs, g.tasks, g.strikes, g.shape
         )
+    }));
+    items.extend(r.goals.iter().map(|g| {
+        let missing = g.missing.as_deref();
+        let what = match (g.status, missing) {
+            (GoalStatus::Met, _) => format!("met at {}", g.commit.as_deref().unwrap_or("?")),
+            (GoalStatus::Open, None) => "not started".to_owned(),
+            (GoalStatus::Open, Some(m)) => format!("not met: {m}"),
+            (s, m) => format!("{}: {}", s.as_str(), m.unwrap_or("no note")),
+        };
+        format!("goal {} {}: {what}", g.id, g.title)
     }));
     let block = untrusted(&items, Cap::ALL);
     if !block.is_empty() {

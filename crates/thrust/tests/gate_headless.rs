@@ -407,6 +407,12 @@ fn commits_help_loops_and_reads_the_denied_run_needed() {
         format!("\"{exe}\" task proposals --session w1"),
         format!("\"{exe}\" task propose --update {a} --scope \"docs/**\" --reason \"x\" --session w1"),
         format!("\"{exe}\" memory propose {a} --kind gotcha --title t --body b --paths src/a.rs --session w1"),
+        // What a worker found outside its task, and its answer to what others found in it.
+        format!("\"{exe}\" finding add --problem \"b is wrong\" --paths docs/b.md --evidence \"seen\" --blocking --session w1"),
+        format!("\"{exe}\" finding take 3 --session w1"),
+        format!("\"{exe}\" finding decline 3 --reason \"by design\" --session w1"),
+        format!("\"{exe}\" finding show 3 --json --session w1"),
+        format!("\"{exe}\" finding ls --session w1"),
     ]);
     env.expect("Bash", "allow", &ok);
     env.expect(
@@ -474,6 +480,9 @@ fn commits_help_loops_and_reads_the_denied_run_needed() {
             format!("\"{exe}\" memory propose {b} --kind gotcha --title t --body b --paths x --session w1"),
             format!("\"{exe}\" task propose --title x --help --session w1 --board other"),
             format!("\"{exe}\" task claim {b} --help; rm README.md"),
+            format!("\"{exe}\" finding take 3 --session w2"),
+            format!("\"{exe}\" finding take x --session w1"),
+            format!("\"{exe}\" finding add --problem p --paths x --evidence e --board other --session w1"),
             "thrust task propose --title x --acceptance y --scope z --reason w".to_owned(),
             "thrust task done x".to_owned(),
         ],

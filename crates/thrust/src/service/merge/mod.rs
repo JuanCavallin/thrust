@@ -207,16 +207,20 @@ pub struct StartedWorktree {
 
 /// Creates (or reuses) the worktree of `key` on `branch`, from `base` when the branch is new.
 /// With the worktree pool on ([`pool::enabled`]) it leases a pool slot instead of making
-/// `.thrust/worktrees/<key>`.
+/// `.thrust/worktrees/<boardShort>-<key>`: the board is in the name because two boards of one
+/// repository often use the same key, and an ended board can leave its folder behind.
 pub(crate) fn make_task_worktree(
     git: &Git,
+    board_id: &str,
     key: &str,
     branch: &str,
     base: &str,
 ) -> Result<StartedWorktree> {
     let main = main_worktree(git)?;
     ensure_excluded(git, &[WORKTREES_EXCLUDE.to_owned()])?;
-    let path = main.join(WORKTREES_DIR).join(key);
+    let path = main
+        .join(WORKTREES_DIR)
+        .join(format!("{}-{key}", board_short(board_id)));
     let listed = worktree::list(git).map_err(git_err)?;
     if let Some(w) = listed
         .iter()
@@ -652,6 +656,12 @@ impl Service<'_> {
         }
         self.tx(|tx| {
             crate::service::must_board(tx, board_id)?;
+            if value == "manual" && crate::service::unattended::load(tx, board_id)?.is_some() {
+                return crate::service::err(
+                    Code::Conflict,
+                    "nobody approves the merges of an unattended board",
+                );
+            }
             tx.execute(
                 "UPDATE boards SET merge_approval = ?1, updated_at = ?2 WHERE id = ?3",
                 rusqlite::params![value, tx.now(), board_id],
