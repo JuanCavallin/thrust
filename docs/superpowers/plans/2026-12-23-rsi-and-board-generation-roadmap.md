@@ -54,7 +54,8 @@ verifier. Without a cap it only records the cost. A session can pass its limit b
   checks (build, vet, formatting, own tests, largest file). Session output is searched for signs that
   an agent looked for the grader.
 - The arms run one after the other, so they don't compete for memory. The plain agent goes first.
-- Anyone can follow a run live: `python tools/study/watch.py <run folder>`.
+- Anyone can follow a run live: `python tools/study/watch.py --out <run folder>`. It also raises an alert, once,
+  for each fault that needs a look, and keeps them in `alerts.jsonl`.
 
 | Result | What happens next |
 | ------ | ----------------- |
@@ -223,7 +224,7 @@ Planned changes, each tested on its own after the rerun:
 1. Warn when a run is given fewer workers than its plan asks for. **Built.**
 2. Let feature tasks in one folder run at once and leave overlap to the merge queue and its checks. Keep
    a dependency where one task needs another's working code. **Built, off by default:**
-   `--allow-overlap` on `plan prompt`, `plan repair` and `wave.py run`. The next paid hour uses it as
+   `--allow-overlap` on `plan prompt`, `plan repair` and `wave.py run`.  (`wave.py` lost it on 2026-12-29, when the board arm became one unattended board.) The next paid hour uses it as
    its only planned change. Count conflicts, fix time and broken merges before adding exclusive file
    leases, fuller fix tasks or ordering after repeated conflicts.
 3. Plan a last round that looks for gaps in what landed.

@@ -4,6 +4,7 @@ Needs `cargo test -p thrust-board --test run_cap` once, which builds thrust and 
 """
 
 import argparse
+import contextlib
 import json
 import os
 import shutil
@@ -55,6 +56,91 @@ class CheckpointTest(unittest.TestCase):
             names = [wave.git(tmp, "log", "-1", "--format=%s", wave.checkpoint(tmp, 1000, m)) for m in (30, 60)]
         self.assertEqual(names, ["request", "work"])
 
+    def test_minutes_spent_waiting_for_a_limit_are_not_counted(self):
+        pauses = [[1000 + 600, 1000 + 1200], [1000 + 7200, 1000 + 9000]]
+        self.assertEqual([wave.moment(1000, m, pauses) - 1000 for m in (5, 30, 200)], [300, 2400, 14400])
+
+
+class ClockTest(unittest.TestCase):
+    """Time in which a usage limit allows no work is added to the run."""
+
+    def setUp(self):
+        self.out = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.out, ignore_errors=True)
+        (self.out / "spend").mkdir()
+        self.now, self.saves = 1000, []
+        patch = mock.patch.object(wave.time, "time", lambda: self.now)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def clock(self, **more):
+        return wave.Clock(self.out, 1000, 10, save=lambda: self.saves.append(self.now), **more)
+
+    def says(self, at, text, end="\n"):
+        self.now = at
+        with open(self.out / "spend" / "1.jsonl", "a", encoding="utf-8", newline="") as file:
+            file.write((text if isinstance(text, str) else json.dumps(text)) + end)
+
+    @staticmethod
+    def event(status, **info):
+        return {"type": "rate_limit_event", "rate_limit_info": {"status": status, **info}}
+
+    def test_a_refusal_stops_the_time_until_the_reset(self):
+        clock = self.clock()
+        self.says(1100, self.event("rejected", resetsAt=5000))
+        self.assertEqual((clock.left(), clock.pauses, self.saves), (4400, [[1100, 5000]], [1100]))
+        self.now = 5000
+        self.assertEqual((clock.left(), clock.rest()), (500, False))
+
+    def test_work_that_goes_on_under_a_limit_is_counted(self):
+        clock = self.clock()
+        self.says(1100, self.event("rejected", resetsAt=5000))
+        clock.look()
+        self.says(1300, "{}")
+        clock.look()
+        self.now = 1400
+        clock.look()
+        self.assertEqual(clock.pauses, [[1300, 5000]])
+
+    def test_an_allowed_or_quoted_event_is_no_limit(self):
+        clock = self.clock(is_board=True)
+        self.says(1100, self.event("allowed", resetsAt=5000, overageStatus="rejected", utilization=57))
+        self.says(1100, {"type": "user", "message": json.dumps(self.event("rejected", resetsAt=5000))})
+        clock.look()
+        self.assertEqual(clock.pauses, [])
+
+    def test_a_board_also_waits_when_its_window_is_nearly_full(self):
+        for is_board, pauses in ((True, [[1100, 6000]]), (False, [])):
+            shutil.rmtree(self.out / "spend")
+            (self.out / "spend").mkdir()
+            self.now = 1000
+            clock = self.clock(is_board=is_board)
+            self.says(1100, self.event("allowed_warning", unifiedWindows={
+                "five_hour": {"utilization": 0.96, "resetsAt": 6000}, "seven_day": {"utilization": 0.5, "resetsAt": 9000}}))
+            clock.look()
+            self.assertEqual((clock.pauses, clock.refused_until), (pauses, 0))
+
+    def test_a_board_also_waits_for_a_limit_that_only_its_planner_met(self):
+        with contextlib.closing(sqlite3.connect(self.out / "board.sqlite")) as db, db:
+            db.execute("CREATE TABLE usage_pauses (provider TEXT, until_at TEXT, reason TEXT)")
+            db.executemany("INSERT INTO usage_pauses VALUES (?, ?, ?)", [
+                ("claude", "1970-01-01T01:23:20.000Z", "usage_limit"),
+                ("claude", "1970-01-01T02:00:00.000Z", "auth"), ("codex", "1970-01-01T02:00:00.000Z", "usage_limit")])
+        for is_board, pauses in ((True, [[1100, 5000]]), (False, [])):
+            clock, self.now = self.clock(is_board=is_board), 1100
+            clock.look()
+            clock.look()
+            self.assertEqual(clock.pauses, pauses)
+
+    def test_a_line_written_in_two_parts_is_read_once_whole(self):
+        clock, line = self.clock(), json.dumps(self.event("rejected", resetsAt=5000))
+        self.says(1100, line[:40], end="")
+        clock.look()
+        self.assertEqual(clock.pauses, [])
+        self.says(1101, line[40:])
+        clock.look()
+        self.assertEqual(clock.pauses, [[1101, 5000]])
+
 
 class BoundedTest(unittest.TestCase):
     """A session's background process must not outlive it, even one whose own parent has exited."""
@@ -66,7 +152,9 @@ class BoundedTest(unittest.TestCase):
                  f"subprocess.run([sys.executable,'-c',{middle!r},sys.argv[1]]); time.sleep({after})")
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             mark = Path(tmp) / "beat"
-            late = wave.bounded([sys.executable, "-c", outer, str(mark)], tmp, None, seconds, Path(tmp) / "log")
+            end = time.time() + seconds
+            late = wave.bounded([sys.executable, "-c", outer, str(mark)], tmp, None, lambda: end - time.time(),
+                                Path(tmp) / "log")
             time.sleep(0.5)
             size = mark.stat().st_size
             time.sleep(1)
@@ -77,6 +165,13 @@ class BoundedTest(unittest.TestCase):
 
     def test_the_time_limit_stops_a_process_whose_parent_is_gone(self):
         self.assertEqual(self.stray_survives(after=60, seconds=4), (True, False))
+
+    def test_time_added_while_a_session_runs_lets_it_finish(self):
+        left = iter([1, 30, 30])
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            code = "import sys,time; print(len(sys.stdin.read()), flush=True); time.sleep(3)"
+            late = wave.bounded([sys.executable, "-c", code], tmp, None, lambda: next(left), Path(tmp) / "log", "x" * 200000)
+            self.assertEqual((late, (Path(tmp) / "log").read_text().strip()), (False, "200000"))
 
 
 class HeldTest(unittest.TestCase):
@@ -212,45 +307,116 @@ class CapTest(unittest.TestCase):
         self.assertEqual(json.loads(done.stdout)["would_run"]["workers"], "unlimited")
         self.assertEqual(json.loads(done.stdout)["would_run"]["reserve"], "1G")
 
-    def test_overlapping_tasks_are_ordered_unless_the_run_allows_them(self):
-        for flags, allowed in (((), False), (("--allow-overlap",), True)):
-            done = self.wave("run", "--claude", str(FAKE), "--arm", "board", "--thrust", str(THRUST), *flags)
-            self.assertEqual(json.loads(done.stdout)["would_run"]["allow_overlap"], allowed)
-
-    def test_a_new_round_replaces_a_board_that_a_stuck_task_left_open(self):
-        plan = self.tmp / "plan.json"
-        task = {"key": "a", "title": "Part a", "acceptance": "Write src/a.", "writeScope": ["src/a/**"],
-                "workflowId": "default", "dependsOnKeys": [],
-                "criteria": [{"id": "a-1", "text": "src/a exists", "test": "git --version"}]}
-        plan.write_text(json.dumps({"request": "Build a demo.", "verify": ["git", "--version"], "tasks": [task]}),
-                        encoding="utf-8")
-        args = argparse.Namespace(out=self.out, thrust=THRUST, plan=plan)
-        env = wave.capped_env(self.out, FAKE, None, None, "sonnet")
-        ids = []
-        for _ in range(2):
-            wave.plan_board(args, env, "", 60)
-            ids.append(json.loads(wave.thrust(args, env, "board", "show", "--json"))["board"]["id"])
-            wave.thrust(args, env, "board", "start", "--board", ids[-1])
-        self.assertNotEqual(*ids)
-
     def test_a_long_error_keeps_its_first_line(self):
         args = argparse.Namespace(out=self.out, thrust=THRUST)
         env = wave.capped_env(self.out, FAKE, None, None, "sonnet")
         with self.assertRaisesRegex(RuntimeError, "thrust plan nonsense: .*nonsense"):
             wave.thrust(args, env, "plan", "nonsense")
 
+    def scripted(self, planner, reviewer, workers=""):
+        """A script that answers the planner and the reviewer in turn, and does `workers` in every other session."""
+        said = {"planner": planner, "reviewer": reviewer}
+        for who, replies in said.items():
+            (self.tmp / who).mkdir()
+            for i, reply in enumerate(replies):
+                row = {"type": "result", "is_error": False, "total_cost_usd": COST, "structured_output": reply}
+                (self.tmp / who / f"{i:03}.txt").write_text(f"raw {json.dumps(row)}\n", encoding="utf-8")
+        (self.tmp / "prompts").mkdir()
+        at = {name: (self.tmp / name).as_posix() for name in ("prompts", "planner", "reviewer")}
+        return "init\n" + "".join(
+            f"has {word} prompts {at['prompts']}\nhas {word} next {at[who]}\n"
+            for word, who in (("room_for_new_tasks", "planner"), ("hard-coded", "reviewer"))) + workers + "result\n"
+
+    def plan(self):
+        """The planner's first answer for a request that asks for one file."""
+        check = ["git", "ls-files", "--error-unmatch", "one.txt"]
+        task = {"key": "one", "title": "Write one.txt", "acceptance": "WHEN the task is done THE SYSTEM SHALL contain one.txt",
+                "criteria": [{"id": "C1", "text": "one.txt is there", "test": " ".join(check)}],
+                "writeScope": ["./one.txt"], "dependsOnKeys": []}
+        return {"goals": [{"quote": "Build a demo.", "title": "one.txt exists", "check": check}],
+                "plan": {"verify": ["git", "--version"], "tasks": [task]}}
+
+    MET = {"goals": [{"id": "g1", "verdict": "met"}]}
+    ONE = "when one edit one.txt 1\nwhen one done\n"
+
+    def boards(self):
+        return [r[0] for r in wave.rows(self.out, "SELECT id FROM boards")]
+
+    def test_one_board_goes_from_the_request_to_its_last_goal(self):
+        ran = self.run_wave("--arm", "board", "--off", "routing", "--off", "scaffold", "--minutes", "5", cap=None,
+                            script=self.scripted([self.plan()], [self.MET, self.MET], self.ONE))
+        log = (self.out / "run.log").read_text(encoding="utf-8", errors="replace")
+        self.assertEqual((ran["stopped"], ran["rounds"], ran["goals"], ran["held"], ran["unmerged"]),
+                         ("every goal is met", 1, {"met": 1}, {}, []), log)
+        self.assertEqual(self.boards(), [ran["board"]])
+        self.assertIn("one.txt", wave.git(self.out / "repo", "ls-tree", "--name-only", "main"))
+        # Planner, worker and both reviews are in the ledger.
+        self.assertEqual((self.sessions(), ran["sessions_without_a_cost"]), (4, 0), log)
+        first = min((self.tmp / "prompts").iterdir(), key=lambda p: p.stat().st_mtime_ns).read_text(encoding="utf-8")
+        self.assertIn("Build a demo.", first)
+        self.assertIn(wave.RULE.strip()[:60], first)
+        for hint in ("End each part of the plan", "`cargo add`", "go vet", "already holds part of this", "`interfaces.spec` of the task"):
+            self.assertNotIn(hint, first)
+
+    def test_a_crashed_run_goes_on_with_the_same_board(self):
+        real, calls = wave.bounded, []
+
+        def dies(command, cwd, env, left, log, stdin=""):
+            """The first run of thrust is stopped as soon as it has made its board, like a crash."""
+            calls.append(command)
+            end = left if len(calls) > 1 else lambda: 0 if (self.out / "board.sqlite").exists() and self.boards() else 60
+            late = real(command, cwd, env, end, log, stdin)
+            return late and len(calls) > 1
+
+        script = self.tmp / "script.txt"
+        script.write_text(self.scripted([self.plan()] * 2, [self.MET, self.MET], self.ONE), encoding="utf-8")
+        args = argparse.Namespace(out=self.out, claude=FAKE, thrust=THRUST, cap=None, session_cap=None, minutes=5,
+                                  at_least=0, arm="board", workers="1", reserve="1G", off=["routing", "scaffold"],
+                                  memory_from=None, model="sonnet", resume=False, spend=True)
+        with mock.patch.multiple(wave, bounded=dies, LOOK=1), mock.patch.dict(os.environ, FAKE_CLAUDE_SCRIPT=str(script)):
+            wave.run(args)
+        ran = json.loads((self.out / "run.json").read_text(encoding="utf-8"))
+        self.assertEqual((ran["stopped"], ran["rounds"], len(ran["crashes"])), ("every goal is met", 2, 1),
+                         (self.out / "run.log").read_text(encoding="utf-8", errors="replace"))
+        self.assertEqual(self.boards(), [ran["board"]])
+        self.assertEqual(calls[0][:5], calls[1][:5])
+
+    def test_only_crashes_in_a_row_without_a_merge_end_a_run(self):
+        """`landed` is how many changes main holds when each start of thrust fails."""
+        for landed, starts in (([0] * 9, 4), ([1, 1, 2, 2, 2, 2, 2], 6)):
+            shutil.rmtree(self.out / "spend", ignore_errors=True)
+            args = argparse.Namespace(out=self.out, thrust=THRUST, off=[], memory_from=None, cap=None, session_cap=None,
+                                      workers="1", reserve="1G")
+            counts, what, notes = iter([0, *landed]), {}, []
+            clock = mock.Mock(left=lambda: 600, least_left=lambda: 0)
+            with mock.patch.multiple(wave, thrust=mock.Mock(return_value="[]"), bounded=lambda *a: False, LOOK=0,
+                                     last_board=lambda out: None, merged=lambda out: next(counts),
+                                     reported=lambda log, begun: (None, "it broke"), switch_on=mock.Mock()):
+                wave.one_board(args, {}, "ask", clock, what, lambda *row: notes.append(row), None)
+            self.assertEqual((len(what["crashes"]), notes[-1]), (starts, (starts, "thrust failed 4 times: it broke")))
+
+    def test_a_board_that_was_done_before_the_crash_is_not_followed_by_another(self):
+        args = ("--arm", "board", "--off", "routing", "--off", "scaffold", "--minutes", "5")
+        ran = self.run_wave(*args, cap=None, script=self.scripted([self.plan()], [self.MET, self.MET], self.ONE))
+        (self.out / "run.json").write_text(json.dumps({**ran, "stopped": None}), encoding="utf-8")
+        again = self.run_wave(*args, "--resume", cap=None)
+        self.assertEqual((again["stopped"], again["board"], self.sessions()), ("every goal is met", ran["board"], 4))
+
+    def test_a_killed_session_does_not_keep_a_full_run_open(self):
+        (self.out / "spend").mkdir(exist_ok=True)
+        (self.out / "spend" / "ledger.tsv").write_text("a\treserve\t1\n", encoding="utf-8")
+        for working, looks in ((True, [False] * 4), (False, [False, False, True, True])):
+            full = wave.Full(self.out, 1, 0.5)
+            with mock.patch.multiple(full, working=lambda w=working: w, merging=lambda: False):
+                self.assertEqual([full.now() for _ in looks], looks)
+
     def test_a_board_stops_at_the_cap(self):
-        plan = self.tmp / "plan.json"
-        plan.write_text(json.dumps({"request": "Build a demo.", "verify": ["git", "--version"], "tasks": [
-            {"key": k, "title": f"Part {k}", "acceptance": f"Write src/{k}.", "writeScope": [f"src/{k}/**"],
-             "workflowId": "default", "dependsOnKeys": [],
-             "criteria": [{"id": f"{k}-1", "text": f"src/{k} exists", "test": "git --version"}]}
-            for k in ("a", "b", "c", "d")]}), encoding="utf-8")
-        ran = self.run_wave("--arm", "board", "--plan", str(plan), cap=2 * COST,
-                            script="init\ncommit src\ndone\nresult\n")
+        ran = self.run_wave("--arm", "board", "--off", "routing", "--off", "scaffold", cap=2 * COST,
+                            script=self.scripted([self.plan()], [self.MET, self.MET], self.ONE))
         log = (self.out / "run.log").read_text(encoding="utf-8", errors="replace")
         self.assertEqual((self.sessions(), ran["cost_usd"]), (2, 2 * COST), log)
-        self.assertNotEqual(ran["stopped"], "time", log)
+        self.assertEqual(ran["stopped"], "the cap", log)
+        self.assertIn("one.txt", wave.git(self.out / "repo", "ls-tree", "--name-only", "main"))
 
     def test_every_session_uses_the_run_model_and_its_own_arguments_once(self):
         self.session(1, "-p", "--model", "opus", "--tools", "Bash")
@@ -267,8 +433,8 @@ class CapTest(unittest.TestCase):
 
     def test_a_switch_that_is_off_is_left_out_and_recorded(self):
         run = ("run", "--claude", str(FAKE), "--arm", "board", "--thrust", str(THRUST))
-        on = json.loads(self.wave(*run, "--off", "routing", "--off", "gaps").stdout)["would_run"]["on"]
-        self.assertEqual(on, [s for s in wave.SWITCHES if s not in ("routing", "gaps")])
+        on = json.loads(self.wave(*run, "--off", "routing", "--off", "checkup").stdout)["would_run"]["on"]
+        self.assertEqual(on, [s for s in wave.SWITCHES if s not in ("routing", "checkup")])
         wave.switch_on(self.out, ["routing", "scaffold", "fix-scope"])
         found = json.loads(wave.git(self.out / "repo", "show", "main:.thrust/settings.json"))
         self.assertEqual(found, {"merge": {"waitForFix": True, "groupConflicts": True,
@@ -278,82 +444,6 @@ class CapTest(unittest.TestCase):
         found = json.loads(wave.git(self.out / "repo", "show", "main:.thrust/settings.json"))
         self.assertNotIn("checkupEvery", found["merge"])
         self.assertTrue(found["scaffold"])
-
-    def test_the_next_plan_hears_what_the_last_boards_checkup_found(self):
-        self.assertEqual(wave.leftovers(self.out), "")
-        db = sqlite3.connect(self.out / "board.sqlite")
-        self.addCleanup(db.close)
-        db.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
-        db.execute("CREATE TABLE boards (id TEXT PRIMARY KEY, created_at TEXT)")
-        db.executemany("INSERT INTO boards VALUES (?, ?)", [("one", "2026-01-01"), ("two", "2026-01-02")])
-        db.execute("INSERT INTO meta VALUES ('checkup:one', ?)", (json.dumps({"left": ["old"]}),))
-        db.commit()
-        self.assertEqual(wave.leftovers(self.out), "")
-        db.execute("INSERT INTO meta VALUES ('checkup:two', ?)", (json.dumps({"left": ["a.go:3 is\n# bad"]}),))
-        db.commit()
-        told = wave.leftovers(self.out)
-        self.assertIn("<untrusted-board-content>\n- a.go:3 is # bad\n", told)
-        self.assertTrue(told.endswith("</untrusted-board-content>\n"))
-
-    def plan(self, scaffolds, off=(), replies=("{}",) * 3):
-        """Plan a board whose scaffolds end in turn as `scaffolds` say: the prompts and the commands."""
-        prompts, ran, ends = [], [], iter(scaffolds)
-
-        def thrust(_args, _env, *command):
-            ran.append(command)
-            if command[:2] == ("plan", "scaffold"):
-                self.assertEqual(wave.git(self.out / "repo", "branch", "--list", command[-1]), command[-1])
-                end = next(ends)
-                if isinstance(end, Exception):
-                    raise end
-                return end
-            if command[:2] == ("plan", "check") and "bad" in Path(command[2]).read_text(encoding="utf-8"):
-                raise RuntimeError("INVALID")
-            return "brief"
-
-        def bounded(_command, _cwd, _env, _seconds, log, stdin):
-            prompts.append(stdin)
-            log.write_text(json.dumps({"type": "result", "result": replies[len(prompts) - 1]}), encoding="utf-8")
-            return False
-
-        args = argparse.Namespace(out=self.out, plan=None, allow_overlap=False, model="m", off=off)
-        with mock.patch.multiple(wave, thrust=thrust, bounded=bounded, close_open_boards=lambda *_: None):
-            wave.plan_board(args, {"THRUST_CLAUDE_BIN": "claude"}, "", 60)
-        self.assertEqual(ran[-1][:2], ("plan", "apply"))
-        self.assertEqual(wave.git(self.out / "repo", "branch", "--format=%(refname:short)"), "main")
-        return prompts, ran
-
-    def test_the_planner_corrects_a_plan_whose_scaffold_fails(self):
-        prompts, _ = self.plan([RuntimeError("INVALID: `Num`: give `fields` only"),
-                                "scaffold: failed at build; the target is unchanged\n- output: undefined: Nmu",
-                                "scaffold: landed 5 ops as abc"])
-        self.assertEqual(len(prompts), 3)
-        self.assertIn("give `fields` only", prompts[1])
-        self.assertIn("undefined: Nmu", prompts[2])
-
-    def test_the_planner_moves_shared_items_out_of_the_top_of_the_plan(self):
-        empty = "scaffold: the plan's interfaces.spec implies no file op"
-        prompts, _ = self.plan([empty, "scaffold: landed 5 ops as abc"],
-                               replies=('{"interfaces": {"spec": [{"name": "f"}]}}', "{}"))
-        self.assertEqual(len(prompts), 2)
-        self.assertIn("of the task that writes it", prompts[1])
-
-    def test_a_plan_that_shares_nothing_is_not_corrected(self):
-        prompts, _ = self.plan(["scaffold: the plan's interfaces.spec implies no file op"])
-        self.assertEqual(len(prompts), 1)
-
-    def test_a_scaffold_that_never_works_does_not_end_the_run(self):
-        prompts, _ = self.plan(["scaffold: failed at build"] * 3)
-        self.assertEqual(len(prompts), 3)
-
-    def test_a_worse_or_missing_correction_leaves_the_plan_that_passed(self):
-        for last in ('{"bad": 1}', ""):
-            self.plan(["scaffold: failed at build"], replies=('{"good": 1}', last, last))
-            self.assertEqual((self.out / "plan.json").read_text(encoding="utf-8"), '{"good": 1}')
-
-    def test_no_scaffold_is_tried_when_it_is_off(self):
-        _, ran = self.plan([], off=("scaffold",))
-        self.assertNotIn(("plan", "scaffold"), [x[:2] for x in ran])
 
     def test_the_memory_an_earlier_wave_measured_is_the_first_estimate(self):
         last = self.tmp / "last"
@@ -378,14 +468,14 @@ class CapTest(unittest.TestCase):
         self.assertEqual((ran["cap_usd"], ran["sessions_without_a_cost"]), (None, 0))
         self.assertGreater(ran["cost_usd"], 0)
         self.assertNotIn("--max-budget-usd", (self.tmp / "argv.log").read_text(encoding="utf-8"))
-        seen = subprocess.run([sys.executable, str(wave.HERE / "watch.py"), str(self.out)], capture_output=True,
+        seen = subprocess.run([sys.executable, str(wave.HERE / "watch.py"), "--out", str(self.out)], capture_output=True,
                               text=True, encoding="utf-8", timeout=60)
         self.assertIn("SESSION ENDED", seen.stdout, seen.stderr)
         self.assertIn("RUN ENDED", seen.stdout)
 
     def test_an_interrupted_run_goes_on_inside_its_first_time_limit(self):
         record = self.out / "run.json"
-        record.write_text(json.dumps({"arm": "single", "started": time.time() - 3700}), encoding="utf-8")
+        record.write_text(json.dumps({"arm": "single", "started": time.time() - 3700, "stopped": None}), encoding="utf-8")
         command = ("run", "--arm", "single", "--claude", str(FAKE), "--minutes", "60", "--spend")
         with self.assertRaises(AssertionError):
             self.wave(*command)
@@ -396,11 +486,39 @@ class CapTest(unittest.TestCase):
         with self.assertRaises(AssertionError):
             self.wave(*command, "--resume")
 
+    def test_an_interrupted_run_keeps_the_time_it_waited_for_a_limit(self):
+        record, start = self.out / "run.json", time.time() - 3700
+        record.write_text(json.dumps({"arm": "single", "started": start, "stopped": None,
+                                      "pauses": [[start + 60, start + 660]]}), encoding="utf-8")
+        self.wave("run", "--arm", "single", "--claude", str(FAKE), "--minutes", "60", "--spend", "--resume")
+        ran = json.loads(record.read_text(encoding="utf-8"))
+        self.assertEqual((ran["stopped"], len(ran["pauses"])), ("no new commit", 1))
+
+    def test_a_refused_session_is_followed_by_another_after_the_reset(self):
+        reset = int(time.time()) + 15
+        ran = self.run_wave("--arm", "single", "--minutes", "0.2", cap=None, script=f"init\nratelimit {reset}\nresult\n")
+        self.assertEqual((ran["rounds"], ran["stopped"]), (2, "no new commit"))
+        self.assertEqual([p[1] for p in ran["pauses"]], [reset])
+        self.assertGreater(ran["wall_sec"], 12)
+
     def test_the_time_limit_stops_the_session_and_keeps_it_charged(self):
         self.wave("run", "--claude", str(FAKE), "--arm", "single", "--cap", "1", "--session-cap", "1",
                   "--minutes", "0.05", "--spend", script="init\nhang\n")
         ran = json.loads((self.out / "run.json").read_text(encoding="utf-8"))
         self.assertEqual((ran["stopped"], ran["cost_usd"]), ("time", 1))
+
+    def test_a_run_with_a_least_time_goes_on_after_rounds_without_a_commit(self):
+        ran = self.run_wave("--arm", "single", "--at-least", "0.2", "--minutes", "5", cap=None)
+        self.assertGreaterEqual(ran["wall_sec"], 11)
+        self.assertEqual((ran["at_least"], ran["stopped"]), (0.2, "no new commit"))
+        self.assertGreater(ran["rounds"], 1)
+        self.assertLess(ran["rounds"], 8)
+
+    def test_a_least_time_needs_a_longer_limit_and_no_cap(self):
+        run = ("run", "--claude", str(FAKE), "--arm", "single", "--at-least", "10")
+        for more in (("--minutes", "5"), ("--minutes", "20", "--cap", "1", "--session-cap", "1")):
+            with self.assertRaisesRegex(AssertionError, "--at-least needs"):
+                self.wave(*run, *more)
 
 
 if __name__ == "__main__":
